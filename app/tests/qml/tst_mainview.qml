@@ -1,6 +1,6 @@
 import QtQuick
 import QtTest
-import MyCm
+import AsyaConnect
 
 // The window's content as the program shows it: regions and their names, the Tab order, the
 // framed and maximised looks, the theme, and the pane toggle, the resize handle and the title

@@ -12,8 +12,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use asya_connect_ssh_config::{LocalContext, MemoryFiles, Query, SshConfig};
 use libfuzzer_sys::fuzz_target;
-use my_cm_ssh_config::{LocalContext, MemoryFiles, Query, SshConfig};
 
 const ALGORITHMS: [&str; 3] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512"];
 
@@ -39,7 +39,7 @@ fuzz_target!(|data: &[u8]| {
     let config = if data.len() % 2 == 1 {
         SshConfig::from_bundle(&String::from_utf8_lossy(chunks[0]), files, local)
     } else {
-        my_cm_ssh_config::fuzzing::load_with_system_from(
+        asya_connect_ssh_config::fuzzing::load_with_system_from(
             Arc::new(files),
             Path::new("/h/.ssh/config"),
             system,

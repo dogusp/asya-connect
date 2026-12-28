@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-sandbox"
-description = "Confinement of my-cm's session workers and helpers: process hygiene, Landlock, seccomp-bpf and namespaces"
+name = "asya-connect-sandbox"
+description = "Confinement of Asya Connect's session workers and helpers: process hygiene, Landlock, seccomp-bpf and namespaces"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,13 +24,13 @@ seccompiler.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-my-cm-sandbox = { path = ".", features = ["test-switches"] }
+asya-connect-sandbox = { path = ".", features = ["test-switches"] }
 proptest = { workspace = true, features = ["std"] }
 rustix = { workspace = true, features = ["std", "fs", "mm", "net", "process", "pipe", "rand", "system", "thread"] }
 tempfile.workspace = true
 # `signal`: the Tokio case runs with the signal driver (a Unix stream pair at runtime start),
-# which tokio's `signal` or `process` feature compiles in: my-cm's interface asks for `signal`,
-# zbus's `tokio` feature (crates/platform) for `process`. The filter must allow it.
+# which tokio's `signal` or `process` feature compiles in: Asya Connect's interface asks for
+# `signal`, zbus's `tokio` feature (crates/platform) for `process`. The filter must allow it.
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "signal"] }
 
 # The confinement tests re-execute their own binary as the confined worker, so they need their own

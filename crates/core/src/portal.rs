@@ -32,8 +32,8 @@
 //! it or trace it (it stays dumpable) is already an unconfined program of the same user, who
 //! could do all of that directly. Flatpak applications without full session-bus access are not
 //! among them: they reach the bus only through `xdg-dbus-proxy`, which does not let them talk to
-//! my-cm's helper. Refusing to run without Landlock ABI 4 would only cost my-cm its file
-//! choosers and the desktop's light or dark setting on older kernels.
+//! Asya Connect's helper. Refusing to run without Landlock ABI 4 would only cost Asya Connect its
+//! file choosers and the desktop's light or dark setting on older kernels.
 //!
 //! The rule that follows: **no secret ever passes through the portal helper**, in either
 //! direction (ARCHITECTURE section 6).
@@ -41,13 +41,13 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use my_cm_platform::appearance::Appearance;
-use my_cm_platform::portal::{
+use asya_connect_platform::appearance::Appearance;
+use asya_connect_platform::portal::{
     AppearanceStatus, ClientStartError, ClientTimeouts, HelperEnd, HelperReady, PortalClient,
     PortalEvent, TimeoutError, bus_address_is_passable,
 };
-use my_cm_sandbox::{WorkerCommand, WorkerProgram};
-use my_cm_worker::{CHANNEL_FD, Invocation};
+use asya_connect_sandbox::{WorkerCommand, WorkerProgram};
+use asya_connect_worker::{CHANNEL_FD, Invocation};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -84,8 +84,11 @@ pub enum PortalHelperError {
     #[error("the portal helper's first_retry must not be longer than its max_retry")]
     RetryOrder,
     /// The session bus address cannot be given to the helper
-    /// ([`my_cm_platform::portal::bus_address_is_passable`]): my-cm has no portals.
-    #[error("the session bus address is not one my-cm can pass on, so my-cm has no portals")]
+    /// ([`asya_connect_platform::portal::bus_address_is_passable`]): Asya Connect has no portals.
+    #[error(
+        "the session bus address is not one Asya Connect can pass on, so Asya Connect has no \
+         portals"
+    )]
     BadBusAddress,
 }
 
@@ -167,9 +170,9 @@ pub enum PortalHelperEvent {
         /// When the next one is started.
         retry_in: Duration,
     },
-    /// The helper cannot reach the session bus, or the bus address cannot be passed on: my-cm
-    /// goes on without portals (no file chooser, no notifications, no light or dark setting from
-    /// the desktop). The last event.
+    /// The helper cannot reach the session bus, or the bus address cannot be passed on: Asya
+    /// Connect goes on without portals (no file chooser, no notifications, no light or dark setting
+    /// from the desktop). The last event.
     Unavailable {
         /// What to tell the user.
         reason: String,
@@ -186,8 +189,8 @@ pub struct PortalHelper {
 
 impl PortalHelper {
     /// Starts keeping a portal helper from `worker` (the program the session manager starts too)
-    /// on the session bus at `bus_address` ([`my_cm_platform::BusAddress::resolve`]). Must run
-    /// inside a Tokio runtime with I/O and time enabled. Returns at once; the first
+    /// on the session bus at `bus_address` ([`asya_connect_platform::BusAddress::resolve`]). Must
+    /// run inside a Tokio runtime with I/O and time enabled. Returns at once; the first
     /// [`PortalHelperEvent::Started`] follows.
     ///
     /// # Errors
@@ -452,8 +455,9 @@ impl Keeper {
         }
     }
 
-    async fn spawn(&self) -> Result<(Process, my_cm_ipc::Channel), String> {
-        let (main_end, helper_end) = my_cm_ipc::Channel::pair().map_err(|e| e.to_string())?;
+    async fn spawn(&self) -> Result<(Process, asya_connect_ipc::Channel), String> {
+        let (main_end, helper_end) =
+            asya_connect_ipc::Channel::pair().map_err(|e| e.to_string())?;
         let mut command = WorkerCommand::with_program(&self.worker);
         for arg in Invocation::portal().to_args() {
             command.arg(arg);

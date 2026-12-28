@@ -14,21 +14,21 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGES="$HERE/images"
-STATE="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set}/my-cm-m0-protocols"
-NET=mycm-m0
+STATE="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set}/asya-connect-m0-protocols"
+NET=asyc-m0
 PODMAN=${PODMAN:-podman}
 
 # name|image|host port|container port|extra podman args
 SERVERS=(
-    "m0-ssh-current|localhost/mycm-m0-openssh:alpine-latest|22201|22|"
-    "m0-ssh-88|localhost/mycm-m0-openssh:alpine-3.15|22202|22|"
-    "m0-ssh-83|localhost/mycm-m0-openssh:alpine-3.12|22203|22|"
-    "m0-ssh-79|localhost/mycm-m0-openssh:alpine-3.9|22204|22|"
-    "m0-dropbear|localhost/mycm-m0-dropbear:latest|22205|22|"
-    "m0-ssh-rekey|localhost/mycm-m0-openssh:alpine-latest|22206|22|--env=M0_REKEY_LIMIT=1M"
-    "m0-ssh-legacy|localhost/mycm-m0-openssh:alpine-latest|22207|22|--env=M0_PROFILE=legacy"
-    "m0-xrdp|localhost/mycm-m0-xrdp:fedora|33891|3389|"
-    "m0-freerdp-nla|localhost/mycm-m0-freerdp-shadow:fedora|33892|3389|--init"
+    "m0-ssh-current|localhost/asyc-m0-openssh:alpine-latest|22201|22|"
+    "m0-ssh-88|localhost/asyc-m0-openssh:alpine-3.15|22202|22|"
+    "m0-ssh-83|localhost/asyc-m0-openssh:alpine-3.12|22203|22|"
+    "m0-ssh-79|localhost/asyc-m0-openssh:alpine-3.9|22204|22|"
+    "m0-dropbear|localhost/asyc-m0-dropbear:latest|22205|22|"
+    "m0-ssh-rekey|localhost/asyc-m0-openssh:alpine-latest|22206|22|--env=M0_REKEY_LIMIT=1M"
+    "m0-ssh-legacy|localhost/asyc-m0-openssh:alpine-latest|22207|22|--env=M0_PROFILE=legacy"
+    "m0-xrdp|localhost/asyc-m0-xrdp:fedora|33891|3389|"
+    "m0-freerdp-nla|localhost/asyc-m0-freerdp-shadow:fedora|33892|3389|--init"
 )
 
 log() { printf '[servers] %s\n' "$*" >&2; }
@@ -38,16 +38,16 @@ build() {
     for pair in "alpine-latest docker.io/library/alpine:latest" "alpine-3.15 docker.io/library/alpine:3.15" \
                 "alpine-3.12 docker.io/library/alpine:3.12" "alpine-3.9 docker.io/library/alpine:3.9"; do
         tag=${pair%% *}; base=${pair#* }
-        log "building mycm-m0-openssh:$tag from $base"
-        "$PODMAN" build -q --build-arg "BASE=$base" -t "localhost/mycm-m0-openssh:$tag" \
+        log "building asyc-m0-openssh:$tag from $base"
+        "$PODMAN" build -q --build-arg "BASE=$base" -t "localhost/asyc-m0-openssh:$tag" \
             -f "$IMAGES/openssh-alpine.Containerfile" "$IMAGES"
     done
-    log "building mycm-m0-dropbear"
-    "$PODMAN" build -q -t localhost/mycm-m0-dropbear:latest -f "$IMAGES/dropbear.Containerfile" "$IMAGES"
-    log "building mycm-m0-xrdp"
-    "$PODMAN" build -q -t localhost/mycm-m0-xrdp:fedora -f "$IMAGES/xrdp-fedora.Containerfile" "$IMAGES"
-    log "building mycm-m0-freerdp-shadow"
-    "$PODMAN" build -q -t localhost/mycm-m0-freerdp-shadow:fedora -f "$IMAGES/freerdp-shadow.Containerfile" "$IMAGES"
+    log "building asyc-m0-dropbear"
+    "$PODMAN" build -q -t localhost/asyc-m0-dropbear:latest -f "$IMAGES/dropbear.Containerfile" "$IMAGES"
+    log "building asyc-m0-xrdp"
+    "$PODMAN" build -q -t localhost/asyc-m0-xrdp:fedora -f "$IMAGES/xrdp-fedora.Containerfile" "$IMAGES"
+    log "building asyc-m0-freerdp-shadow"
+    "$PODMAN" build -q -t localhost/asyc-m0-freerdp-shadow:fedora -f "$IMAGES/freerdp-shadow.Containerfile" "$IMAGES"
 }
 
 random_secret() {
@@ -117,7 +117,7 @@ start() {
         log "starting $name ($image) on 127.0.0.1:$hport"
         # shellcheck disable=SC2086 # $extra is a deliberate word list
         "$PODMAN" run -d --name "$name" --hostname "$name" --network "$NET" \
-            --label mycm-m0=1 \
+            --label asyc-m0=1 \
             -p "127.0.0.1:$hport:$cport" \
             -v "$STATE:/run/m0:ro,z" \
             $extra "$image" >/dev/null
@@ -160,7 +160,7 @@ wait_ready() {
 
 stop_containers() {
     local ids
-    ids=$("$PODMAN" ps -aq --filter label=mycm-m0=1)
+    ids=$("$PODMAN" ps -aq --filter label=asyc-m0=1)
     if [ -n "$ids" ]; then
         # shellcheck disable=SC2086
         "$PODMAN" rm -f -t 2 $ids >/dev/null
@@ -178,7 +178,7 @@ case "${1:-}" in
     build) build ;;
     start) start ;;
     stop) stop ;;
-    status) "$PODMAN" ps -a --filter label=mycm-m0=1 --format '{{.Names}}\t{{.Status}}\t{{.Ports}}' ;;
+    status) "$PODMAN" ps -a --filter label=asyc-m0=1 --format '{{.Names}}\t{{.Status}}\t{{.Ports}}' ;;
     state) echo "$STATE" ;;
     *) echo "usage: $0 build|start|stop|status|state" >&2; exit 2 ;;
 esac

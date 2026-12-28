@@ -56,8 +56,8 @@ impl Connection {
         self.resolved_after
     }
 
-    /// The socket, to hand to the worker with `my_cm_ipc::AsyncMainEndpoint::send_socket` (it
-    /// implements `AsFd`), then drop.
+    /// The socket, to hand to the worker with `asya_connect_ipc::AsyncMainEndpoint::send_socket`
+    /// (it implements `AsFd`), then drop.
     pub fn socket(&self) -> &BrokeredSocket {
         &self.socket
     }
@@ -150,9 +150,9 @@ impl Broker {
     /// (Happy Eyeballs, RFC 8305 sections 4 and 5) without any lookup: for a destination whose
     /// addresses are fixed by a rule of its own, such as `localhost` in a Vault address, which
     /// is `127.0.0.1` and `::1` and is never handed to the system resolver (RFC 6761 section
-    /// 6.3; `my_cm_hashivault::VaultAddress::connect_target`). `target` names the destination
-    /// in errors and logs; its host is not resolved. Every address is checked as a resolved one
-    /// is, and must carry `target`'s port.
+    /// 6.3; `asya_connect_hashivault::VaultAddress::connect_target`). `target` names the
+    /// destination in errors and logs; its host is not resolved. Every address is checked as a
+    /// resolved one is, and must carry `target`'s port.
     ///
     /// # Errors
     ///
@@ -243,7 +243,7 @@ mod tests {
     use super::*;
 
     fn helper() -> ResolverHelper {
-        let program = my_cm_sandbox::WorkerProgram::open("/usr/bin/true").unwrap();
+        let program = asya_connect_sandbox::WorkerProgram::open("/usr/bin/true").unwrap();
         ResolverHelper::new(program, ["--resolver"])
     }
 

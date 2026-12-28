@@ -5,14 +5,14 @@
 //! remote code execution bugs, such as CVE-2015-7547 in its `AAAA` handling) and loads the NSS
 //! modules `/etc/nsswitch.conf` names into the calling process. So every lookup runs in a
 //! short-lived helper process of its own, started from the same executable as the session
-//! workers (`my-cm-worker`, its resolver role), which calls [`run_resolver_helper`].
+//! workers (`asya-connect-worker`, its resolver role), which calls [`run_resolver_helper`].
 //!
 //! # One lookup
 //!
 //! 1. The main side takes one of [`MAX_CONCURRENT_LOOKUPS`] permits, so a burst of connects
 //!    cannot start an unbounded number of processes.
 //! 2. It creates a `SOCK_SEQPACKET` socket pair and starts the helper with
-//!    `my_cm_sandbox::WorkerCommand`: an absolute program path, a cleared environment (so
+//!    `asya_connect_sandbox::WorkerCommand`: an absolute program path, a cleared environment (so
 //!    `RES_OPTIONS`, `LOCALDOMAIN` and `HOSTALIASES` of the main process never reach it), no
 //!    descriptors but `/dev/null` on 0 to 2 and its end of the pair on [`RESOLVER_HELPER_FD`].
 //!    It gets no namespaces (its sandbox policy creates none): it needs the host's network to
@@ -47,7 +47,7 @@
 //! `no_new_privs`, and lowers its limits: no core file (`RLIMIT_CORE` 0), no file written
 //! (`RLIMIT_FSIZE` 0), 10 s of CPU time (`RLIMIT_CPU`) and 64 descriptors (`RLIMIT_NOFILE`),
 //! or less where the hard limit is already lower. Then it confines itself with
-//! `my_cm_sandbox::confine` and the sandbox's name-resolution policy
+//! `asya_connect_sandbox::confine` and the sandbox's name-resolution policy
 //! (`Policy::for_name_resolution`, whose documentation lists what it allows), keeping only its
 //! channel:
 //!
@@ -73,7 +73,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use my_cm_sandbox::{Worker, WorkerExit, WorkerProgram};
+use asya_connect_sandbox::{Worker, WorkerExit, WorkerProgram};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -91,9 +91,9 @@ pub const RESOLVER_HELPER_FD: RawFd = 3;
 pub const MAX_CONCURRENT_LOOKUPS: usize = 16;
 
 /// How to start the resolver helper: the worker executable, opened and checked once
-/// ([`my_cm_sandbox::WorkerProgram`]), and the arguments that select its resolver role. Every
-/// helper runs that very file (`execveat` on its descriptor), whatever is at its path later. The
-/// executable calls [`run_resolver_helper`] for that role.
+/// ([`asya_connect_sandbox::WorkerProgram`]), and the arguments that select its resolver role.
+/// Every helper runs that very file (`execveat` on its descriptor), whatever is at its path later.
+/// The executable calls [`run_resolver_helper`] for that role.
 #[derive(Debug, Clone)]
 pub struct ResolverHelper {
     program: WorkerProgram,
@@ -424,8 +424,9 @@ fn kill_and_reap_later(mut worker: Worker, permit: Option<OwnedSemaphorePermit>)
         Err(_) => {
             // No runtime here (it is gone): a thread of its own waits. If none can be started,
             // the closure is dropped and the handle's own drop does what it can.
+            // Linux keeps the first 15 bytes of a thread's name (TASK_COMM_LEN).
             let _ = std::thread::Builder::new()
-                .name("my-cm-reap".to_owned())
+                .name("connect-reap".to_owned())
                 .spawn(move || reap_blocking(worker, permit));
         }
     }
@@ -449,11 +450,11 @@ async fn lookup_in_helper(
     // The helper reads blocking; the flag belongs to its end's open file description only.
     rustix::io::ioctl_fionbio(&theirs, false).map_err(|_| ResolveFailure::HelperUnavailable)?;
 
-    let mut command = my_cm_sandbox::WorkerCommand::with_program(&helper.program);
+    let mut command = asya_connect_sandbox::WorkerCommand::with_program(&helper.program);
     for arg in &helper.args {
         command.arg(arg);
     }
-    // Namespaces are a worker's own doing (`my_cm_sandbox::confine`); the helper does not
+    // Namespaces are a worker's own doing (`asya_connect_sandbox::confine`); the helper does not
     // confine itself that way, so it keeps the host's network, which it needs.
     command.fd(RESOLVER_HELPER_FD, theirs);
     // Spawning blocks for as long as starting a process takes, so it runs on a blocking thread,
@@ -590,12 +591,12 @@ fn lower_limit(resource: rustix::process::Resource, limit: u64) -> io::Result<()
 
 /// Confines the helper with the sandbox's name-resolution policy (module documentation,
 /// Confinement), keeping only its channel.
-fn confine(channel: std::os::fd::BorrowedFd<'_>) -> Result<(), my_cm_sandbox::Error> {
-    let policy = my_cm_sandbox::Policy::new()
+fn confine(channel: std::os::fd::BorrowedFd<'_>) -> Result<(), asya_connect_sandbox::Error> {
+    let policy = asya_connect_sandbox::Policy::new()
         .for_name_resolution()
         .keep_fd(channel)
         .max_open_files(HELPER_MAX_OPEN_FILES);
-    my_cm_sandbox::confine(&policy).map(|_| ())
+    asya_connect_sandbox::confine(&policy).map(|_| ())
 }
 
 #[cfg(test)]
@@ -709,7 +710,7 @@ mod tests {
     }
 
     fn start(program: &str, args: &[&str]) -> Worker {
-        let mut command = my_cm_sandbox::WorkerCommand::new(program);
+        let mut command = asya_connect_sandbox::WorkerCommand::new(program);
         for arg in args {
             command.arg(arg);
         }
@@ -877,7 +878,7 @@ mod tests {
     }
 
     /// Set in the child that `the_helper_hardens_itself` starts.
-    const HARDEN_CHILD: &str = "MY_CM_BROKER_TEST_HARDEN_CHILD";
+    const HARDEN_CHILD: &str = "ASYA_CONNECT_BROKER_TEST_HARDEN_CHILD";
 
     #[test]
     fn the_helper_hardens_itself() {
@@ -887,7 +888,8 @@ mod tests {
         // and a `clone3` child copied in that moment by another test would inherit it held.
         use std::io::Read;
         let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
-        let mut command = my_cm_sandbox::WorkerCommand::new(std::env::current_exe().unwrap());
+        let mut command =
+            asya_connect_sandbox::WorkerCommand::new(std::env::current_exe().unwrap());
         command
             .arg("--exact")
             .arg("helper::tests::harden_in_a_child")

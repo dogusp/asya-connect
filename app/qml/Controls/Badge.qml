@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // A connection's protocol ("SSH", "RDP", "VNC"): DESIGN.md `badge` type on `seli`, 32 px wide.
 // Decorative: the row it is in says the protocol in its description.

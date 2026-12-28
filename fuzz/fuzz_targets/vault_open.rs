@@ -4,13 +4,13 @@
 
 #![no_main]
 
+use asya_connect_vault::{KeyringKey, inspect};
 use libfuzzer_sys::fuzz_target;
-use my_cm_vault::{KeyringKey, inspect};
 
 fuzz_target!(|bytes: &[u8]| {
     let _ = inspect(bytes);
     if let Ok(key) = KeyringKey::from_bytes(&[0x42; 32]) {
-        let _ = my_cm_vault::fuzzing::open_with_keyring_key(bytes, &key);
+        let _ = asya_connect_vault::fuzzing::open_with_keyring_key(bytes, &key);
     }
-    assert!(my_cm_vault::fuzzing::contents_round_trip(bytes));
+    assert!(asya_connect_vault::fuzzing::contents_round_trip(bytes));
 });

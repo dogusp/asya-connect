@@ -10,15 +10,15 @@
 
 use std::time::{Duration, Instant};
 
-use libfuzzer_sys::fuzz_target;
-use my_cm_ipc::{BoundedString, BoundedVec};
-use my_cm_terminal::limits::{MAX_COMBINING_MARKS, MAX_PENDING_REPLY_BYTES};
-use my_cm_terminal::wire::{
+use asya_connect_ipc::{BoundedString, BoundedVec};
+use asya_connect_terminal::limits::{MAX_COMBINING_MARKS, MAX_PENDING_REPLY_BYTES};
+use asya_connect_terminal::wire::{
     CaseMode, CellPosition, GridModel, Key, KeyInput, Modifiers, PasteChunk, PastePart, RowPatch,
     RowsChunk, ScrollRequest, SearchCommand, SearchQuery, SelectionCommand, SelectionKind, Side,
     TerminalCommand, TerminalOutput, TerminalSession, TerminalSize,
 };
-use my_cm_terminal::{Outbox, Terminal, TerminalConfig, TerminalError};
+use asya_connect_terminal::{Outbox, Terminal, TerminalConfig, TerminalError};
+use libfuzzer_sys::fuzz_target;
 
 fn size(columns: u8, rows: u8) -> TerminalSize {
     TerminalSize {

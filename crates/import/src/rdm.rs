@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use my_cm_model::{Domain, Field, Protocol, Settings};
+use asya_connect_model::{Domain, Field, Protocol, Settings};
 use serde_json::Value;
 use zeroize::Zeroize;
 
@@ -404,7 +404,7 @@ fn connection(
 
 #[cfg(test)]
 mod tests {
-    use my_cm_model::{Host, Port};
+    use asya_connect_model::{Host, Port};
     use proptest::prelude::*;
     use secrecy::ExposeSecret;
 

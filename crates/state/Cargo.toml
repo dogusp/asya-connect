@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-state"
-description = "my-cm's local state: recent connections, window and tree state, per-user overrides and local approvals"
+name = "asya-connect-state"
+description = "Asya Connect's local state: recent connections, window and tree state, per-user overrides and local approvals"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,10 +10,10 @@ publish.workspace = true
 
 [dependencies]
 # Ids, item paths, credential names, hosts and the powers digest the state is keyed by.
-my-cm-model = { path = "../model" }
+asya-connect-model = { path = "../model" }
 # The place of a row in a source's tree (`ItemPath`), so the tree state uses the sources' own
 # rule for item paths instead of a copy of it.
-my-cm-sources = { path = "../sources" }
+asya-connect-sources = { path = "../sources" }
 # SQLite with the amalgamation bundled (ARCHITECTURE sections 3.4 and 9); `limits` for
 # `sqlite3_limit`, which bounds what a database written by something else makes SQLite allocate.
 rusqlite = { workspace = true, features = ["bundled", "limits"] }
@@ -26,7 +26,7 @@ uuid.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-my-cm-model = { path = "../model", features = ["proptest"] }
+asya-connect-model = { path = "../model", features = ["proptest"] }
 proptest = { workspace = true, features = ["std"] }
 tempfile.workspace = true
 

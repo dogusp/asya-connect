@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // Our title bar (DESIGN.md, principle 4): the tab strip is the title bar. Drag its empty part
 // to move the window, double-click it to maximise or restore; our window buttons on the right.

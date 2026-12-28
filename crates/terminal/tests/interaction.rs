@@ -11,16 +11,16 @@ mod common;
 
 use std::time::Duration;
 
-use common::{FeedAll, Window, run, size, terminal};
-use my_cm_ipc::BoundedString;
-use my_cm_terminal::limits::{MAX_COPY_BYTES, MAX_HIGHLIGHTS, MAX_TEXT_CHUNK_BYTES};
-use my_cm_terminal::wire::{
+use asya_connect_ipc::BoundedString;
+use asya_connect_terminal::limits::{MAX_COPY_BYTES, MAX_HIGHLIGHTS, MAX_TEXT_CHUNK_BYTES};
+use asya_connect_terminal::wire::{
     CaseMode, CellPosition, CopyRefusal, Key, KeyInput, Modifiers, MouseAction, MouseButton,
     MouseInput, PasteChunk, PastePart, ScrollRequest, SearchCommand, SearchQuery, SearchReport,
     SearchStatus, SelectionCommand, SelectionKind, SessionError, SessionEvent, Side,
     TerminalCommand, TerminalOutput, WheelInput,
 };
-use my_cm_terminal::{Outbox, Terminal, TerminalConfig, TerminalError};
+use asya_connect_terminal::{Outbox, Terminal, TerminalConfig, TerminalError};
+use common::{FeedAll, Window, run, size, terminal};
 
 fn at(line: u16, column: u16) -> CellPosition {
     CellPosition { line, column }

@@ -185,7 +185,7 @@ impl VaultAddress {
         &self.host
     }
 
-    /// Where to connect for this address. The caller (in my-cm the broker) must connect to
+    /// Where to connect for this address. The caller (in Asya Connect the broker) must connect to
     /// exactly this, and must not resolve the host name itself:
     ///
     /// - an IP address is connected to as it is;

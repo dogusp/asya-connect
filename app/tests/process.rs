@@ -1,4 +1,4 @@
-//! The process's own protection (`my_cm::process`), in a test process of its own: not
+//! The process's own protection (`asya_connect::process`), in a test process of its own: not
 //! dumpable, no core dumps, and the open files limit raised. Read back from the kernel.
 
 #![allow(
@@ -7,7 +7,7 @@
     reason = "a test stops at the line that failed"
 )]
 
-use my_cm::process;
+use asya_connect::process;
 
 /// One line of `/proc/self/limits`: the soft and hard values of a limit.
 fn limit(name: &str) -> (String, String) {

@@ -4,12 +4,12 @@
 
 use std::time::Duration;
 
-use my_cm_ipc::{
+use asya_connect_ipc::{
     BoundedString, BoundedVec, Channel, FatalKind, FatalReport, HelperEndpoint, LandlockStatus,
     NamespaceStatus, SandboxReport,
 };
-use my_cm_platform::appearance::{ColorScheme, Contrast};
-use my_cm_platform::portal::{
+use asya_connect_platform::appearance::{ColorScheme, Contrast};
+use asya_connect_platform::portal::{
     CallError, ChooserKind, ClientStartError, ClientTimeouts, FileChooserRequest, FromHelper,
     HelperEnd, Notification, NotificationKey, NotificationPriority, PROTOCOL_VERSION, PortalClient,
     PortalEvent, PortalEvents, Registration, ToHelper, WireAnswer, WireAppearance,
@@ -274,7 +274,7 @@ async fn another_version_is_refused() -> TestResult {
     assert!(matches!(
         started,
         Err(ClientStartError::Ended(
-            my_cm_ipc::Error::VersionMismatch { .. }
+            asya_connect_ipc::Error::VersionMismatch { .. }
         ))
     ));
     assert!(

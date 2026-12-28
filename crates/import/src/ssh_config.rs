@@ -13,15 +13,15 @@
 //! imported, and neither is a connection whose jump host is not (a jump is never dropped).
 //!
 //! Reported: every keyword `crates/ssh-config` reads but does not carry (agent and X11
-//! forwarding, forwardings, algorithms…), the host-key settings my-cm has no field for yet, the
-//! `Match` criteria it did not evaluate (an `exec` command is never run), and every value a `%`
+//! forwarding, forwardings, algorithms…), the host-key settings Asya Connect has no field for yet,
+//! the `Match` criteria it did not evaluate (an `exec` command is never run), and every value a `%`
 //! token, `${VAR}` or `~` was expanded into for the host name or the user.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use my_cm_model::{Field, KeyPath, Protocol, ProxyCommand, Settings, SshSignIn};
-use my_cm_ssh_config::{
+use asya_connect_model::{Field, KeyPath, Protocol, ProxyCommand, Settings, SshSignIn};
+use asya_connect_ssh_config::{
     LocalContext, Power, Proxy, Query, ResolvedHost, SshConfig, StrictHostKeyChecking,
 };
 
@@ -273,7 +273,7 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
 mod tests {
     use std::path::PathBuf;
 
-    use my_cm_model::{Host, Port};
+    use asya_connect_model::{Host, Port};
     use proptest::prelude::*;
 
     use super::*;

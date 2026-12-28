@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Dump the AT-SPI accessibility tree of a running application as JSON.
 
-Shows what a screen reader such as Orca is told about my-cm: each element's role, name,
+Shows what a screen reader such as Orca is told about Asya Connect: each element's role, name,
 description, states and attributes. Run it inside tools/a11y-session.sh, which gives it a
 private accessibility bus:
 
-    tools/a11y-session.sh bash -c 'my-cm & sleep 3; python3 -I tools/atspi_dump.py --pid $!'
-    python3 -I tools/atspi_dump.py --name io.github.dogusp.MyCm --max-children 50
+    tools/a11y-session.sh bash -c 'Asya Connect & sleep 3; python3 -I tools/atspi_dump.py --pid $!'
+    python3 -I tools/atspi_dump.py --name io.github.dogusp.AsyaConnect --max-children 50
 
 First written for the toolkit measurements of M0 (research/m0/toolkit/tools/atspi_dump.py).
 

@@ -1,4 +1,4 @@
-//! my-cm M0 toolkit bake-off, the Qt Quick (cxx-qt) side. See `../SPEC.md` and `README.md`.
+//! Asya Connect M0 toolkit bake-off, the Qt Quick (cxx-qt) side. See `../SPEC.md` and `README.md`.
 
 mod app;
 mod controller;
@@ -38,7 +38,10 @@ fn main() -> std::process::ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             eprintln!(
-                "usage: my-cm-spike-qt [--test surface|tree|baseline|a11y|interactive] [--mode partial|scroll|full|none] [--duration S] [--warmup S] [--verify] [--grab-at-start] [--scheme system|light|dark] [--screenshot FILE.png] [--keys Tab,Right,…]"
+                "usage: asya-connect-spike-qt [--test surface|tree|baseline|a11y|interactive] \
+                 [--mode partial|scroll|full|none] [--duration S] [--warmup S] [--verify] \
+                 [--grab-at-start] [--scheme system|light|dark] [--screenshot FILE.png] [--keys \
+                 Tab,Right,…]"
             );
             return std::process::ExitCode::from(2);
         }
@@ -77,7 +80,7 @@ fn main() -> std::process::ExitCode {
     ffi::bridge::install_accessibility();
     let mut engine = QQmlApplicationEngine::new();
     if let Some(engine) = engine.as_mut() {
-        engine.load(&QUrl::from("qrc:/qt/qml/MyCmSpike/qml/Main.qml"));
+        engine.load(&QUrl::from("qrc:/qt/qml/AsyaConnectSpike/qml/Main.qml"));
     }
     let hooked = engine
         .as_mut()

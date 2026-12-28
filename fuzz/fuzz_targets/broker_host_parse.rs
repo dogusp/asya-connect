@@ -7,8 +7,8 @@
 
 use std::net::IpAddr;
 
+use asya_connect_broker::{Host, HostKind, HostName, MAX_NAME_LEN};
 use libfuzzer_sys::fuzz_target;
-use my_cm_broker::{Host, HostKind, HostName, MAX_NAME_LEN};
 
 fn single_host(ip: IpAddr) -> bool {
     match ip.to_canonical() {

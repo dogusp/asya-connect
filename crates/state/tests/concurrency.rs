@@ -14,15 +14,15 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use my_cm_model::{ConnectionId, PowersDigest, SourceId};
-use my_cm_sources::ItemPath;
-use my_cm_state::{
+use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
+use asya_connect_sources::ItemPath;
+use asya_connect_state::{
     BUSY_TIMEOUT, ConnectionKey, SCHEMA_VERSION, StateError, Store, Switch, TreeState,
 };
 
 fn folder() -> tempfile::TempDir {
     tempfile::Builder::new()
-        .prefix("my-cm-state-")
+        .prefix("asya-connect-state-")
         .tempdir()
         .unwrap()
 }
@@ -74,7 +74,10 @@ fn check_all(path: &Path, shared: &Path, source: SourceId) {
         }
     }
     assert_eq!(count, 2 * WRITES);
-    assert_eq!(store.recent().unwrap().len(), my_cm_state::MAX_RECENT);
+    assert_eq!(
+        store.recent().unwrap().len(),
+        asya_connect_state::MAX_RECENT
+    );
     assert_eq!(store.tree(source).unwrap().unwrap().expanded().len(), 1);
 }
 
@@ -129,7 +132,7 @@ fn processes_opening_a_new_database_at_once_make_it_once() {
         return;
     }
     let root = folder();
-    let path = root.path().join("my-cm").join("state.sqlite");
+    let path = root.path().join("asya-connect").join("state.sqlite");
     let shared = root.path().join("shared");
     std::fs::create_dir(&shared).unwrap();
     let children: Vec<_> = (0..PROCESSES)
@@ -194,7 +197,10 @@ fn threads_share_one_handle_and_a_second_open_is_refused() {
     for worker in workers {
         worker.join().unwrap();
     }
-    assert_eq!(store.recent().unwrap().len(), my_cm_state::MAX_RECENT);
+    assert_eq!(
+        store.recent().unwrap().len(),
+        asya_connect_state::MAX_RECENT
+    );
     assert!(second.recent().unwrap().is_empty());
     // Once the handle is gone, the store opens again.
     drop(Arc::into_inner(store).unwrap());

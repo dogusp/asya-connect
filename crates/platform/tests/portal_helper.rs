@@ -20,17 +20,17 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use common::{PrivateBus, TestResult};
-use fake_portal::{ChooserAnswer, FakePortal};
-use my_cm_ipc::{AsyncHelperClient, Channel, FatalKind, HelperMessage, NamespaceStatus};
-use my_cm_platform::BusAddress;
-use my_cm_platform::appearance::ColorScheme;
-use my_cm_platform::portal::{
+use asya_connect_ipc::{AsyncHelperClient, Channel, FatalKind, HelperMessage, NamespaceStatus};
+use asya_connect_platform::BusAddress;
+use asya_connect_platform::appearance::ColorScheme;
+use asya_connect_platform::portal::{
     CallError, ChooserKind, ClientStartError, ClientTimeouts, FileChooserRequest, FileFilter,
     FilterPattern, FromHelper, HelperEnd, Notification, NotificationKey, NotificationPriority,
     OpenLinkRequest, PROTOCOL_VERSION, PortalClient, PortalEvent, PortalEvents, PortalFailure,
     Registration, ToHelper, WebLink, exit_code,
 };
+use common::{PrivateBus, TestResult};
+use fake_portal::{ChooserAnswer, FakePortal};
 
 type Scenario = (&'static str, fn() -> TestResult);
 
@@ -172,7 +172,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// The helper's role: `--fd N`, then [`my_cm_platform::portal::run_portal_helper`], as the
+/// The helper's role: `--fd N`, then [`asya_connect_platform::portal::run_portal_helper`], as the
 /// worker executable runs it.
 fn helper(args: &[String]) -> ExitCode {
     let fd = match args {
@@ -186,7 +186,7 @@ fn helper(args: &[String]) -> ExitCode {
     // which owns nothing else at that number (it was started with only 0 to 2 besides it); it is
     // taken once, before anything else opens a descriptor.
     let channel = unsafe { OwnedFd::from_raw_fd(fd) };
-    my_cm_platform::portal::run_portal_helper(channel)
+    asya_connect_platform::portal::run_portal_helper(channel)
 }
 
 /// A started helper process, killed and reaped when dropped.
@@ -331,7 +331,7 @@ fn starts_confined_and_follows_the_appearance() -> TestResult {
         assert_eq!(ready.sandbox.namespaces, NamespaceStatus::NotUsed);
         assert_eq!(
             setup.portal.recorded().registered,
-            vec![my_cm_platform::APP_ID.to_owned()]
+            vec![asya_connect_platform::APP_ID.to_owned()]
         );
         let status = setup.client.appearance();
         assert_eq!(status.appearance.color_scheme, ColorScheme::Dark);
@@ -704,7 +704,7 @@ fn links_open_and_other_schemes_are_refused() -> TestResult {
         )
         .await?;
         wire.send(&ToHelper::Start {
-            bus_address: my_cm_ipc::BoundedString::new(setup.bus.address())?,
+            bus_address: asya_connect_ipc::BoundedString::new(setup.bus.address())?,
         })?;
         assert!(matches!(
             tokio::time::timeout(PROMPTLY, wire.recv()).await??,
@@ -730,10 +730,10 @@ fn links_open_and_other_schemes_are_refused() -> TestResult {
 /// An `OpenLink` call on the wire, for a link the checks accept.
 fn forged_link_call(
     link: &str,
-) -> Result<my_cm_platform::portal::WireCall, Box<dyn std::error::Error>> {
+) -> Result<asya_connect_platform::portal::WireCall, Box<dyn std::error::Error>> {
     let request = OpenLinkRequest::new(WebLink::new(link)?);
-    Ok(my_cm_platform::portal::WireCall::OpenLink(
-        my_cm_platform::portal::WireOpenLink::from(&request),
+    Ok(asya_connect_platform::portal::WireCall::OpenLink(
+        asya_connect_platform::portal::WireOpenLink::from(&request),
     ))
 }
 
@@ -771,7 +771,7 @@ fn a_killed_helper_is_reported() -> TestResult {
         }
         assert_eq!(
             tokio::time::timeout(PROMPTLY, waiting).await??,
-            Err::<Option<my_cm_platform::portal::ChosenFiles>, _>(
+            Err::<Option<asya_connect_platform::portal::ChosenFiles>, _>(
                 CallError::HelperGone.to_string()
             )
         );

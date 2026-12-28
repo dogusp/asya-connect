@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // The handle between two side-by-side regions (the WAI-ARIA window splitter pattern): drag it,
 // or focus it with Tab and use Left and Right (one step), Home and End (the bounds). It only

@@ -12,12 +12,12 @@
 # 1-minute load average is below --max-load (default 6, a quarter of 24 hardware threads) for
 # up to --wait seconds (default 1800), and records the load and the busiest processes before
 # and after the run. A run that had to start above the limit is marked "loaded": true.
-# No other my-cm spike window (this one or the Qt one) may be measuring at the same time; the
+# No other Asya Connect spike window (this one or the Qt one) may be measuring at the same time; the
 # script waits for those too.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
-bin="$here/target/release/my-cm-spike-slint"
+bin="$here/target/release/asya-connect-spike-slint"
 what="${1:-all}"
 shift || true
 rerun_dir=""
@@ -57,7 +57,7 @@ load1() { cut -d' ' -f1 /proc/loadavg; }
 other_spike_running() {
     # Any window of the Qt candidate, or another measurement of this one (our own runs are
     # sequential, so none of ours is running while we wait).
-    pgrep -f 'my-cm-spike-qt|my-cm-spike-slint .*--test (screen|tree)' >/dev/null 2>&1
+    pgrep -f 'asya-connect-spike-qt|asya-connect-spike-slint .*--test (screen|tree)' >/dev/null 2>&1
 }
 
 wait_quiet() {

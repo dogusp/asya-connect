@@ -18,8 +18,8 @@
 use alacritty_terminal::Term;
 use alacritty_terminal::index::Column;
 use alacritty_terminal::term::cell::Flags;
+use asya_connect_terminal_wire::link::hyperlink_allowed;
 use cursor_icon::CursorIcon;
-use my_cm_terminal_wire::link::hyperlink_allowed;
 use unicode_width::UnicodeWidthChar;
 use vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,

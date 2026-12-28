@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // A line between groups of a Menu.
 T.MenuSeparator {

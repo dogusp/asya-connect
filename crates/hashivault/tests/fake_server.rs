@@ -13,6 +13,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use asya_connect_hashivault::{
+    CallbackHost, Client, ClientConfig, Error, KvEntry, MountPath, Name, Namespace, OidcError,
+    OpenUrl, RedirectUri, SecretPath, SecretText, ServerErrorKind, Stage, Timeouts, TlsError,
+    Trust, VaultAddress, VaultToken, sign_in_oidc, wait_for_callback,
+};
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use http_body_util::{BodyExt, Full};
@@ -20,11 +25,6 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use my_cm_hashivault::{
-    CallbackHost, Client, ClientConfig, Error, KvEntry, MountPath, Name, Namespace, OidcError,
-    OpenUrl, RedirectUri, SecretPath, SecretText, ServerErrorKind, Stage, Timeouts, TlsError,
-    Trust, VaultAddress, VaultToken, sign_in_oidc, wait_for_callback,
-};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 /// One request the fake server saw.
@@ -457,7 +457,7 @@ fn make_ca(name: &str) -> TestCa {
 /// The CA every TLS test trusts, made once per test process.
 fn test_ca() -> (Trust, &'static TestCa) {
     static CA: std::sync::OnceLock<TestCa> = std::sync::OnceLock::new();
-    let ca = CA.get_or_init(|| make_ca("my-cm test CA"));
+    let ca = CA.get_or_init(|| make_ca("Asya Connect test CA"));
     (Trust::from_pem(ca.pem.as_bytes()).unwrap(), ca)
 }
 
@@ -572,7 +572,7 @@ async fn tls_is_verified() {
         "{error:?}"
     );
     // A CA impersonating the trusted one by its name, with another key: the signature fails.
-    let impostor = make_ca("my-cm test CA");
+    let impostor = make_ca("Asya Connect test CA");
     let error = Client::connect(
         config_https("vault.test"),
         tls_server(&impostor, &["vault.test"], false),
@@ -598,7 +598,7 @@ async fn tls_is_verified() {
 }
 
 /// Set in the child process of [`the_system_store_ignores_ssl_cert_file_and_dir`].
-const ENVIRONMENT_CHILD: &str = "MY_CM_HASHIVAULT_ENVIRONMENT_CHILD";
+const ENVIRONMENT_CHILD: &str = "ASYA_CONNECT_HASHIVAULT_ENVIRONMENT_CHILD";
 
 /// `SSL_CERT_FILE` and `SSL_CERT_DIR` name a CA: the system store must not take it. Run in a
 /// child process, the only sound way to give a test its own environment.

@@ -12,14 +12,14 @@
 
 use std::time::{Duration, Instant};
 
-use my_cm_ipc::{BoundedVec, MAX_PACKET_BYTES};
-use my_cm_terminal::wire::{
+use asya_connect_ipc::{BoundedVec, MAX_PACKET_BYTES};
+use asya_connect_terminal::wire::{
     FrameEnd, GridModel, GridSize, RowPatch, RowsChunk, SessionEvent, Span, TerminalCommand,
     TerminalOutput, TerminalSession, TerminalSize,
 };
-use my_cm_terminal::{Outbox, Terminal, TerminalConfig};
+use asya_connect_terminal::{Outbox, Terminal, TerminalConfig};
 
-/// Room for `my-cm-ipc`'s envelope around a terminal message.
+/// Room for `asya-connect-ipc`'s envelope around a terminal message.
 pub const ENVELOPE: usize = 64;
 
 pub fn size(columns: u16, rows: u16) -> TerminalSize {

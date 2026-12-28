@@ -14,8 +14,8 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
-if [[ -z "${MY_CM_A11Y_INNER:-}" ]]; then
-    exec env MY_CM_A11Y_INNER=1 dbus-run-session -- "$0" "$@"
+if [[ -z "${ASYA_CONNECT_A11Y_INNER:-}" ]]; then
+    exec env ASYA_CONNECT_A11Y_INNER=1 dbus-run-session -- "$0" "$@"
 fi
 
 /usr/libexec/at-spi-bus-launcher --launch-immediately &

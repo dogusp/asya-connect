@@ -10,10 +10,10 @@ mod common;
 
 use std::time::Duration;
 
+use asya_connect_ipc::{AsyncMainEndpoint, Channel, FatalKind, SocketId, WorkerEvent};
+use asya_connect_sandbox::{Worker, WorkerCommand, WorkerExit};
+use asya_connect_worker::{CHANNEL_FD, exit_code};
 use common::worker_program;
-use my_cm_ipc::{AsyncMainEndpoint, Channel, FatalKind, SocketId, WorkerEvent};
-use my_cm_sandbox::{Worker, WorkerCommand, WorkerExit};
-use my_cm_worker::{CHANNEL_FD, exit_code};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -67,7 +67,7 @@ async fn pings_are_answered_and_shutdown_exits_zero() {
     endpoint.shutdown().expect("shutdown");
     assert!(matches!(
         endpoint.recv().await,
-        Err(my_cm_ipc::Error::Closed)
+        Err(asya_connect_ipc::Error::Closed)
     ));
     assert_eq!(exit_of(worker).await, WorkerExit::Exited(0));
 }

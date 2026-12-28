@@ -1,47 +1,47 @@
 //! Names inside a source: item paths, file names derived from connection and folder names, and
-//! the hidden names my-cm uses for temporary and deleted files.
+//! the hidden names Asya Connect uses for temporary and deleted files.
 //!
 //! Every name read from a source folder is checked before it is used or shown: valid UTF-8, no
 //! control or direction-changing characters, no `/`, not `.` or `..`. Names starting with a dot
-//! are hidden: my-cm never loads them, and keeps its own temporary files and deleted items under
-//! such names (`docs/source-format.md`, "Names").
+//! are hidden: Asya Connect never loads them, and keeps its own temporary files and deleted items
+//! under such names (`docs/source-format.md`, "Names").
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use my_cm_model::ConnectionId;
+use asya_connect_model::ConnectionId;
 
 /// The file that describes a folder.
 pub const FOLDER_FILE: &str = "folder.toml";
 /// The suffix of connection files.
 pub const CONNECTION_SUFFIX: &str = ".toml";
-/// The prefix of a deleted item kept for Undo: `.my-cm-deleted.<uuid v7>.<original name>`.
-const TRASH_PREFIX: &str = ".my-cm-deleted.";
+/// The prefix of a deleted item kept for Undo: `.asya-connect-deleted.<uuid v7>.<original name>`.
+const TRASH_PREFIX: &str = ".asya-connect-deleted.";
 /// The prefix of a deleted item whose Undo was asked for but could not be done, kept to be
-/// brought back when the source can be written again: `.my-cm-restore.<uuid v7>.<original name>`.
-/// Never swept.
-const RESTORE_PREFIX: &str = ".my-cm-restore.";
-/// The prefix of a temporary file or folder: `.my-cm-tmp.<uuid v7>.<final name>`.
-const TEMP_PREFIX: &str = ".my-cm-tmp.";
+/// brought back when the source can be written again:
+/// `.asya-connect-restore.<uuid v7>.<original name>`. Never swept.
+const RESTORE_PREFIX: &str = ".asya-connect-restore.";
+/// The prefix of a temporary file or folder: `.asya-connect-tmp.<uuid v7>.<final name>`.
+const TEMP_PREFIX: &str = ".asya-connect-tmp.";
 /// The longest file name derived from a name, in bytes, before a `-<n>` suffix and `.toml`.
 const MAX_STEM_BYTES: usize = 64;
 /// The longest name of an entry in a folder (Linux `NAME_MAX`).
 const NAME_MAX: usize = 255;
 /// The longest item path, in bytes (Linux `PATH_MAX`, 4,096): deeper names are not read, so a
-/// source cannot make my-cm keep or show paths of unbounded length.
+/// source cannot make Asya Connect keep or show paths of unbounded length.
 pub const MAX_PATH_BYTES: usize = 4096;
 
 /// Whether a name read from a folder may be used: at most 255 bytes, no `/`, not `.` or `..`,
 /// and only characters a one-line text field takes (no control, direction-changing or invisible
-/// formatting characters: `my_cm_model::is_plain_line`), since a folder's name is shown in the
-/// tree.
+/// formatting characters: `asya_connect_model::is_plain_line`), since a folder's name is shown in
+/// the tree.
 pub(crate) fn is_valid_component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_MAX
         && name != "."
         && name != ".."
         && !name.contains('/')
-        && my_cm_model::is_plain_line(name)
+        && asya_connect_model::is_plain_line(name)
 }
 
 /// Whether a name is hidden (starts with a dot): never loaded.
@@ -275,7 +275,10 @@ mod tests {
         assert_eq!(restore_original(&kept), Some("web-01.toml"));
         assert_eq!(restore_name("web-01.toml"), None);
         assert_eq!(restore_original(&hidden), None);
-        assert_eq!(restore_original(".my-cm-restore.x.web-01.toml"), None);
+        assert_eq!(
+            restore_original(".asya-connect-restore.x.web-01.toml"),
+            None
+        );
         assert_eq!(deleted_original(&hidden), Some("web-01.toml"));
         assert_eq!(deleted_original(&kept), Some("web-01.toml"));
         assert_eq!(deleted_original(&temp_name("web-01.toml")), None);
@@ -396,7 +399,7 @@ mod tests {
         let temp = temp_name(&"x".repeat(250));
         assert!(temp.len() <= NAME_MAX && leftover_created(&temp).is_some());
         assert_eq!(
-            leftover_created(".my-cm-deleted.not-an-id.web-01.toml"),
+            leftover_created(".asya-connect-deleted.not-an-id.web-01.toml"),
             None
         );
         assert_eq!(leftover_created("web-01.toml"), None);

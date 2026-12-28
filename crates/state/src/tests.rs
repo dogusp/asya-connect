@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use my_cm_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, Protocol, SourceId};
-use my_cm_sources::ItemPath;
+use asya_connect_model::{
+    ConnectionId, CredentialName, Host, Port, PowersDigest, Protocol, SourceId,
+};
+use asya_connect_sources::ItemPath;
 
 use crate::*;
 
@@ -593,7 +595,7 @@ fn a_store_in_memory_has_no_file() {
 #[test]
 fn writes_that_take_a_permission_away_wait_for_the_disk() {
     let root = tempfile::Builder::new()
-        .prefix("my-cm-state-")
+        .prefix("asya-connect-state-")
         .tempdir()
         .unwrap();
     let store = Store::open(&root.path().join("state.sqlite"))
@@ -780,7 +782,7 @@ fn a_tree_longer_than_any_saved_gives_its_first_rows() {
     store.save_tree(source, &TreeState::new()).unwrap();
     let extra = 7;
     {
-        // Written by something else: more rows than my-cm saves, inserted out of order.
+        // Written by something else: more rows than Asya Connect saves, inserted out of order.
         let mut conn = raw(&store);
         let tx = conn.transaction().unwrap();
         let bytes = source.as_uuid().into_bytes();

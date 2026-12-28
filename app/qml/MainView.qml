@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // Everything inside the main window: the frame, the title bar, the connection pane, the session
 // area, the in-window message and the status bar (main.png, empty-main.png, deleted.png). The

@@ -279,7 +279,7 @@ impl WritableBuffer {
 /// Creates the `memfd`, asking for `MFD_NOEXEC_SEAL` and falling back without it on kernels older
 /// than 6.3, which refuse the unknown flag with `EINVAL`.
 fn create_memfd() -> Result<OwnedFd, Error> {
-    const NAME: &str = "my-cm-framebuffer";
+    const NAME: &str = "asya-connect-framebuffer";
     let base = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
     match rustix::fs::memfd_create(NAME, base | MemfdFlags::NOEXEC_SEAL) {
         Err(Errno::INVAL) => Ok(rustix::fs::memfd_create(NAME, base)?),
@@ -687,7 +687,7 @@ mod tests {
     fn plain_shared_memory_file_is_refused() -> Result<(), Error> {
         // A file in /dev/shm is on tmpfs like a memfd, but cannot be sealed: it reports only
         // F_SEAL_SEAL, so its size could change under a mapping.
-        let path = format!("/dev/shm/my-cm-ipc-test-{}", std::process::id());
+        let path = format!("/dev/shm/asya-connect-ipc-test-{}", std::process::id());
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

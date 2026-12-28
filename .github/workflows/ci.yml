@@ -1,5 +1,5 @@
-# my-cm's CI: every push and pull request to main, Linux only (the `release` skill). It runs the
-# whole suite every time; locally only what changed is tested (CLAUDE.md, "Test what changed,
+# Asya Connect's CI: every push and pull request to main, Linux only (the `release` skill). It runs
+# the whole suite every time; locally only what changed is tested (CLAUDE.md, "Test what changed,
 # once"), so this is the safety net and must stay green.
 name: CI
 
@@ -53,7 +53,7 @@ jobs:
       CARGO_HOME: /opt/cargo
       RUSTUP_HOME: /opt/rustup
       # Fedora's OpenSSH knows ML-DSA keys: their interop cases must run here, never be left out.
-      MY_CM_REQUIRE_ML_DSA: "1"
+      ASYA_CONNECT_REQUIRE_ML_DSA: "1"
     defaults:
       run:
         # Everything after the setup runs as `builder`, an unprivileged user: the sandbox, file
@@ -159,12 +159,13 @@ jobs:
 
       - name: The shipped worker holds no test behaviour
         if: matrix.toolchain == 'stable'
-        # my-cm-test-worker carries a marker string; the release my-cm-worker must not.
+        # asya-connect-test-worker carries a marker string; the release asya-connect-worker must
+        # not.
         run: |
-          cargo build --locked --release -p my-cm-worker --all-targets
-          grep -aqF 'misbehaves on purpose; never ship' "$CARGO_TARGET_DIR/release/my-cm-test-worker"
-          if grep -aqF 'misbehaves on purpose; never ship' "$CARGO_TARGET_DIR/release/my-cm-worker"; then
-            echo "::error::the release my-cm-worker contains the test worker's behaviour"
+          cargo build --locked --release -p asya-connect-worker --all-targets
+          grep -aqF 'misbehaves on purpose; never ship' "$CARGO_TARGET_DIR/release/asya-connect-test-worker"
+          if grep -aqF 'misbehaves on purpose; never ship' "$CARGO_TARGET_DIR/release/asya-connect-worker"; then
+            echo "::error::the release asya-connect-worker contains the test worker's behaviour"
             exit 1
           fi
 
@@ -208,8 +209,8 @@ jobs:
           .github/scripts/sandbox-environment.sh user-namespaces
 
       - name: Tests without the interface
-        # The interface (my-cm) needs Qt 6.12 and runs in the Fedora job.
-        run: cargo test --locked --workspace --exclude my-cm --no-fail-fast
+        # The interface (Asya Connect) needs Qt 6.12 and runs in the Fedora job.
+        run: cargo test --locked --workspace --exclude asya-connect --no-fail-fast
 
   # The sandbox and the worker on 64-bit ARM: the seccomp filter is per architecture (its golden
   # file for aarch64), and the worker's start makes raw system calls whose numbers differ.
@@ -238,7 +239,7 @@ jobs:
           .github/scripts/sandbox-environment.sh user-namespaces
 
       - name: Sandbox and worker tests
-        run: cargo test --locked -p my-cm-sandbox -p my-cm-worker --no-fail-fast
+        run: cargo test --locked -p asya-connect-sandbox -p asya-connect-worker --no-fail-fast
 
   # Licences, advisories, duplicate versions and sources of the main workspace and of the fuzz
   # workspace (deny.toml). cargo-deny reads the same RustSec database as cargo-audit, with one

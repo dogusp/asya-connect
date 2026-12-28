@@ -1,5 +1,5 @@
 //! CSV files of connections (RFC 4180), for lists kept in a spreadsheet or exported by tools
-//! my-cm has no reader for. The format is documented in `docs/import-csv.md`.
+//! Asya Connect has no reader for. The format is documented in `docs/import-csv.md`.
 //!
 //! The first line names the columns, in any order and case: `host` is required; `name`,
 //! `protocol` (`ssh`, `rdp` or `vnc`; SSH when empty), `port`, `user`, `folder` (a path, its
@@ -13,7 +13,7 @@
 //! A `password` column is read as a found secret, never as part of a connection, and the
 //! report says that the file holds passwords in clear text.
 
-use my_cm_model::{CredentialName, Domain, Field, KeyPath, Protocol, Settings, SshSignIn};
+use asya_connect_model::{CredentialName, Domain, Field, KeyPath, Protocol, Settings, SshSignIn};
 use zeroize::Zeroize;
 
 use crate::Import;
@@ -287,7 +287,7 @@ fn add_row<'r>(builder: &mut Builder, get: &dyn Fn(Column) -> &'r str) -> Result
 
 #[cfg(test)]
 mod tests {
-    use my_cm_model::{Host, Port};
+    use asya_connect_model::{Host, Port};
     use proptest::prelude::*;
     use secrecy::ExposeSecret;
 

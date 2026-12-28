@@ -8,13 +8,13 @@
     reason = "test helpers stop at the line that failed, as tests do"
 )]
 
-use my_cm_model::strategies;
-use my_cm_model::{
+use asya_connect_model::strategies;
+use asya_connect_model::{
     Connection, CredentialName, Description, Domain, Endpoint, Forward, Host, KeyPath, MAX_TUNNELS,
     Name, Notes, Port, Protocol, ProxyCommand, RdpGateway, RdpSettings, Settings, SshSettings,
     SshSignIn, Tunnel, TunnelId, TunnelStart, UserName,
 };
-use my_cm_sources::{
+use asya_connect_sources::{
     FileError, Limits, parse_connection, parse_folder, render_connection, render_folder,
 };
 use proptest::prelude::*;
@@ -79,7 +79,7 @@ proptest! {
 }
 
 /// The largest connection the model allows, written, still fits a file: a save can only fail
-/// for size because of keys a newer my-cm added.
+/// for size because of keys a newer Asya Connect added.
 #[test]
 fn the_largest_connection_fits_the_file_limit() {
     let wide = |n: usize| "😀".repeat(n);
@@ -118,7 +118,7 @@ fn the_largest_connection_fits_the_file_limit() {
     connection.user = Some(UserName::new(wide(UserName::MAX_CHARS)).unwrap());
     connection.notes = Some(Notes::new(wide(Notes::MAX_CHARS)).unwrap());
     connection.port = Some(Port::new(65535).unwrap());
-    connection.jump = Some(my_cm_model::ConnectionId::generate());
+    connection.jump = Some(asya_connect_model::ConnectionId::generate());
     connection.settings = Settings::Ssh(SshSettings {
         sign_in: SshSignIn::KeyFile(
             KeyPath::new(format!("~/{}", wide(KeyPath::MAX_CHARS - 2))).unwrap(),

@@ -2,7 +2,7 @@
 //! and nothing left locked by a waiter that gave up.
 //!
 //! The other processes are this test binary run again: a child sees
-//! `MY_CM_HOSTKEYS_LOCK_HOLDER` and runs only [`holder_process`].
+//! `ASYA_CONNECT_HOSTKEYS_LOCK_HOLDER` and runs only [`holder_process`].
 
 use super::*;
 
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::channel;
 
-const CHILD_ENV: &str = "MY_CM_HOSTKEYS_LOCK_HOLDER";
+const CHILD_ENV: &str = "ASYA_CONNECT_HOSTKEYS_LOCK_HOLDER";
 /// A child never outlives this, even if the parent test died without stopping it.
 const CHILD_LIFETIME: Duration = Duration::from_secs(60);
 

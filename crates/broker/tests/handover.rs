@@ -1,6 +1,6 @@
 //! End to end: the broker resolves `localhost` in resolver helper processes and opens a
-//! connection, the main process hands the socket to a real worker process through `my_cm_ipc`,
-//! and the worker writes through it to the listener.
+//! connection, the main process hands the socket to a real worker process through
+//! `asya_connect_ipc`, and the worker writes through it to the listener.
 //!
 //! This binary plays every part: it starts itself again as the resolver helper (through the
 //! broker, `common`) and as the worker, passing the worker one end of the channel as an inherited
@@ -22,12 +22,12 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Child, Command, ExitCode};
 use std::time::Duration;
 
-use common::{TestResult, open_fds};
-use my_cm_broker::{Broker, BrokerConfig, SessionId, Target};
-use my_cm_ipc::{
+use asya_connect_broker::{Broker, BrokerConfig, SessionId, Target};
+use asya_connect_ipc::{
     AsyncMainEndpoint, Channel, Error, LandlockStatus, MainCommand, NamespaceStatus, SandboxReport,
     SocketId, WorkerEndpoint, WorkerEvent,
 };
+use common::{TestResult, open_fds};
 
 const GREETING: &[u8] = b"written by the worker through the broker's socket";
 
@@ -89,8 +89,8 @@ fn main_side() -> TestResult {
     let port = listener.local_addr()?.port();
     // The first runtime with I/O sets up what Tokio keeps for the whole process (its signal
     // driver's Unix stream pair, whenever the `signal` feature is compiled in, as it is in any
-    // build together with my-cm's interface): counted before, so that only what the broker and
-    // the handover leave behind is measured.
+    // build together with Asya Connect's interface): counted before, so that only what the broker
+    // and the handover leave behind is measured.
     common::block_on(async {})?;
     let before = open_fds()?;
     common::block_on(async {

@@ -3,7 +3,8 @@
 # accessibility checks neither depend on nor touch the desktop's accessibility bus. The
 # Wayland or X11 display is still the user's.
 #
-#   tools/a11y-session.sh bash -c 'target/debug/my-cm & sleep 3; python3 -I tools/atspi_dump.py --pid $!'
+#   tools/a11y-session.sh bash -c 'target/debug/asya-connect & sleep 3; python3 -I
+#   tools/atspi_dump.py --pid $!'
 #
 # Everything the session starts, including the services D-Bus activates on the private bus
 # (xdg-desktop-portal and its backends, the document portal, a secret service…), runs in one
@@ -18,7 +19,7 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
-if [[ "${MY_CM_A11Y_STAGE:-}" == "inner" ]]; then
+if [[ "${ASYA_CONNECT_A11Y_STAGE:-}" == "inner" ]]; then
     # Without DISPLAY: on X11 the launcher would otherwise publish this private bus's address
     # on the user's display (the AT_SPI_BUS root window property), where the desktop's own
     # accessibility clients would find it.
@@ -51,7 +52,7 @@ if [[ "${MY_CM_A11Y_STAGE:-}" == "inner" ]]; then
     exit "$status"
 fi
 
-unit="my-cm-a11y-$$-$RANDOM"
+unit="asya-connect-a11y-$$-$RANDOM"
 stop_scope() {
     systemctl --user stop "$unit.scope" >/dev/null 2>&1 || true
 }
@@ -63,7 +64,7 @@ trap 'exit 129' HUP
 
 status=0
 systemd-run --user --scope --quiet --collect --unit="$unit" \
-    env MY_CM_A11Y_STAGE=inner dbus-run-session -- "$0" "$@" || status=$?
+    env ASYA_CONNECT_A11Y_STAGE=inner dbus-run-session -- "$0" "$@" || status=$?
 stop_scope
 if systemctl --user is-active --quiet "$unit.scope" 2>/dev/null; then
     echo "$0: the session scope $unit.scope did not stop" >&2

@@ -18,13 +18,13 @@
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
 
-// X11 is optional in a Qt build; Wayland is not (my-cm is Wayland first). build.rs links
+// X11 is optional in a Qt build; Wayland is not (Asya Connect is Wayland first). build.rs links
 // libxcb only when this Qt has X11 support.
 #if QT_CONFIG(xcb)
 #include <xcb/xcb.h>
 #endif
 #if !QT_CONFIG(wayland)
-#error "my-cm needs a Qt built with Wayland support"
+#error "Asya Connect needs a Qt built with Wayland support"
 #endif
 
 #include <cstdlib>
@@ -57,7 +57,7 @@ constexpr BundledFont kFonts[] = {
     {"UbuntuSansMono-Regular.ttf", "Ubuntu Sans Mono"},
     {"UbuntuSansMono-Medium.ttf", "Ubuntu Sans Mono"},
 };
-constexpr auto kFontPrefix = ":/my-cm/resources/fonts/";
+constexpr auto kFontPrefix = ":/asya-connect/resources/fonts/";
 
 QPointer<QWindow> g_mainWindow;
 
@@ -131,7 +131,7 @@ QByteArray bytes(rust::Str s)
 
 } // namespace
 
-namespace mycm {
+namespace asyaconnect {
 
 void prepare_platform()
 {
@@ -144,7 +144,7 @@ void prepare_platform()
     QGuiApplication::setDesktopSettingsAware(false);
     qunsetenv("QT_QPA_PLATFORMTHEME");
     // The launcher's tokens are for this start only (the core has read them: it raises the
-    // window with them itself). Kept in the environment they would reach every process my-cm
+    // window with them itself). Kept in the environment they would reach every process Asya Connect
     // starts, and Qt would use them on its own.
     qunsetenv("XDG_ACTIVATION_TOKEN");
     qunsetenv("DESKTOP_STARTUP_ID");
@@ -198,7 +198,7 @@ bool load_main_window(QQmlApplicationEngine &engine)
 {
     // Before any item exists, so every tree row's accessible carries its level.
     install_accessibility();
-    engine.loadFromModule("MyCm", "Main");
+    engine.loadFromModule("AsyaConnect", "Main");
     const QList<QObject *> roots = engine.rootObjects();
     if (roots.isEmpty())
         return false;
@@ -258,7 +258,7 @@ rust::String activate_main_window(rust::Str activation_token, rust::Str startup_
     const QByteArray token = bytes(activation_token);
     if (!token.isEmpty() && onWayland()) {
         if (!qtprivate::runtimeMatches()) {
-            missed = QStringLiteral("this Qt (%1) is not the one my-cm was built for")
+            missed = QStringLiteral("this Qt (%1) is not the one Asya Connect was built for")
                              .arg(QString::fromLatin1(qVersion()));
         } else if (qtprivate::setWaylandActivationToken(g_mainWindow, QString::fromUtf8(token))
                    != qtprivate::TokenOutcome::Set) {
@@ -312,4 +312,4 @@ void set_clipboard_text(rust::Str text)
         clipboard->setText(fromRust(text));
 }
 
-} // namespace mycm
+} // namespace asyaconnect

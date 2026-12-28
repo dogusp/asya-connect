@@ -80,7 +80,7 @@ pub enum KnownHostsError {
         /// The limit.
         max: u64,
     },
-    /// Writing my-cm's own file failed; the previous file is unchanged.
+    /// Writing Asya Connect's own file failed; the previous file is unchanged.
     #[error("could not save {}", path.display())]
     Write {
         /// The file.
@@ -101,12 +101,12 @@ pub enum KnownHostsError {
     /// A key could not be encoded for writing.
     #[error("the key could not be written")]
     Key(#[from] KeyError),
-    /// Other writers of my-cm's known_hosts (threads of this process or other my-cm processes)
-    /// kept this one waiting for more than ten seconds. Nothing was written; trying again is
-    /// safe.
+    /// Other writers of Asya Connect's known_hosts (threads of this process or other Asya Connect
+    /// processes) kept this one waiting for more than ten seconds. Nothing was written; trying
+    /// again is safe.
     #[error("the known hosts file is busy; try again")]
     Busy,
-    /// "Trust" was asked for a host whose saved key is now a different one (another my-cm
+    /// "Trust" was asked for a host whose saved key is now a different one (another Asya Connect
     /// window, or the user, saved it in between). Nothing was written; the host-key-changed
     /// screen and [`crate::KnownHosts::replace`] decide that case.
     #[error("another key was saved for this host in the meantime")]

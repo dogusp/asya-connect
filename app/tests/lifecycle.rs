@@ -9,13 +9,13 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use asya_connect::APP_ID;
 use common::{PrivateBus, TestResult};
-use my_cm::APP_ID;
 
 /// How long anything here may take.
 const PROMPTLY: Duration = Duration::from_secs(20);
 
-/// A my-cm process that is killed if the test ends early.
+/// A Asya Connect process that is killed if the test ends early.
 struct Program(Child);
 
 impl Drop for Program {
@@ -27,8 +27,8 @@ impl Drop for Program {
     }
 }
 
-fn my_cm(bus: &PrivateBus) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_my-cm"));
+fn asya_connect(bus: &PrivateBus) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_asya-connect"));
     command
         .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
         .env("QT_QPA_PLATFORM", "offscreen")
@@ -49,7 +49,7 @@ fn wait(child: &mut Child) -> Result<ExitStatus, Box<dyn std::error::Error>> {
             return Ok(status);
         }
         if Instant::now() > deadline {
-            return Err("my-cm did not exit in time".into());
+            return Err("Asya Connect did not exit in time".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -81,7 +81,7 @@ async fn until_owned(bus: &PrivateBus, owned: bool) -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starts_hands_over_and_ends_cleanly_on_sigterm() -> TestResult {
     let bus = PrivateBus::start()?;
-    let mut first = Program(my_cm(&bus).spawn()?);
+    let mut first = Program(asya_connect(&bus).spawn()?);
     // Its log, line by line, as it comes.
     let (lines, log) = mpsc::channel();
     let stderr = first.0.stderr.take().ok_or("no stderr")?;
@@ -100,7 +100,7 @@ async fn starts_hands_over_and_ends_cleanly_on_sigterm() -> TestResult {
         }
     }
 
-    let mut second = Program(my_cm(&bus).spawn()?);
+    let mut second = Program(asya_connect(&bus).spawn()?);
     assert!(
         wait(&mut second.0)?.success(),
         "the second start hands over and exits"
@@ -119,7 +119,7 @@ async fn starts_hands_over_and_ends_cleanly_on_sigterm() -> TestResult {
         status.success(),
         "SIGTERM closes the window like its Close button: {status}\n{log}"
     );
-    assert!(log.contains("SIGTERM: my-cm is quitting"), "{log}");
+    assert!(log.contains("SIGTERM: Asya Connect is quitting"), "{log}");
     assert!(!name_owned(&bus).await?, "the name is given up");
     Ok(())
 }

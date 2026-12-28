@@ -1,6 +1,6 @@
 ---
 name: credential-safety
-description: The invariants that keep my-cm's credentials (passwords, private keys, passphrases, tokens) safe in the vault, in memory and in transit, and how to prove a change keeps them. Read before any change that stores, reads, shows, imports, exports or passes on a credential.
+description: The invariants that keep Asya Connect's credentials (passwords, private keys, passphrases, tokens) safe in the vault, in memory and in transit, and how to prove a change keeps them. Read before any change that stores, reads, shows, imports, exports or passes on a credential.
 ---
 
 # Credential safety
@@ -9,7 +9,7 @@ The vault (decided 2026-12-22, ARCHITECTURE 3.2) is one file per user: Argon2id 
 3 passes, 4 lanes by default) and XChaCha20-Poly1305 wrapping a random vault key, deterministic
 CBOR contents; its byte layout, limits and save procedure are specified in `docs/VAULT-FORMAT.md`
 with test vectors in `crates/vault/tests/vectors/`. A change to the format is a new version there,
-with new vectors. The invariants below hold for every part of my-cm, the vault included.
+with new vectors. The invariants below hold for every part of Asya Connect, the vault included.
 
 ## Invariants (must hold after every change)
 1. **One home.** A credential lives in the vault (or, for the vault's own key, the Secret Service)

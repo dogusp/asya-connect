@@ -1,13 +1,13 @@
 //! The token store against a real Secret Service: GNOME Keyring on a private bus, with its
 //! keyrings and control socket in a private folder, so the desktop's own keyring is never
-//! touched. The test runs only when `MY_CM_KEYRING_BUS` names that private bus:
+//! touched. The test runs only when `ASYA_CONNECT_KEYRING_BUS` names that private bus:
 //!
 //! ```text
 //! tmp=$(mktemp -d); mkdir -m 700 "$tmp/run" "$tmp/data"
 //! XDG_RUNTIME_DIR="$tmp/run" XDG_DATA_HOME="$tmp/data" dbus-run-session -- sh -c \
 //!   'printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
-//!    MY_CM_KEYRING_BUS="$DBUS_SESSION_BUS_ADDRESS" \
-//!    cargo test -p my-cm-core --test secret_service_live -- --ignored'
+//!    ASYA_CONNECT_KEYRING_BUS="$DBUS_SESSION_BUS_ADDRESS" \
+//!    cargo test -p asya-connect-core --test secret_service_live -- --ignored'
 //! ```
 
 #![allow(
@@ -18,9 +18,9 @@
 )]
 #![allow(clippy::print_stderr, reason = "a skipped live test says why")]
 
-use my_cm_core::{SecretServiceStore, ServerTrust, TokenStore, VaultServer};
-use my_cm_hashivault::{Namespace, SecretText, VaultAddress, VaultToken};
-use my_cm_platform::{BusAddress, SessionBus};
+use asya_connect_core::{SecretServiceStore, ServerTrust, TokenStore, VaultServer};
+use asya_connect_hashivault::{Namespace, SecretText, VaultAddress, VaultToken};
+use asya_connect_platform::{BusAddress, SessionBus};
 
 fn server(address: &str, namespace: Option<&str>) -> VaultServer {
     VaultServer {
@@ -43,16 +43,15 @@ async fn kept(store: &SecretServiceStore, server: &VaultServer) -> Option<String
 }
 
 #[tokio::test]
-#[ignore = "live: needs GNOME Keyring on a private bus named by MY_CM_KEYRING_BUS"]
+#[ignore = "live: needs GNOME Keyring on a private bus named by ASYA_CONNECT_KEYRING_BUS"]
 async fn tokens_are_kept_replaced_kept_apart_and_forgotten() {
-    let Ok(address) = std::env::var("MY_CM_KEYRING_BUS") else {
-        eprintln!("skipped: run inside dbus-run-session with MY_CM_KEYRING_BUS set");
+    let Ok(address) = std::env::var("ASYA_CONNECT_KEYRING_BUS") else {
+        eprintln!("skipped: run inside dbus-run-session with ASYA_CONNECT_KEYRING_BUS set");
         return;
     };
     // As the main process: not dumpable, so a service that looks the caller up in /proc (its
-    // executable, its command line) is tested the way my-cm calls it.
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .unwrap();
+    // executable, its command line) is tested the way Asya Connect calls it.
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable).unwrap();
     let bus = SessionBus::connect(&BusAddress::Address(address))
         .await
         .unwrap();

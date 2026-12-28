@@ -9,9 +9,9 @@
 //! that list here, instead of in Qt's `TreeView`, keeps what is expanded, what the filter shows
 //! and where the keyboard goes in Rust, where it is tested.
 //!
-//! **Order** (DESIGN "Connection pane"; `my_cm_model::natural_cmp`): sources in the order they
-//! were added, each as a section; inside every folder, folders first, then connections, each by
-//! name the way people read numbers, ignoring case, then by id so the order never depends on how
+//! **Order** (DESIGN "Connection pane"; `asya_connect_model::natural_cmp`): sources in the order
+//! they were added, each as a section; inside every folder, folders first, then connections, each
+//! by name the way people read numbers, ignoring case, then by id so the order never depends on how
 //! a folder was read.
 //!
 //! **Filter** (decided 2026-12-22, DESIGN "Connection pane"): a connection is shown when its
@@ -24,8 +24,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use my_cm_model::{Folder, Name, Protocol, natural_cmp};
-use my_cm_sources::{ItemPath, Revision};
+use asya_connect_model::{Folder, Name, Protocol, natural_cmp};
+use asya_connect_sources::{ItemPath, Revision};
 
 use super::rowdiff::{self, ModelOp};
 use super::snapshot::{Availability, ConnectionNode, Contents, FolderNode, SourceSnapshot};
@@ -145,7 +145,7 @@ pub struct Row {
     pub detail: String,
     /// Whether `detail` is a warning (an offline source).
     pub warning: bool,
-    /// Whether a lock is drawn before `detail` (a source my-cm may not write).
+    /// Whether a lock is drawn before `detail` (a source Asya Connect may not write).
     pub locked: bool,
     /// What a screen reader says after the name.
     pub description: String,

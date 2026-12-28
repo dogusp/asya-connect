@@ -1,7 +1,7 @@
 //! A signed-in Vault or OpenBao account: the token in the Secret Service, renewed while the
 //! account is in use, revoked at sign-out (ARCHITECTURE section 4.5).
 //!
-//! - The token lives in the [`TokenStore`] only (in my-cm the Secret Service,
+//! - The token lives in the [`TokenStore`] only (in Asya Connect the Secret Service,
 //!   [`SecretServiceStore`]); it is read from there at the moment of each use
 //!   ([`VaultAccount::with_token`]) and dropped, wiped, right after.
 //! - While the [`VaultAccount`] exists and is signed in, a timer renews the token at two thirds of
@@ -18,11 +18,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use my_cm_hashivault::oidc::RedirectUri;
-use my_cm_hashivault::{MountPath, Name, SecretText, SignedIn, TokenLease, VaultToken};
-use my_cm_ipc::vault::{PasswordMethod, ServerProblem, VaultFailure};
-use my_cm_platform::SessionBus;
-use my_cm_platform::secret_service::{SecretKey, SecretService, SecretServiceError};
+use asya_connect_hashivault::oidc::RedirectUri;
+use asya_connect_hashivault::{MountPath, Name, SecretText, SignedIn, TokenLease, VaultToken};
+use asya_connect_ipc::vault::{PasswordMethod, ServerProblem, VaultFailure};
+use asya_connect_platform::SessionBus;
+use asya_connect_platform::secret_service::{SecretKey, SecretService, SecretServiceError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -47,7 +47,7 @@ pub enum TokenStoreError {
     NotAToken,
 }
 
-/// Where tokens are kept between uses: the Secret Service in my-cm.
+/// Where tokens are kept between uses: the Secret Service in Asya Connect.
 pub trait TokenStore: Send + Sync + 'static {
     /// The token kept for `server`, if any.
     fn load(
@@ -68,8 +68,8 @@ pub trait TokenStore: Send + Sync + 'static {
 }
 
 /// The Secret Service as the token store: one item per server and namespace
-/// ([`SecretKey::vault_token`]), labelled `my-cm: Vault token for <address>`. A session with the
-/// service is opened for each use and closed after it.
+/// ([`SecretKey::vault_token`]), labelled `Asya Connect: Vault token for <address>`. A session with
+/// the service is opened for each use and closed after it.
 #[derive(Debug, Clone)]
 pub struct SecretServiceStore {
     bus: SessionBus,
@@ -104,7 +104,7 @@ impl TokenStore for SecretServiceStore {
 
     async fn store(&self, server: &VaultServer, token: &VaultToken) -> Result<(), TokenStoreError> {
         let service = SecretService::open(&self.bus).await?;
-        let label = format!("my-cm: Vault token for {}", server.address);
+        let label = format!("Asya Connect: Vault token for {}", server.address);
         service
             .store(&key(server), &label, token.expose_secret().as_bytes())
             .await?;
@@ -436,7 +436,7 @@ async fn renew<S: TokenStore>(inner: Arc<Inner<S>>, first: TokenLease) {
             let token = match inner.store.load(&inner.server).await {
                 Ok(Some(token)) => token,
                 Ok(None) => {
-                    // Signed out elsewhere (another my-cm, the keyring manager).
+                    // Signed out elsewhere (another Asya Connect, the keyring manager).
                     inner.set_lease(None);
                     inner.event(AccountEvent::Expired);
                     return;

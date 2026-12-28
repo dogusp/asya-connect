@@ -5,11 +5,11 @@
 //! [`SessionManager::start`]:
 //!
 //! 1. unless the user allowed reduced isolation, asks the kernel whether full isolation is
-//!    possible at all ([`my_cm_sandbox::probe`]) and starts nothing if not;
+//!    possible at all ([`asya_connect_sandbox::probe`]) and starts nothing if not;
 //! 2. creates the channel and starts the worker from the pinned program
-//!    ([`my_cm_sandbox::WorkerCommand::with_program`], `execveat` on its descriptor): its
-//!    command line from [`my_cm_worker::Invocation`], no environment, the channel on
-//!    [`my_cm_worker::CHANNEL_FD`], standard input, output and error on `/dev/null`;
+//!    ([`asya_connect_sandbox::WorkerCommand::with_program`], `execveat` on its descriptor): its
+//!    command line from [`asya_connect_worker::Invocation`], no environment, the channel on
+//!    [`asya_connect_worker::CHANNEL_FD`], standard input, output and error on `/dev/null`;
 //! 3. does the version handshake within [`Timeouts::handshake`];
 //! 4. waits within [`Timeouts::ready`] for the worker's confinement report and reads it into the
 //!    session's [`Isolation`]; a reduced one is accepted only if the user allowed it;
@@ -32,9 +32,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use my_cm_ipc::{AsyncMainEndpoint, Channel, FatalKind, FatalReport, WorkerEvent};
-use my_cm_sandbox::{ReducedIsolation, Worker, WorkerCommand, WorkerProgram};
-use my_cm_worker::{CHANNEL_FD, Invocation, Role};
+use asya_connect_ipc::{AsyncMainEndpoint, Channel, FatalKind, FatalReport, WorkerEvent};
+use asya_connect_sandbox::{ReducedIsolation, Worker, WorkerCommand, WorkerProgram};
+use asya_connect_worker::{CHANNEL_FD, Invocation, Role};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
@@ -125,8 +125,8 @@ pub struct SessionManager {
 impl SessionManager {
     /// A manager that starts `worker`: the program [`crate::locate_worker`] found, opened and
     /// checked once with [`WorkerProgram::open`] at start-up. Every worker runs that very file
-    /// (its descriptor, not its path), so an update installed while my-cm runs takes effect when
-    /// my-cm restarts.
+    /// (its descriptor, not its path), so an update installed while Asya Connect runs takes effect
+    /// when Asya Connect restarts.
     pub fn new(worker: WorkerProgram, config: SessionConfig) -> Result<Self, ConfigError> {
         config.timeouts.check()?;
         Ok(Self {
@@ -143,8 +143,11 @@ impl SessionManager {
 
     /// How the broker starts its resolver helper: the same executable as the session workers, in
     /// its resolver role (ARCHITECTURE 2.3).
-    pub fn resolver_helper(&self) -> my_cm_broker::ResolverHelper {
-        my_cm_broker::ResolverHelper::new(self.worker.clone(), Invocation::resolver().to_args())
+    pub fn resolver_helper(&self) -> asya_connect_broker::ResolverHelper {
+        asya_connect_broker::ResolverHelper::new(
+            self.worker.clone(),
+            Invocation::resolver().to_args(),
+        )
     }
 
     /// The configuration sessions start with.
@@ -160,7 +163,7 @@ impl SessionManager {
         let allow_reduced = self.config.reduced_isolation == ReducedIsolation::Allow;
 
         if !allow_reduced {
-            let support = tokio::task::spawn_blocking(my_cm_sandbox::probe)
+            let support = tokio::task::spawn_blocking(asya_connect_sandbox::probe)
                 .await
                 .map_err(StartError::Interrupted)?;
             if !support.full_isolation_possible() {
@@ -187,15 +190,15 @@ impl SessionManager {
 
         let mut endpoint = match AsyncMainEndpoint::handshake(main_end, timeouts.handshake).await {
             Ok(endpoint) => endpoint,
-            Err(my_cm_ipc::Error::Closed) => {
+            Err(asya_connect_ipc::Error::Closed) => {
                 let exit = process.end(Some(timeouts.shutdown_grace)).await;
                 return Err(StartError::WorkerEnded { exit });
             }
             Err(error) => {
                 process.end(None).await;
                 return Err(match error {
-                    my_cm_ipc::Error::Timeout => StartError::HandshakeTimeout,
-                    my_cm_ipc::Error::VersionMismatch { ours, theirs } => {
+                    asya_connect_ipc::Error::Timeout => StartError::HandshakeTimeout,
+                    asya_connect_ipc::Error::VersionMismatch { ours, theirs } => {
                         StartError::VersionMismatch { ours, theirs }
                     }
                     other => StartError::Handshake(other),
@@ -216,12 +219,12 @@ impl SessionManager {
             // The endpoint hands out nothing but Ready or Fatal first; refused all the same.
             Ok(Ok(other)) => {
                 process.end(None).await;
-                return Err(StartError::Protocol(my_cm_ipc::Error::Unexpected {
+                return Err(StartError::Protocol(asya_connect_ipc::Error::Unexpected {
                     expected: "Ready or Fatal",
                     actual: event_name(&other),
                 }));
             }
-            Ok(Err(my_cm_ipc::Error::Closed)) => {
+            Ok(Err(asya_connect_ipc::Error::Closed)) => {
                 let exit = process.end(Some(timeouts.shutdown_grace)).await;
                 return Err(StartError::WorkerEnded { exit });
             }
@@ -298,8 +301,8 @@ impl SessionManager {
 /// collected. It is our worker's as long as the worker has not been collected yet, and only the
 /// main process collects it: through the worker's handle (`waitid` on its pidfd), never with
 /// `wait(-1)`, and SIGCHLD is never set to be ignored (which would make the kernel collect
-/// children by itself). Nothing in my-cm may break that assumption. So the status is read first,
-/// and then the pidfd must still reach the process (signal 0, which a zombie accepts and a
+/// children by itself). Nothing in Asya Connect may break that assumption. So the status is read
+/// first, and then the pidfd must still reach the process (signal 0, which a zombie accepts and a
 /// collected process refuses with `ESRCH`): it was not collected before the read, so the number
 /// was still its own. The pidfd's own `Pid:` (`/proc/self/fdinfo`) must name the same number.
 pub(crate) fn kernel_view(pid: u32, pidfd: &OwnedFd) -> std::io::Result<Option<&'static str>> {
@@ -377,7 +380,7 @@ pub enum SessionEvent {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EndCause {
-    /// my-cm ended it: [`Session::close`], or the [`Session`] was dropped.
+    /// Asya Connect ended it: [`Session::close`], or the [`Session`] was dropped.
     Closed,
     /// The worker closed its channel on its own (it exited or was killed; [`SessionEnded::exit`]
     /// says how).
@@ -388,7 +391,7 @@ pub enum EndCause {
     /// killed.
     Unresponsive,
     /// The worker sent something the protocol does not allow. It was killed at once.
-    ProtocolViolation(my_cm_ipc::Error),
+    ProtocolViolation(asya_connect_ipc::Error),
 }
 
 /// How a session ended.
@@ -498,7 +501,7 @@ impl Process {
     }
 
     /// Waits until the worker has ended and collects it.
-    async fn wait(&mut self) -> std::io::Result<my_cm_sandbox::WorkerExit> {
+    async fn wait(&mut self) -> std::io::Result<asya_connect_sandbox::WorkerExit> {
         loop {
             let mut ready = self.exited.readable().await?;
             match self.worker.try_wait() {
@@ -581,13 +584,13 @@ impl Supervisor {
                     // A session without a protocol has no screen: buffers and frames are not
                     // part of its protocol.
                     Ok(other) => {
-                        let error = my_cm_ipc::Error::Unexpected {
+                        let error = asya_connect_ipc::Error::Unexpected {
                             expected: "Pong or Fatal",
                             actual: event_name(&other),
                         };
                         return self.kill(EndCause::ProtocolViolation(error)).await;
                     }
-                    Err(my_cm_ipc::Error::Closed) => {
+                    Err(asya_connect_ipc::Error::Closed) => {
                         return self.ended_by_worker(EndCause::WorkerEnded, None).await;
                     }
                     Err(error) => return self.kill(EndCause::ProtocolViolation(error)).await,
@@ -599,10 +602,10 @@ impl Supervisor {
                     nonce = nonce.wrapping_add(1);
                     match self.endpoint.ping(nonce) {
                         // Closed: the next receive reports the end; the ping timeout bounds it.
-                        Ok(()) | Err(my_cm_ipc::Error::Closed) => {
+                        Ok(()) | Err(asya_connect_ipc::Error::Closed) => {
                             unanswered_since = Some(Instant::now());
                         }
-                        Err(my_cm_ipc::Error::PeerBacklogged) => {
+                        Err(asya_connect_ipc::Error::PeerBacklogged) => {
                             return self.kill(EndCause::Unresponsive).await;
                         }
                         Err(error) => return self.kill(EndCause::ProtocolViolation(error)).await,
@@ -716,7 +719,7 @@ mod tests {
 
     #[test]
     fn the_kernel_s_view_must_match_a_confined_worker() {
-        let confined = "Name:\tmy-cm-worker\nTracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\n";
+        let confined = "Name:\tasya-connect-worker\nTracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\n";
         assert_eq!(confinement_mismatch(confined), None);
         assert_eq!(
             confinement_mismatch(&confined.replace("Seccomp:\t2", "Seccomp:\t0")),

@@ -5,12 +5,12 @@ mod common;
 
 use std::time::Duration;
 
-use common::{PrivateBus, TestResult, foreign_name_owner, hung_name_owner};
-use my_cm_platform::instance::{
+use asya_connect_platform::instance::{
     self, ActivationRequest, Claim, ClaimOptions, InstanceError, InstanceEvent, PlatformData,
     Primary, REQUEST_QUEUE_LEN, Request, UntrustedLink,
 };
-use my_cm_platform::{APP_ID, BusAddress, BusError, OBJECT_PATH, SessionBus};
+use asya_connect_platform::{APP_ID, BusAddress, BusError, OBJECT_PATH, SessionBus};
+use common::{PrivateBus, TestResult, foreign_name_owner, hung_name_owner};
 
 /// How long a test waits for something that should come at once.
 const PROMPTLY: Duration = Duration::from_secs(10);
@@ -135,7 +135,7 @@ async fn starts_at_the_same_moment_settle_on_one_instance() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hung_instance_times_out_cleanly() -> TestResult {
     let bus = PrivateBus::start()?;
-    // A process that owns the name but never answers, like a my-cm that hangs.
+    // A process that owns the name but never answers, like an Asya Connect that hangs.
     let hung = hung_name_owner(bus.address(), APP_ID)?;
     let second = connect(&bus).await?;
     let options = ClaimOptions::default().with_forward_timeout(Duration::from_millis(500));
@@ -156,7 +156,7 @@ async fn a_hung_instance_times_out_cleanly() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_a_session_bus_my_cm_runs_alone() -> TestResult {
+async fn without_a_session_bus_asya_connect_runs_alone() -> TestResult {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let missing = format!("unix:path={}", dir.path().join("no-bus-here").display());
     match SessionBus::connect(&BusAddress::Address(missing)).await {
@@ -394,9 +394,9 @@ enum FakeAnswer {
 }
 
 /// The fake owner's answers. `Quitting` is the running instance's real error name; `Evil` is
-/// an error name my-cm does not know.
+/// an error name Asya Connect does not know.
 #[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "io.github.dogusp.MyCm.Error")]
+#[zbus(prefix = "io.github.dogusp.AsyaConnect.Error")]
 enum FakeError {
     #[zbus(error)]
     ZBus(zbus::Error),
@@ -479,7 +479,7 @@ async fn a_hostile_owners_words_never_reach_the_error() -> TestResult {
     Ok(())
 }
 
-/// Something at another path; nothing at my-cm's.
+/// Something at another path; nothing at Asya Connect's.
 struct Elsewhere;
 
 #[zbus::interface(name = "org.example.Elsewhere")]
@@ -488,7 +488,7 @@ impl Elsewhere {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_owner_without_my_cms_interface_is_reported() -> TestResult {
+async fn an_owner_without_asya_connects_interface_is_reported() -> TestResult {
     let bus = PrivateBus::start()?;
     let _owner = zbus::connection::Builder::address(bus.address())
         .serve_at("/org/example/Elsewhere", Elsewhere)
@@ -498,7 +498,7 @@ async fn an_owner_without_my_cms_interface_is_reported() -> TestResult {
     let second = connect(&bus).await?;
     match instance::claim(&second, &activate(None), &ClaimOptions::default()).await {
         Err(error @ InstanceError::NameHeldByOther) => {
-            assert!(error.to_string().contains("is not my-cm"));
+            assert!(error.to_string().contains("is not Asya Connect"));
         }
         other => return Err(format!("expected NameHeldByOther, got {other:?}").into()),
     }

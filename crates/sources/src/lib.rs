@@ -1,4 +1,5 @@
-//! Source folders of my-cm (ARCHITECTURE section 3.1; the format is `docs/source-format.md`).
+//! Source folders of Asya Connect (ARCHITECTURE section 3.1; the format is
+//! `docs/source-format.md`).
 //!
 //! A source is a folder: one TOML file per connection, one directory per folder (with an
 //! optional `folder.toml`). The default source lives in the user's data directory
@@ -20,7 +21,7 @@
 //! Everything in a source may have been written by someone else (ARCHITECTURE section 10.2):
 //! it is parsed with bounds by a memory-safe parser, fuzzed (`fuzz/fuzz_targets/source_file.rs`),
 //! and every value is checked by the model's types before it is used or shown. No secret is ever
-//! written to a source: connections name their credentials (my-cm-model).
+//! written to a source: connections name their credentials (asya-connect-model).
 
 mod error;
 mod format;

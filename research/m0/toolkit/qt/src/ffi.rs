@@ -70,7 +70,7 @@ pub mod bridge {
     }
 
     unsafe extern "C++" {
-        include!("my-cm-spike-qt/cpp/hooks.h");
+        include!("asya-connect-spike-qt/cpp/hooks.h");
         #[namespace = ""]
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
 

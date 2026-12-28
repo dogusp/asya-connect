@@ -16,16 +16,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use my_cm_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
-use my_cm_sources::ItemPath;
-use my_cm_state::{
+use asya_connect_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
+use asya_connect_sources::ItemPath;
+use asya_connect_state::{
     Bell, ConnectionKey, CredentialService, CredentialTarget, CursorShape, DownloadFolder,
     NameClash, SCHEMA_VERSION, Store, Switch, TreeRow, WindowState,
 };
 
 fn folder() -> tempfile::TempDir {
     tempfile::Builder::new()
-        .prefix("my-cm-state-")
+        .prefix("asya-connect-state-")
         .tempdir()
         .unwrap()
 }
@@ -107,7 +107,7 @@ CREATE TABLE credential_targets (
     allowed_ms INTEGER NOT NULL,
     PRIMARY KEY (credential_name, service, host, port)
 ) STRICT, WITHOUT ROWID;
-PRAGMA application_id = 1836671853;
+PRAGMA application_id = 1634957667;
 PRAGMA user_version = 1;
 ";
 

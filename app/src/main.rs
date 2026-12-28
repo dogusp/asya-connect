@@ -1,5 +1,5 @@
-//! The `my-cm` executable; everything is in the library (`src/lib.rs`).
+//! The `asya-connect` executable; everything is in the library (`src/lib.rs`).
 
 fn main() -> std::process::ExitCode {
-    my_cm::run()
+    asya_connect::run()
 }

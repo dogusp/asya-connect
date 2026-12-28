@@ -1,6 +1,6 @@
 ---
 name: protocols
-description: The rules for every remote protocol in my-cm (SSH, RDP, VNC and later ones): specifications, host key and certificate checks, credentials at the moment of use, timeouts, reconnects, tests. Read before writing or changing anything that speaks a protocol.
+description: The rules for every remote protocol in Asya Connect (SSH, RDP, VNC and later ones): specifications, host key and certificate checks, credentials at the moment of use, timeouts, reconnects, tests. Read before writing or changing anything that speaks a protocol.
 ---
 
 # Protocols

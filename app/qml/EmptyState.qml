@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // The session area with nothing open (empty-main.png). Its Import and New connection buttons
 // and the quick-connect hint come with those features (the import screen, the editor, M3);

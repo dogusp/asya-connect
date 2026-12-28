@@ -1,6 +1,6 @@
-//! The portal role: the main process's [`PortalHelper`] keeps the real `my-cm-worker` running as
-//! the portal helper against a fake portal on a private bus, starts it again when it ends, and
-//! gives up only when there is no bus; a bus address it cannot pass on starts nothing.
+//! The portal role: the main process's [`PortalHelper`] keeps the real `asya-connect-worker`
+//! running as the portal helper against a fake portal on a private bus, starts it again when it
+//! ends, and gives up only when there is no bus; a bus address it cannot pass on starts nothing.
 
 // Failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -13,15 +13,15 @@ mod fake_portal;
 
 use std::time::Duration;
 
-use bus::PrivateBus;
-use fake_portal::{ChooserAnswer, FakePortal};
-use my_cm_core::{
+use asya_connect_core::{
     ConfigError, PortalHelper, PortalHelperConfig, PortalHelperError, PortalHelperEvent,
 };
-use my_cm_platform::appearance::ColorScheme;
-use my_cm_platform::portal::{
+use asya_connect_platform::appearance::ColorScheme;
+use asya_connect_platform::portal::{
     ChooserKind, ClientTimeouts, FileChooserRequest, HelperEnd, Registration,
 };
+use bus::PrivateBus;
+use fake_portal::{ChooserAnswer, FakePortal};
 use tokio::sync::mpsc;
 
 const PROMPTLY: Duration = Duration::from_secs(20);
@@ -40,8 +40,9 @@ fn config() -> PortalHelperConfig {
     }
 }
 
-fn program() -> my_cm_sandbox::WorkerProgram {
-    my_cm_sandbox::WorkerProgram::open(common::worker_program()).expect("the worker program opens")
+fn program() -> asya_connect_sandbox::WorkerProgram {
+    asya_connect_sandbox::WorkerProgram::open(common::worker_program())
+        .expect("the worker program opens")
 }
 
 async fn next(events: &mut mpsc::Receiver<PortalHelperEvent>) -> PortalHelperEvent {
@@ -185,7 +186,7 @@ async fn without_a_bus_it_gives_up() {
     assert!(helper.client().is_none());
     assert_eq!(
         helper.appearance().appearance,
-        my_cm_platform::appearance::Appearance::FALLBACK
+        asya_connect_platform::appearance::Appearance::FALLBACK
     );
     // Nothing follows.
     assert!(events.recv().await.is_none());

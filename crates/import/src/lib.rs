@@ -1,4 +1,4 @@
-//! Imports of other connection managers' files into my-cm's connection model (ARCHITECTURE
+//! Imports of other connection managers' files into Asya Connect's connection model (ARCHITECTURE
 //! 3.3): `~/.ssh/config` ([`ssh_config`]), Microsoft `.rdp` files ([`rdp`]), Remmina profiles
 //! ([`remmina`]), mRemoteNG's `confCons.xml` ([`mremoteng`]), Remote Desktop Manager exports
 //! ([`rdm`]) and CSV ([`csv`]).
@@ -40,7 +40,7 @@ mod xml;
 
 use std::collections::{HashMap, HashSet};
 
-use my_cm_model::{
+use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Folder, FolderId, Host, JumpError, JumpHop, Settings,
     SshSignIn, jump_chain,
 };
@@ -89,7 +89,7 @@ pub struct ImportedFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedConnection {
     /// The connection, with a fresh id. Its jump host, if any, is another connection of the
-    /// same import (or, after [`Import::skip_present`], one already in my-cm).
+    /// same import (or, after [`Import::skip_present`], one already in Asya Connect).
     pub connection: Connection,
     /// Its folder, as an index into [`Import::folders`]; `None` at the top of the import.
     pub folder: Option<usize>,
@@ -175,7 +175,7 @@ impl Import {
     /// Checks that the import holds together: indices in range and pointing backwards for
     /// folders, every connection valid by the model's checks, jump hosts inside the import SSH
     /// connections without loops, names used once per folder, ids unique, and within the
-    /// bounds of a source. A jump host outside the import (one my-cm has, after
+    /// bounds of a source. A jump host outside the import (one Asya Connect has, after
     /// [`Import::skip_present`]) is checked when the connection is saved, as any edit is.
     ///
     /// # Errors
@@ -336,8 +336,8 @@ impl Import {
         }
     }
 
-    /// Leaves out the connections my-cm already has: one of `existing` with the same protocol,
-    /// host (names compared without case), port and user. Each is listed in
+    /// Leaves out the connections Asya Connect already has: one of `existing` with the same
+    /// protocol, host (names compared without case), port and user. Each is listed in
     /// [`Import::skipped`] as [`SkipReason::AlreadyPresent`]; a connection of the import that
     /// went through one now goes through the existing connection, and a found credential no
     /// connection uses any longer is dropped. Returns how many were left out.
@@ -437,7 +437,7 @@ fn set_credential(settings: &mut Settings, role: CredentialRole, name: &Credenti
 /// What makes two connections the same for [`Import::skip_present`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PresenceKey {
-    protocol: my_cm_model::Protocol,
+    protocol: asya_connect_model::Protocol,
     host: String,
     port: u16,
     user: Option<String>,
@@ -460,7 +460,7 @@ impl PresenceKey {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_model::{Name, Protocol, UserName};
+    use asya_connect_model::{Name, Protocol, UserName};
     use secrecy::ExposeSecret;
 
     use super::*;
@@ -613,7 +613,7 @@ mod tests {
             }),
             Err(ImportCheckError::Connection(0))
         );
-        // A jump host outside the import is one my-cm has: checked when it is saved.
+        // A jump host outside the import is one Asya Connect has: checked when it is saved.
         assert_eq!(
             broken(&|i| i.connections[0].connection.jump = Some(ConnectionId::generate())),
             Ok(())

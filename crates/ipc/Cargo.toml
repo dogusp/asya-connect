@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-ipc"
-description = "Messages, file descriptors and shared buffers between my-cm and its session workers"
+name = "asya-connect-ipc"
+description = "Messages, file descriptors and shared buffers between Asya Connect and its session workers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

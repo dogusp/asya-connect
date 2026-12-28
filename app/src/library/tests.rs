@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use my_cm_model::{Connection, Folder, Host, Name, Protocol};
-use my_cm_sources::{ItemPath, Source};
+use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
+use asya_connect_sources::{ItemPath, Source};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -29,7 +29,7 @@ impl Harness {
         Self::start_keeping(root, default, tempfile::tempdir().unwrap())
     }
 
-    /// Starts with the Undos kept for later in `state` (a later start of my-cm finds them).
+    /// Starts with the Undos kept for later in `state` (a later start of Asya Connect finds them).
     fn start_keeping(root: &Path, default: bool, state: tempfile::TempDir) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
         let sink: Sink = Arc::new(move |event| sender.send(event).is_ok());
@@ -51,7 +51,7 @@ impl Harness {
         }
     }
 
-    /// Closes my-cm and hands back the folder of Undos kept for later.
+    /// Closes Asya Connect and hands back the folder of Undos kept for later.
     async fn shutdown_keeping(mut self) -> tempfile::TempDir {
         self.shutdown().await;
         self._state
@@ -99,7 +99,7 @@ impl Harness {
         assert!(library.shutdown(WAIT).await, "the tasks end in time");
     }
 
-    /// my-cm is killed (a crash, SIGKILL, a power loss): the tasks stop where they are, with
+    /// Asya Connect is killed (a crash, SIGKILL, a power loss): the tasks stop where they are, with
     /// no closing; hands back the folder of Undos kept for later.
     async fn crash(mut self) -> tempfile::TempDir {
         let library = self.library.take().unwrap();
@@ -136,7 +136,7 @@ fn add_connection(root: &Path, folder: &str, name: &str) -> ItemPath {
         .path
 }
 
-/// Hidden entries my-cm leaves in a folder (deleted items while Undo is offered).
+/// Hidden entries Asya Connect leaves in a folder (deleted items while Undo is offered).
 fn hidden_entries(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .unwrap()
@@ -148,7 +148,7 @@ fn hidden_entries(dir: &Path) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_source_is_made_and_read() {
     let data = tempfile::tempdir().unwrap();
-    let root = data.path().join("my-cm").join("connections");
+    let root = data.path().join("asya-connect").join("connections");
     let mut harness = Harness::start(&root, true);
     let snapshot = harness.snapshot_where(|_| true).await;
     assert_eq!(snapshot.name, "My connections");
@@ -285,7 +285,7 @@ async fn a_delete_over_someone_elses_change_is_refused() {
             source: 0,
             path: shown.path.clone(),
             name: shown.name.clone(),
-            revision: Some(my_cm_sources::Revision::of(b"an older version")),
+            revision: Some(asya_connect_sources::Revision::of(b"an older version")),
             contents: Vec::new(),
         }),
     );
@@ -598,7 +598,7 @@ async fn a_folder_is_deleted_only_as_it_was_shown() {
     harness.shutdown().await;
 }
 
-/// A folder holding files my-cm does not show is not deleted; the message says how many.
+/// A folder holding files Asya Connect does not show is not deleted; the message says how many.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_with_unshown_files_is_not_deleted() {
     let data = tempfile::tempdir().unwrap();
@@ -625,8 +625,8 @@ async fn a_folder_with_unshown_files_is_not_deleted() {
     };
     assert_eq!(
         message,
-        "\u{2068}Web\u{2069} was not deleted: it holds 1 file my-cm does not show. Remove them \
-         in a file manager first."
+        "\u{2068}Web\u{2069} was not deleted: it holds 1 file Asya Connect does not show. Remove \
+         them in a file manager first."
     );
     harness.shutdown().await;
 }
@@ -751,8 +751,8 @@ fn activations_in_a_row_read_a_source_once() {
     assert!(read_on_activation(Some(now), now + REFRESH_COALESCE));
 }
 
-/// An Undo asked for is kept on this computer before it is tried: if my-cm is killed while it
-/// cannot be done (no closing at all), the next start brings the item back, and nothing sweeps
+/// An Undo asked for is kept on this computer before it is tried: if Asya Connect is killed while
+/// it cannot be done (no closing at all), the next start brings the item back, and nothing sweeps
 /// it meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undo_asked_for_survives_a_crash() {
@@ -961,7 +961,8 @@ async fn an_unreadable_file_of_kept_undos_stops_the_sweep() {
     std::fs::create_dir(&root).unwrap();
     // A deleted item from long ago (its UUID v7 says 1970), its Undo perhaps kept in a file
     // this run cannot read.
-    let leftover = ".my-cm-deleted.00000000-0001-7000-8000-000000000001.web-01.toml".to_owned();
+    let leftover =
+        ".asya-connect-deleted.00000000-0001-7000-8000-000000000001.web-01.toml".to_owned();
     std::fs::write(root.join(&leftover), "").unwrap();
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join(KEPT_FILE_NAME);

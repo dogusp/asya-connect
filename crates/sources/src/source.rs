@@ -8,13 +8,13 @@
 //! comes back.
 //!
 //! **Ids and local state.** A connection's id is unique in its source, never across sources (a
-//! copy of a source has the same ids). Everything my-cm keeps about a connection on this computer
-//! (approved powers, pinned identities, recent connections) is keyed by (source, id), never by the
-//! id alone. Inside a source, a file that turns up with an id another file holds is ignored, and
-//! the file at the path that held the id at the previous refresh keeps it (a move or rename made
-//! by my-cm carries that path along); files that appear together with one id, none of which held
-//! it, are all ignored until one gets a new id: a copy never takes the original's place, nor its
-//! local state. A new item is never given an id an ignored file holds.
+//! copy of a source has the same ids). Everything Asya Connect keeps about a connection on this
+//! computer (approved powers, pinned identities, recent connections) is keyed by (source, id),
+//! never by the id alone. Inside a source, a file that turns up with an id another file holds is
+//! ignored, and the file at the path that held the id at the previous refresh keeps it (a move or
+//! rename made by Asya Connect carries that path along); files that appear together with one id,
+//! none of which held it, are all ignored until one gets a new id: a copy never takes the
+//! original's place, nor its local state. A new item is never given an id an ignored file holds.
 //!
 //! **Blocking.** Every method does file-system calls and may block, on a network file system for
 //! as long as the server takes (a hard NFS mount that is down blocks until it is back). Call them
@@ -27,8 +27,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use asya_connect_model::{Connection, ConnectionId, Folder, FolderId};
 use blake2::{Blake2b256, Digest};
-use my_cm_model::{Connection, ConnectionId, Folder, FolderId};
 use rustix::fs::{Access, FileType, StatVfsMountFlags};
 use rustix::io::Errno;
 
@@ -65,8 +65,8 @@ const HARD_MAX_DEPTH: usize = 64;
 /// age comes from the clock of the computer that made it, and computers sharing a source do not
 /// agree on the time to the minute; a week is far more than any Undo and any clock difference.
 /// It is a week, not a day (decided 2026-12-22, `docs/source-format.md` "Deleting"): another
-/// user's my-cm sweeps a shared source too, and an Undo asked for on a computer that then lost
-/// the source (a laptop away from the share over a weekend or a holiday) is held only by that
+/// user's Asya Connect sweeps a shared source too, and an Undo asked for on a computer that then
+/// lost the source (a laptop away from the share over a weekend or a holiday) is held only by that
 /// age; the cost of a longer one is only that a crash's leftovers stay hidden a little longer.
 pub const LEFTOVER_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -101,7 +101,7 @@ impl Default for Limits {
 pub enum SourceState {
     /// Read at the last refresh.
     Online {
-        /// Whether my-cm may write to it.
+        /// Whether Asya Connect may write to it.
         writable: bool,
     },
     /// Not reachable: its last read connections are kept and shown read-only.
@@ -129,7 +129,7 @@ pub struct ConnectionItem {
     pub connection: Connection,
     /// The version read; give it back when saving, so a change by someone else is noticed.
     pub revision: Revision,
-    /// Keys this version of my-cm does not know (kept on rewrite; shown in Advanced).
+    /// Keys this version of Asya Connect does not know (kept on rewrite; shown in Advanced).
     pub unknown_keys: Vec<String>,
     /// Findings that did not stop it from loading.
     pub warnings: Vec<FileWarning>,
@@ -141,7 +141,7 @@ pub struct FolderItem {
     /// Its directory.
     pub path: ItemPath,
     /// What its `folder.toml` says; `None` for a folder without one (made by hand), which has
-    /// no id until my-cm saves its properties.
+    /// no id until Asya Connect saves its properties.
     pub folder: Option<Folder>,
     /// The version of its `folder.toml` read, `None` when there is none.
     pub revision: Option<Revision>,
@@ -322,7 +322,7 @@ impl Deleted {
     }
 
     /// The folder it is in, and its hidden name there: what to keep, outside the source, to
-    /// bring it back later with [`Source::undo_hidden`] (after my-cm was closed while the
+    /// bring it back later with [`Source::undo_hidden`] (after Asya Connect was closed while the
     /// source could not be written).
     pub fn hidden(&self) -> (&ItemPath, &str) {
         (&self.parent, &self.hidden)
@@ -1209,9 +1209,9 @@ impl Source {
         path.clone()
     }
 
-    /// Moves what was read at `from` and inside it to `to`, after my-cm itself moved it there, so
-    /// the next refresh sees the items that held their ids still holding them (a copy of one of
-    /// them elsewhere must not make the original look new).
+    /// Moves what was read at `from` and inside it to `to`, after Asya Connect itself moved it
+    /// there, so the next refresh sees the items that held their ids still holding them (a copy of
+    /// one of them elsewhere must not make the original look new).
     fn rekey(&mut self, from: &ItemPath, to: &ItemPath) {
         if from == to {
             return;
@@ -1333,8 +1333,8 @@ impl Source {
     }
 
     /// Deletes a connection over the version `base` it was read as, recoverably: it is renamed to
-    /// a hidden name in the same folder (`.my-cm-deleted.<uuid v7>.<name>`) and disappears from
-    /// the source at once, for everyone. If the file changed since it was read, nothing is
+    /// a hidden name in the same folder (`.asya-connect-deleted.<uuid v7>.<name>`) and disappears
+    /// from the source at once, for everyone. If the file changed since it was read, nothing is
     /// deleted and the conflict carries their version. [`Source::undo_delete`] brings it back;
     /// [`Source::finish_delete`] removes it for good when Undo is no longer offered. A leftover
     /// from a crash is removed by [`Source::sweep_leftovers`].
@@ -1750,12 +1750,12 @@ impl Source {
         Ok(())
     }
 
-    /// Removes my-cm's own leftovers older than [`LEFTOVER_AGE`] (a week) in every folder read:
-    /// deleted items whose Undo ended without [`Source::finish_delete`] (a crash), and temporary
-    /// files of interrupted writes. Their age comes from the UUID v7 in their names, never from
-    /// the file's dates. A leftover that cannot be removed is counted and left; the sweep goes on
-    /// with the others. Folders are read entry by entry, without holding their listing, and at
-    /// most [`Limits::max_entries`] entries are looked at in all.
+    /// Removes Asya Connect's own leftovers older than [`LEFTOVER_AGE`] (a week) in every folder
+    /// read: deleted items whose Undo ended without [`Source::finish_delete`] (a crash), and
+    /// temporary files of interrupted writes. Their age comes from the UUID v7 in their names,
+    /// never from the file's dates. A leftover that cannot be removed is counted and left; the
+    /// sweep goes on with the others. Folders are read entry by entry, without holding their
+    /// listing, and at most [`Limits::max_entries`] entries are looked at in all.
     pub fn sweep_leftovers(&mut self) -> Result<Swept, WriteError> {
         let root = self.root_for_write()?;
         let now = SystemTime::now();

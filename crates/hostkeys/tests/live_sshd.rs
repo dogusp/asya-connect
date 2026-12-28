@@ -7,8 +7,8 @@
 //! files. Nothing of this computer's SSH setup is used: `-F /dev/null`, every file in a
 //! temporary folder.
 //!
-//! Marked `#[ignore]` and run with `MY_CM_LIVE=1` (the `testing` skill):
-//! `MY_CM_LIVE=1 cargo test -p my-cm-hostkeys --test live_sshd -- --ignored`.
+//! Marked `#[ignore]` and run with `ASYA_CONNECT_LIVE=1` (the `testing` skill):
+//! `ASYA_CONNECT_LIVE=1 cargo test -p asya-connect-hostkeys --test live_sshd -- --ignored`.
 //! Needs `sshd`, `ssh`, `ssh-keygen` and `ssh-keyscan` (OpenSSH 10).
 
 #![allow(
@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
+use asya_connect_hostkeys::{HostKey, KnownHosts, KnownHostsError, Target, Verdict};
 use base64ct::{Base64, Encoding};
-use my_cm_hostkeys::{HostKey, KnownHosts, KnownHostsError, Target, Verdict};
 
 /// `ssh`'s verdict, or ours, in the same words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,10 +249,10 @@ fn public_line(path: &Path) -> String {
 }
 
 #[test]
-#[ignore = "live: needs MY_CM_LIVE=1 and OpenSSH's sshd"]
+#[ignore = "live: needs ASYA_CONNECT_LIVE=1 and OpenSSH's sshd"]
 fn verdicts_agree_with_ssh_against_a_live_server() {
-    if std::env::var("MY_CM_LIVE").as_deref() != Ok("1") {
-        panic!("set MY_CM_LIVE=1 to run the live tests");
+    if std::env::var("ASYA_CONNECT_LIVE").as_deref() != Ok("1") {
+        panic!("set ASYA_CONNECT_LIVE=1 to run the live tests");
     }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

@@ -3,7 +3,7 @@
 //!
 //! Usage: vttest --core NAME --vttest PATH/TO/vttest --out DIR [--menus 1,2,8]
 //!
-//! vttest runs with geometry 24x80.80 (no 132-column switching: my-cm does
+//! vttest runs with geometry 24x80.80 (no 132-column switching: Asya Connect does
 //! not let the remote side resize the window) and LANG=C. Each pause is saved
 //! as `DIR/vttest/CORE/menuM-NN.txt`: the 24 text rows, then the same rows
 //! with one letter per cell for its rendition (b bold, u underline, r

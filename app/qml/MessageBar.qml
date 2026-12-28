@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // The in-window message (DESIGN.md principle 8, `deleted.png`): what just happened, with Undo
 // when it can be undone, at the bottom of the session area. The core decides what it says and

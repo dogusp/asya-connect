@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use my_cm_ssh_config::{
+use asya_connect_ssh_config::{
     ConfigError, FileData, FileProvider, LocalContext, MemoryFiles, Proxy, Query, ResolvedHost,
     SshConfig, Unevaluated,
 };
@@ -38,7 +38,7 @@ fn files(entries: &[(&str, &str)]) -> MemoryFiles {
 }
 
 fn load(files: MemoryFiles) -> Result<SshConfig, ConfigError> {
-    my_cm_ssh_config::fuzzing::load_with_system_from(
+    asya_connect_ssh_config::fuzzing::load_with_system_from(
         Arc::new(files),
         Path::new(USER),
         Some(Path::new(SYSTEM)),
@@ -148,7 +148,7 @@ fn each_file_is_read_once() {
         ]),
         reads: Mutex::new(BTreeMap::new()),
     });
-    let config = my_cm_ssh_config::fuzzing::load_with_system_from(
+    let config = asya_connect_ssh_config::fuzzing::load_with_system_from(
         counting.clone(),
         Path::new(USER),
         Some(Path::new(SYSTEM)),

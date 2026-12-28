@@ -1,5 +1,5 @@
 //! Reading a vault file allocates no more than its size allows, whatever bytes it holds: a
-//! hostile file cannot make my-cm allocate in proportion to the lengths it claims.
+//! hostile file cannot make Asya Connect allocate in proportion to the lengths it claims.
 //!
 //! A counting allocator wraps the system allocator and records, per thread, the peak of the
 //! bytes allocated while a read runs (per thread, so the harness's other threads cannot disturb
@@ -9,7 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use my_cm_vault::{KeyringKey, MAGIC, Vault, inspect};
+use asya_connect_vault::{KeyringKey, MAGIC, Vault, inspect};
 use proptest::prelude::*;
 
 struct Counting;
@@ -96,7 +96,7 @@ proptest! {
     #[test]
     fn opening_allocates_about_the_file(noise in proptest::collection::vec(any::<u8>(), 0..4096)) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vault.mycm");
+        let path = dir.path().join("vault.asyc");
         let bytes = vault_like(&noise, 1);
         std::fs::write(&path, &bytes).unwrap();
         let key = KeyringKey::from_bytes(&[7; 32]).unwrap();

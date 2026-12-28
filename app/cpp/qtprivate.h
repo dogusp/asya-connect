@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The one use of Qt's private API in my-cm (ARCHITECTURE section 5), kept to this pair of files
-// so that a new Qt version is checked in one place. Written against Qt 6.12; build.rs refuses
+// The one use of Qt's private API in Asya Connect (ARCHITECTURE section 5), kept to this pair of
+// files so that a new Qt version is checked in one place. Written against Qt 6.12; build.rs refuses
 // another minor version, the dynamic linker refuses another version's private symbols
 // (Qt_6.12_PRIVATE_API), and tests/private_api.rs and qtglue.rs's unit test check both.
 #pragma once
@@ -9,7 +9,7 @@
 class QString;
 class QWindow;
 
-namespace mycm::qtprivate {
+namespace asyaconnect::qtprivate {
 
 // Whether the Qt running now has the minor version this file was built against.
 bool runtimeMatches();
@@ -38,4 +38,4 @@ TokenOutcome setWaylandActivationToken(QWindow *window, const QString &token);
 // application object exists and before any window; later calls do nothing.
 void installTreeRowAccessibility();
 
-} // namespace mycm::qtprivate
+} // namespace asyaconnect::qtprivate

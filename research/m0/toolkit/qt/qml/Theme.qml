@@ -1,6 +1,6 @@
 pragma Singleton
 import QtQuick
-import MyCmSpike
+import AsyaConnectSpike
 
 // Every colour, size, font and duration the spike draws with, from docs/DESIGN.md ("Tokens"):
 // my-mail's graphite palette in dark and light, chosen by the desktop's light/dark preference

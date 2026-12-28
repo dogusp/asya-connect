@@ -20,7 +20,7 @@ empty `[workspace]` table and its own `Cargo.lock`, so the measured versions sta
 
 ## Test servers
 
-All of them listen on `127.0.0.1` only, on a private podman network `mycm-m0`:
+All of them listen on `127.0.0.1` only, on a private podman network `asyc-m0`:
 
 | Container | Server | Port |
 | --- | --- | --- |
@@ -35,10 +35,10 @@ All of them listen on `127.0.0.1` only, on a private podman network `mycm-m0`:
 | `m0-freerdp-nla` | FreeRDP 3 shadow server on Xvfb, NLA only (CredSSP + NTLM) | 33892 |
 
 `tools/servers.sh start` generates fresh material every time, into
-`$XDG_RUNTIME_DIR/my-cm-m0-protocols` (a tmpfs only this user can read): the test user's random
-password, a random key passphrase, host keys, a host CA and a host certificate, a user CA, user
-keys (plain, encrypted, certificate-only, wrong principal), and a self-signed TLS certificate for
-the RDP servers. The folder is mounted read-only into the containers. No secret is put into an
+`$XDG_RUNTIME_DIR/asya-connect-m0-protocols` (a tmpfs only this user can read): the test user's
+random password, a random key passphrase, host keys, a host CA and a host certificate, a user CA,
+user keys (plain, encrypted, certificate-only, wrong principal), and a self-signed TLS certificate
+for the RDP servers. The folder is mounted read-only into the containers. No secret is put into an
 image, an environment variable or a command line, and `stop` deletes the folder. The probes read
 `servers.json` from that folder (it holds no secrets, only ports and paths).
 

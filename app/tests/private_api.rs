@@ -52,12 +52,12 @@ fn of_derived_class(symbol: &str) -> bool {
 
 #[test]
 fn the_program_uses_only_the_pinned_private_qt_symbols() {
-    let version = env!("MY_CM_QT_VERSION");
+    let version = env!("ASYA_CONNECT_QT_VERSION");
     let minor: Vec<&str> = version.split('.').take(2).collect();
     let tag = format!("Qt_{}_PRIVATE_API", minor.join("."));
 
     let output = Command::new("readelf")
-        .args(["--dyn-syms", "--wide", env!("CARGO_BIN_EXE_my-cm")])
+        .args(["--dyn-syms", "--wide", env!("CARGO_BIN_EXE_asya-connect")])
         .output()
         .expect("readelf (binutils)");
     assert!(output.status.success(), "readelf failed");

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-use my_cm_model::{ConnectionId, Folder, FolderId, Name, Protocol};
-use my_cm_sources::{FsKind, ItemPath, OfflineReason, Revision};
+use asya_connect_model::{ConnectionId, Folder, FolderId, Name, Protocol};
+use asya_connect_sources::{FsKind, ItemPath, OfflineReason, Revision};
 
 use super::*;
 use crate::view::rowdiff::ModelOp;
@@ -294,7 +294,7 @@ fn an_empty_source_says_so_and_an_offline_one_says_why() {
             "My connections",
             "No connections yet",
             "Team",
-            "my-cm may not read the folder."
+            "Asya Connect may not read the folder."
         ]
     );
     assert_eq!(tree.rows()[1].kind, RowKind::Placeholder);
@@ -310,10 +310,10 @@ fn an_empty_source_says_so_and_an_offline_one_says_why() {
 #[test]
 fn no_source_at_all_is_one_line() {
     let mut tree = TreeState::new();
-    tree.set_no_source("my-cm cannot find a folder for its connections.".to_owned());
+    tree.set_no_source("Asya Connect cannot find a folder for its connections.".to_owned());
     assert_eq!(
         names(&tree),
-        ["my-cm cannot find a folder for its connections."]
+        ["Asya Connect cannot find a folder for its connections."]
     );
     assert!(tree.focus_entered().is_empty());
 }

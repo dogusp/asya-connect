@@ -4,7 +4,7 @@
 //! `localhost` as the host. Inside Flatpak they point into the document portal
 //! (`/run/user/<uid>/doc/…`), which is still a local path. Anything else (another host, another
 //! scheme such as `smb:` from a desktop that does not mount remote shares, a query or a
-//! fragment, an encoded NUL or `/`, bytes that are not UTF-8) is not a file my-cm can open
+//! fragment, an encoded NUL or `/`, bytes that are not UTF-8) is not a file Asya Connect can open
 //! itself and is refused. The decoded path must then pass [`PortalPath::new`].
 
 use crate::portal::values::{PortalFailure, PortalPath};

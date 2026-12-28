@@ -1,6 +1,6 @@
 //! Remmina connection profiles (`~/.local/share/remmina/*.remmina`), one connection per file,
-//! for SSH, SFTP (an SSH connection in my-cm), RDP and VNC; the other protocols (SPICE, X2Go,
-//! web pages, commands) are skipped. Read as Remmina 1.4 reads them (`remmina_file.c`, the
+//! for SSH, SFTP (an SSH connection in Asya Connect), RDP and VNC; the other protocols (SPICE,
+//! X2Go, web pages, commands) are skipped. Read as Remmina 1.4 reads them (`remmina_file.c`, the
 //! protocol plugins): a GLib key file whose `[remmina]` group holds `name`, `protocol`,
 //! `server` (`host`, `host:port`, `[v6]:port`; a VNC port below 100 is a display number),
 //! `group` (folders, split by `/`) and the protocol's settings.
@@ -17,12 +17,12 @@
 
 use std::collections::HashMap;
 
-use base64ct::{Base64, Encoding};
-use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
-use my_cm_model::{
+use asya_connect_model::{
     Domain, Field, KeyPath, Port, Protocol, ProxyCommand, RdpGateway, RdpScreen, ScreenSize,
     Settings, SshSignIn,
 };
+use base64ct::{Base64, Encoding};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::build::{Builder, Draft, JumpRef};
@@ -242,7 +242,9 @@ impl Reader<'_> {
         if let Some(tunnel) = tunnel {
             draft.jump = Some(JumpRef::Draft(tunnel?));
             if group.get("ssh_tunnel_loopback").and_then(flag) == Some(true) {
-                draft.set_host(my_cm_model::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST));
+                draft.set_host(asya_connect_model::Host::Ipv4(
+                    std::net::Ipv4Addr::LOCALHOST,
+                ));
                 draft.note(Note::Adjusted(Adjustment::TunnelLoopback));
             }
         }
@@ -369,7 +371,7 @@ impl Reader<'_> {
         let gateway = group.get("gateway_server").and_then(|server| {
             let (host, port) = split_host_port(server);
             let host = draft.typed(Field::RdpGatewayHost, host, |h| {
-                my_cm_model::Host::parse(&h)
+                asya_connect_model::Host::parse(&h)
             })?;
             let port = match port {
                 Some(p) => Some(draft.typed(Field::RdpGatewayPort, p, |p| Port::parse(&p))?),
@@ -387,7 +389,7 @@ impl Reader<'_> {
             }
             let gateway_user = group
                 .get("gateway_username")
-                .and_then(|u| my_cm_model::UserName::new(u.trim()).ok());
+                .and_then(|u| asya_connect_model::UserName::new(u.trim()).ok());
             self.password(
                 group,
                 "gateway_password",
@@ -555,8 +557,8 @@ fn unescape_uri(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use asya_connect_model::Host;
     use cbc::cipher::BlockModeEncrypt;
-    use my_cm_model::Host;
     use proptest::prelude::*;
     use secrecy::ExposeSecret;
 

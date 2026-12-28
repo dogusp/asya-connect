@@ -1,15 +1,15 @@
-//! One my-cm per user session.
+//! One Asya Connect per user session.
 //!
-//! The first my-cm to start owns the bus name [`APP_ID`] on the session bus (without queueing,
-//! so it is never handed over to a later start) and serves the standard
+//! The first Asya Connect to start owns the bus name [`APP_ID`] on the session bus (without
+//! queueing, so it is never handed over to a later start) and serves the standard
 //! `org.freedesktop.Application` interface at [`OBJECT_PATH`]: `Activate`, `Open` and
 //! `ActivateAction`, with the platform data of the Desktop Entry Specification's "D-Bus
-//! Activation" section. A later start finds the name taken, checks that its owner is my-cm, calls
-//! the same method on it with its own request and activation token, and exits. Because it is the
-//! standard interface, a desktop that starts my-cm by D-Bus activation later talks to it the same
-//! way.
+//! Activation" section. A later start finds the name taken, checks that its owner is Asya Connect,
+//! calls the same method on it with its own request and activation token, and exits. Because it is
+//! the standard interface, a desktop that starts Asya Connect by D-Bus activation later talks to it
+//! the same way.
 //!
-//! Every request reaches the running my-cm as an [`InstanceEvent`] from
+//! Every request reaches the running Asya Connect as an [`InstanceEvent`] from
 //! [`Primary::next_event`]. Requests come from any program of the same user on the session bus:
 //!
 //! - their arguments are bounded while they are decoded (the `wire` module): zbus holds the
@@ -19,7 +19,7 @@
 //!   [`REQUEST_QUEUE_LEN`] wait for the application; more are refused as busy;
 //! - links are [`UntrustedLink`]s: they open the connect dialog filled in, never a connection by
 //!   themselves;
-//! - actions are an allow-list ([`Action`]); my-cm has none yet, so every action is refused.
+//! - actions are an allow-list ([`Action`]); Asya Connect has none yet, so every action is refused.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -60,9 +60,9 @@ const CLAIM_ATTEMPTS: usize = 3;
 
 /// The error the running instance answers while it quits. Its prefix is [`APP_ID`]; a unit test
 /// checks that the two agree.
-const QUITTING_ERROR: &str = "io.github.dogusp.MyCm.Error.Quitting";
+const QUITTING_ERROR: &str = "io.github.dogusp.AsyaConnect.Error.Quitting";
 
-/// What a start of my-cm asks the running instance for.
+/// What a start of Asya Connect asks the running instance for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Show the window and bring it to the front.
@@ -70,20 +70,20 @@ pub enum Request {
     /// Open these links (`ssh://`, `rdp://`, `vnc://` from M7): each opens the connect dialog
     /// filled in, never a connection by itself.
     Open(Vec<UntrustedLink>),
-    /// Run one of my-cm's actions.
+    /// Run one of Asya Connect's actions.
     Action(Action),
 }
 
 /// The actions another start or the desktop may ask for, by name: an allow-list.
 ///
-/// my-cm has none yet, so this has no variants and every `ActivateAction` is refused. An
+/// Asya Connect has none yet, so this has no variants and every `ActivateAction` is refused. An
 /// action is never one that connects, unlocks, exports or changes trust (host keys,
 /// certificates, credentials): those always need the user in the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {}
 
 impl Action {
-    /// The action with this name, if my-cm has it.
+    /// The action with this name, if Asya Connect has it.
     #[must_use]
     pub fn from_name(_name: &str) -> Option<Self> {
         None
@@ -170,8 +170,8 @@ pub struct ActivationRequest {
 pub enum InstanceEvent {
     /// A later start, or the desktop, asked for something.
     Request(ActivationRequest),
-    /// The running instance no longer owns its name (the session bus went away). my-cm goes on
-    /// running, but a later start will not find it; say so. Comes once, as the last event.
+    /// The running instance no longer owns its name (the session bus went away). Asya Connect goes
+    /// on running, but a later start will not find it; say so. Comes once, as the last event.
     NameLost,
 }
 
@@ -213,61 +213,65 @@ pub enum Claim {
 }
 
 /// Why [`claim`] could not settle which process is the instance. The texts are fixed and in
-/// my-cm's own words; nothing another program wrote is in them.
+/// Asya Connect's own words; nothing another program wrote is in them.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InstanceError {
-    /// my-cm is running but did not answer: it hangs.
+    /// Asya Connect is running but did not answer: it hangs.
     #[error(
-        "my-cm is already running but did not answer within {} ms; close it and start my-cm again",
+        "Asya Connect is already running but did not answer within {} ms; close it and start Asya \
+         Connect again",
         waited.as_millis()
     )]
     NotResponding {
         /// How long this start waited.
         waited: Duration,
     },
-    /// The running my-cm is quitting and did not finish in time.
+    /// The running Asya Connect is quitting and did not finish in time.
     #[error(
-        "my-cm is quitting but did not finish within {} ms; start my-cm again in a moment",
+        "Asya Connect is quitting but did not finish within {} ms; start Asya Connect again in a \
+         moment",
         waited.as_millis()
     )]
     StillQuitting {
         /// How long this start waited.
         waited: Duration,
     },
-    /// The running my-cm has too many requests waiting.
-    #[error("my-cm is already running but too busy to take the request; try again")]
+    /// The running Asya Connect has too many requests waiting.
+    #[error("Asya Connect is already running but too busy to take the request; try again")]
     Busy,
-    /// The running my-cm found the request invalid.
-    #[error("my-cm is already running and refused the request as invalid")]
+    /// The running Asya Connect found the request invalid.
+    #[error("Asya Connect is already running and refused the request as invalid")]
     Rejected,
-    /// Another program owns my-cm's bus name and is not my-cm: it does not offer my-cm's
-    /// interface.
+    /// Another program owns Asya Connect's bus name and is not Asya Connect: it does not offer Asya
+    /// Connect's interface.
     #[error(
-        "another program holds my-cm's bus name {APP_ID} and is not my-cm; close it and start \
-         my-cm again"
+        "another program holds Asya Connect's bus name {APP_ID} and is not Asya Connect; close it \
+         and start Asya Connect again"
     )]
     NameHeldByOther,
-    /// Another program, by its executable, owns my-cm's bus name; nothing was sent to it.
+    /// Another program, by its executable, owns Asya Connect's bus name; nothing was sent to it.
     #[error(
-        "the program with process ID {pid} holds my-cm's bus name {APP_ID} but is not my-cm; \
-         nothing was sent to it; close it and start my-cm again"
+        "the program with process ID {pid} holds Asya Connect's bus name {APP_ID} but is not Asya \
+         Connect; nothing was sent to it; close it and start Asya Connect again"
     )]
     NameHeldByAnotherProgram {
         /// Its process ID, as the bus reported it.
         pid: u32,
     },
     /// The request breaks one of the limits of this module, so it is not sent.
-    #[error("the request cannot be passed to my-cm: {0}")]
+    #[error("the request cannot be passed to Asya Connect: {0}")]
     InvalidRequest(&'static str),
     /// This connection already is the running instance: claim once per process.
-    #[error("this my-cm already is the running my-cm")]
+    #[error("this Asya Connect already is the running Asya Connect")]
     AlreadyClaimed,
     /// The instance kept changing hands while this start tried to reach it.
-    #[error("my-cm was starting and stopping at the same time; start it again")]
+    #[error("Asya Connect was starting and stopping at the same time; start it again")]
     Unsettled,
-    /// D-Bus failed in a way that leaves it unknown whether my-cm runs.
-    #[error("the session bus failed while my-cm looked for a running my-cm: {source}")]
+    /// D-Bus failed in a way that leaves it unknown whether Asya Connect runs.
+    #[error(
+        "the session bus failed while Asya Connect looked for a running Asya Connect: {source}"
+    )]
     Bus {
         /// What D-Bus said, escaped and cut.
         source: DbusFailure,
@@ -296,7 +300,7 @@ fn stop_accepting(accepting: &Accepting) {
 
 /// The running instance: owns the name and receives requests.
 ///
-/// When my-cm quits it calls [`Primary::release`]. Dropping it without that stops accepting
+/// When Asya Connect quits it calls [`Primary::release`]. Dropping it without that stops accepting
 /// requests at once (later starts are told it is quitting and wait for it) and, when dropped
 /// inside a Tokio runtime, gives the name up in a task; outside one the name goes when the
 /// connection closes.
@@ -337,7 +341,7 @@ impl Primary {
     }
 
     /// Stops accepting requests, gives the name up and stops serving the interface, so that the
-    /// next start becomes the instance. Called when my-cm quits.
+    /// next start becomes the instance. Called when Asya Connect quits.
     ///
     /// Returns the requests that were accepted but not yet read: each start that sent one was
     /// told it was handed over. The application decides what to do with them (for example not
@@ -425,7 +429,7 @@ impl PlatformData {
     /// start. It then raises its first window with its own token, the same way as for a
     /// forwarded request. (Qt reads these variables itself for its first window: QtGui contains
     /// `XDG_ACTIVATION_TOKEN`, the X11 platform plugin `DESKTOP_STARTUP_ID`, and both import
-    /// `qunsetenv`; removing them first makes my-cm's own handling the only one.)
+    /// `qunsetenv`; removing them first makes Asya Connect's own handling the only one.)
     #[must_use]
     pub fn from_environment() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -472,7 +476,7 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
 
 /// The errors the running instance answers with.
 #[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "io.github.dogusp.MyCm.Error")]
+#[zbus(prefix = "io.github.dogusp.AsyaConnect.Error")]
 enum ServiceError {
     /// A standard D-Bus error (invalid arguments, limits exceeded).
     #[zbus(error)]
@@ -489,7 +493,7 @@ impl ServiceError {
     }
 
     fn quitting() -> Self {
-        Self::Quitting("my-cm is quitting".to_owned())
+        Self::Quitting("Asya Connect is quitting".to_owned())
     }
 }
 
@@ -516,7 +520,7 @@ impl ApplicationInterface {
         sender.try_send(event).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => ServiceError::ZBus(zbus::Error::FDO(Box::new(
                 zbus::fdo::Error::LimitsExceeded(
-                    "my-cm has too many requests waiting; try again".to_owned(),
+                    "Asya Connect has too many requests waiting; try again".to_owned(),
                 ),
             ))),
             mpsc::error::TrySendError::Closed(_) => ServiceError::quitting(),
@@ -548,7 +552,7 @@ impl ApplicationInterface {
         match Action::from_name(&action_name.0) {
             Some(action) => self.queue(Request::Action(action), platform_data.0),
             None => Err(ServiceError::invalid_args(format!(
-                "my-cm has no action named {}",
+                "Asya Connect has no action named {}",
                 text::escape(&action_name.0, MAX_ACTION_NAME_LEN)
             ))),
         }
@@ -557,17 +561,17 @@ impl ApplicationInterface {
 
 /// Settles whether this process is the instance.
 ///
-/// If no my-cm runs, this process takes the name and gets a [`Primary`]; it handles its own
-/// `request` itself. Otherwise the owner of the name is checked to be my-cm, `request` is handed
-/// to it and this returns [`Claim::Forwarded`]: the process exits. If the running my-cm is
-/// quitting, this waits (at most [`ClaimOptions::forward_timeout`]) for it to give the name up
-/// and tries again.
+/// If no Asya Connect runs, this process takes the name and gets a [`Primary`]; it handles its own
+/// `request` itself. Otherwise the owner of the name is checked to be Asya Connect, `request` is
+/// handed to it and this returns [`Claim::Forwarded`]: the process exits. If the running Asya
+/// Connect is quitting, this waits (at most [`ClaimOptions::forward_timeout`]) for it to give the
+/// name up and tries again.
 ///
 /// # Errors
 ///
-/// [`InstanceError`]: the running my-cm hangs, is busy or refused, the name is held by another
-/// program, the request breaks a limit, or the bus failed. The application tells the user the
-/// error's text and exits with a failure.
+/// [`InstanceError`]: the running Asya Connect hangs, is busy or refused, the name is held by
+/// another program, the request breaks a limit, or the bus failed. The application tells the user
+/// the error's text and exits with a failure.
 pub async fn claim(
     bus: &SessionBus,
     request: &ActivationRequest,
@@ -774,7 +778,7 @@ async fn forward(
             .build()
             .await?;
         let platform_data = request.platform_data.to_dbus();
-        // Never let the bus start a my-cm for this call: if the running one quit, this
+        // Never let the bus start an Asya Connect for this call: if the running one quit, this
         // process becomes the instance itself.
         let flags = MethodFlags::NO_AUTO_START;
         match &request.request {
@@ -845,7 +849,7 @@ mod tests {
     #[test]
     fn tokens_are_printable_ascii_and_bounded() {
         assert!(valid_token("kwin-3d2f8c1e-1_TIME0"));
-        assert!(valid_token("gnome-shell/my-cm/1234-5-host_TIME42"));
+        assert!(valid_token("gnome-shell/asya-connect/1234-5-host_TIME42"));
         assert!(!valid_token(""));
         assert!(!valid_token("a b"));
         assert!(!valid_token("a\u{1b}[31m"));

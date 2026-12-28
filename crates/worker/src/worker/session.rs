@@ -6,8 +6,8 @@
 //! connected socket from the broker, is answered with a fatal "no protocol" report and the worker
 //! ends; it never pretends to run a session.
 
-use my_cm_ipc::{BoundedString, Error, FatalKind, FatalReport, MainCommand, WorkerEndpoint};
-use my_cm_worker::exit_code;
+use asya_connect_ipc::{BoundedString, Error, FatalKind, FatalReport, MainCommand, WorkerEndpoint};
+use asya_connect_worker::exit_code;
 
 use super::Hooks;
 use super::report;
@@ -70,7 +70,7 @@ pub(crate) async fn serve(endpoint: WorkerEndpoint, hooks: &impl Hooks) -> u8 {
     let Ok(mut endpoint) = endpoint.into_async() else {
         return exit_code::FATAL;
     };
-    super::panic::report_to(my_cm_worker::CHANNEL_FD);
+    super::panic::report_to(asya_connect_worker::CHANNEL_FD);
     let code = loop {
         match step(endpoint.recv().await) {
             Step::Pong(nonce) => {
@@ -116,9 +116,9 @@ mod tests {
         // The broker hands over connected TCP sockets; a loopback pair stands in for one.
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let client = std::net::TcpStream::connect(listener.local_addr()?)?;
-        let socket = my_cm_ipc::ConnectedSocket::from_fd(client.into())?;
+        let socket = asya_connect_ipc::ConnectedSocket::from_fd(client.into())?;
         let Step::Fatal(report) = step(Ok(MainCommand::ConnectedSocket {
-            id: my_cm_ipc::SocketId(1),
+            id: asya_connect_ipc::SocketId(1),
             socket,
         })) else {
             panic!("a connected socket must be refused");

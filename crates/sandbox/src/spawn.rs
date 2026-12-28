@@ -54,12 +54,12 @@ impl WorkerExit {
 /// ```no_run
 /// # use std::os::fd::OwnedFd;
 /// # fn ipc_end() -> OwnedFd { unimplemented!() }
-/// use my_cm_sandbox::WorkerCommand;
+/// use asya_connect_sandbox::WorkerCommand;
 ///
-/// let mut command = WorkerCommand::new("/usr/libexec/my-cm/my-cm-worker");
+/// let mut command = WorkerCommand::new("/usr/libexec/asya-connect/asya-connect-worker");
 /// command.arg("--ssh").fd(3, ipc_end());
 /// let worker = command.spawn()?;
-/// # Ok::<(), my_cm_sandbox::SpawnError>(())
+/// # Ok::<(), asya_connect_sandbox::SpawnError>(())
 /// ```
 #[derive(Debug)]
 pub struct WorkerCommand {
@@ -585,13 +585,14 @@ impl Drop for Worker {
         }
         // Not gone yet (dying, or stuck in an uninterruptible wait on a network file system):
         // collect it on a thread of its own rather than block the caller, which may be an async
-        // runtime thread. If no thread can be started, the process stays a zombie until my-cm
-        // exits; there is nothing better to do.
+        // runtime thread. If no thread can be started, the process stays a zombie until Asya
+        // Connect exits; there is nothing better to do.
         let Ok(pidfd) = self.pidfd.try_clone() else {
             return;
         };
+        // Linux keeps the first 15 bytes of a thread's name (TASK_COMM_LEN).
         let _ = std::thread::Builder::new()
-            .name("my-cm-reap".to_owned())
+            .name("connect-reap".to_owned())
             .spawn(move || {
                 let _ = rustix::process::waitid(
                     rustix::process::WaitId::PidFd(pidfd.as_fd()),
@@ -717,7 +718,7 @@ mod tests {
                 .contains(FdFlags::CLOEXEC)
         );
         let number = inheritable.as_raw_fd();
-        let mut command = WorkerCommand::new("/nonexistent/my-cm-worker");
+        let mut command = WorkerCommand::new("/nonexistent/asya-connect-worker");
         command.fd(3, inheritable);
         // SAFETY: the command owns the descriptor and keeps it open until it is dropped below.
         let flags = rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(number) }).unwrap();

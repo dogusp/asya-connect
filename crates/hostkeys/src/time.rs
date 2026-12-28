@@ -1,10 +1,10 @@
-//! UTC timestamps in the form my-cm writes in the comment of a line it adds to its own
-//! known_hosts file (`my-cm-added:2026-12-02T09:12:44Z`), so the host-key-changed screen can say
-//! when a key was saved. Civil-date arithmetic after Howard Hinnant's `days_from_civil` and
+//! UTC timestamps in the form Asya Connect writes in the comment of a line it adds to its own
+//! known_hosts file (`asya-connect-added:2026-12-02T09:12:44Z`), so the host-key-changed screen can
+//! say when a key was saved. Civil-date arithmetic after Howard Hinnant's `days_from_civil` and
 //! `civil_from_days` (public domain).
 
-/// The comment prefix my-cm writes before the timestamp.
-pub(crate) const ADDED_PREFIX: &str = "my-cm-added:";
+/// The comment prefix Asya Connect writes before the timestamp.
+pub(crate) const ADDED_PREFIX: &str = "asya-connect-added:";
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -57,7 +57,7 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
     Some(days * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second)
 }
 
-/// The `my-cm-added:` time in a line's comment, if the comment is one my-cm wrote.
+/// The `asya-connect-added:` time in a line's comment, if the comment is one Asya Connect wrote.
 pub(crate) fn added_at(comment: &str) -> Option<u64> {
     parse_rfc3339(comment.strip_prefix(ADDED_PREFIX)?)
 }
@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(format_rfc3339(1_796_203_964), "2026-12-02T09:32:44Z");
         assert_eq!(format_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(parse_rfc3339("2026-12-02T09:32:44Z"), Some(1_796_203_964));
-        assert_eq!(added_at("my-cm-added:1970-01-01T00:00:01Z"), Some(1));
+        assert_eq!(added_at("asya-connect-added:1970-01-01T00:00:01Z"), Some(1));
     }
 
     #[test]

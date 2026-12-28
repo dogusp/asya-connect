@@ -1,6 +1,6 @@
 //! What a terminal tells the window: frames, the title, the bell, copied text, search results.
 
-use my_cm_ipc::{BoundedString, BoundedVec};
+use asya_connect_ipc::{BoundedString, BoundedVec};
 use serde::{Deserialize, Serialize};
 
 use crate::grid::{CellPosition, FrameEnd, RowSegment, RowsChunk};

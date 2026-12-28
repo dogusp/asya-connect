@@ -12,10 +12,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use my_cm_model::strategies::{connection_id, source_id};
-use my_cm_model::{ConnectionId, PowersDigest, SourceId};
-use my_cm_sources::ItemPath;
-use my_cm_state::{
+use asya_connect_model::strategies::{connection_id, source_id};
+use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
+use asya_connect_sources::ItemPath;
+use asya_connect_state::{
     Bell, ConnectionKey, CursorShape, DownloadFolder, DownloadPath, FontSize, MAX_RECENT,
     MAX_WINDOW_SIDE, NameClash, Overrides, SchemeName, Scrollback, Store, TreeState, WindowState,
 };

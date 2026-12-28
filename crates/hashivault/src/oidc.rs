@@ -10,10 +10,10 @@
 //!    the PKCE verifier and checks the ID token's nonce itself. The URL must be `https` (or
 //!    `http` to this computer), carry exactly one `state` and one `redirect_uri`, and that
 //!    redirect URI must be ours.
-//! 2. The caller opens that URL in the browser ([`OpenUrl`]; in my-cm through the portal
+//! 2. The caller opens that URL in the browser ([`OpenUrl`]; in Asya Connect through the portal
 //!    helper) and [`wait_for_callback`] answers the browser's return on listeners bound to the
-//!    loopback addresses (in my-cm the broker opens them: for `localhost`, both `127.0.0.1` and
-//!    `::1`, so no other program can take the address the browser tries). A request is taken
+//!    loopback addresses (in Asya Connect the broker opens them: for `localhost`, both `127.0.0.1`
+//!    and `::1`, so no other program can take the address the browser tries). A request is taken
 //!    only at the redirect URI's path, with its `Host`, and with the `state` of this sign-in:
 //!    anything else (another page, a forged request from a web page, a request rebinding a DNS
 //!    name to 127.0.0.1) is answered with an error page and ignored. Ignoring them costs
@@ -120,7 +120,7 @@ pub enum OidcError {
     BrowserNotOpened,
 }
 
-/// Opens a URL in the user's browser. In my-cm the vault-client helper passes the request to
+/// Opens a URL in the user's browser. In Asya Connect the vault-client helper passes the request to
 /// the main process, which asks the portal helper (ARCHITECTURE section 6).
 pub trait OpenUrl {
     /// Opens `url`.
@@ -376,7 +376,7 @@ fn new_client_nonce() -> Result<SecretText, Error> {
 /// Checks an authorisation URL as [`Client::oidc_begin`] does, and returns its `state`: `https`
 /// (or `http` to this computer), at most [`MAX_AUTH_URL`] bytes of visible ASCII, no user
 /// information, exactly one non-empty `state` and one `redirect_uri`, and that redirect URI is
-/// `redirect`. For a process that is asked by another to open a sign-in's URL (in my-cm, the
+/// `redirect`. For a process that is asked by another to open a sign-in's URL (in Asya Connect, the
 /// main process by the vault-client helper) and checks it first.
 ///
 /// # Errors
@@ -444,10 +444,10 @@ struct Expected {
 
 /// Checks that `listeners` are one or two sockets bound to the redirect URI's port on the
 /// loopback address it names: `127.0.0.1` for both hosts, and for `localhost` also `::1`, which
-/// browsers try first on many systems. The opener of the listeners (in my-cm the broker) binds
-/// `::1` for `localhost` too, and may leave it out only when this computer has no IPv6 loopback
-/// (`EADDRNOTAVAIL`), never when the address is taken by another program (`EADDRINUSE`): that
-/// program would receive the browser's callback.
+/// browsers try first on many systems. The opener of the listeners (in Asya Connect the broker)
+/// binds `::1` for `localhost` too, and may leave it out only when this computer has no IPv6
+/// loopback (`EADDRNOTAVAIL`), never when the address is taken by another program (`EADDRINUSE`):
+/// that program would receive the browser's callback.
 fn check_listeners(listeners: &[TcpListener], redirect: &RedirectUri) -> Result<(), Error> {
     if listeners.is_empty() || listeners.len() > 2 {
         return Err(OidcError::BadListener.into());
@@ -696,16 +696,16 @@ async fn read_form(mut body: Incoming) -> Option<Zeroizing<Vec<u8>>> {
     Some(buffer.into_inner())
 }
 
-const PAGE_DONE: &str = "Signed in to Vault. You can close this tab and return to my-cm.";
-const PAGE_FAILED: &str = "The sign-in did not succeed. Return to my-cm for details.";
-const PAGE_NOT_THIS: &str = "This is not the sign-in my-cm is waiting for.";
+const PAGE_DONE: &str = "Signed in to Vault. You can close this tab and return to Asya Connect.";
+const PAGE_FAILED: &str = "The sign-in did not succeed. Return to Asya Connect for details.";
+const PAGE_NOT_THIS: &str = "This is not the sign-in Asya Connect is waiting for.";
 const PAGE_NOT_HERE: &str = "Not found.";
 
 /// A fixed page: nothing from the request is ever put into it.
 fn page(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
     let html = format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>my-cm</title></head>\
-         <body><p>{text}</p></body></html>"
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Asya \
+         Connect</title></head><body><p>{text}</p></body></html>"
     );
     let mut response = Response::new(Full::new(Bytes::from(html)));
     *response.status_mut() = status;
@@ -726,7 +726,7 @@ fn page(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
 /// Signs in through OIDC: begins on one connection, opens the browser, waits for the callback
 /// on `listeners` ([`wait_for_callback`]) for at most `timeout`, and completes on a new
 /// connection. `connect` makes a
-/// client (in my-cm: asks the broker for a socket).
+/// client (in Asya Connect: asks the broker for a socket).
 ///
 /// # Errors
 /// Whatever a step returns.

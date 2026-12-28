@@ -11,7 +11,7 @@ when the two drift apart, and this script is then run again for the new version:
     VERSION=18.0.0
     curl -sSfLO "https://www.unicode.org/Public/$VERSION/ucd/CaseFolding.txt"
     python3 -I case_folding.py CaseFolding.txt > ../src/fold_table.rs
-    cargo fmt -p my-cm-import
+    cargo fmt -p asya-connect-import
 
 The data file is under the Unicode License v3, which allows this use as long as its notice
 travels with the copies: the generated file carries it in its header (taken from

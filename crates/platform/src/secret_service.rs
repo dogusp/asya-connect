@@ -1,5 +1,5 @@
 //! The freedesktop Secret Service (`org.freedesktop.secrets`, Secret Service API 0.2): where
-//! my-cm keeps what must outlive the process and is not in its own vault, such as a Vault or
+//! Asya Connect keeps what must outlive the process and is not in its own vault, such as a Vault or
 //! OpenBao token (ARCHITECTURE sections 4.5 and 6). GNOME Keyring, KWallet (5.97 and later),
 //! KeePassXC and `oo7-daemon` serve it on the session bus.
 //!
@@ -61,7 +61,7 @@ pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_ITEMS: usize = 256;
 
 /// The `xdg:schema` of a Vault or OpenBao token.
-pub const VAULT_TOKEN_SCHEMA: &str = "io.github.dogusp.MyCm.VaultToken";
+pub const VAULT_TOKEN_SCHEMA: &str = "io.github.dogusp.AsyaConnect.VaultToken";
 
 /// Which stored secret: its schema and attributes.
 #[derive(Clone, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub enum SecretServiceError {
     #[error("the keyring answered something unexpected")]
     InvalidAnswer,
     /// The secret read back is larger than [`MAX_SECRET_BYTES`].
-    #[error("the stored secret is larger than my-cm accepts")]
+    #[error("the stored secret is larger than Asya Connect accepts")]
     TooLarge,
     /// The service refused the call.
     #[error("the keyring refused the request: {source}")]

@@ -4,10 +4,10 @@
 /// The C++ functions. cxx declares them `pub` inside this crate-private module, which the
 /// `unreachable_pub` lint flags; they are reachable from this crate only.
 #[allow(unreachable_pub)]
-#[cxx::bridge(namespace = "mycm")]
+#[cxx::bridge(namespace = "asyaconnect")]
 pub(crate) mod ffi {
     unsafe extern "C++" {
-        include!("my-cm/cpp/qtglue.h");
+        include!("asya-connect/cpp/qtglue.h");
         /// Qt's QML engine that owns the window.
         #[namespace = ""]
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
@@ -25,7 +25,7 @@ pub(crate) mod ffi {
         /// Registers the bundled fonts; returns an empty string or what failed.
         fn load_fonts() -> String;
 
-        /// Creates the main window from the `MyCm` QML module, not yet shown; false when it
+        /// Creates the main window from the `AsyaConnect` QML module, not yet shown; false when it
         /// did not load (Qt has printed why).
         fn load_main_window(engine: Pin<&mut QQmlApplicationEngine>) -> bool;
 

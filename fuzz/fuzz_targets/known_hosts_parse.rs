@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+use asya_connect_hostkeys::{HostKey, Line, PublicKey, Snapshot, Source, Target, lines};
 use libfuzzer_sys::fuzz_target;
-use my_cm_hostkeys::{HostKey, Line, PublicKey, Snapshot, Source, Target, lines};
 
 /// An Ed25519 test key (generated for the tests; not anyone's real key).
 const KEY: &str =

@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Shapes
-import MyCm
+import AsyaConnect
 
 // One icon of Icons, stroked in a colour from Theme. Decorative: the control it sits in
 // carries the accessible name.

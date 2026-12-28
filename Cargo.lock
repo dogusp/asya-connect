@@ -156,6 +156,311 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-model",
+ "asya-connect-platform",
+ "asya-connect-sources",
+ "cc",
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "libc",
+ "proptest",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+]
+
+[[package]]
+name = "asya-connect-broker"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-ipc",
+ "asya-connect-sandbox",
+ "futures-util",
+ "libc",
+ "proptest",
+ "rustix",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "asya-connect-core"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-broker",
+ "asya-connect-hashivault",
+ "asya-connect-hostkeys",
+ "asya-connect-ipc",
+ "asya-connect-model",
+ "asya-connect-platform",
+ "asya-connect-sandbox",
+ "asya-connect-worker",
+ "libc",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "asya-connect-hashivault"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-hostkeys",
+ "base64ct",
+ "bytes",
+ "getrandom 0.4.4",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proptest",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-hostkeys"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "hmac",
+ "proptest",
+ "rsa",
+ "rustix",
+ "sha1",
+ "signature",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "asya-connect-import"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "asya-connect-model",
+ "asya-connect-ssh-config",
+ "base64ct",
+ "cbc",
+ "des",
+ "pbkdf2",
+ "proptest",
+ "quick-xml",
+ "secrecy",
+ "serde_json",
+ "sha1",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-ipc"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "proptest",
+ "rustix",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-model"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "proptest",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "asya-connect-platform"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "asya-connect-ipc",
+ "asya-connect-model",
+ "asya-connect-sandbox",
+ "futures-util",
+ "proptest",
+ "rustix",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-sandbox"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-sandbox",
+ "landlock",
+ "libc",
+ "proptest",
+ "rustix",
+ "seccompiler",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "asya-connect-sources"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-model",
+ "blake2",
+ "proptest",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml_edit",
+ "tracing",
+]
+
+[[package]]
+name = "asya-connect-ssh-config"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-hostkeys",
+ "asya-connect-ssh-config",
+ "libc",
+ "proptest",
+ "rustix",
+ "sha1",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "asya-connect-state"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-model",
+ "asya-connect-sources",
+ "proptest",
+ "rusqlite",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "asya-connect-terminal"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "asya-connect-ipc",
+ "asya-connect-terminal-wire",
+ "cursor-icon",
+ "postcard",
+ "proptest",
+ "thiserror 2.0.21",
+ "tracing",
+ "unicode-width 0.2.3",
+ "vte",
+]
+
+[[package]]
+name = "asya-connect-terminal-wire"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-ipc",
+ "postcard",
+ "proptest",
+ "serde",
+ "thiserror 2.0.21",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "asya-connect-vault"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "asya-connect-model",
+ "blake2",
+ "chacha20poly1305",
+ "ciborium",
+ "getrandom 0.4.4",
+ "proptest",
+ "rustix",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-worker"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-broker",
+ "asya-connect-core",
+ "asya-connect-hashivault",
+ "asya-connect-hostkeys",
+ "asya-connect-ipc",
+ "asya-connect-platform",
+ "asya-connect-sandbox",
+ "asya-connect-worker",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "proptest",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1380,311 +1685,6 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm"
-version = "0.1.0"
-dependencies = [
- "cc",
- "cxx",
- "cxx-qt",
- "cxx-qt-build",
- "cxx-qt-lib",
- "libc",
- "my-cm-model",
- "my-cm-platform",
- "my-cm-sources",
- "proptest",
- "rustix",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zbus",
-]
-
-[[package]]
-name = "my-cm-broker"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "libc",
- "my-cm-ipc",
- "my-cm-sandbox",
- "proptest",
- "rustix",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "my-cm-core"
-version = "0.1.0"
-dependencies = [
- "libc",
- "my-cm-broker",
- "my-cm-hashivault",
- "my-cm-hostkeys",
- "my-cm-ipc",
- "my-cm-model",
- "my-cm-platform",
- "my-cm-sandbox",
- "my-cm-worker",
- "rustix",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "my-cm-hashivault"
-version = "0.1.0"
-dependencies = [
- "base64ct",
- "bytes",
- "getrandom 0.4.4",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "my-cm-hostkeys",
- "proptest",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "secrecy",
- "serde",
- "serde_json",
- "ssh-key",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-hostkeys"
-version = "0.1.0"
-dependencies = [
- "base64ct",
- "hmac",
- "proptest",
- "rsa",
- "rustix",
- "sha1",
- "signature",
- "ssh-key",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "my-cm-import"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "base64ct",
- "cbc",
- "des",
- "my-cm-model",
- "my-cm-ssh-config",
- "pbkdf2",
- "proptest",
- "quick-xml",
- "secrecy",
- "serde_json",
- "sha1",
- "thiserror 2.0.21",
- "unicode-normalization",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-ipc"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "proptest",
- "rustix",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-model"
-version = "0.1.0"
-dependencies = [
- "blake2",
- "proptest",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "my-cm-platform"
-version = "0.1.0"
-dependencies = [
- "ashpd",
- "futures-util",
- "my-cm-ipc",
- "my-cm-model",
- "my-cm-sandbox",
- "proptest",
- "rustix",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "zbus",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-sandbox"
-version = "0.1.0"
-dependencies = [
- "landlock",
- "libc",
- "my-cm-sandbox",
- "proptest",
- "rustix",
- "seccompiler",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "my-cm-sources"
-version = "0.1.0"
-dependencies = [
- "blake2",
- "my-cm-model",
- "proptest",
- "rustix",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml_edit",
- "tracing",
-]
-
-[[package]]
-name = "my-cm-ssh-config"
-version = "0.1.0"
-dependencies = [
- "libc",
- "my-cm-hostkeys",
- "my-cm-ssh-config",
- "proptest",
- "rustix",
- "sha1",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "my-cm-state"
-version = "0.1.0"
-dependencies = [
- "my-cm-model",
- "my-cm-sources",
- "proptest",
- "rusqlite",
- "rustix",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "my-cm-terminal"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "cursor-icon",
- "my-cm-ipc",
- "my-cm-terminal-wire",
- "postcard",
- "proptest",
- "thiserror 2.0.21",
- "tracing",
- "unicode-width 0.2.3",
- "vte",
-]
-
-[[package]]
-name = "my-cm-terminal-wire"
-version = "0.1.0"
-dependencies = [
- "my-cm-ipc",
- "postcard",
- "proptest",
- "serde",
- "thiserror 2.0.21",
- "unicode-width 0.2.3",
-]
-
-[[package]]
-name = "my-cm-vault"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "blake2",
- "chacha20poly1305",
- "ciborium",
- "getrandom 0.4.4",
- "my-cm-model",
- "proptest",
- "rustix",
- "secrecy",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-worker"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "my-cm-broker",
- "my-cm-core",
- "my-cm-hashivault",
- "my-cm-hostkeys",
- "my-cm-ipc",
- "my-cm-platform",
- "my-cm-sandbox",
- "my-cm-worker",
- "proptest",
- "rcgen",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "ssh-key",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "zbus",
  "zeroize",
 ]
 

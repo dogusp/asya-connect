@@ -1,8 +1,8 @@
 # M0: which terminal emulator core
 
 The question: which Rust terminal emulator core turns the bytes from a remote shell into the grid
-my-cm draws (and answers the remote side's queries). Only the core is chosen here; my-cm draws the
-grid itself. The results and the recommendation are in [`RESULTS.md`](RESULTS.md).
+Asya Connect draws (and answers the remote side's queries). Only the core is chosen here; Asya
+Connect draws the grid itself. The results and the recommendation are in [`RESULTS.md`](RESULTS.md).
 
 Everything here is research code. None of it goes into the product.
 

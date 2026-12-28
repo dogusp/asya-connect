@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-terminal-wire"
-description = "The messages between my-cm's terminal workers and its window, and the window's checked copy of the grid"
+name = "asya-connect-terminal-wire"
+description = "The messages between Asya Connect's terminal workers and its window, and the window's checked copy of the grid"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ publish.workspace = true
 # (ARCHITECTURE section 2: the main process parses nothing from a server).
 [dependencies]
 # Bounded strings and lists for every variable-length field (ARCHITECTURE section 2.4).
-my-cm-ipc = { path = "../ipc" }
+asya-connect-ipc = { path = "../ipc" }
 serde = { workspace = true, features = ["std", "derive"] }
 thiserror.workspace = true
 # Cell widths, to check that spans from a worker draw in the cells they claim.

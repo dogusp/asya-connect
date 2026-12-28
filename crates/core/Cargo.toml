@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-core"
-description = "The core of my-cm's main process: application state and the session manager, without the interface toolkit"
+name = "asya-connect-core"
+description = "The core of Asya Connect's main process: application state and the session manager, without the interface toolkit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,26 +14,26 @@ workspace = true
 [dependencies]
 # The resolver helper's launch description (`SessionManager::resolver_helper`); the broker
 # itself is driven by the core from M3 on.
-my-cm-broker = { path = "../broker" }
+asya-connect-broker = { path = "../broker" }
 # Vault and OpenBao: the server's address and its connect target, the checks the main process
 # makes again on what the vault-client helper returns (a sign-in's URL, a signed certificate),
 # and the types its answers become.
-my-cm-hashivault = { path = "../hashivault" }
+asya-connect-hashivault = { path = "../hashivault" }
 # The public keys of SSH signing requests and of a CA.
-my-cm-hostkeys = { path = "../hostkeys" }
+asya-connect-hostkeys = { path = "../hostkeys" }
 # The channel to each worker: handshake with a deadline, checked events, liveness and shutdown.
-my-cm-ipc = { path = "../ipc" }
+asya-connect-ipc = { path = "../ipc" }
 # The one rule for text shown on one line (`is_plain_line`), for what a worker writes in an
 # error. The core will hold the connection model itself from M2 on.
-my-cm-model = { path = "../model" }
+asya-connect-model = { path = "../model" }
 # The portal helper's client: the main process's side of the portal calls.
-my-cm-platform = { path = "../platform" }
+asya-connect-platform = { path = "../platform" }
 # Spawning the worker (clone3 + execve, cleared environment, pidfd), the kernel probe, the
 # Landlock threshold.
-my-cm-sandbox = { path = "../sandbox" }
+asya-connect-sandbox = { path = "../sandbox" }
 # The worker's launch contract only (executable name, channel descriptor, command line, exit
 # statuses); none of the worker's own code.
-my-cm-worker = { path = "../worker" }
+asya-connect-worker = { path = "../worker" }
 # `pidfd_send_signal` with signal 0 (rustix has no signal 0) for the check of the kernel's view
 # of a worker after it is ready.
 libc.workspace = true

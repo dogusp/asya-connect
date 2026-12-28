@@ -1,5 +1,5 @@
-//! The writers' lock of my-cm's own known_hosts file: who may run a read-change-rename of it,
-//! in this process and across processes, within one deadline and in a fair order.
+//! The writers' lock of Asya Connect's own known_hosts file: who may run a read-change-rename of
+//! it, in this process and across processes, within one deadline and in a fair order.
 //!
 //! Two layers, both needed:
 //!
@@ -194,7 +194,8 @@ impl WritersLock {
         let abandoned = Arc::new(AtomicBool::new(false));
         let waiter_abandoned = Arc::clone(&abandoned);
         std::thread::Builder::new()
-            .name("my-cm known_hosts lock".to_owned())
+            // Linux keeps the first 15 bytes of a thread's name (TASK_COMM_LEN).
+            .name("hostkeys-lock".to_owned())
             .spawn(move || {
                 let outcome = wait_for_files(waiting, &waiter_abandoned);
                 if let Some(outcome) = outcome {

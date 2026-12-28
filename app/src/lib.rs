@@ -1,4 +1,4 @@
-//! my-cm, the executable: the window (Qt Quick through cxx-qt) and its bridge to the core.
+//! Asya Connect, the executable: the window (Qt Quick through cxx-qt) and its bridge to the core.
 //!
 //! The interface only draws and reports input. What it shows is decided in [`view`]; the
 //! QObjects in [`bridge`] copy that into properties and turn input into calls on it;
@@ -17,12 +17,12 @@ use std::time::Duration;
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine};
 
 use crate::bridge::qtglue;
-use my_cm_platform::instance::ActivationRequest;
+use asya_connect_platform::instance::ActivationRequest;
 
-pub use my_cm_platform::APP_ID;
+pub use asya_connect_platform::APP_ID;
 
 /// The name people and screen readers see, and the window's title.
-pub const DISPLAY_NAME: &str = "my-cm";
+pub const DISPLAY_NAME: &str = "Asya Connect";
 
 /// How long, at exit, giving the single-instance name up and the core's tasks may take.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -38,7 +38,7 @@ pub fn run() -> ExitCode {
     // Before anything else, with one thread: nothing may attach to the process or dump it
     // from here on (ARCHITECTURE section 2.1).
     if let Err(error) = process::harden() {
-        let _ = print(&mut std::io::stderr(), &format!("my-cm: {error}\n"));
+        let _ = print(&mut std::io::stderr(), &format!("asya-connect: {error}\n"));
         return ExitCode::FAILURE;
     }
 
@@ -52,7 +52,7 @@ pub fn run() -> ExitCode {
         Err(error) => {
             let _ = print(
                 &mut std::io::stderr(),
-                &format!("my-cm: {error}\n\n{}", cli::USAGE),
+                &format!("asya-connect: {error}\n\n{}", cli::USAGE),
             );
             return ExitCode::from(2);
         }
@@ -72,32 +72,33 @@ pub fn run() -> ExitCode {
 
     match process::raise_open_files_limit() {
         Ok(limit) => tracing::debug!(?limit, "open files limit"),
-        Err(error) => tracing::warn!("my-cm could not raise its open files limit: {error}"),
+        Err(error) => tracing::warn!("Asya Connect could not raise its open files limit: {error}"),
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("my-cm-core")
+        // Linux keeps the first 15 bytes of a thread's name (TASK_COMM_LEN).
+        .thread_name("connect-core")
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            tracing::error!("my-cm cannot start its core: {error}");
+            tracing::error!("Asya Connect cannot start its core: {error}");
             return ExitCode::FAILURE;
         }
     };
 
-    // From here on SIGTERM and SIGINT close my-cm the way its Close button does.
+    // From here on SIGTERM and SIGINT close Asya Connect the way its Close button does.
     let termination = match desktop::Termination::install(runtime.handle()) {
         Ok(termination) => Some(termination),
         Err(error) => {
-            tracing::warn!("my-cm cannot close cleanly on SIGTERM or SIGINT: {error}");
+            tracing::warn!("Asya Connect cannot close cleanly on SIGTERM or SIGINT: {error}");
             None
         }
     };
 
-    // Before any window: a later start hands its request to the running my-cm and ends here.
+    // Before any window: a later start hands its request to the running Asya Connect and ends here.
     // A signal while this runs ends the start where it is.
     let start_options = desktop::StartOptions::default();
     let started = runtime.block_on(async {
@@ -138,7 +139,9 @@ pub fn run() -> ExitCode {
             .block_on(async { tokio::time::timeout(SHUTDOWN_GRACE, following.stop()).await })
             .is_err()
     {
-        tracing::warn!("my-cm did not give its bus name up in time; it goes with the connection");
+        tracing::warn!(
+            "Asya Connect did not give its bus name up in time; it goes with the connection"
+        );
     }
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     code
@@ -157,7 +160,7 @@ fn run_window(
         // The dynamic linker refuses another minor version's private symbols, so this is a
         // second line only: the activation code checks it again and then leaves the token out.
         tracing::warn!(
-            "this Qt is not the version my-cm was built for; windows come up without the \
+            "this Qt is not the version Asya Connect was built for; windows come up without the \
              launcher's activation token"
         );
     }
@@ -258,7 +261,7 @@ fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
         tracing::error!("the window has no connection tree");
         return None;
     };
-    let Some(root) = my_cm_sources::default_location() else {
+    let Some(root) = asya_connect_sources::default_location() else {
         let _ = tree.queue(|tree| tree.set_no_source(library::NO_DATA_FOLDER.to_owned()));
         return None;
     };
@@ -284,8 +287,8 @@ fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
         let tree = tree.clone();
         std::sync::Arc::new(move |event| tree.queue(move |tree| tree.handle_event(event)).is_ok())
     };
-    // Undos that could not be done at the last closing, kept in my-cm's private data folder
-    // (`<data>/my-cm`, the default source's parent).
+    // Undos that could not be done at the last closing, kept in Asya Connect's private data folder
+    // (`<data>/asya-connect`, the default source's parent).
     let kept = root
         .parent()
         .map(|app_dir| library::Kept::new(app_dir.join(library::KEPT_FILE_NAME)));

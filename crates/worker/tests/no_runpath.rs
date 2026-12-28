@@ -1,7 +1,7 @@
 //! The worker executable has no `RUNPATH` or `RPATH`: the resolver role loads the NSS modules
 //! with `dlopen("libnss_<name>.so.2")` before it confines itself, and `dlopen` searches those
 //! paths first, so one pointing at a folder the user can write would load code of the user's
-//! choosing into the resolver (`my_cm_sandbox::Policy::for_name_resolution`).
+//! choosing into the resolver (`asya_connect_sandbox::Policy::for_name_resolution`).
 
 // Failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -53,7 +53,8 @@ fn dynamic_tags(elf: &[u8]) -> Vec<u64> {
 
 #[test]
 fn the_worker_has_no_runpath() {
-    let elf = std::fs::read(env!("CARGO_BIN_EXE_my-cm-worker")).expect("the worker executable");
+    let elf =
+        std::fs::read(env!("CARGO_BIN_EXE_asya-connect-worker")).expect("the worker executable");
     let tags = dynamic_tags(&elf);
     assert!(!tags.is_empty(), "a dynamically linked executable");
     assert!(!tags.contains(&DT_RUNPATH), "the worker has a RUNPATH");

@@ -319,7 +319,7 @@ fn paced(last: &mut Option<Instant>, now: Instant) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use my_cm_ipc::{BoundedString, BoundedVec};
+    use asya_connect_ipc::{BoundedString, BoundedVec};
 
     use super::*;
     use crate::grid::RowSegment;

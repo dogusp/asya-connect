@@ -1,4 +1,4 @@
-//! The client handler used by every check: it verifies the host key the way my-cm will
+//! The client handler used by every check: it verifies the host key the way Asya Connect will
 //! (an exact key we expect, or a host certificate from a CA we trust), records what russh
 //! reports (negotiated algorithms, banners, announced host keys, server-opened channels) and
 //! accepts only the server-opened channels a check asked for.

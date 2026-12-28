@@ -1,6 +1,6 @@
 #include "remotesurface.h"
 
-#include "my-cm-spike-qt/src/ffi.cxx.h"
+#include "asya-connect-spike-qt/src/ffi.cxx.h"
 
 #include <QtCore/QByteArray>
 #include <QtGui/QKeyEvent>
@@ -42,7 +42,7 @@ FrameTexture::FrameTexture(QRhi *rhi, QSize size, bool verify)
     if (m_verify)
         flags |= QRhiTexture::UsedAsTransferSource;
     m_texture = rhi->newTexture(QRhiTexture::BGRA8, size, 1, flags);
-    m_texture->setName(QByteArrayLiteral("my-cm remote screen"));
+    m_texture->setName(QByteArrayLiteral("Asya Connect remote screen"));
     if (!m_texture->create()) {
         spike::log_from_cpp("error", "QRhiTexture::create failed");
         delete m_texture;

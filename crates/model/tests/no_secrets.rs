@@ -16,7 +16,7 @@
     reason = "test helpers stop at the line that failed, as tests do"
 )]
 
-use my_cm_model::{
+use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, Folder, FolderId,
     Forward, Host, KeyPath, Name, Notes, Port, Powers, Protocol, ProxyCommand, RdpGateway,
     RdpScreen, RdpSettings, RdpShare, Recipient, ScreenSize, Settings, SshSettings, SshSignIn,

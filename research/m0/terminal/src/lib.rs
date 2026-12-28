@@ -1,4 +1,4 @@
-//! M0 measurement: which terminal emulator core my-cm uses.
+//! M0 measurement: which terminal emulator core Asya Connect uses.
 //!
 //! Every candidate core is wrapped behind the same small [`Core`] trait so the
 //! esctest harness, the throughput runs, the hostile-input runs and the fuzz

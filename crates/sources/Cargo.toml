@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-sources"
-description = "Source folders of my-cm: file format, atomic writes, watching and conflicts"
+name = "asya-connect-sources"
+description = "Source folders of Asya Connect: file format, atomic writes, watching and conflicts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 blake2.workspace = true
-my-cm-model = { path = "../model" }
+asya-connect-model = { path = "../model" }
 rustix = { workspace = true, features = ["std", "fs"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time", "macros"] }
@@ -18,7 +18,7 @@ toml_edit = { workspace = true, features = ["parse", "display"] }
 tracing.workspace = true
 
 [dev-dependencies]
-my-cm-model = { path = "../model", features = ["proptest"] }
+asya-connect-model = { path = "../model", features = ["proptest"] }
 proptest = { workspace = true, features = ["std"] }
 # `process` for the open-file limit of a test's child process.
 rustix = { workspace = true, features = ["std", "fs", "process"] }

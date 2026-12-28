@@ -429,7 +429,7 @@ fn the_pane_starts_at_the_designed_width() {
         .expect("a Connection pane row");
     assert_eq!(
         numbers(&pane[1]).first().copied(),
-        Some(f64::from(my_cm::view::shell::PANE_DEFAULT_WIDTH))
+        Some(f64::from(asya_connect::view::shell::PANE_DEFAULT_WIDTH))
     );
 }
 

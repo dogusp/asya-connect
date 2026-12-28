@@ -9,11 +9,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{PrivateBus, TestResult};
-use my_cm_platform::secret_service::{
+use asya_connect_platform::secret_service::{
     SERVICE_NAME, SecretKey, SecretService, SecretServiceError, VAULT_TOKEN_SCHEMA,
 };
-use my_cm_platform::{BusAddress, SessionBus};
+use asya_connect_platform::{BusAddress, SessionBus};
+use common::{PrivateBus, TestResult};
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/login";
@@ -452,7 +452,7 @@ async fn answers_the_specification_does_not_allow_are_refused() -> TestResult {
     secrets.store(&key(), "Vault token", b"hvs.token").await?;
 
     // A secret larger than any token, and one in another session's name.
-    lock(&state).pad_secret = my_cm_platform::secret_service::MAX_SECRET_BYTES;
+    lock(&state).pad_secret = asya_connect_platform::secret_service::MAX_SECRET_BYTES;
     assert!(matches!(
         secrets.load(&key()).await,
         Err(SecretServiceError::TooLarge)

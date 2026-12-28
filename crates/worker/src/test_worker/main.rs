@@ -1,10 +1,10 @@
-//! `my-cm-test-worker`: the worker with misbehaviour, for the tests only.
+//! `asya-connect-test-worker`: the worker with misbehaviour, for the tests only.
 //!
-//! It runs the very same flow as `my-cm-worker` (the shared `worker` folder) with hooks that
+//! It runs the very same flow as `asya-connect-worker` (the shared `worker` folder) with hooks that
 //! misbehave at one point each, so the tests can prove how the main process handles a worker
 //! that does. It is built only with this package's `test-support` feature (the package's own
 //! dev-dependencies turn it on), is never installed, and is not the program the main process
-//! starts in the application: `my-cm-worker` contains none of this.
+//! starts in the application: `asya-connect-worker` contains none of this.
 //!
 //! The behaviour is the file name it is started by (`argv[0]`): the tests link this binary under
 //! a behaviour's name and give that path to the session manager, which starts it exactly as it
@@ -20,22 +20,22 @@ use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use my_cm_ipc::vault::{
+use asya_connect_ipc::vault::{
     FromVaultClient, ServerMessages, ServerProblem, ToVaultClient, VaultAnswer, VaultFailure,
 };
-use my_cm_ipc::{
+use asya_connect_ipc::{
     BoundedString, Channel, FatalKind, FatalReport, FromWorker, LandlockStatus, NamespaceStatus,
     PROTOCOL_VERSION, SandboxReport, WorkerEndpoint,
 };
-use my_cm_ipc::{BoundedVec, HelperMessage as _, SecretFd};
-use my_cm_worker::{CHANNEL_FD, exit_code};
+use asya_connect_ipc::{BoundedVec, HelperMessage as _, SecretFd};
+use asya_connect_worker::{CHANNEL_FD, exit_code};
 use rustix::net::{RecvFlags, SendFlags};
 
-/// A marker that is in this binary and must never be in `my-cm-worker`: CI builds the release
-/// worker and greps it for these bytes (and this binary, to know the check works), so a test
-/// behaviour that leaked into the shipped binary is caught.
+/// A marker that is in this binary and must never be in `asya-connect-worker`: CI builds the
+/// release worker and greps it for these bytes (and this binary, to know the check works), so a
+/// test behaviour that leaked into the shipped binary is caught.
 #[used]
-static MARKER: [u8; 52] = *b"my-cm-test-worker: misbehaves on purpose; never ship";
+static MARKER: [u8; 59] = *b"asya-connect-test-worker: misbehaves on purpose; never ship";
 
 /// How the test worker misbehaves, by the name it was started under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,7 +427,7 @@ fn memfd(bytes: &[u8], oversized: bool) -> std::os::fd::OwnedFd {
         std::process::exit(i32::from(exit_code::FATAL));
     };
     if oversized {
-        let size = my_cm_ipc::vault::MAX_ANSWER_BYTES as u64 + 1;
+        let size = asya_connect_ipc::vault::MAX_ANSWER_BYTES as u64 + 1;
         if rustix::fs::ftruncate(&fd, size).is_err() {
             std::process::exit(i32::from(exit_code::FATAL));
         }
@@ -464,7 +464,7 @@ fn try_to_open_files() -> i32 {
     }
     // Creating one is refused too.
     match rustix::fs::open(
-        "/tmp/my-cm-vault-test",
+        "/tmp/asya-connect-vault-test",
         OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     ) {

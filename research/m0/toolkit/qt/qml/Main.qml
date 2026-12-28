@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Templates as T
 import QtQml.Models
-import MyCmSpike
+import AsyaConnectSpike
 
 // The bake-off program (../../SPEC.md): tree on the left, tabs and the remote screen on the
 // right, a one-line text field under the tree. Every control is ours (Qt Quick items and
@@ -11,7 +11,7 @@ Window {
     width: 1600
     height: 1000
     visible: true
-    title: "my-cm spike (Qt Quick)"
+    title: "Asya Connect spike (Qt Quick)"
     color: Theme.win
 
     onActiveChanged: Spike.windowActiveChanged(active)

@@ -3,8 +3,8 @@
 
 #![no_main]
 
+use asya_connect_ipc::{MAX_PACKET_BYTES, ToWorker};
 use libfuzzer_sys::fuzz_target;
-use my_cm_ipc::{MAX_PACKET_BYTES, ToWorker};
 
 fuzz_target!(|bytes: &[u8]| {
     if let Ok(message) = ToWorker::decode(bytes) {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The entry of the QML tests (tests/qml.rs): Qt Quick Test runs every tests/qml/tst_*.qml
-// against the `MyCm` module compiled into the test executable, with the same platform choices
-// as the program. Linked into test executables only (build.rs).
+// against the `AsyaConnect` module compiled into the test executable, with the same platform
+// choices as the program. Linked into test executables only (build.rs).
 //
 // The tests also get `TestDesktop`, which stands in for the desktop: what the core receives
 // from the Settings portal is given to it here, through hooks the test executable defines.
@@ -19,19 +19,19 @@
 #include <QtQml/QQmlEngine>
 #include <QtQuickTest/quicktest.h>
 
-namespace mycm {
+namespace asyaconnect {
 // cpp/qtglue.cpp
 void prepare_platform();
 void install_accessibility();
-} // namespace mycm
+} // namespace asyaconnect
 
 // tests/qml.rs
-extern "C" void my_cm_test_set_desktop_dark(bool dark);
-extern "C" bool my_cm_test_sources_reset();
-extern "C" bool my_cm_test_add_connection(int source, const char *folder, const char *name,
+extern "C" void asya_connect_test_set_desktop_dark(bool dark);
+extern "C" bool asya_connect_test_sources_reset();
+extern "C" bool asya_connect_test_add_connection(int source, const char *folder, const char *name,
                                           const char *protocol, const char *host);
-extern "C" bool my_cm_test_add_folder(int source, const char *parent, const char *name);
-extern "C" bool my_cm_test_exists(int source, const char *path);
+extern "C" bool asya_connect_test_add_folder(int source, const char *parent, const char *name);
+extern "C" bool asya_connect_test_exists(int source, const char *path);
 
 namespace {
 
@@ -43,7 +43,7 @@ public:
     using QObject::QObject;
 
     // The desktop's light or dark preference changes, as the Settings portal would report it.
-    Q_INVOKABLE void setDark(bool dark) { my_cm_test_set_desktop_dark(dark); }
+    Q_INVOKABLE void setDark(bool dark) { asya_connect_test_set_desktop_dark(dark); }
 };
 
 // Real sources in a temporary folder, read and watched by the library as in the program:
@@ -56,13 +56,13 @@ public:
     using QObject::QObject;
 
     // Fresh, empty folders, read by a new library attached to the live Tree.
-    Q_INVOKABLE bool reset() { return my_cm_test_sources_reset(); }
+    Q_INVOKABLE bool reset() { return asya_connect_test_sources_reset(); }
 
     // A connection in `folder` ("" for the top) of source `source`.
     Q_INVOKABLE bool addConnection(int source, const QString &folder, const QString &name,
                                    const QString &protocol, const QString &host)
     {
-        return my_cm_test_add_connection(source, folder.toUtf8().constData(),
+        return asya_connect_test_add_connection(source, folder.toUtf8().constData(),
                                          name.toUtf8().constData(),
                                          protocol.toUtf8().constData(),
                                          host.toUtf8().constData());
@@ -71,14 +71,14 @@ public:
     // A folder in `parent` ("" for the top).
     Q_INVOKABLE bool addFolder(int source, const QString &parent, const QString &name)
     {
-        return my_cm_test_add_folder(source, parent.toUtf8().constData(),
+        return asya_connect_test_add_folder(source, parent.toUtf8().constData(),
                                      name.toUtf8().constData());
     }
 
     // Whether the file or folder `path` is in source `source` (by its path there).
     Q_INVOKABLE bool exists(int source, const QString &path)
     {
-        return my_cm_test_exists(source, path.toUtf8().constData());
+        return asya_connect_test_exists(source, path.toUtf8().constData());
     }
 
     // What the clipboard holds.
@@ -145,19 +145,19 @@ public slots:
 
 } // namespace
 
-extern "C" int my_cm_run_quick_tests(const char *source_dir)
+extern "C" int asya_connect_run_quick_tests(const char *source_dir)
 {
     // Headless unless the caller chose a platform (QT_QPA_PLATFORM=wayland to watch them).
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
-    mycm::prepare_platform();
+    asyaconnect::prepare_platform();
     // Tree rows tell screen readers their level, as in the program.
-    mycm::install_accessibility();
-    char name[] = "my-cm-qml-tests";
+    asyaconnect::install_accessibility();
+    char name[] = "asya-connect-qml-tests";
     char *argv[] = {name, nullptr};
     int argc = 1;
     Setup setup;
-    return quick_test_main_with_setup(argc, argv, "my-cm", source_dir, &setup);
+    return quick_test_main_with_setup(argc, argv, "asya-connect", source_dir, &setup);
 }
 
 #include "quicktest.moc"

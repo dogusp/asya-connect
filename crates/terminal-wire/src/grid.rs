@@ -1,6 +1,6 @@
 //! The grid a worker sends the window: changed rows as styled spans, then the state of the frame.
 
-use my_cm_ipc::{BoundedString, BoundedVec};
+use asya_connect_ipc::{BoundedString, BoundedVec};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{

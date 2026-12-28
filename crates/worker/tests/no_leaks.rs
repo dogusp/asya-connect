@@ -9,10 +9,10 @@ mod common;
 
 use std::time::Duration;
 
+use asya_connect_core::{StartError, WorkerExit};
 use common::{
     children, ended, fast_timeouts, manager, manager_for, open_fds, process_gone, test_worker,
 };
-use my_cm_core::{StartError, WorkerExit};
 
 const LIMIT: Duration = Duration::from_secs(10);
 

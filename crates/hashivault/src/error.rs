@@ -74,8 +74,11 @@ pub enum Error {
     /// The KV version asked for was destroyed for good.
     #[error("this version of the secret was destroyed")]
     VersionDestroyed,
-    /// The sign-in needs a second factor (Vault's login MFA), which my-cm does not offer yet.
-    #[error("the sign-in needs a second factor (login MFA), which my-cm does not support yet")]
+    /// The sign-in needs a second factor (Vault's login MFA), which Asya Connect does not offer
+    /// yet.
+    #[error(
+        "the sign-in needs a second factor (login MFA), which Asya Connect does not support yet"
+    )]
     MfaRequired,
     /// The kernel's random number generator could not be read (for the OIDC client nonce).
     #[error("this computer's random number generator could not be read")]

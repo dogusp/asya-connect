@@ -8,9 +8,11 @@
 
 #![no_main]
 
+use asya_connect_ipc::vault::{
+    FromVaultClient, MAX_ANSWER_BYTES, Operation, ToVaultClient, VaultAnswer,
+};
+use asya_connect_ipc::{HelperMessage, MAX_PACKET_BYTES};
 use libfuzzer_sys::fuzz_target;
-use my_cm_ipc::vault::{FromVaultClient, MAX_ANSWER_BYTES, Operation, ToVaultClient, VaultAnswer};
-use my_cm_ipc::{HelperMessage, MAX_PACKET_BYTES};
 
 fn message<M: HelperMessage + PartialEq + std::fmt::Debug>(bytes: &[u8]) {
     if let Ok(message) = M::decode(bytes) {
@@ -50,7 +52,10 @@ fuzz_target!(|input: &[u8]| {
                 };
                 assert!(encoded.len() <= bytes.len() && encoded.len() <= MAX_ANSWER_BYTES);
                 let again = VaultAnswer::decode(&encoded).ok().map(|a| a.encode().ok());
-                assert_eq!(again.flatten().as_deref().map(|e| e.as_slice()), Some(encoded.as_slice()));
+                assert_eq!(
+                    again.flatten().as_deref().map(|e| e.as_slice()),
+                    Some(encoded.as_slice())
+                );
             }
         }
     }

@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // A 30×30 button that shows only an icon (DESIGN.md, "Icon buttons"). `text` is its name: the
 // accessible name and the tooltip. A click, Space, Enter or Return presses it. It takes the

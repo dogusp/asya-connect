@@ -170,7 +170,7 @@ impl Frames {
     pub fn new() -> Result<Self, FramesError> {
         let len = SLOT_BYTES * SLOTS;
         let fd = memfd_create(
-            "my-cm-spike-frames",
+            "asya-connect-spike-frames",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )
         .map_err(|e| FramesError(format!("memfd_create: {e}")))?;

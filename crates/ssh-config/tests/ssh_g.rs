@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use std::os::unix::fs::PermissionsExt;
 
-use my_cm_ssh_config::{
+use asya_connect_ssh_config::{
     AlgorithmList, ConfigError, Expansion, LocalContext, MemoryFiles, Power, Proxy, Query,
     ResolvedHost, SshConfig, StrictHostKeyChecking, Unevaluated,
 };
@@ -537,7 +537,7 @@ fn bounds_are_enforced_before_parsing() {
         Err(ConfigError::NotAFile(_))
     ));
     assert!(SshConfig::load(&dir.path().join("missing"), local()).is_ok());
-    let big = "#".repeat(usize::try_from(my_cm_ssh_config::MAX_FILE_SIZE).unwrap() + 1);
+    let big = "#".repeat(usize::try_from(asya_connect_ssh_config::MAX_FILE_SIZE).unwrap() + 1);
     let config = write_config(dir.path(), &big);
     assert!(matches!(
         SshConfig::load(&config, local()),
@@ -552,7 +552,7 @@ fn bounds_are_enforced_before_parsing() {
 
 /// Set in a child of [`the_system_context_comes_from_the_password_database`]: the file the
 /// child writes its [`LocalContext::from_system`] to.
-const CONTEXT_OUT: &str = "MY_CM_SSH_CONFIG_TEST_CONTEXT_OUT";
+const CONTEXT_OUT: &str = "ASYA_CONNECT_SSH_CONFIG_TEST_CONTEXT_OUT";
 
 /// `LocalContext::from_system` in this test binary run again as a child, with `environment`
 /// changed: user, uid, home, include home and host name, one per line.
@@ -694,15 +694,17 @@ fn include_follows_home_and_options_follow_the_password_database_as_in_ssh() {
 #[test]
 fn unknown_tokens_and_variables_are_errors() {
     // The user's own file: `${VAR}` sees the context's environment.
-    let config = my_cm_ssh_config::fuzzing::load_from(
+    let config = asya_connect_ssh_config::fuzzing::load_from(
         Arc::new(MemoryFiles::new().with_file(
             "/h/.ssh/config",
-            "Host a\n  UserKnownHostsFile %Z\nHost b\n  UserKnownHostsFile ${MY_CM_UNSET}\nHost c\n  UserKnownHostsFile ${MY_CM_SET}/x\nHost d\n  UserKnownHostsFile ~other/x\n",
+            "Host a\n  UserKnownHostsFile %Z\nHost b\n  UserKnownHostsFile \
+             ${ASYA_CONNECT_UNSET}\nHost c\n  UserKnownHostsFile ${ASYA_CONNECT_SET}/x\nHost d\n  \
+             UserKnownHostsFile ~other/x\n",
             1000,
             0o600,
         )),
         Path::new("/h/.ssh/config"),
-        local().with_variable("MY_CM_SET", "/set"),
+        local().with_variable("ASYA_CONNECT_SET", "/set"),
     )
     .unwrap();
     for host in ["a", "b", "d"] {

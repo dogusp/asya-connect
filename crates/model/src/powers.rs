@@ -2,8 +2,8 @@
 //! the server (ARCHITECTURE section 10.3), and a stable digest of them.
 //!
 //! A connection from a shared source was written by whoever can write that source. Most of its
-//! settings only decide where my-cm connects and how it looks; these few hand the server, or the
-//! writer, something of the user's:
+//! settings only decide where Asya Connect connects and how it looks; these few hand the server, or
+//! the writer, something of the user's:
 //!
 //! | Power | What it hands over |
 //! | --- | --- |
@@ -35,7 +35,7 @@
 //! says whom the powers go to. Any change to a power, or to whom they go, changes it. The
 //! encoding, version 1:
 //!
-//! - the 15 bytes `my-cm-powers-v1`;
+//! - the 15 bytes `asya-connect-powers-v1`;
 //! - if there is at least one power, the recipient, in this order: `0x10` and the protocol (one
 //!   byte: `s` SSH, `r` RDP, `v` VNC); `0x11` and the host; `0x12` and the effective port (the
 //!   protocol's default when none is set); `0x13` and the user as text, or `0x14` alone when the
@@ -67,7 +67,7 @@ use crate::id::{ConnectionId, TunnelId};
 use crate::text::{KeyPath, ProxyCommand, UserName};
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
-const DOMAIN: &[u8] = b"my-cm-powers-v1";
+const DOMAIN: &[u8] = b"asya-connect-powers-v1";
 
 /// The power-bearing settings of one connection (the module's table).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,9 +625,9 @@ mod tests {
         );
     }
 
-    /// BLAKE2b-256 of `my-cm-powers-v1`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
+    /// BLAKE2b-256 of `asya-connect-powers-v1`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
     /// `web-01.example.org`; 0x12 and port 22 in 2 bytes; 0x14 (no user); 0x01 and the id's 16
     /// bytes; 0x02. Computed with Python's `hashlib.blake2b(digest_size=32)`, independently of
     /// this code.
-    const EXPECTED: &str = "cb56ec2001d21457547641cd1a074c4d1267dcc7df3e7545c283795404ced33a";
+    const EXPECTED: &str = "aa387a1d6d9f770454dbfae23d4ed730ea86e3ec6392e275fafc4e7d75da6965";
 }

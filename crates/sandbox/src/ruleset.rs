@@ -70,9 +70,9 @@ fn name_resolution_rules(
 /// enabled.
 ///
 /// The `landlock` crate keeps its version query private (it wants rulesets, not callers, to
-/// adapt to the kernel), but my-cm must decide before confining whether Landlock alone is a wall,
-/// so the documented query (`landlock_create_ruleset` with `LANDLOCK_CREATE_RULESET_VERSION`) is
-/// made here through `libc`; `rustix` has no Landlock calls.
+/// adapt to the kernel), but Asya Connect must decide before confining whether Landlock alone is a
+/// wall, so the documented query (`landlock_create_ruleset` with `LANDLOCK_CREATE_RULESET_VERSION`)
+/// is made here through `libc`; `rustix` has no Landlock calls.
 pub(crate) fn kernel_abi() -> Option<u32> {
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     // SAFETY: with a null attribute pointer, size 0 and the VERSION flag the call reads and writes
@@ -222,7 +222,7 @@ mod tests {
         );
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_addr = tcp.local_addr().unwrap();
-        let abstract_name = format!("my-cm-sandbox-test-{}", std::process::id());
+        let abstract_name = format!("asya-connect-sandbox-test-{}", std::process::id());
         let abstract_addr = SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
         let _abstract_listener = UnixListener::bind_addr(&abstract_addr).unwrap();
         let mut sleeper = std::process::Command::new("sleep")

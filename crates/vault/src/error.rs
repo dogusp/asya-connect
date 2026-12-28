@@ -17,8 +17,8 @@ pub enum VaultError {
     /// [`crate::Vault::create`] found a vault (or its backup) already at the path.
     #[error("a vault already exists at this path")]
     AlreadyExists,
-    /// Another process holds the vault's lock: my-cm is running twice.
-    #[error("the vault is open in another my-cm process")]
+    /// Another process holds the vault's lock: Asya Connect is running twice.
+    #[error("the vault is open in another Asya Connect process")]
     InUse,
     /// The password did not open the password key slot. Either the password is wrong or the slot
     /// was changed on purpose (accidental damage is caught by the checksum first).
@@ -45,9 +45,10 @@ pub enum VaultError {
     /// A keyring key of the wrong length was given.
     #[error("a keyring key is 32 bytes long, this one is {0}")]
     KeyringKeyLength(usize),
-    /// The file was written by a newer my-cm. It is left untouched.
+    /// The file was written by a newer Asya Connect. It is left untouched.
     #[error(
-        "the vault was written by a newer my-cm (format {found}; this version reads format {supported})"
+        "the vault was written by a newer Asya Connect (format {found}; this version reads format \
+         {supported})"
     )]
     UnsupportedVersion {
         /// The format version in the file.
@@ -55,7 +56,7 @@ pub enum VaultError {
         /// The newest format version this crate reads and writes.
         supported: u16,
     },
-    /// The password slot's Argon2id parameters are outside what my-cm accepts: weaker than
+    /// The password slot's Argon2id parameters are outside what Asya Connect accepts: weaker than
     /// RFC 9106's floor, or so costly that opening the file would exhaust the machine.
     #[error(
         "the vault's key derivation parameters are not accepted ({memory_kib} KiB, {passes} passes, {lanes} lanes)"
@@ -201,7 +202,7 @@ impl fmt::Display for Damage {
         match self {
             Self::Missing => f.write_str("the file is missing"),
             Self::Truncated => f.write_str("the file is cut short"),
-            Self::NotAVault => f.write_str("the file is not a my-cm vault"),
+            Self::NotAVault => f.write_str("the file is not an Asya Connect vault"),
             Self::TooLarge => f.write_str("the file is too large"),
             Self::ChecksumMismatch => f.write_str("its checksum does not match"),
             Self::Malformed(rule) => write!(f, "invalid structure: {rule}"),
@@ -355,7 +356,7 @@ mod tests {
         assert_eq!(
             damaged.to_string(),
             "the vault file is damaged (its checksum does not match), and the backup is damaged \
-             too (the file is not a my-cm vault)"
+             too (the file is not an Asya Connect vault)"
         );
         let unreadable = VaultError::Damaged {
             damage: Damage::Missing,

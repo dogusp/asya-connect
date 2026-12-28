@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-model"
-description = "Connections and folders of my-cm: types and validation"
+name = "asya-connect-model"
+description = "Connections and folders of Asya Connect: types and validation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

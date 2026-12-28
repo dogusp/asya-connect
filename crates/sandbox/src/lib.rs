@@ -1,4 +1,4 @@
-//! Confinement of my-cm's session workers and helpers (ARCHITECTURE sections 2.2 and 2.3).
+//! Confinement of Asya Connect's session workers and helpers (ARCHITECTURE sections 2.2 and 2.3).
 //!
 //! This crate owns the two halves of the sandbox:
 //!

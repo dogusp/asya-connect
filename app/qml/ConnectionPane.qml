@@ -1,7 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // The connection pane on the left (DESIGN.md `main.png`, `context-menu.png`, `empty-main.png`):
 // the filter, then the tree of sources, folders and connections. The tree is the core's

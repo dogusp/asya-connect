@@ -11,10 +11,10 @@
 
 mod common;
 
+use asya_connect_terminal::limits::{MAX_COMBINING_MARKS, MAX_TITLE_BYTES, MIN_COLUMNS};
+use asya_connect_terminal::wire::{CellPosition, TerminalCommand, TerminalOutput, Underline};
+use asya_connect_terminal::{Palette, Terminal, TerminalConfig};
 use common::{FeedAll, Window, replies, run, screen, terminal};
-use my_cm_terminal::limits::{MAX_COMBINING_MARKS, MAX_TITLE_BYTES, MIN_COLUMNS};
-use my_cm_terminal::wire::{CellPosition, TerminalCommand, TerminalOutput, Underline};
-use my_cm_terminal::{Palette, Terminal, TerminalConfig};
 
 #[test]
 fn cup_ed_el_and_text() {
@@ -71,7 +71,7 @@ fn a_repeat_larger_than_a_step_prints_every_character() {
     w.sync(&mut t);
     assert_eq!(
         w.frame().viewport.history,
-        my_cm_terminal::limits::DEFAULT_SCROLLBACK_LINES
+        asya_connect_terminal::limits::DEFAULT_SCROLLBACK_LINES
     );
     t.feed_all(b"\x1b[H\x1b[2Jab\x1b[3b|");
     assert_eq!(screen(&t), ["abbb", "b|"]);
@@ -186,9 +186,9 @@ fn a_wide_character_pushed_to_the_last_column_is_drawn_as_a_replacement() {
 
 #[test]
 fn the_memory_estimate_counts_the_buffers_and_the_worst_cells() {
-    use my_cm_terminal::limits::{MAX_COLUMNS, MAX_ROWS, MAX_SCROLLBACK_LINES};
-    use my_cm_terminal::memory_estimate;
-    use my_cm_terminal::wire::GridSize;
+    use asya_connect_terminal::limits::{MAX_COLUMNS, MAX_ROWS, MAX_SCROLLBACK_LINES};
+    use asya_connect_terminal::memory_estimate;
+    use asya_connect_terminal::wire::GridSize;
     let small = memory_estimate(GridSize::clamped(80, 24), 1000);
     // The cells, vte's 2 MiB synchronised-update buffer, a search and the title stack.
     assert!(small.typical > 2 * 1024 * 1024 + 16 * 1024 * 1024);
@@ -305,7 +305,7 @@ fn a_query_flood_cannot_grow_the_replies_without_bound() {
     let mut t = terminal(80, 24);
     let flood = b"\x1b[6n".repeat(200_000);
     t.feed_all(&flood);
-    assert!(t.take_replies().len() <= my_cm_terminal::limits::MAX_PENDING_REPLY_BYTES);
+    assert!(t.take_replies().len() <= asya_connect_terminal::limits::MAX_PENDING_REPLY_BYTES);
 }
 
 // Hostile output.

@@ -1,7 +1,7 @@
-//! my-cm's local state: what belongs to this user on this computer and is never shared
+//! Asya Connect's local state: what belongs to this user on this computer and is never shared
 //! (ARCHITECTURE section 3.4). Used by the main process only.
 //!
-//! One SQLite file, `$XDG_STATE_HOME/my-cm/state.sqlite` ([`default_path`]), holds:
+//! One SQLite file, `$XDG_STATE_HOME/asya-connect/state.sqlite` ([`default_path`]), holds:
 //!
 //! - **recent connections** ([`Store::recent`]), at most [`MAX_RECENT`];
 //! - **the window and the tree**: the window's size, the pane's width, what is expanded in each
@@ -32,8 +32,8 @@
 //! that never held data is removed instead. Approvals it held are then asked again, never
 //! granted. That happens only while no other process has the database open (each holds a shared
 //! lock on `state.sqlite.lock`); otherwise it is left as it is ([`StateError::DamagedInUse`]). A
-//! database written by a newer my-cm is refused and left unchanged ([`StateError::Newer`]), and a
-//! file the user cannot read is refused, not counted as damage ([`StateError::Unreadable`]).
+//! database written by a newer Asya Connect is refused and left unchanged ([`StateError::Newer`]),
+//! and a file the user cannot read is refused, not counted as damage ([`StateError::Unreadable`]).
 //!
 //! **Threads**: every method blocks ([`Store`]); call it off the interface thread.
 

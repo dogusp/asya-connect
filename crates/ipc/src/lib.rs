@@ -1,5 +1,5 @@
-//! Messages, file descriptors and shared buffers between the my-cm main process and its session
-//! workers (ARCHITECTURE section 2.4).
+//! Messages, file descriptors and shared buffers between the Asya Connect main process and its
+//! session workers (ARCHITECTURE section 2.4).
 //!
 //! The main process treats everything a worker sends as hostile: a worker runs a protocol against
 //! a remote server and may have been taken over by it. This crate is the wall between the two:

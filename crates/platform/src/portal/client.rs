@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use my_cm_ipc::{AsyncHelperClient, Channel, FatalKind, FatalReport, SandboxReport};
+use asya_connect_ipc::{AsyncHelperClient, Channel, FatalKind, FatalReport, SandboxReport};
 use tokio::sync::{oneshot, watch};
 
 use crate::appearance::Appearance;
@@ -121,13 +121,13 @@ pub enum TimeoutError {
 pub enum ClientStartError {
     /// The bus address given is empty, longer than [`MAX_BUS_ADDRESS_LEN`] or not printable
     /// ASCII (D-Bus addresses escape everything else).
-    #[error("the session bus address is not one my-cm can pass on")]
+    #[error("the session bus address is not one Asya Connect can pass on")]
     BadBusAddress,
     /// A timeout is zero or longer than an hour. The helper was not spoken to.
     #[error(transparent)]
     BadTimeouts(#[from] TimeoutError),
     /// The helper cannot reach the session bus. Starting it again will not help.
-    #[error("the portal helper cannot reach the D-Bus session bus, so my-cm has no portals")]
+    #[error("the portal helper cannot reach the D-Bus session bus, so Asya Connect has no portals")]
     NoBus(#[source] PortalError),
     /// The helper stopped: it could not confine itself, or failed.
     #[error("the portal helper stopped: {}", fatal_kind_text(.0.kind))]
@@ -137,13 +137,13 @@ pub enum ClientStartError {
     TimedOut(Duration),
     /// The helper ended, or broke the protocol, before it was ready.
     #[error("the portal helper ended before it was ready")]
-    Ended(#[source] my_cm_ipc::Error),
+    Ended(#[source] asya_connect_ipc::Error),
 }
 
 fn fatal_kind_text(kind: FatalKind) -> &'static str {
     match kind {
         FatalKind::SandboxSetup => "it could not confine itself",
-        FatalKind::Protocol => "my-cm and it did not understand each other",
+        FatalKind::Protocol => "Asya Connect and it did not understand each other",
         FatalKind::Internal => "it failed",
     }
 }
@@ -168,7 +168,7 @@ impl HelperFatal {
     /// characters are written as `\u{…}`.
     #[must_use]
     pub fn detail(&self) -> String {
-        text::escape(&self.detail, my_cm_ipc::MAX_FATAL_DETAIL_BYTES)
+        text::escape(&self.detail, asya_connect_ipc::MAX_FATAL_DETAIL_BYTES)
     }
 }
 
@@ -216,7 +216,7 @@ pub enum HelperEnd {
     ProtocolViolation(&'static str),
 }
 
-/// The desktop's appearance as far as my-cm knows it.
+/// The desktop's appearance as far as Asya Connect knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppearanceStatus {
     /// The last known appearance: the desktop's, or [`Appearance::FALLBACK`] if it was never
@@ -248,7 +248,7 @@ impl AppearanceStatus {
 pub struct HelperReady {
     /// Its confinement: facts, to judge as a worker's are judged.
     pub sandbox: SandboxReport,
-    /// Whether the portal knows the helper as my-cm.
+    /// Whether the portal knows the helper as Asya Connect.
     pub registration: Result<Registration, PortalError>,
 }
 
@@ -353,11 +353,11 @@ impl PortalClient {
         if !bus_address_is_passable(bus_address) {
             return Err(ClientStartError::BadBusAddress);
         }
-        let address = my_cm_ipc::BoundedString::new(bus_address)
+        let address = asya_connect_ipc::BoundedString::new(bus_address)
             .map_err(|_| ClientStartError::BadBusAddress)?;
         let wire = match Wire::handshake(channel, PROTOCOL_VERSION, timeouts.handshake).await {
             Ok(wire) => wire,
-            Err(my_cm_ipc::Error::Timeout) => {
+            Err(asya_connect_ipc::Error::Timeout) => {
                 return Err(ClientStartError::TimedOut(timeouts.handshake));
             }
             Err(error) => return Err(ClientStartError::Ended(error)),
@@ -380,7 +380,7 @@ impl PortalClient {
             FromHelper::Unavailable { failure } => {
                 return Err(match failure.check() {
                     Ok(error) => ClientStartError::NoBus(error),
-                    Err(_) => ClientStartError::Ended(my_cm_ipc::Error::Unexpected {
+                    Err(_) => ClientStartError::Ended(asya_connect_ipc::Error::Unexpected {
                         expected: "Ready",
                         actual: "a malformed Unavailable",
                     }),
@@ -390,16 +390,18 @@ impl PortalClient {
                 return Err(ClientStartError::Fatal(HelperFatal::from_report(report)));
             }
             other => {
-                return Err(ClientStartError::Ended(my_cm_ipc::Error::Unexpected {
-                    expected: "Ready",
-                    actual: my_cm_ipc::HelperMessage::name(&other),
-                }));
+                return Err(ClientStartError::Ended(
+                    asya_connect_ipc::Error::Unexpected {
+                        expected: "Ready",
+                        actual: asya_connect_ipc::HelperMessage::name(&other),
+                    },
+                ));
             }
         };
         let registration = match registration {
             Ok(registration) => Ok(registration),
             Err(failure) => Err(failure.check().map_err(|_| {
-                ClientStartError::Ended(my_cm_ipc::Error::Unexpected {
+                ClientStartError::Ended(asya_connect_ipc::Error::Unexpected {
                     expected: "Ready",
                     actual: "a malformed registration",
                 })
@@ -414,7 +416,7 @@ impl PortalClient {
             },
             WireAppearanceStart::Unavailable(failure) => AppearanceStatus {
                 unavailable: Some(failure.check().map_err(|_| {
-                    ClientStartError::Ended(my_cm_ipc::Error::Unexpected {
+                    ClientStartError::Ended(asya_connect_ipc::Error::Unexpected {
                         expected: "Ready",
                         actual: "a malformed appearance failure",
                     })
@@ -492,8 +494,8 @@ impl PortalClient {
         }
     }
 
-    /// Shows a notification, replacing one with the same key. Use it only while my-cm is not in
-    /// front, and never with what a server wrote (DESIGN).
+    /// Shows a notification, replacing one with the same key. Use it only while Asya Connect is not
+    /// in front, and never with what a server wrote (DESIGN).
     ///
     /// # Errors
     ///
@@ -661,10 +663,10 @@ impl Shared {
         });
     }
 
-    fn violation_or_closed(&self, error: &my_cm_ipc::Error) {
+    fn violation_or_closed(&self, error: &asya_connect_ipc::Error) {
         self.finish(match error {
-            my_cm_ipc::Error::Closed => HelperEnd::Closed,
-            my_cm_ipc::Error::PeerBacklogged => {
+            asya_connect_ipc::Error::Closed => HelperEnd::Closed,
+            asya_connect_ipc::Error::PeerBacklogged => {
                 HelperEnd::ProtocolViolation("the helper does not read its messages")
             }
             _ => HelperEnd::ProtocolViolation("a message could not be sent"),
@@ -736,14 +738,14 @@ async fn read(shared: Arc<Shared>, wire: Arc<Wire>) {
                         break end;
                     }
                 }
-                Err(my_cm_ipc::Error::Closed) => break HelperEnd::Closed,
+                Err(asya_connect_ipc::Error::Closed) => break HelperEnd::Closed,
                 Err(_) => break HelperEnd::ProtocolViolation("a message that does not decode"),
             },
             _ = tick.tick(), if ping.is_none() => {
                 nonce = nonce.wrapping_add(1);
                 if let Err(error) = wire.send(&ToHelper::Ping { nonce }) {
                     break match error {
-                        my_cm_ipc::Error::Closed => HelperEnd::Closed,
+                        asya_connect_ipc::Error::Closed => HelperEnd::Closed,
                         _ => HelperEnd::Unresponsive,
                     };
                 }

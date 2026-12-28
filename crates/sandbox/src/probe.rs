@@ -17,7 +17,7 @@ use crate::ruleset;
 pub enum UserNamespaceSupport {
     /// No switch forbids them; [`confine`](crate::confine) will try.
     Available,
-    /// my-cm runs inside Flatpak, whose own sandbox forbids creating user namespaces.
+    /// Asya Connect runs inside Flatpak, whose own sandbox forbids creating user namespaces.
     InsideFlatpak,
     /// `user.max_user_namespaces` is 0.
     DisabledBySysctl,

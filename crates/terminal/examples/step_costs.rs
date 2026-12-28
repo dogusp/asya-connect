@@ -2,12 +2,12 @@
 //! byte (ARCHITECTURE section 4.4, "Work per step"). Run it optimised, as the worker runs:
 //!
 //! ```text
-//! cargo run --release -p my-cm-terminal --example step_costs
+//! cargo run --release -p asya-connect-terminal --example step_costs
 //! ```
 //!
 //! First the cost of one unit of work of each kind (the fastest of seven runs, in nanoseconds),
-//! which sets [`my_cm_terminal::limits::REPEAT_CELL_COST`]; then each 4 KiB input fed one step at
-//! a time (the deadline has always passed) on three screen sizes. The numbers depend on the
+//! which sets [`asya_connect_terminal::limits::REPEAT_CELL_COST`]; then each 4 KiB input fed one
+//! step at a time (the deadline has always passed) on three screen sizes. The numbers depend on the
 //! machine and its load: write both down with them. On a loaded machine the longest step is
 //! mostly the scheduler's doing; the mean says more.
 
@@ -15,8 +15,8 @@
 
 use std::time::{Duration, Instant};
 
-use my_cm_terminal::wire::TerminalSize;
-use my_cm_terminal::{Terminal, TerminalConfig};
+use asya_connect_terminal::wire::TerminalSize;
+use asya_connect_terminal::{Terminal, TerminalConfig};
 
 /// The size of each input, a worker's read.
 const INPUT_BYTES: usize = 4096;

@@ -2,17 +2,17 @@
 //! with only what the tree shows and acts on, taken after each refresh of the source
 //! (`crate::library`) and handed to the interface thread, which never touches the files.
 
-use my_cm_model::{ConnectionId, Folder, Protocol};
-use my_cm_sources::{FsKind, Item, ItemPath, OfflineReason, Revision, Source, SourceState};
+use asya_connect_model::{ConnectionId, Folder, Protocol};
+use asya_connect_sources::{FsKind, Item, ItemPath, OfflineReason, Revision, Source, SourceState};
 
 /// Whether a source can be used and written, as the tree shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Availability {
-    /// Not read yet (my-cm just started; a share can take a while to answer).
+    /// Not read yet (Asya Connect just started; a share can take a while to answer).
     Reading,
-    /// Read at the last refresh, and my-cm may write to it.
+    /// Read at the last refresh, and Asya Connect may write to it.
     Writable,
-    /// Read at the last refresh, but my-cm may not write to it.
+    /// Read at the last refresh, but Asya Connect may not write to it.
     ReadOnly,
     /// Not reachable: its last read items are kept, read-only.
     Offline(OfflineReason),
@@ -160,7 +160,7 @@ impl SourceSnapshot {
 /// The address "Copy the address" copies: the host alone on the protocol's own port, else the
 /// host and port (an IPv6 address in brackets then, as URLs and `ssh -p`-less tools write it).
 #[must_use]
-pub fn address_of(connection: &my_cm_model::Connection) -> String {
+pub fn address_of(connection: &asya_connect_model::Connection) -> String {
     let port = connection.effective_port();
     if port == connection.protocol().default_port() {
         connection.host.to_string()
@@ -171,7 +171,7 @@ pub fn address_of(connection: &my_cm_model::Connection) -> String {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_model::{Connection, Host, Name, Port};
+    use asya_connect_model::{Connection, Host, Name, Port};
 
     use super::*;
 

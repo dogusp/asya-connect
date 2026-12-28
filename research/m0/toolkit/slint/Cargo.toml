@@ -1,10 +1,10 @@
 [package]
-name = "my-cm-spike-slint"
+name = "asya-connect-spike-slint"
 version = "0.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-description = "my-cm M0 toolkit bake-off: the Slint candidate (research spike, not product code)"
+description = "Asya Connect M0 toolkit bake-off: the Slint candidate (research spike, not product code)"
 
 # Standalone: not part of any workspace.
 [workspace]

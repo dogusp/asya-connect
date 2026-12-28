@@ -1,6 +1,6 @@
 //! The database's schema, its versions and the migrations between them.
 //!
-//! The file says it is my-cm's local state by its application id (SQLite's header field,
+//! The file says it is Asya Connect's local state by its application id (SQLite's header field,
 //! `PRAGMA application_id`) and which schema it holds by its user version (`PRAGMA
 //! user_version`). [`MIGRATIONS`] lists, for each version, the statements that take a database
 //! from the version before it there; version 0 is an empty file. Opening runs the missing ones in
@@ -13,7 +13,7 @@
 //! data** a user had; and it comes with its migration test from every older version (the tests
 //! in this file and in `tests/migrations.rs`). A database of a **newer** version than this build
 //! knows is refused ([`crate::StateError::Newer`]) and not written at all, so going back to an
-//! older my-cm never loses what a newer one kept.
+//! older Asya Connect never loses what a newer one kept.
 //!
 //! Every table is `STRICT` and checks its values' bounds, and none has a column for a secret:
 //! local state holds no credential (the test `no_column_can_hold_a_secret`).
@@ -22,7 +22,7 @@
 //! (`sqlite_schema.sql`), made by running the migrations in memory with the SQLite of this
 //! build. That holds while every migration only creates objects: SQLite keeps a `CREATE`
 //! statement as it was written. `ALTER TABLE` rewrites the stored text, and how it does may
-//! change between SQLite versions, so a database migrated by an older my-cm could differ in
+//! change between SQLite versions, so a database migrated by an older Asya Connect could differ in
 //! text from what this build makes, be taken for another program's and moved aside. **Before
 //! the first migration that alters a table**, the comparison must change to a normalised
 //! structure (columns, types, constraints and indexes read through `pragma_table_xinfo`,
@@ -33,8 +33,8 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Damage, StateError, damage_of};
 
-/// The application id written into the database's header: `mycm` in ASCII.
-pub(crate) const APPLICATION_ID: i32 = 0x6D79_636D;
+/// The application id written into the database's header: `asyc` in ASCII.
+pub(crate) const APPLICATION_ID: i32 = 0x6173_7963;
 
 /// Version 1 (2026-12-22): recent connections, the window, the tree, overrides, switches,
 /// approvals of powers and credentials allowed for a service, host and port.
@@ -159,7 +159,7 @@ fn found(conn: &Connection) -> Result<Found, MigrateError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let objects: i64 =
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
-    // A negative version is no version this or any my-cm wrote.
+    // A negative version is no version this or any Asya Connect wrote.
     let version = u32::try_from(version).map_err(|_| MigrateError::Damaged(Damage::NotOurs))?;
     Ok(Found {
         application_id,

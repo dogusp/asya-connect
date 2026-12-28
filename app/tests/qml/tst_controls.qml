@@ -1,6 +1,6 @@
 import QtQuick
 import QtTest
-import MyCm
+import AsyaConnect
 
 // Our controls, alone: keyboard, focus, accessible names and roles, plain text.
 Item {

@@ -211,7 +211,8 @@ impl AsyncMainEndpoint {
     ///
     /// # Panics
     ///
-    /// Tokio panics if the runtime was built without I/O or time; my-cm's runtimes enable both.
+    /// Tokio panics if the runtime was built without I/O or time; Asya Connect's runtimes enable
+    /// both.
     pub async fn handshake(channel: Channel, deadline: Duration) -> Result<Self, Error> {
         let channel = channel.into_async()?;
         let hello = ToWorker::Hello {

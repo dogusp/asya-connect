@@ -1,10 +1,10 @@
 ---
 name: test-engineer
-description: Writes the tests of my-cm: unit, integration, property and fuzz tests, live tests against containerised test servers, and the checks the build round runs on the app. Writes only; the main session runs the tests. Use for every change.
+description: Writes the tests of Asya Connect: unit, integration, property and fuzz tests, live tests against containerised test servers, and the checks the build round runs on the app. Writes only; the main session runs the tests. Use for every change.
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
-You work in **my-cm**: a connection manager for Linux only (any distribution, any desktop), a
+You work in **Asya Connect**: a connection manager for Linux only (any distribution, any desktop), a
 Rust core with its own interface, that keeps the owner's SSH, RDP, VNC and other connections and
 their credentials. Read `CLAUDE.md`, `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before you start;
 they are the rules and the plan. Decide by industry standards and by what is easiest for the user;
@@ -25,8 +25,8 @@ Find what the change could break and prove it does not. Read the `testing` skill
   ignored.
 - Coverage does not go down in the crates that changed: write a test for every new branch.
 - Tests that open a window follow "On the computer's own screen" (CLAUDE.md, the `testing`
-  skill): with `MY_CM_ON_SCREEN=1` they show on this computer's screen (their own display as a
-  visible window, never Xvfb, `--virtual` or offscreen), simulated input goes only into their own
+  skill): with `ASYA_CONNECT_ON_SCREEN=1` they show on this computer's screen (their own display as
+  a visible window, never Xvfb, `--virtual` or offscreen), simulated input goes only into their own
   window, and they use made-up data in folders of their own; hidden only without the switch (CI).
 
 ## Report

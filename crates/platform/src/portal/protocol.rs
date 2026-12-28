@@ -1,5 +1,5 @@
 //! The messages between the main process and the portal helper, on a typed helper channel of
-//! `my_cm_ipc` (the handshake, the packets and their bounds are its).
+//! `asya_connect_ipc` (the handshake, the packets and their bounds are its).
 //!
 //! Every variable-length field is bounded while it is decoded ([`BoundedString`],
 //! [`BoundedVec`]); the receiving side then turns each wire value into its checked type
@@ -14,7 +14,7 @@
 //! and pings; the helper answers each call once ([`FromHelper::Answer`]) and each ping, and
 //! sends [`FromHelper::AppearanceChanged`] whenever the desktop's appearance changes.
 
-use my_cm_ipc::{BoundedString, BoundedVec, FatalReport, HelperMessage, SandboxReport};
+use asya_connect_ipc::{BoundedString, BoundedVec, FatalReport, HelperMessage, SandboxReport};
 use serde::{Deserialize, Serialize};
 
 use crate::appearance::{Appearance, ColorScheme, Contrast};
@@ -77,7 +77,7 @@ pub enum FromHelper {
     Ready {
         /// What confinement the helper achieved: facts, as a worker reports them.
         sandbox: SandboxReport,
-        /// Whether the portal knows the helper's connection as my-cm.
+        /// Whether the portal knows the helper's connection as Asya Connect.
         registration: WireRegistration,
         /// The desktop's appearance, or why it cannot be followed.
         appearance: WireAppearanceStart,
@@ -454,7 +454,7 @@ impl WireFailure {
     }
 }
 
-/// Whether the portal knows the helper as my-cm, on the wire.
+/// Whether the portal knows the helper as Asya Connect, on the wire.
 pub type WireRegistration = Result<Registration, WireFailure>;
 
 /// The appearance at the start, or why it cannot be followed.

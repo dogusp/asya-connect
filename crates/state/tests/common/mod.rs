@@ -15,13 +15,13 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 /// The child's role; absent in the parent.
-pub(crate) const ROLE: &str = "MY_CM_STATE_CHILD_ROLE";
+pub(crate) const ROLE: &str = "ASYA_CONNECT_STATE_CHILD_ROLE";
 /// The database's path.
-pub(crate) const PATH: &str = "MY_CM_STATE_CHILD_PATH";
+pub(crate) const PATH: &str = "ASYA_CONNECT_STATE_CHILD_PATH";
 /// A folder the parent and the child share for signals and results.
-pub(crate) const SHARED: &str = "MY_CM_STATE_CHILD_SHARED";
+pub(crate) const SHARED: &str = "ASYA_CONNECT_STATE_CHILD_SHARED";
 /// A value the role needs (a key, a number).
-pub(crate) const VALUE: &str = "MY_CM_STATE_CHILD_VALUE";
+pub(crate) const VALUE: &str = "ASYA_CONNECT_STATE_CHILD_VALUE";
 
 /// The role this process plays, if it is a child.
 pub(crate) fn role() -> Option<String> {

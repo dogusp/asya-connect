@@ -1,6 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // Resizing from the window's edges and corners, handed to the window system
 // (startSystemResize), on Wayland and X11 alike. Only while the window is framed.

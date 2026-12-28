@@ -1,10 +1,10 @@
 //! The vault-client helper (ARCHITECTURE 4.5): one request to a HashiCorp Vault or OpenBao
-//! server, made with `my-cm-hashivault` inside a confined process, so that what the server sends
-//! (HTTP, TLS, JSON, a signed certificate) is parsed outside the main process.
+//! server, made with `asya-connect-hashivault` inside a confined process, so that what the server
+//! sends (HTTP, TLS, JSON, a signed certificate) is parsed outside the main process.
 //!
 //! Its life:
 //!
-//! 1. the handshake of `my_cm_ipc::vault` on [`CHANNEL_FD`];
+//! 1. the handshake of `asya_connect_ipc::vault` on [`CHANNEL_FD`];
 //! 2. the system's CA store is read ([`Trust::system`]), the only files it ever reads, and kept
 //!    whether or not the request will want it; a failure is kept too and reported only to a
 //!    request that needs that store;
@@ -14,7 +14,7 @@
 //!    and a socket keeps working across namespaces), non-dumpable, no core dumps; reduced
 //!    isolation only when the user allowed it for sessions;
 //! 4. `Ready` with the facts of the confinement, then a current-thread runtime;
-//! 5. the one request with its descriptors, each checked on arrival (`my_cm_ipc`'s
+//! 5. the one request with its descriptors, each checked on arrival (`asya_connect_ipc`'s
 //!    [`ConnectedSocket`], [`ListeningSocket`], [`SecretFd`]); the token or password is read
 //!    from its `memfd` into wiped memory once, and wiped from the `memfd`;
 //! 6. the answer in a sealed `memfd` (`Done`), or `Failed` with the library's error kinds, then
@@ -28,14 +28,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::Duration;
 
-use my_cm_hashivault::oidc::{CallbackHost, OidcPending, RedirectUri};
-use my_cm_hashivault::{
+use asya_connect_hashivault::oidc::{CallbackHost, OidcPending, RedirectUri};
+use asya_connect_hashivault::{
     AddressError, Client, ClientConfig, Error as VaultError, Extensions, KvEntry, MountPath, Name,
     Namespace, OidcError, SecretPath, SecretText, SecretValue, ServerErrorKind, ServerText,
     SignRequest, Stage, Timeouts, TlsError, TokenLease, TokenType, Trust, VaultAddress, VaultToken,
 };
-use my_cm_hostkeys::PublicKey;
-use my_cm_ipc::vault::{
+use asya_connect_hostkeys::PublicKey;
+use asya_connect_ipc::vault::{
     AddressProblem, CallbackHostKind, CertificateInfo, CertificateProblem, ConnectionProblem,
     FromVaultClient, KvField, KvListEntry, KvMetadataInfo, Lease, MAX_CA_FILE_BYTES,
     MAX_CREDENTIAL_BYTES, MAX_SERVER_MESSAGES, Metadata, OidcProblem, OidcSignIn, Operation,
@@ -43,12 +43,12 @@ use my_cm_ipc::vault::{
     TimeoutStage, TlsProblem, ToVaultClient, TokenKind, TrustSource, VaultAnswer, VaultFailure,
     VaultRequest, VersionInfo,
 };
-use my_cm_ipc::{
+use asya_connect_ipc::{
     AsyncHelperEndpoint, BoundedString, BoundedVec, Channel, ConnectedSocket, FatalKind,
     FatalReport, HelperEndpoint, HelperMessage as _, ListeningSocket, SecretFd, WipedText,
 };
-use my_cm_sandbox::{Policy, SyscallGroup};
-use my_cm_worker::{CHANNEL_FD, Invocation, exit_code};
+use asya_connect_sandbox::{Policy, SyscallGroup};
+use asya_connect_worker::{CHANNEL_FD, Invocation, exit_code};
 use zeroize::Zeroizing;
 
 use super::{Hooks, panic, report};
@@ -62,7 +62,7 @@ type AsyncEndpoint = AsyncHelperEndpoint<ToVaultClient, FromVaultClient>;
 pub(crate) fn run(hooks: &impl Hooks, invocation: Invocation, channel: Channel) -> u8 {
     let endpoint = match Endpoint::handshake(channel, PROTOCOL_VERSION) {
         Ok(endpoint) => endpoint,
-        Err(my_cm_ipc::Error::Closed) => return exit_code::SUCCESS,
+        Err(asya_connect_ipc::Error::Closed) => return exit_code::SUCCESS,
         Err(_) => return exit_code::FATAL,
     };
     panic::fatal_variant(panic::VAULT_CLIENT_FATAL);
@@ -83,7 +83,7 @@ pub(crate) fn run(hooks: &impl Hooks, invocation: Invocation, channel: Channel) 
         if invocation.allow_reduced_isolation {
             policy = policy.allow_reduced_isolation();
         }
-        my_cm_sandbox::confine(&policy)
+        asya_connect_sandbox::confine(&policy)
     };
     let report = match confined {
         Ok(report) => report,
@@ -156,7 +156,7 @@ async fn serve(endpoint: Endpoint, system_trust: Result<Trust, TlsError>) -> u8 
             handle(&endpoint, &request, fds, system_trust).await
         }
         Ok((other, _)) => Err(Stop::Protocol(format!("{} before Request", other.name()))),
-        Err(my_cm_ipc::Error::Closed) => Err(Stop::Closed),
+        Err(asya_connect_ipc::Error::Closed) => Err(Stop::Closed),
         Err(error) => Err(Stop::Protocol(format!("the request was refused: {error}"))),
     };
     let sent = match outcome {
@@ -185,7 +185,7 @@ async fn serve(endpoint: Endpoint, system_trust: Result<Trust, TlsError>) -> u8 
     };
     panic::stop_reporting();
     match sent {
-        Ok(()) | Err(my_cm_ipc::Error::Closed) => exit_code::SUCCESS,
+        Ok(()) | Err(asya_connect_ipc::Error::Closed) => exit_code::SUCCESS,
         Err(_) => exit_code::FATAL,
     }
 }
@@ -195,7 +195,7 @@ async fn serve(endpoint: Endpoint, system_trust: Result<Trust, TlsError>) -> u8 
 async fn send_answer(
     endpoint: &AsyncEndpoint,
     answer: &VaultAnswer,
-) -> Result<(), my_cm_ipc::Error> {
+) -> Result<(), asya_connect_ipc::Error> {
     match answer.encode().and_then(|bytes| SecretFd::create(&bytes)) {
         Ok(fd) => {
             endpoint
@@ -226,7 +226,7 @@ fn take_fds(
     fds: Vec<OwnedFd>,
     system_trust: Result<Trust, TlsError>,
 ) -> Result<Handed, Stop> {
-    let refused = |what: &str, error: my_cm_ipc::Error| {
+    let refused = |what: &str, error: asya_connect_ipc::Error| {
         Stop::Protocol(format!("the {what} was refused: {error}"))
     };
     let layout = request.fd_layout();
@@ -481,7 +481,7 @@ async fn with_channel<T>(
         done = work => Ok(done),
         message = endpoint.recv_with_fds() => Err(match message {
             Ok((message, _)) => Stop::Protocol(format!("{} during a request", message.name())),
-            Err(my_cm_ipc::Error::Closed) => Stop::Closed,
+            Err(asya_connect_ipc::Error::Closed) => Stop::Closed,
             Err(_) => Stop::Channel,
         }),
     }
@@ -514,7 +514,7 @@ async fn sign_in_oidc(
     send(endpoint, &FromVaultClient::OpenUrl { url }).await?;
     let callback = with_channel(
         endpoint,
-        my_cm_hashivault::wait_for_callback(&pending, listeners, oidc.wait_secs.get()),
+        asya_connect_hashivault::wait_for_callback(&pending, listeners, oidc.wait_secs.get()),
     )
     .await??;
     send(endpoint, &FromVaultClient::NeedSocket).await?;
@@ -528,7 +528,7 @@ async fn sign_in_oidc(
                 other.name()
             )));
         }
-        Err(my_cm_ipc::Error::Closed) => return Err(Stop::Closed),
+        Err(asya_connect_ipc::Error::Closed) => return Err(Stop::Closed),
         Err(error) => return Err(Stop::Protocol(format!("the socket was refused: {error}"))),
     };
     let socket = ConnectedSocket::from_fd(socket)
@@ -542,7 +542,7 @@ async fn sign_in_oidc(
 /// Sends a message, mapping the channel's errors.
 async fn send(endpoint: &AsyncEndpoint, message: &FromVaultClient) -> Result<(), Stop> {
     endpoint.send(message).await.map_err(|error| match error {
-        my_cm_ipc::Error::Closed => Stop::Closed,
+        asya_connect_ipc::Error::Closed => Stop::Closed,
         _ => Stop::Channel,
     })
 }
@@ -563,7 +563,7 @@ fn signed_in_answer(
 
 /// A signed certificate's answer: its wire bytes and the fields the library read.
 fn certificate_answer(
-    certificate: &my_cm_hashivault::UserCertificate,
+    certificate: &asya_connect_hashivault::UserCertificate,
 ) -> Result<VaultAnswer, Stop> {
     let text_pairs = |map: &BTreeMap<String, String>| {
         bounded_vec(
@@ -658,7 +658,7 @@ fn metadata_entries(map: &BTreeMap<String, String>) -> Result<Metadata, Stop> {
     )
 }
 
-fn version_info(version: &my_cm_hashivault::VersionMetadata) -> Result<VersionInfo, Stop> {
+fn version_info(version: &asya_connect_hashivault::VersionMetadata) -> Result<VersionInfo, Stop> {
     Ok(VersionInfo {
         version: version.version,
         created_time: bounded(&version.created_time)?,
@@ -798,8 +798,10 @@ fn failure(error: &VaultError) -> VaultFailure {
     }
 }
 
-fn certificate_problem(error: &my_cm_hashivault::CertificateCheckError) -> CertificateProblem {
-    use my_cm_hashivault::CertificateCheckError as E;
+fn certificate_problem(
+    error: &asya_connect_hashivault::CertificateCheckError,
+) -> CertificateProblem {
+    use asya_connect_hashivault::CertificateCheckError as E;
     match error {
         E::BadPrincipal => CertificateProblem::BadPrincipal,
         E::TooMany => CertificateProblem::TooMany,

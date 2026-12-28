@@ -74,16 +74,16 @@ pub enum ImportError {
          password or without encryption."
     )]
     WindowsProtected,
-    /// An mRemoteNG file whose encryption my-cm does not read: older than format 2.6
+    /// An mRemoteNG file whose encryption Asya Connect does not read: older than format 2.6
     /// (mRemoteNG 1.75) and encrypted as a whole, or encrypted with a cipher other than
     /// AES-GCM.
     #[error(
-        "mRemoteNG encrypted this file in a way my-cm does not read. Save it again with \
+        "mRemoteNG encrypted this file in a way Asya Connect does not read. Save it again with \
          mRemoteNG 1.76 or later, with AES and GCM in its security settings."
     )]
     UnsupportedEncryption,
-    /// An mRemoteNG file of a format version newer than my-cm reads.
-    #[error("The file is from a newer mRemoteNG than my-cm reads.")]
+    /// An mRemoteNG file of a format version newer than Asya Connect reads.
+    #[error("The file is from a newer mRemoteNG than Asya Connect reads.")]
     UnsupportedVersion,
     /// mRemoteNG's key derivation count is outside what mRemoteNG itself allows (1,000 to
     /// 50,000).

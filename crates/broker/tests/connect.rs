@@ -16,11 +16,11 @@ use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use common::{TestResult, block_on, children_after_grace, helper};
-use my_cm_broker::{
+use asya_connect_broker::{
     AttemptFailure, Broker, BrokerConfig, ConnectError, Connection, GaveUp, Host, Port,
     ResolveFailure, SessionId, Target,
 };
+use common::{TestResult, block_on, children_after_grace, helper};
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 use rustix::net::sockopt;
@@ -129,7 +129,7 @@ fn broker_with(
 
 fn unreachable(
     result: Result<Connection, ConnectError>,
-) -> Result<my_cm_broker::Unreachable, Box<dyn std::error::Error>> {
+) -> Result<asya_connect_broker::Unreachable, Box<dyn std::error::Error>> {
     match result {
         Err(ConnectError::Unreachable(u)) => Ok(*u),
         other => Err(format!("expected Unreachable, got {other:?}").into()),
@@ -668,12 +668,12 @@ fn helper_processes_never_exceed_the_permits() -> TestResult {
     })??;
     eprintln!("helper_processes_never_exceed_the_permits: at most {most} helpers at once");
     ensure(
-        most <= my_cm_broker::MAX_CONCURRENT_LOOKUPS,
+        most <= asya_connect_broker::MAX_CONCURRENT_LOOKUPS,
         format!("{most} helper processes at once"),
     )?;
     // The permits were all in use, or the bound was never tested.
     ensure(
-        most == my_cm_broker::MAX_CONCURRENT_LOOKUPS,
+        most == asya_connect_broker::MAX_CONCURRENT_LOOKUPS,
         format!("only {most} helpers at once"),
     )?;
     let left = children_after_grace()?;
@@ -694,7 +694,7 @@ fn thread_names() -> Vec<String> {
 }
 
 /// A helper that answers and exits is reaped by the lookup itself: no thread is started to
-/// collect it (`my-cm-reap`, the sandbox's fallback for a process that does not end in time).
+/// collect it (`connect-reap`, the sandbox's fallback for a process that does not end in time).
 fn honest_lookups_are_reaped_without_reaper_threads() -> TestResult {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
@@ -708,7 +708,7 @@ fn honest_lookups_are_reaped_without_reaper_threads() -> TestResult {
             let mut seen = 0u64;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 samples += 1;
-                if thread_names().iter().any(|name| name == "my-cm-reap") {
+                if thread_names().iter().any(|name| name == "connect-reap") {
                     seen += 1;
                 }
             }

@@ -37,27 +37,29 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use my_cm_broker::{
+use asya_connect_broker::{
     Broker, BrokeredSocket, ConnectError, ListenError, LoopbackHost, LoopbackListeners, Target,
     TargetError, listen_loopback,
 };
-use my_cm_hashivault::oidc::{CallbackHost, RedirectUri, check_auth_url};
-use my_cm_hashivault::{
+use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri, check_auth_url};
+use asya_connect_hashivault::{
     ConnectTarget, KvEntry, KvMetadata, KvSecret, MAX_CALLBACK_TIMEOUT, MountPath, Name, Namespace,
     Renewed, SecretPath, SecretText, SecretValue, SignRequest, SignedIn, Timeouts, TokenLease,
     TokenType, UserCertificate, VaultAddress, VaultToken, VersionMetadata,
 };
-use my_cm_hostkeys::PublicKey;
-use my_cm_ipc::vault::{
+use asya_connect_hostkeys::PublicKey;
+use asya_connect_ipc::vault::{
     CallbackHostKind, CallbackPort, CertificateInfo, FromVaultClient, KvMetadataInfo,
     ListenerCount, MAX_ANSWER_BYTES, OidcProblem, OidcSignIn, OidcWait, Operation,
     PROTOCOL_VERSION, PasswordMethod, RequestTimeouts, ServerMessages, SignExtensions, SshSign,
     ToVaultClient, TokenKind, TrustSource, VaultAnswer, VaultFailure, VaultRequest, VersionInfo,
 };
-use my_cm_ipc::{AsyncHelperClient, BoundedString, BoundedVec, Channel, FatalReport, SecretFd};
-use my_cm_platform::portal::WebLink;
-use my_cm_sandbox::{ReducedIsolation, WorkerCommand, WorkerProgram};
-use my_cm_worker::{CHANNEL_FD, Invocation};
+use asya_connect_ipc::{
+    AsyncHelperClient, BoundedString, BoundedVec, Channel, FatalReport, SecretFd,
+};
+use asya_connect_platform::portal::WebLink;
+use asya_connect_sandbox::{ReducedIsolation, WorkerCommand, WorkerProgram};
+use asya_connect_worker::{CHANNEL_FD, Invocation};
 use tracing::debug;
 
 use crate::error::{ConfigError, plain};
@@ -90,7 +92,7 @@ pub enum ServerTrust {
     /// The system's CA store, which the helper reads from its fixed paths.
     System,
     /// Only the CAs of a file the user chose: its PEM bytes, read by the main process (at most
-    /// [`my_cm_ipc::vault::MAX_CA_FILE_BYTES`]).
+    /// [`asya_connect_ipc::vault::MAX_CA_FILE_BYTES`]).
     CaFile(Vec<u8>),
 }
 
@@ -178,7 +180,7 @@ impl VaultClientConfig {
 #[error("the browser could not be opened")]
 pub struct OpenLinkFailed;
 
-/// Opens a sign-in page in the user's browser: in my-cm the portal helper
+/// Opens a sign-in page in the user's browser: in Asya Connect the portal helper
 /// ([`crate::PortalHelper`]).
 pub trait UrlOpener: Send + Sync {
     /// Opens `link`.
@@ -197,7 +199,7 @@ impl UrlOpener for crate::PortalHelper {
         Box::pin(async move {
             let client = client.ok_or(OpenLinkFailed)?;
             client
-                .open_link(my_cm_platform::portal::OpenLinkRequest::new(link))
+                .open_link(asya_connect_platform::portal::OpenLinkRequest::new(link))
                 .await
                 .map_err(|_| OpenLinkFailed)
         })
@@ -232,7 +234,7 @@ pub enum VaultClientError {
     )]
     InsufficientIsolation {
         /// What the kernel offers.
-        support: my_cm_sandbox::KernelSupport,
+        support: asya_connect_sandbox::KernelSupport,
     },
     /// The helper could not be started or watched.
     #[error("the Vault client could not be started: {0}")]
@@ -240,8 +242,8 @@ pub enum VaultClientError {
     /// The helper did not finish its handshake or report its confinement in time.
     #[error("the Vault client did not start in time")]
     StartTimeout,
-    /// The helper is another build of my-cm.
-    #[error("the Vault client is another version of my-cm")]
+    /// The helper is another build of Asya Connect.
+    #[error("the Vault client is another version of Asya Connect")]
     VersionMismatch,
     /// The helper could not confine itself, or failed.
     #[error("the Vault client failed: {}", plain(.report.detail.as_str()))]
@@ -283,7 +285,7 @@ pub enum VaultClientError {
     },
     /// A credential could not be handed over (the kernel refused the `memfd`).
     #[error("the credential could not be handed to the Vault client")]
-    Handover(#[source] my_cm_ipc::Error),
+    Handover(#[source] asya_connect_ipc::Error),
     /// A value is outside what the protocol to the helper carries (longer than its bound).
     #[error("the {what} cannot be sent to the Vault client: it is out of bounds")]
     OutOfBounds {
@@ -662,7 +664,7 @@ impl VaultClient {
         id: u64,
         address: &VaultAddress,
     ) -> Result<BrokeredSocket, VaultClientError> {
-        let session = my_cm_broker::SessionId(id);
+        let session = asya_connect_broker::SessionId(id);
         let connection = match address.connect_target() {
             ConnectTarget::Addresses(addresses) => {
                 let target = Target::parse(&address.host().to_string(), address.port())?;
@@ -688,13 +690,13 @@ impl VaultClient {
     ) -> Result<VaultAnswer, VaultClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let ServerTrust::CaFile(pem) = &server.trust
-            && pem.len() > my_cm_ipc::vault::MAX_CA_FILE_BYTES
+            && pem.len() > asya_connect_ipc::vault::MAX_CA_FILE_BYTES
         {
             return Err(VaultClientError::OutOfBounds { what: "CA file" });
         }
         let allow_reduced = self.config.reduced_isolation == ReducedIsolation::Allow;
         if !allow_reduced {
-            let support = tokio::task::spawn_blocking(my_cm_sandbox::probe)
+            let support = tokio::task::spawn_blocking(asya_connect_sandbox::probe)
                 .await
                 .map_err(|_| VaultClientError::Interrupted)?;
             if !support.full_isolation_possible() {
@@ -810,20 +812,20 @@ impl VaultClient {
         let started = tokio::time::timeout(start, async {
             let client = HelperClient::handshake(main_end, PROTOCOL_VERSION, start).await?;
             let first = client.recv().await?;
-            Ok::<_, my_cm_ipc::Error>((client, first))
+            Ok::<_, asya_connect_ipc::Error>((client, first))
         })
         .await;
         let (client, first) = match started {
             Ok(Ok(pair)) => pair,
-            Ok(Err(my_cm_ipc::Error::Closed)) => {
+            Ok(Err(asya_connect_ipc::Error::Closed)) => {
                 let exit = process.end(Some(self.config.timeouts.shutdown_grace)).await;
                 return Err(VaultClientError::HelperEnded { exit });
             }
-            Ok(Err(my_cm_ipc::Error::VersionMismatch { .. })) => {
+            Ok(Err(asya_connect_ipc::Error::VersionMismatch { .. })) => {
                 process.end(None).await;
                 return Err(VaultClientError::VersionMismatch);
             }
-            Ok(Err(my_cm_ipc::Error::Timeout)) | Err(_) => {
+            Ok(Err(asya_connect_ipc::Error::Timeout)) | Err(_) => {
                 process.end(None).await;
                 return Err(VaultClientError::StartTimeout);
             }
@@ -842,7 +844,7 @@ impl VaultClient {
                 process.end(None).await;
                 return Err(protocol(format!(
                     "{} before Ready",
-                    my_cm_ipc::HelperMessage::name(&other)
+                    asya_connect_ipc::HelperMessage::name(&other)
                 )));
             }
         };
@@ -982,9 +984,9 @@ enum Ended {
     Error(VaultClientError),
 }
 
-fn channel_error(error: my_cm_ipc::Error) -> Ended {
+fn channel_error(error: asya_connect_ipc::Error) -> Ended {
     match error {
-        my_cm_ipc::Error::Closed => Ended::Closed,
+        asya_connect_ipc::Error::Closed => Ended::Closed,
         other => Ended::Error(protocol(other.to_string())),
     }
 }
@@ -1015,7 +1017,7 @@ pub struct TokenStatus {
     pub display_name: String,
 }
 
-fn token_lease(lease: my_cm_ipc::vault::Lease) -> TokenLease {
+fn token_lease(lease: asya_connect_ipc::vault::Lease) -> TokenLease {
     TokenLease::new(
         Duration::from_secs(lease.ttl_secs()),
         lease.renewable(),
@@ -1070,7 +1072,7 @@ fn plain_server_messages(messages: ServerMessages) -> ServerMessages {
 
 /// A failure with every text in it made plain.
 fn plain_failure(failure: VaultFailure) -> VaultFailure {
-    use my_cm_ipc::vault::OidcProblem as O;
+    use asya_connect_ipc::vault::OidcProblem as O;
     match failure {
         VaultFailure::Server {
             kind,
@@ -1119,7 +1121,7 @@ fn plain_map<const N: usize, const V: usize, const M: usize>(
 }
 
 fn kv_secret(
-    fields: BoundedVec<my_cm_ipc::vault::KvField, { my_cm_ipc::vault::MAX_FIELDS }>,
+    fields: BoundedVec<asya_connect_ipc::vault::KvField, { asya_connect_ipc::vault::MAX_FIELDS }>,
     version: &VersionInfo,
 ) -> Result<KvSecret, VaultClientError> {
     let mut map = BTreeMap::new();
@@ -1170,33 +1172,36 @@ fn sign_message(
 ) -> Result<SshSign, VaultClientError> {
     let too_many = || {
         VaultClientError::Vault(VaultFailure::Certificate(
-            my_cm_ipc::vault::CertificateProblem::TooMany,
+            asya_connect_ipc::vault::CertificateProblem::TooMany,
         ))
     };
     let bad_key = || {
         VaultClientError::Vault(VaultFailure::Certificate(
-            my_cm_ipc::vault::CertificateProblem::BadPublicKey,
+            asya_connect_ipc::vault::CertificateProblem::BadPublicKey,
         ))
     };
-    let key_bytes = |key: &PublicKey| -> Result<my_cm_ipc::vault::KeyBytes, VaultClientError> {
-        BoundedVec::new(key.to_wire().map_err(|_| bad_key())?).map_err(|_| bad_key())
-    };
+    let key_bytes =
+        |key: &PublicKey| -> Result<asya_connect_ipc::vault::KeyBytes, VaultClientError> {
+            BoundedVec::new(key.to_wire().map_err(|_| bad_key())?).map_err(|_| bad_key())
+        };
     let bad_extension = || {
         VaultClientError::Vault(VaultFailure::Certificate(
-            my_cm_ipc::vault::CertificateProblem::BadExtension,
+            asya_connect_ipc::vault::CertificateProblem::BadExtension,
         ))
     };
     let extensions = match &request.extensions {
-        my_cm_hashivault::Extensions::RoleDefault { accepted } => SignExtensions::RoleDefault {
-            accepted: BoundedVec::new(
-                accepted
-                    .iter()
-                    .map(|name| BoundedString::new(name.as_str()).map_err(|_| bad_extension()))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-            .map_err(|_| too_many())?,
-        },
-        my_cm_hashivault::Extensions::Exactly(pairs) => SignExtensions::Exactly(
+        asya_connect_hashivault::Extensions::RoleDefault { accepted } => {
+            SignExtensions::RoleDefault {
+                accepted: BoundedVec::new(
+                    accepted
+                        .iter()
+                        .map(|name| BoundedString::new(name.as_str()).map_err(|_| bad_extension()))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+                .map_err(|_| too_many())?,
+            }
+        }
+        asya_connect_hashivault::Extensions::Exactly(pairs) => SignExtensions::Exactly(
             BoundedVec::new(
                 pairs
                     .iter()
@@ -1222,7 +1227,7 @@ fn sign_message(
                 .map(|p| {
                     BoundedString::new(p.as_str()).map_err(|_| {
                         VaultClientError::Vault(VaultFailure::Certificate(
-                            my_cm_ipc::vault::CertificateProblem::BadPrincipal,
+                            asya_connect_ipc::vault::CertificateProblem::BadPrincipal,
                         ))
                     })
                 })
@@ -1253,11 +1258,12 @@ fn checked_certificate(
     let pairs = |map: &BTreeMap<String, String>| -> Vec<(String, String)> {
         map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     };
-    let helper_pairs = |list: &my_cm_ipc::vault::CertificateOptions| -> Vec<(String, String)> {
-        list.iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
-            .collect()
-    };
+    let helper_pairs =
+        |list: &asya_connect_ipc::vault::CertificateOptions| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
+                .collect()
+        };
     let agrees = certificate.serial() == info.serial
         && certificate.key_id() == info.key_id.as_str()
         && certificate
@@ -1283,7 +1289,7 @@ mod tests {
     fn failures_are_made_plain_whatever_the_helper_sent() {
         let hostile = BoundedString::truncating("denied\u{1b}[31m\u{202e}red");
         let failure = plain_failure(VaultFailure::Server {
-            kind: my_cm_ipc::vault::ServerProblem::PermissionDenied,
+            kind: asya_connect_ipc::vault::ServerProblem::PermissionDenied,
             status: 403,
             messages: ServerMessages {
                 messages: BoundedVec::new(vec![hostile]).unwrap_or_default(),

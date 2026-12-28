@@ -11,7 +11,7 @@ use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::COUNT;
 use alacritty_terminal::term::{Config, Osc52, TermMode};
-use my_cm_ipc::{BoundedString, BoundedVec};
+use asya_connect_ipc::{BoundedString, BoundedVec};
 use thiserror::Error;
 use vte::ansi::{self, CursorShape as VteCursorShape, Processor, Timeout};
 

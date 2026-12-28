@@ -2,7 +2,7 @@
 //! each is a [`FoundSecret`] that wipes itself when dropped and prints as `[REDACTED]`, which the
 //! interface offers to keep in the user's vault (ARCHITECTURE 3.3).
 
-use my_cm_model::{CredentialName, KeyPath, UserName};
+use asya_connect_model::{CredentialName, KeyPath, UserName};
 use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 

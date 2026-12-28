@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-worker"
-description = "my-cm's confined session worker and the contract the main process starts it by"
+name = "asya-connect-worker"
+description = "Asya Connect's confined session worker and the contract the main process starts it by"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,36 +14,36 @@ autobins = false
 workspace = true
 
 [features]
-# Builds `my-cm-test-worker`, the misbehaving worker of the tests. It changes nothing in the
-# library or in `my-cm-worker`; only this package's dev-dependency on itself turns it on.
+# Builds `asya-connect-test-worker`, the misbehaving worker of the tests. It changes nothing in the
+# library or in `asya-connect-worker`; only this package's dev-dependency on itself turns it on.
 test-support = []
 
 # The worker the application ships.
 [[bin]]
-name = "my-cm-worker"
+name = "asya-connect-worker"
 path = "src/main.rs"
 
 # The tests' misbehaving worker; never installed.
 [[bin]]
-name = "my-cm-test-worker"
+name = "asya-connect-test-worker"
 path = "src/test_worker/main.rs"
 required-features = ["test-support"]
-# The shared worker code's unit tests run once, in `my-cm-worker`.
+# The shared worker code's unit tests run once, in `asya-connect-worker`.
 test = false
 
 [dependencies]
 # The vault-client role: one request to a Vault or OpenBao server, and the public keys of a
 # signing request.
-my-cm-hashivault = { path = "../hashivault" }
-my-cm-hostkeys = { path = "../hostkeys" }
+asya-connect-hashivault = { path = "../hashivault" }
+asya-connect-hostkeys = { path = "../hostkeys" }
 # The resolver role: the broker's resolver helper runs in this executable.
-my-cm-broker = { path = "../broker" }
+asya-connect-broker = { path = "../broker" }
 # The channel to the main process: handshake, Ready and Fatal reports, commands.
-my-cm-ipc = { path = "../ipc" }
+asya-connect-ipc = { path = "../ipc" }
 # The portal role: the portal helper runs in this executable.
-my-cm-platform = { path = "../platform" }
+asya-connect-platform = { path = "../platform" }
 # Confinement: `confine` with the role's policy before anything is read from a server.
-my-cm-sandbox = { path = "../sandbox" }
+asya-connect-sandbox = { path = "../sandbox" }
 # `_exit` in the panic hook, which must end the process without running any more of its code
 # (rustix offers it only in its unstable `runtime` module), and `fcntl` on a bare descriptor
 # number before it may be borrowed.
@@ -61,16 +61,16 @@ zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 # The lifecycle tests drive both binaries through the main process's session manager.
-my-cm-core = { path = "../core" }
-# Builds `my-cm-test-worker` for this package's tests (and only for them).
-my-cm-worker = { path = ".", features = ["test-support"] }
+asya-connect-core = { path = "../core" }
+# Builds `asya-connect-test-worker` for this package's tests (and only for them).
+asya-connect-worker = { path = ".", features = ["test-support"] }
 # Folders for the test worker's behaviour links, inside the target folder.
 tempfile.workspace = true
 proptest = { workspace = true, features = ["std"] }
 rustix = { workspace = true, features = ["std", "net", "process", "fs", "rand"] }
 # `signal`: the workers these tests start are built with Tokio's signal driver, as in any build
-# together with a crate that turns on tokio's `signal` or `process` feature (my-cm's interface:
-# `signal`; zbus's `tokio` feature: `process`), so the sandbox is tested against it.
+# together with a crate that turns on tokio's `signal` or `process` feature (Asya Connect's
+# interface: `signal`; zbus's `tokio` feature: `process`), so the sandbox is tested against it.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros", "sync", "signal", "io-util"] }
 # The portal role's test: a fake portal on a private bus (platform's own test helpers).
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
@@ -82,7 +82,7 @@ http = { workspace = true, features = ["std"] }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-my-cm-broker = { path = "../broker" }
+asya-connect-broker = { path = "../broker" }
 rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = { workspace = true, features = ["std"] }

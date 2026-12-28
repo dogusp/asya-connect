@@ -2,8 +2,8 @@
 
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
 
-use my_cm_ipc::Channel;
-use my_cm_worker::CHANNEL_FD;
+use asya_connect_ipc::Channel;
+use asya_connect_worker::CHANNEL_FD;
 use rustix::io::FdFlags;
 
 /// Why the channel could not be taken.

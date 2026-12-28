@@ -1,17 +1,17 @@
-# The my-cm vault format
+# The Asya Connect vault format
 
 Format version **1**. Written 2026-12-22 together with its implementation, `crates/vault`
-(package `my-cm-vault`), and its test vectors, `crates/vault/tests/vectors/`. The decisions behind
-it are in ARCHITECTURE section 3.2; this document is precise enough to write a compatible reader
-and writer from, and the vectors let such an implementation check itself.
+(package `asya-connect-vault`), and its test vectors, `crates/vault/tests/vectors/`. The decisions
+behind it are in ARCHITECTURE section 3.2; this document is precise enough to write a compatible
+reader and writer from, and the vectors let such an implementation check itself.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. All integers are unsigned
 and big-endian. "Bytes `a..b`" means the bytes from offset `a` up to, not including, `b`.
 
 ## 1. What the vault is
 
-One file per user, `$XDG_DATA_HOME/my-cm/vault.mycm`, never inside a source folder. It holds the
-user's credentials: passwords, SSH private keys with their passphrases, passphrases of keys kept
+One file per user, `$XDG_DATA_HOME/asya-connect/vault.asyc`, never inside a source folder. It holds
+the user's credentials: passwords, SSH private keys with their passphrases, passphrases of keys kept
 elsewhere, API tokens, each under a unique name that connections refer to.
 
 ```
@@ -52,7 +52,7 @@ messages than a vault will ever encrypt under one key.
 
 ```
 offset  size  field
-     0     8  magic            "MYCMVLT" 0x00  (4d 59 43 4d 56 4c 54 00)
+     0     8  magic            "ASYCVLT" 0x00  (41 53 59 43 56 4c 54 00)
      8     2  format version   1
     10     2  flags            0
     12    16  vault id         random, fixed for the vault's life
@@ -179,7 +179,7 @@ indefinite length, a head longer than its shortest form, a tag, a float or a big
 integer belongs, and an optional field that is present but empty (`hosts` as `[]`, `notes`,
 `user`, `public_key`, `certificate` or `key_file` as `""`: a writer leaves them out). The
 contents are therefore byte for byte the deterministic encoding of the values they decode to;
-my-cm's reader accepts only that form while it reads, and then encodes what it read again and
+Asya Connect's reader accepts only that form while it reads, and then encodes what it read again and
 compares the two. Version 1 is closed: any new field or kind is a new format version.
 
 ### 4.1 Limits
@@ -214,21 +214,22 @@ which only a writer enforces:
   Default_Ignorable_Code_Point: zero-width spaces, word joiners, byte order marks, tags, variation
   selectors, fillers…) except where real writing needs one (a joiner in an Indic conjunct, in
   Arabic-script joining or in an emoji sequence; an emoji presentation selector after an emoji; an
-  ideographic variation selector after a CJK ideograph). my-cm applies the connection model's
-  rule (`my_cm_model::is_plain_line`, ARCHITECTURE section 10.2), so an entry's name is exactly a
-  valid credential name, the name connections refer to it by; notes are checked line by line.
+  ideographic variation selector after a CJK ideograph). Asya Connect applies the connection model's
+  rule (`asya_connect_model::is_plain_line`, ARCHITECTURE section 10.2), so an entry's name is
+  exactly a valid credential name, the name connections refer to it by; notes are checked line by
+  line.
 
 The second part depends on the Unicode version a writer was built with. A reader does not apply
-it, so a vault written by an older my-cm under an older Unicode always opens; the contents are
-authenticated with the vault key, so only a writer holding that key can have put anything there.
+it, so a vault written by an older Asya Connect under an older Unicode always opens; the contents
+are authenticated with the vault key, so only a writer holding that key can have put anything there.
 
 ## 5. Opening
 
 A reader MUST perform these checks in this order and stop at the first failure. Nothing of the
 contents is returned unless every step succeeded.
 
-Before step 1, my-cm opens and checks the vault's folder (section 9.1) and, when the folder does
-not exist or neither the vault file nor its backup is in it, answers *not found* without
+Before step 1, Asya Connect opens and checks the vault's folder (section 9.1) and, when the folder
+does not exist or neither the vault file nor its backup is in it, answers *not found* without
 creating anything (not the folder, not even the lock file). It opens every file of the vault
 relative to the folder it checked, without following a symbolic link and without blocking, and
 reads only a regular file: anything else in a vault file's place (a folder, a link, a FIFO, a
@@ -267,16 +268,16 @@ became of the backup: there is none, it is damaged too (and how), or it did not 
 The next save after a recovery moves the damaged file aside as `<vault>.damaged-<unix seconds>`
 before writing a sound vault file, with `renameat2(RENAME_NOREPLACE)` so it never replaces an
 earlier one (`-1`, `-2`… are added within the same second); a file that could not be read is
-never deleted by my-cm. It still opens with the password or keyring key it had then, to the
+never deleted by Asya Connect. It still opens with the password or keyring key it had then, to the
 contents of then, so the interface lists such copies and offers to delete them once the user has
 checked the recovered vault.
 
 ### 5.2 Finishing an interrupted save
 
-After a successful open (not after a recovery), my-cm removes the temporary files an interrupted
-save left (`.tmp`, `.bak.tmp`; the lock says no save is running), then reads the backup's header
-(no key derivation). When the backup is not this vault's previous version as an ordinary save
-leaves it, it is retired at once, by saving (section 8.4):
+After a successful open (not after a recovery), Asya Connect removes the temporary files an
+interrupted save left (`.tmp`, `.bak.tmp`; the lock says no save is running), then reads the
+backup's header (no key derivation). When the backup is not this vault's previous version as an
+ordinary save leaves it, it is retired at once, by saving (section 8.4):
 
 - its password slot differs from the vault file's (a crash came after a password change or a key
   rotation had replaced the vault file, before it replaced the backup);
@@ -297,23 +298,23 @@ is reported with it, and the next save retires the backup.
 | Floor (RFC 9106's second recommendation) | 64 MiB (65,536 KiB) | 3 | 4 |
 | Accepted by a reader | 65,536 to 1,048,576 KiB | 3 to 10 | exactly 4 |
 
-The floor is written only when the machine cannot spare the default: my-cm uses the default when
-it is at most a quarter of the memory available, otherwise the floor. A reader refuses anything
+The floor is written only when the machine cannot spare the default: Asya Connect uses the default
+when it is at most a quarter of the memory available, otherwise the floor. A reader refuses anything
 weaker than the floor, and anything above 1 GiB or 10 passes, so a hostile file cannot make
 opening it exhaust the machine (the worst accepted cost is about 13 times the default). The
 parameters were measured on the reference machine in M0 (`research/m0/vault-kdf/`).
 
-**Memory available.** Before every derivation my-cm compares the memory it needs with what the
-system can give now: `MemAvailable` from `/proc/meminfo`, lowered to the headroom
+**Memory available.** Before every derivation Asya Connect compares the memory it needs with what
+the system can give now: `MemAvailable` from `/proc/meminfo`, lowered to the headroom
 (`memory.max` minus `memory.current`) of the process's cgroup v2 and of each of its ancestors.
 When it does not fit, the derivation is not started and the user is told how much is needed and
 how much is available (*not enough memory*), rather than the system's out-of-memory killer
-ending my-cm halfway. When neither figure can be read, the derivation is tried. Its memory is
+ending Asya Connect halfway. When neither figure can be read, the derivation is tried. Its memory is
 then allocated fallibly, so a machine that still cannot give it gets an error (*out of memory*),
 not an abort.
 
 **Upgrading.** The parameters live in the password slot, so they can be raised without breaking
-anything: when a vault's parameters are weaker than what the machine can now afford, my-cm
+anything: when a vault's parameters are weaker than what the machine can now afford, Asya Connect
 changes the password to the same password with the new parameters right after unlocking
 (section 8.3: a new salt and a new vault key), and the previous file is not kept as the backup.
 
@@ -433,11 +434,11 @@ resolved once, when it is opened, so the files sit next to the real file):
 
 | File | What |
 | --- | --- |
-| `vault.mycm` | the vault |
-| `vault.mycm.bak` | the previous version |
-| `vault.mycm.tmp`, `vault.mycm.bak.tmp` | being written; removed or replaced by the next save |
-| `vault.mycm.lock` | an exclusive `flock` held while the vault is open; a second my-cm is refused |
-| `vault.mycm.damaged-<seconds>[-<n>]` | a damaged vault file moved aside after a recovery (section 5.1) |
+| `vault.asyc` | the vault |
+| `vault.asyc.bak` | the previous version |
+| `vault.asyc.tmp`, `vault.asyc.bak.tmp` | being written; removed or replaced by the next save |
+| `vault.asyc.lock` | an exclusive `flock` held while the vault is open; a second Asya Connect is refused |
+| `vault.asyc.damaged-<seconds>[-<n>]` | a damaged vault file moved aside after a recovery (section 5.1) |
 
 Every file is created with mode 0600.
 
@@ -505,7 +506,7 @@ the old keyring key the same way.
 | in use | another process holds the lock | — |
 | wrong password, empty password | the password does not open the password slot | no |
 | wrong keyring key, no keyring slot | the keyring key does not open the keyring slot, or there is none | no |
-| unsupported version | written by a newer my-cm; left untouched | no |
+| unsupported version | written by a newer Asya Connect; left untouched | no |
 | parameters rejected | the password slot's Argon2id parameters are outside the bounds | no |
 | damaged (missing, truncated, not a vault, too large, checksum, malformed, authentication failed, invalid contents) | the file cannot be used | yes |
 | changed on disk | something else wrote the vault file since it was opened; nothing written | — |
@@ -547,10 +548,11 @@ logged and shown as it is.
 ## 12. What this format does not protect
 
 - **Anyone who can write the user's data folder** can replace the vault with another one, or with
-  an older version of itself (a rollback is not detected, except while my-cm has the vault open:
-  *changed on disk*). Such an attacker runs as the user and is out of scope (ARCHITECTURE 10.4).
-- **What the file reveals without a key**: that it is a my-cm vault, its id, how often it was
-  saved, whether the keyring can open it, the Argon2id parameters, and the size of the contents
+  an older version of itself (a rollback is not detected, except while Asya Connect has the vault
+  open: *changed on disk*). Such an attacker runs as the user and is out of scope (ARCHITECTURE
+  10.4).
+- **What the file reveals without a key**: that it is an Asya Connect vault, its id, how often it
+  was saved, whether the keyring can open it, the Argon2id parameters, and the size of the contents
   (so roughly how many credentials it holds). Nothing else: names, kinds, notes and hosts are
   encrypted.
 - **A removed way to open the vault** still opens any copy taken before it was removed (a backup

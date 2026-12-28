@@ -1,8 +1,8 @@
-//! my-cm's own credential vault (ARCHITECTURE section 3.2; the format is specified in
+//! Asya Connect's own credential vault (ARCHITECTURE section 3.2; the format is specified in
 //! `docs/VAULT-FORMAT.md`, with test vectors in `crates/vault/tests/vectors/`).
 //!
-//! One encrypted file per user holds every credential the user keeps in my-cm: passwords, SSH
-//! private keys with their passphrases, passphrases of keys kept elsewhere, API tokens.
+//! One encrypted file per user holds every credential the user keeps in Asya Connect: passwords,
+//! SSH private keys with their passphrases, passphrases of keys kept elsewhere, API tokens.
 //!
 //! - A random 256-bit **vault key** encrypts the contents with XChaCha20-Poly1305; the whole
 //!   header is the associated data, so any change to the file is refused, never half-read.
@@ -26,13 +26,13 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use my_cm_vault::{KdfParams, Secret, SecretBytes, Vault};
+//! use asya_connect_vault::{KdfParams, Secret, SecretBytes, Vault};
 //! use secrecy::SecretString;
 //!
-//! # fn main() -> Result<(), my_cm_vault::VaultError> {
-//! let path = Path::new("/home/user/.local/share/my-cm/vault.mycm");
+//! # fn main() -> Result<(), asya_connect_vault::VaultError> {
+//! let path = Path::new("/home/user/.local/share/asya-connect/vault.asyc");
 //! let password = SecretString::from("correct horse battery staple");
-//! let available = my_cm_vault::available_memory().unwrap_or(0);
+//! let available = asya_connect_vault::available_memory().unwrap_or(0);
 //! let mut vault = Vault::create(path, &password, KdfParams::for_available_memory(available))?;
 //! vault.add(
 //!     "team-deploy",

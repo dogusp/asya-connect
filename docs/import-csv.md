@@ -1,8 +1,8 @@
 # Importing connections from CSV
 
-my-cm reads a list of connections from a CSV file: a spreadsheet saved as CSV, or the output of
-a script or of a tool my-cm has no reader for. This is the format `crates/import` (`csv.rs`)
-reads; ARCHITECTURE section 3.3 has the decisions behind imports.
+Asya Connect reads a list of connections from a CSV file: a spreadsheet saved as CSV, or the output
+of a script or of a tool Asya Connect has no reader for. This is the format `crates/import`
+(`csv.rs`) reads; ARCHITECTURE section 3.3 has the decisions behind imports.
 
 ## The file
 

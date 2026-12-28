@@ -5,8 +5,8 @@
 
 #![no_main]
 
+use asya_connect_sources::{parse_connection, parse_folder, render_connection, render_folder};
 use libfuzzer_sys::fuzz_target;
-use my_cm_sources::{parse_connection, parse_folder, render_connection, render_folder};
 
 /// The default file limit (ARCHITECTURE section 3.1).
 const MAX: u64 = 64 * 1024;

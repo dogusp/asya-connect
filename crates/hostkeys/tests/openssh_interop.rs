@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64ct::{Base64, Encoding};
-use my_cm_hostkeys::{
+use asya_connect_hostkeys::{
     CertificateOutcome, CertificateProblem, HostKey, KeyError, KnownHosts, Line, PublicKey,
     RevokedKey, Snapshot, Source, Target, TrustedBy, Verdict, lines,
 };
+use base64ct::{Base64, Encoding};
 
 fn ssh_keygen(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("ssh-keygen")
@@ -41,8 +41,8 @@ fn ssh_keygen(dir: &Path, args: &[&str]) -> String {
 
 /// Whether the installed OpenSSH knows ML-DSA keys (OpenSSH 10.1 and later; Ubuntu 26.04's
 /// does not). Where it does not, the ML-DSA cases cannot be compared with it and are left out
-/// with a note; `MY_CM_REQUIRE_ML_DSA=1` (set in CI's Fedora job) turns that into a failure, so
-/// they are never left out where they are meant to run.
+/// with a note; `ASYA_CONNECT_REQUIRE_ML_DSA=1` (set in CI's Fedora job) turns that into a failure,
+/// so they are never left out where they are meant to run.
 fn openssh_has_ml_dsa() -> bool {
     let output = Command::new("ssh")
         .arg("-Q")
@@ -54,8 +54,8 @@ fn openssh_has_ml_dsa() -> bool {
         .any(|name| name == "ssh-mldsa44-ed25519");
     if !has {
         assert!(
-            std::env::var_os("MY_CM_REQUIRE_ML_DSA").is_none(),
-            "MY_CM_REQUIRE_ML_DSA is set but this OpenSSH has no ML-DSA keys"
+            std::env::var_os("ASYA_CONNECT_REQUIRE_ML_DSA").is_none(),
+            "ASYA_CONNECT_REQUIRE_ML_DSA is set but this OpenSSH has no ML-DSA keys"
         );
         eprintln!("note: this OpenSSH has no ML-DSA keys; its ML-DSA cases are not compared");
     }
@@ -151,8 +151,8 @@ fn our_find(contents: &[u8], name: &str) -> Vec<(usize, String)> {
             Line::Entry(entry) if entry.matches(name) == Ok(true) => {
                 let marker = match entry.marker() {
                     None => "",
-                    Some(my_cm_hostkeys::Marker::Revoked) => "REVOKED",
-                    Some(my_cm_hostkeys::Marker::CertAuthority) => "CA",
+                    Some(asya_connect_hostkeys::Marker::Revoked) => "REVOKED",
+                    Some(asya_connect_hostkeys::Marker::CertAuthority) => "CA",
                 };
                 Some((number, marker.to_owned()))
             }
@@ -545,7 +545,7 @@ fn sha1_rsa_certificate_signatures_are_never_accepted() {
     let target = Target::new("web.example.org", 22).unwrap();
     let snapshot = setup.snapshot(&[setup.ca_line("*")]);
     for allowed in [
-        my_cm_hostkeys::DEFAULT_CA_SIGNATURE_ALGORITHMS,
+        asya_connect_hostkeys::DEFAULT_CA_SIGNATURE_ALGORITHMS,
         "ssh-rsa,rsa-sha2-256",
     ] {
         let check = snapshot.check_with(&target, &offered, now(), allowed);
@@ -583,7 +583,7 @@ fn the_store_trusts_replaces_and_forgets_atomically() {
     );
     fs::write(&user_file, &user_text).unwrap();
     let store = KnownHosts::new(
-        dir.path().join("data/my-cm/known_hosts"),
+        dir.path().join("data/asya-connect/known_hosts"),
         vec![user_file.clone()],
         vec![dir.path().join("missing")],
     );
@@ -602,7 +602,7 @@ fn the_store_trusts_replaces_and_forgets_atomically() {
     assert_eq!(
         own,
         format!(
-            "[web.example.org]:2222 {} my-cm-added:2026-12-02T09:32:44Z\n",
+            "[web.example.org]:2222 {} asya-connect-added:2026-12-02T09:32:44Z\n",
             a.to_openssh().unwrap()
         )
     );
@@ -628,7 +628,7 @@ fn the_store_trusts_replaces_and_forgets_atomically() {
             assert_eq!(saved.len(), 1);
             assert_eq!(saved[0].key, a);
             assert_eq!(saved[0].added, Some(1_796_203_964));
-            assert_eq!(saved[0].entry.source, Source::MyCm);
+            assert_eq!(saved[0].entry.source, Source::AsyaConnect);
             assert_eq!(saved[0].entry.line, 1);
         }
         other => panic!("{other:?}"),
@@ -680,7 +680,7 @@ fn names_openssh_would_not_record_are_refused() {
         assert!(
             matches!(
                 store.trust(&target, &a, now()),
-                Err(my_cm_hostkeys::KnownHostsError::UnsavableHostName)
+                Err(asya_connect_hostkeys::KnownHostsError::UnsavableHostName)
             ),
             "{name}"
         );

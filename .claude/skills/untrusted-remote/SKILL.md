@@ -1,6 +1,6 @@
 ---
 name: untrusted-remote
-description: How my-cm handles what comes from the other side: terminal output and escape sequences, server banners, clipboard sync, file transfer names, remote displays, imported connection files and opened URLs. Read before touching any of them.
+description: How Asya Connect handles what comes from the other side: terminal output and escape sequences, server banners, clipboard sync, file transfer names, remote displays, imported connection files and opened URLs. Read before touching any of them.
 ---
 
 # Untrusted remote

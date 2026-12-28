@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Shapes
-import MyCm
+import AsyaConnect
 
 // A session's state by shape, never by colour alone (DESIGN.md, principle 2): a filled circle
 // when connected, a ring while connecting, a triangle when lost or failed. `mark` is the core's

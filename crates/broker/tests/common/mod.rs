@@ -8,7 +8,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use my_cm_broker::{RESOLVER_HELPER_FD, ResolverHelper, run_resolver_helper};
+use asya_connect_broker::{RESOLVER_HELPER_FD, ResolverHelper, run_resolver_helper};
 
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -29,7 +29,7 @@ pub(crate) fn helper_from(
     role: &str,
 ) -> Result<ResolverHelper, Box<dyn std::error::Error>> {
     Ok(ResolverHelper::new(
-        my_cm_sandbox::WorkerProgram::open(program)?,
+        asya_connect_sandbox::WorkerProgram::open(program)?,
         [HELPER_ROLE, role],
     ))
 }

@@ -188,7 +188,7 @@ function xopen(key, nonce24, aad, sealed) {
 
 // ----- The vault format, version 1 -----
 
-const MAGIC = Buffer.from("MYCMVLT\0", "latin1");
+const MAGIC = Buffer.from("ASYCVLT\0", "latin1");
 
 function secretValue(s) {
   const b = (field) => (s[field] === undefined ? undefined : new Bytes(unhex(s[field])));

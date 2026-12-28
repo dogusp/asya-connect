@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // The keyboard focus ring: an accent outline on the control's own shape (DESIGN.md,
 // principle 11). The control shows it while it has focus from the keyboard.

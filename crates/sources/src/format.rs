@@ -5,12 +5,12 @@
 //! before it is parsed, every known key is checked by the model's types, and any error names the
 //! key it is about. Keys it does not know are kept: they are listed (for the editor's Advanced
 //! page), and a rewrite leaves them, and the comments around every key, where they were, so a
-//! newer my-cm's fields survive an older one. TOML is parsed by `toml_edit`, which is memory
+//! newer Asya Connect's fields survive an older one. TOML is parsed by `toml_edit`, which is memory
 //! safe and limits nesting by default.
 
 use std::str::FromStr;
 
-use my_cm_model::{
+use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, FieldProblem, Folder,
     FolderId, Forward, Host, KeyPath as KeyFilePath, Name, Notes, Port, Protocol, ProxyCommand,
     RdpGateway, RdpScreen, RdpSettings, RdpShare, ScreenSize, Settings, SshSettings, SshSignIn,
@@ -262,7 +262,7 @@ fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
 /// is.
 fn plain_message(message: &str) -> String {
     let message: String = message.trim().chars().take(MAX_MESSAGE_CHARS).collect();
-    my_cm_model::sanitize_line(&message)
+    asya_connect_model::sanitize_line(&message)
 }
 
 /// Notes as read from a file: line ends written as CRLF (a file edited on Windows) become `\n`.
@@ -295,7 +295,7 @@ impl Found {
 
     /// Warns when free text (notes, a command) looks like it holds a secret.
     fn check_text(&mut self, path: &KeyPath, text: Option<&str>) {
-        if text.is_some_and(my_cm_model::looks_like_secret) {
+        if text.is_some_and(asya_connect_model::looks_like_secret) {
             self.warnings
                 .push(FileWarning::SecretLikeValue(path.as_str().to_owned()));
         }
@@ -316,7 +316,7 @@ impl Found {
 /// `ssh.a.b` two).
 fn shown_key(key: &str) -> String {
     let cut: String = key.chars().take(MAX_UNKNOWN_KEY_CHARS).collect();
-    let plain = my_cm_model::sanitize_line(&cut);
+    let plain = asya_connect_model::sanitize_line(&cut);
     let bare = !plain.is_empty()
         && plain
             .chars()
@@ -786,7 +786,8 @@ fn write_ssh(ssh: &mut Table, settings: &SshSettings) {
 }
 
 /// Writes the tunnel list. Each tunnel is written over the table that had its id before, so the
-/// keys a newer my-cm wrote into a tunnel stay with that tunnel however the list was reordered.
+/// keys a newer Asya Connect wrote into a tunnel stay with that tunnel however the list was
+/// reordered.
 fn write_tunnels(ssh: &mut Table, tunnels: &[Tunnel]) {
     let mut old: Vec<(String, Table)> = match ssh.remove("tunnels") {
         Some(Item::ArrayOfTables(array)) => array.into_iter().filter_map(with_id).collect(),
@@ -929,7 +930,7 @@ host = "web-01.example.org"
 port = 22 # moved from 2222 in May
 user = "deploy"
 notes = "Nginx front end"
-colour = "blue" # a key from a newer my-cm
+colour = "blue" # a key from a newer Asya Connect
 
 [ssh]
 sign_in = "credential"
@@ -1020,7 +1021,7 @@ enabled = false
             text.contains("port = 2200 # moved from 2222 in May\n"),
             "{text}"
         );
-        assert!(text.contains("colour = \"blue\" # a key from a newer my-cm"));
+        assert!(text.contains("colour = \"blue\" # a key from a newer Asya Connect"));
         assert!(text.contains("future_option = 3"));
         assert!(
             !text.contains("credential"),
@@ -1121,10 +1122,10 @@ vnc = { view_only = true, extra = 1 }
             (
                 "listen_port = 1080",
                 "listen_port = 5432",
-                FileError::Check(vec![my_cm_model::FieldError::new(
-                    my_cm_model::Field::Tunnel {
+                FileError::Check(vec![asya_connect_model::FieldError::new(
+                    asya_connect_model::Field::Tunnel {
                         index: 1,
-                        part: my_cm_model::TunnelField::ListenPort,
+                        part: asya_connect_model::TunnelField::ListenPort,
                     },
                     FieldProblem::DuplicateListener,
                 )]),
@@ -1216,7 +1217,7 @@ host = "example.org"
             ]
         );
         for key in &parsed.unknown_keys {
-            assert!(my_cm_model::is_plain_line(key), "{key:?}");
+            assert!(asya_connect_model::is_plain_line(key), "{key:?}");
         }
         // The NUL does not hide the secret word.
         assert_eq!(

@@ -10,12 +10,12 @@
 
 mod common;
 
-use common::{FeedAll, Window, run, terminal};
-use my_cm_terminal::limits::{
+use asya_connect_terminal::limits::{
     MAX_COMBINING_MARKS, MAX_FRAMES_IN_FLIGHT, MAX_PENDING_REPLY_BYTES, ROWS_CHUNK_BUDGET,
 };
-use my_cm_terminal::wire::{ScrollRequest, TerminalCommand, TerminalOutput, TerminalSize};
-use my_cm_terminal::{Palette, Terminal};
+use asya_connect_terminal::wire::{ScrollRequest, TerminalCommand, TerminalOutput, TerminalSize};
+use asya_connect_terminal::{Palette, Terminal};
+use common::{FeedAll, Window, run, terminal};
 use proptest::prelude::*;
 
 #[test]
@@ -205,7 +205,7 @@ fn a_huge_row_is_split_into_bounded_chunks() {
             chunks += 1;
             assert!(bytes.len() <= ROWS_CHUNK_BUDGET, "{}", bytes.len());
         }
-        assert!(bytes.len() <= my_cm_ipc::MAX_PACKET_BYTES - 64);
+        assert!(bytes.len() <= asya_connect_ipc::MAX_PACKET_BYTES - 64);
     }
     assert!(chunks > 40, "{chunks}");
     let mut w = Window::new(&t);

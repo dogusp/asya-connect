@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-terminal"
-description = "The terminal core of my-cm's session workers: emulation, damage, input, selection and search"
+name = "asya-connect-terminal"
+description = "The terminal core of Asya Connect's session workers: emulation, damage, input, selection and search"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,9 +12,9 @@ publish.workspace = true
 alacritty_terminal.workspace = true
 cursor-icon.workspace = true
 # Bounded strings and lists for the messages (ARCHITECTURE section 2.4).
-my-cm-ipc = { path = "../ipc" }
+asya-connect-ipc = { path = "../ipc" }
 # The messages, the palette and the rules on server text, shared with the main process.
-my-cm-terminal-wire = { path = "../terminal-wire" }
+asya-connect-terminal-wire = { path = "../terminal-wire" }
 thiserror.workspace = true
 tracing.workspace = true
 unicode-width.workspace = true

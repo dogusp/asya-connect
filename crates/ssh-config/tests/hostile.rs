@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use my_cm_ssh_config::{
+use asya_connect_ssh_config::{
     AlgorithmList, ConfigError, LocalContext, MAX_HOST_LEN, MAX_HOST_NAMES, MemoryFiles, Power,
     Query, SshConfig, Unevaluated,
 };
@@ -26,7 +26,7 @@ fn local() -> LocalContext {
 
 /// The user's own configuration, held in memory.
 fn users_own(files: MemoryFiles) -> Result<SshConfig, ConfigError> {
-    my_cm_ssh_config::fuzzing::load_from(Arc::new(files), Path::new(USER), local())
+    asya_connect_ssh_config::fuzzing::load_from(Arc::new(files), Path::new(USER), local())
 }
 
 fn import(text: &str) -> SshConfig {
@@ -69,7 +69,7 @@ fn p02_owner_and_mode_are_checked_before_the_content_is_read() {
     );
     assert!(!format!("{error} {error:?}").contains("ghp_"));
     // The user's own file too, at load.
-    let error = my_cm_ssh_config::fuzzing::load_with_system_from(
+    let error = asya_connect_ssh_config::fuzzing::load_with_system_from(
         Arc::new(MemoryFiles::new().with_file(USER, "ghp_SECRETtoken123\n", 1000, 0o666)),
         Path::new(USER),
         None,
@@ -315,8 +315,8 @@ fn p12_an_import_never_reads_the_process_environment() {
     );
     // Not even a variable set by hand on the context.
     let config = SshConfig::from_text(
-        "Host *\n  IdentityFile /x/${MY_CM_TOKEN}\n",
-        local().with_variable("MY_CM_TOKEN", "secret-value"),
+        "Host *\n  IdentityFile /x/${ASYA_CONNECT_TOKEN}\n",
+        local().with_variable("ASYA_CONNECT_TOKEN", "secret-value"),
     )
     .unwrap();
     assert!(matches!(
@@ -326,9 +326,9 @@ fn p12_an_import_never_reads_the_process_environment() {
     // Debug output names variables, never their values.
     let shown = format!(
         "{:?} {config:?}",
-        local().with_variable("MY_CM_TOKEN", "secret-value")
+        local().with_variable("ASYA_CONNECT_TOKEN", "secret-value")
     );
-    assert!(shown.contains("MY_CM_TOKEN"));
+    assert!(shown.contains("ASYA_CONNECT_TOKEN"));
     assert!(!shown.contains("secret-value"));
 }
 
@@ -378,7 +378,7 @@ fn p16_variable_names_no_environment_can_hold_are_not_set() {
         "User ${=}\n",
         "User ${A\u{0}B}\n",
     ] {
-        let config = my_cm_ssh_config::fuzzing::load_from(
+        let config = asya_connect_ssh_config::fuzzing::load_from(
             Arc::new(MemoryFiles::new().with_file(USER, text, 1000, 0o600)),
             Path::new(USER),
             ctx.clone(),

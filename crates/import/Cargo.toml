@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-import"
-description = "Imports of my-cm: other connection managers' files turned into my-cm's connection model"
+name = "asya-connect-import"
+description = "Imports of Asya Connect: other connection managers' files turned into Asya Connect's connection model"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,9 +13,9 @@ workspace = true
 
 [dependencies]
 # The connection model the imports produce.
-my-cm-model = { path = "../model" }
+asya-connect-model = { path = "../model" }
 # `~/.ssh/config` and imported `ssh_config` files, read by our own reader (ARCHITECTURE 4.1).
-my-cm-ssh-config = { path = "../ssh-config" }
+asya-connect-ssh-config = { path = "../ssh-config" }
 # mRemoteNG's passwords: AES-256-GCM with a 128-bit nonce, the key by PBKDF2-HMAC-SHA1
 # (BouncyCastle's defaults, which mRemoteNG uses).
 aes-gcm = { workspace = true, features = ["aes", "zeroize"] }

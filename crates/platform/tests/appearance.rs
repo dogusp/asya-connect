@@ -6,12 +6,14 @@ mod common;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use common::{PrivateBus, TestResult, hung_name_owner};
-use my_cm_platform::appearance::{
+use asya_connect_platform::appearance::{
     Appearance, AppearanceError, AppearanceWatch, ColorScheme, Contrast, Theme,
 };
-use my_cm_platform::instance::{self, ActivationRequest, Claim, ClaimOptions, InstanceEvent};
-use my_cm_platform::{APP_ID, BusAddress, MAX_FAILURE_TEXT, SessionBus};
+use asya_connect_platform::instance::{
+    self, ActivationRequest, Claim, ClaimOptions, InstanceEvent,
+};
+use asya_connect_platform::{APP_ID, BusAddress, MAX_FAILURE_TEXT, SessionBus};
+use common::{PrivateBus, TestResult, hung_name_owner};
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, Variant};
 

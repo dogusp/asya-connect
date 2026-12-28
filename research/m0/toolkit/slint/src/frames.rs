@@ -101,7 +101,7 @@ unsafe impl Sync for Mapping {}
 impl Mapping {
     fn new() -> std::io::Result<Mapping> {
         let len = SLOT_BYTES * SLOTS;
-        let fd = memfd_create("my-cm-spike-frames", MemfdFlags::CLOEXEC)?;
+        let fd = memfd_create("asya-connect-spike-frames", MemfdFlags::CLOEXEC)?;
         ftruncate(&fd, len as u64)?;
         // SAFETY: a fresh shared mapping of a file we just sized; nothing else maps it.
         let ptr = unsafe {

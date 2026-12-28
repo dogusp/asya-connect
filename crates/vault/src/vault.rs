@@ -25,7 +25,7 @@ pub(crate) const MAX_OVERHEAD: usize = 28 + 8 + 1 + 104 + 75 + 28 + 16 + 32;
 /// An unlocked vault.
 ///
 /// It holds the vault key and every decrypted secret in memory, in wiped types, and the vault's
-/// lock file, so no other my-cm process can open it meanwhile. Changes stay in memory until
+/// lock file, so no other Asya Connect process can open it meanwhile. Changes stay in memory until
 /// [`Vault::save`]. [`Vault::lock`] (or dropping it) wipes the keys and secrets and releases the
 /// lock; open sessions are not affected, the vault simply has to be unlocked again.
 pub struct Vault {
@@ -388,8 +388,8 @@ impl Vault {
     /// After a clean open: when the backup still has a way to open the vault that the vault
     /// file no longer has (a crash came after a password change, a key rotation or a keyring
     /// slot's removal or replacement had replaced the vault file, before it replaced the
-    /// backup), or the backup cannot be read as this vault's (unless a newer my-cm wrote it),
-    /// retires it now by saving.
+    /// backup), or the backup cannot be read as this vault's (unless a newer Asya Connect wrote
+    /// it), retires it now by saving.
     ///
     /// A keyring slot that the vault file has and the backup lacks is no reason: adding one
     /// keeps the previous version as the backup.
@@ -403,7 +403,7 @@ impl Vault {
                         || old.password != now.password
                         || (old.keyring.is_some() && old.keyring != now.keyring)
                 }
-                // A newer my-cm's file is never overwritten by this one.
+                // A newer Asya Connect's file is never overwritten by this one.
                 Err(VaultError::UnsupportedVersion { .. }) => false,
                 Err(_) => true,
             },

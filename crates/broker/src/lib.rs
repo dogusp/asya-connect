@@ -1,23 +1,23 @@
-//! The broker of my-cm's main process: it resolves host names and opens the TCP connections that
-//! session workers are handed (ARCHITECTURE section 2.2).
+//! The broker of Asya Connect's main process: it resolves host names and opens the TCP connections
+//! that session workers are handed (ARCHITECTURE section 2.2).
 //!
 //! A worker is confined before it reads a byte from the network and may not create or connect a
 //! socket of its own (its seccomp filter and Landlock rules forbid it). The core decides from a
 //! connection's configuration where to connect, asks the broker with [`Broker::open`], and hands
-//! the connected socket to the session's worker with `my_cm_ipc`'s `send_socket`:
+//! the connected socket to the session's worker with `asya_connect_ipc`'s `send_socket`:
 //!
 //! ```no_run
-//! # async fn example(endpoint: &mut my_cm_ipc::AsyncMainEndpoint) -> Result<(), Box<dyn std::error::Error>> {
-//! use my_cm_broker::{Broker, BrokerConfig, ResolverHelper, SessionId, Target};
+//! # async fn example(endpoint: &mut asya_connect_ipc::AsyncMainEndpoint) -> Result<(), Box<dyn std::error::Error>> {
+//! use asya_connect_broker::{Broker, BrokerConfig, ResolverHelper, SessionId, Target};
 //!
 //! // Opened and checked once at start-up; every helper runs this very file.
-//! let worker = my_cm_sandbox::WorkerProgram::open("/usr/libexec/my-cm/my-cm-worker")?;
+//! let worker = asya_connect_sandbox::WorkerProgram::open("/usr/libexec/asya-connect/asya-connect-worker")?;
 //! let resolver = ResolverHelper::new(worker, ["--resolver"]);
 //! let broker = Broker::new(BrokerConfig::default(), resolver)?;
 //! let target = Target::parse("server.example", 22)?;
 //! let connection = broker.open(SessionId(1), &target).await?;
 //! // Show `connection.peer()` in the connecting screen, then hand the socket over and drop it.
-//! endpoint.send_socket(my_cm_ipc::SocketId(1), connection.socket())?;
+//! endpoint.send_socket(asya_connect_ipc::SocketId(1), connection.socket())?;
 //! # Ok(()) }
 //! ```
 //!

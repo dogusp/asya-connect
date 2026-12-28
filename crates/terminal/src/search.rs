@@ -307,7 +307,7 @@ pub(crate) fn step(term: &Term<Listener>, p: Point, direction: Direction) -> Poi
 
 #[cfg(test)]
 mod tests {
-    use my_cm_ipc::BoundedString;
+    use asya_connect_ipc::BoundedString;
 
     use super::*;
 

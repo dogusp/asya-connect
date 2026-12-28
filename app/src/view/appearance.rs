@@ -1,10 +1,10 @@
 //! Light or dark: which of DESIGN.md's palettes the interface draws with.
 //!
-//! The desktop's preference comes from the Settings portal through `my_cm_platform`
+//! The desktop's preference comes from the Settings portal through `asya_connect_platform`
 //! (ARCHITECTURE section 6), which also decides the theme when the desktop states none
 //! ([`Theme::DEFAULT`]); a theme chosen on the command line overrides it.
 
-pub use my_cm_platform::appearance::Theme;
+pub use asya_connect_platform::appearance::Theme;
 
 /// Where the theme comes from, and the one in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

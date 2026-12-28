@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // A thin scroll bar for long lists: shown while the list moves or the pointer is over it, drawn
 // in `faint` (`muted` while dragged), which keeps 3:1 against the pane in both themes (WCAG

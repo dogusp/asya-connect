@@ -1,19 +1,19 @@
-# my-cm design
+# Asya Connect design
 
-How my-cm looks and behaves, and why. The owner approved the look on 2026-12-16 after two rounds
-of drawings; the 36 screens below are that approval. **Interface code follows these screens.** A
-screen that is not drawn here is drawn first (in the same style, light and dark) and approved by
-the owner before its code is written; a change to an approved screen is drawn and approved the
-same way. Decisions that the screens leave open are taken by the rules in this document and
-written here with their reason.
+How Asya Connect looks and behaves, and why. The owner approved the look on 2026-12-16 after two
+rounds of drawings; the 36 screens below are that approval. **Interface code follows these
+screens.** A screen that is not drawn here is drawn first (in the same style, light and dark) and
+approved by the owner before its code is written; a change to an approved screen is drawn and
+approved the same way. Decisions that the screens leave open are taken by the rules in this document
+and written here with their reason.
 
 ## Principles
 
 These are the decisions behind every screen, each with its reason.
 
 1. **Keys belong to the remote side.** While a terminal or a remote screen has the focus, every
-   key goes to it, so Ctrl+K, Ctrl+W or Ctrl+R still work in bash, vim and Windows. my-cm's own
-   shortcuts use Ctrl+Shift, as terminal programs do. In RDP and VNC the keyboard is grabbed
+   key goes to it, so Ctrl+K, Ctrl+W or Ctrl+R still work in bash, vim and Windows. Asya Connect's
+   own shortcuts use Ctrl+Shift, as terminal programs do. In RDP and VNC the keyboard is grabbed
    (system shortcuts such as Alt+Tab and Meta go to the remote computer) and **Right Ctrl** lets go
    of it, like VirtualBox's host key.
 2. **Status is never shown by colour alone.** Filled circle: connected. Ring: connecting.
@@ -24,9 +24,10 @@ These are the decisions behind every screen, each with its reason.
 3. **Selection reads without colour**: an accent background plus a 3 px accent bar on the leading
    edge. A context menu's target row gets an accent outline while the menu is open.
 4. **Our own title bar.** The tab strip is the title bar, as in browsers: drag it to move,
-   double-click to maximise, edges resize, our window buttons on the right. my-cm asks Wayland for
-   client-side decorations (and draws them on X11 too), so the window is the same under KDE, GNOME
-   and every other desktop. Reason: one product on every desktop, and 44 px of vertical space saved.
+   double-click to maximise, edges resize, our window buttons on the right. Asya Connect asks
+   Wayland for client-side decorations (and draws them on X11 too), so the window is the same under
+   KDE, GNOME and every other desktop. Reason: one product on every desktop, and 44 px of vertical
+   space saved.
 5. **Errors say what happened and what to do**, in one or two sentences, in sentence case. No
    "Error:" prefix, no codes without words. The technical details sit behind **Show log**.
    Connecting shows its steps (name found, jump host reached, host key checked, certificate got,
@@ -34,14 +35,15 @@ These are the decisions behind every screen, each with its reason.
 6. **Host keys are checked, never accepted silently.** A new key is shown with its SHA-256
    fingerprint and where to compare it; "Trust once" is offered beside "Trust and connect". A
    changed key stops the connection before anything is sent; replacing it means typing the
-   host's name. my-cm keeps its own known-hosts file; `~/.ssh/known_hosts` is read, never changed.
+   host's name. Asya Connect keeps its own known-hosts file; `~/.ssh/known_hosts` is read, never
+   changed.
 7. **Text from a server or a shared source stays plain**: names, banners, file names, window
    titles and connection fields are shown as plain text, cut with an ellipsis, never as links or
    markup. Reason: they may be written by an attacker (see the `untrusted-remote` skill).
 8. **Messages.** Inside the window: a short message at the bottom with Undo, for 8 seconds (a
    delete is undone, never confirmed with a dialog). On the desktop, through the notification
-   portal, only while my-cm is not in front: a session lost, a transfer finished, a Vault sign-in
-   about to expire. Desktop notifications never quote server output.
+   portal, only while Asya Connect is not in front: a session lost, a transfer finished, a Vault
+   sign-in about to expire. Desktop notifications never quote server output.
 9. **Remote screens keep their aspect ratio** on a dark surround, never stretched. In full screen
    a bar slides down from the top edge, hides after two seconds and can be pinned.
 10. **Shared sources hold no secrets**, and the screens say so where it matters (the editor's
@@ -59,8 +61,8 @@ my-mail's graphite palette. Names are the token names the interface uses.
 
 **Which theme** (2026-12-22): the desktop's light/dark preference from the Settings portal
 (`color-scheme`), followed live; Settings → Appearance can fix it to light or dark. When the
-desktop states no preference, or there is no portal, my-cm is **dark**: every screen was drawn
-and approved in dark first, and a connection manager is mostly terminals and remote screens on
+desktop states no preference, or there is no portal, Asya Connect is **dark**: every screen was
+drawn and approved in dark first, and a connection manager is mostly terminals and remote screens on
 the dark surround. The portal's high-contrast preference is read but has no tokens yet.
 
 | Token | Dark | Light | Use |
@@ -145,7 +147,8 @@ Nothing is smaller than 11 px.
 The pane's resize handle tells a screen reader its width as text ("264 pixels wide"), not as a
 value: a value interface needs our own C++ accessible, which comes with the tree's (section 5 of
 ARCHITECTURE). A double click on the title bar maximises using Qt's double-click interval
-(400 ms): my-cm reads no desktop's settings, so it does not follow the desktop's own interval.
+(400 ms): Asya Connect reads no desktop's settings, so it does not follow the desktop's own
+interval.
 
 ## Screens
 
@@ -190,7 +193,7 @@ follows the tokens above the same way the drawn light pairs do.
 | ![](design/screens/editor-files.png) `editor-files.png` | **Drawn and approved by the owner 2026-12-22.** The Files page: the folder SFTP starts in (saved in the connection), hidden files, where downloads go, what happens when a file of that name is already there (ask, keep both, skip; never replace unasked). |
 | ![](design/screens/editor-advanced.png) `editor-advanced.png` | **Drawn and approved by the owner 2026-12-22.** SSH's Advanced page, shown for `web-02`: the proxy command shown whole, the host-key alias, known-hosts and revoked-keys files, keep-alive, the settings this version does not know; the card that says the connection's powers are off until allowed on this computer, listing each with its page. |
 | ![](design/screens/move-to.png) `move-to.png` | **Drawn and approved by the owner 2026-12-22.** Move to (and, with the same dialog, Copy to another source): sources and their folders, filter, the current folder marked "Here now", a read-only and offline source unavailable with its reason, a name already taken in the chosen folder (both kept, this one renamed), New folder. |
-| ![](design/screens/delete-folder.png) `delete-folder.png` | **Drawn and approved by the owner 2026-12-22.** Deleting a folder that holds files my-cm does not show: the files listed by path, plain text, bounded; who else loses them; Undo for 8 seconds; Cancel is the default; Open folder. |
+| ![](design/screens/delete-folder.png) `delete-folder.png` | **Drawn and approved by the owner 2026-12-22.** Deleting a folder that holds files Asya Connect does not show: the files listed by path, plain text, bounded; who else loses them; Undo for 8 seconds; Cancel is the default; Open folder. |
 | ![](design/screens/move-to-jump-host.png) `move-to-jump-host.png` | **Drawn and approved by the owner 2026-12-22.** The Move dialog for a connection others go through (`bastion-01`, to My connections): the connections that go through it, five by name and "and 2 more", what a move does to them; Copy here is the default button, Move anyway the second; the new-id line for another source. |
 | ![](design/screens/tree-marks.png) `tree-marks.png` | **Drawn and approved by the owner 2026-12-22.** The pane's two marks: `web-02` "no jump host" (hovered, with its tooltip naming the missing jump host and what to do) and two `db-replica` rows "same name". Short words at the row's end in `warn`; the full sentence in the tooltip and the accessible description ("The M2 marks" below). |
 
@@ -246,8 +249,8 @@ screens.
   that is still being read says "Reading the folder…"; an offline one with nothing kept says
   why ("The folder is not there."); an empty one says "No connections yet".
 - **Order**: folders first, then connections, each by name the way people read numbers
-  ("web-2" before "web-10"), ignoring case, then by id (`natural_cmp` in my-cm-model). A folder
-  with nothing in it has no chevron.
+  ("web-2" before "web-10"), ignoring case, then by id (`natural_cmp` in asya-connect-model). A
+  folder with nothing in it has no chevron.
 - **Filter**: a connection is shown when its name or its address holds the typed text, ignoring
   case; a folder when its name does, with everything in it. The folders above what is shown
   are shown expanded; Left still collapses one while the filter stays, and clearing the filter
@@ -299,8 +302,8 @@ screens.
   (`192.0.2.7:2222`, IPv6 in brackets), and the message says so.
 - **Delete** never asks; the message offers Undo for 8 seconds (principle 8). When the current
   row is deleted, the row now in its place becomes current, or the one above at the end of the
-  list. A folder that holds files my-cm does not show (a README, a link) is not deleted, and the
-  message says so: removing them is the user's call, in a file manager. The owner approved
+  list. A folder that holds files Asya Connect does not show (a README, a link) is not deleted, and
+  the message says so: removing them is the user's call, in a file manager. The owner approved
   `delete-folder.png` on 2026-12-22, so such a delete will ask instead, listing the files ("The
   M2 screens" below); until that dialog is built the refusal stands. A folder is deleted only
   if it still holds what the tree showed; if someone else changed it meanwhile, nothing is
@@ -310,7 +313,7 @@ screens.
   that holds items deleted a moment ago, whose Undo is still offered, is deleted with them. If
   Undo cannot be done (the source went offline or read-only), the message says so
   and keeps Undo; it is tried again by itself whenever the source can be written, and an Undo
-  asked for is never made final, not even when my-cm closes first (`docs/source-format.md`,
+  asked for is never made final, not even when Asya Connect closes first (`docs/source-format.md`,
   Deleting; decided 2026-12-22).
 - **Changes by others** (another computer on a shared source) show at once; the current row stays
   on its item. A delete, rename or duplicate of an item someone else changed meanwhile is not
@@ -420,8 +423,8 @@ interface code follows them now. The decisions they carry, with their reasons:
   - *Look up its host key as* (`HostKeyAlias`), *known-hosts files it reads* (yours and the
     system's: `UserKnownHostsFile`, `GlobalKnownHostsFile`) and *revoked keys*
     (`RevokedHostKeys`): the ROADMAP decision "SSH host-key settings as connection fields". Empty
-    means as OpenSSH; the files are only read, and keys the user trusts go into my-cm's own file.
-    The alias is a power: the host-key screens show it next to the real host.
+    means as OpenSSH; the files are only read, and keys the user trusts go into Asya Connect's own
+    file. The alias is a power: the host-key screens show it next to the real host.
   - *Keep-alive every* and *give up after* (`ServerAliveInterval`, `ServerAliveCountMax`; M3's
     keep-alives): 30 seconds and 3 by default (decided 2026-12-22), so a server that stops
     answering is shown as lost after about 90 seconds. OpenSSH's own default is off, but then
@@ -444,8 +447,8 @@ interface code follows them now. The decisions they carry, with their reasons:
     (ARCHITECTURE 4.1) and is used only once approved on this computer, like every power; the
     other lists (`Ciphers`, `KexAlgorithms`, `MACs`) are reported as not used.
 - **The approval card** appears while the connection has powers not allowed on this computer
-  (ARCHITECTURE 10.3, `my-cm-model` `powers`). It lists every power of the connection, with the
-  page of each one that is elsewhere ("Forwards your SSH agent (Tunnels)"), because one
+  (ARCHITECTURE 10.3, `asya-connect-model` `powers`). It lists every power of the connection, with
+  the page of each one that is elsewhere ("Forwards your SSH agent (Tunnels)"), because one
   approval covers the digest of all of them. "Allow on this computer" records the approval for
   (source, connection id, digest); afterwards the card is one line, "Allowed on this computer on
   22 December", with Withdraw. Saving the editor never approves anything: a change that came
@@ -503,7 +506,7 @@ interface code follows them now. The decisions they carry, with their reasons:
   someone else's change in a share). Reason: never break a working connection silently; the
   user sees who depends on the item before choosing.
 
-### Deleting a folder that holds files my-cm does not show
+### Deleting a folder that holds files Asya Connect does not show
 
 - **Why it asks**, against principle 8: those files are not in the tree, so the user cannot see
   what they delete, and in a share they may be someone else's (a README, a script).
@@ -534,14 +537,14 @@ interface code follows them now. The decisions they carry, with their reasons:
   its language). **NFC**, because it joins only what is the same character written two ways
   ("é" as one code point, or "e" plus a combining accent, as macOS writes names onto shares),
   which no one can tell apart on screen; NFKC would also join characters that look different and
-  may be meant ("ﬁ" and "fi", "²" and "2", full-width letters). my-cm writes the names it saves
-  in NFC, the form the W3C Character Model recommends and keyboards produce; a name someone else
-  wrote is shown as it is.
+  may be meant ("ﬁ" and "fi", "²" and "2", full-width letters). Asya Connect writes the names it
+  saves in NFC, the form the W3C Character Model recommends and keyboards produce; a name someone
+  else wrote is shown as it is.
 - **Imports** add " (2)", then " (3)" and on, to a name that collides; the import summary says
   which ones were renamed.
 - **A duplicate written by someone else** into a shared folder (another computer, an older
-  my-cm, a file copied in by hand) is not refused and not renamed: both stay in the tree, each
-  marked "same name" at the row's end ("Same name as another" in its tooltip and accessible
+  Asya Connect, a file copied in by hand) is not refused and not renamed: both stay in the tree,
+  each marked "same name" at the row's end ("Same name as another" in its tooltip and accessible
   description; `tree-marks.png`), and Rename on either resolves it. Reason: refusing would hide a connection the
   user may need, and renaming someone else's file in a share behind their back would surprise
   them.
@@ -554,24 +557,24 @@ file chooser through the portal.
 - **Add a folder…** opens the file chooser for a folder. The new source then appears in the list
   with its name in a field, filled in from the folder's name and selected, so typing replaces it
   and Enter keeps it (as Rename does; the name follows "Names" above).
-  - A folder that already holds my-cm files opens as it is, with its connections.
+  - A folder that already holds Asya Connect files opens as it is, with its connections.
   - An empty folder becomes a new, empty source; nothing is written into it until the first
     connection or folder is saved there.
-  - Files my-cm does not know are left alone: never shown, changed or deleted.
+  - Files Asya Connect does not know are left alone: never shown, changed or deleted.
   - A folder that is already a source, or lies inside one or holds one, is refused and the
     message says which source it is: its connections would be listed twice with the same ids.
-  - A folder my-cm may not write is added as read-only, and its row says so.
+  - A folder Asya Connect may not write is added as read-only, and its row says so.
 - **Move…** (offered for sources on this computer's own disk, as the picture shows it on My
   connections; a shared source is not moved by one person, since the others would keep using the
   old folder) opens the file chooser for an empty folder. Everything in the source is copied
-  there, except my-cm's own temporary files, and each copy is checked against the original by
+  there, except Asya Connect's own temporary files, and each copy is checked against the original by
   its content; only then does the source switch to the new folder. While it copies, the source
   takes no edits. If any copy fails or differs, the source stays where it was, the partial copies
-  my-cm made are removed, and the message says what failed. The old folder is **never** deleted
-  automatically: the message says "My connections now lives in ~/Documents/my-cm. The old
-  folder is still at ~/.local/share/my-cm/connections; you can delete it.", with Open folder.
-  A source is known by its own id, not by its folder, so its approvals, pinned identities and
-  recent connections move with it (ARCHITECTURE 3.1).
+  Asya Connect made are removed, and the message says what failed. The old folder is **never**
+  deleted automatically: the message says "My connections now lives in ~/Documents/asya-connect. The
+  old folder is still at ~/.local/share/asya-connect/connections; you can delete it.", with Open
+  folder. A source is known by its own id, not by its folder, so its approvals, pinned identities
+  and recent connections move with it (ARCHITECTURE 3.1).
 
 ### The M2 marks in the tree (drawn and approved by the owner 2026-12-22)
 

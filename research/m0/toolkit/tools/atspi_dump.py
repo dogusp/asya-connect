@@ -5,7 +5,7 @@ Used by the toolkit bake-off (test 3 in ../SPEC.md) to check what a screen reade
 Orca would be told: each element's role, name, description, states and attributes.
 
     python3 -I atspi_dump.py --pid 12345 > tree.json
-    python3 -I atspi_dump.py --name my-cm-spike-qt --max-children 50
+    python3 -I atspi_dump.py --name asya-connect-spike-qt --max-children 50
 
 Only the GObject introspection bindings of at-spi2-core are needed (Atspi-2.0).
 """

@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // A one-line text field (DESIGN.md, "Buttons and inputs": 30 px, radius 6, padding 12). Plain
 // text only: a TextInput never reads markup. Its edge is drawn in `faint`, which keeps 3:1

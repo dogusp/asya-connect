@@ -1,9 +1,9 @@
 //! Proves each rule of the sandbox on the running kernel.
 //!
 //! This test program is its own worker: started with `__helper__ <case>`, it confines itself with
-//! `my_cm_sandbox::confine` and tries one thing; started by `cargo test`, it starts itself through
-//! `my_cm_sandbox::WorkerCommand` once per case and checks how the helper ended and what it
-//! printed. It has its own `main` (no libtest) because a process must be single-threaded to
+//! `asya_connect_sandbox::confine` and tries one thing; started by `cargo test`, it starts itself
+//! through `asya_connect_sandbox::WorkerCommand` once per case and checks how the helper ended and
+//! what it printed. It has its own `main` (no libtest) because a process must be single-threaded to
 //! confine itself, and libtest runs tests on threads.
 
 // A test program: failing loudly at the line that failed is the point, and printing is how the
@@ -21,7 +21,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::Path;
 
-use my_cm_sandbox::{
+use asya_connect_sandbox::{
     DirAccess, Isolation, Policy, SandboxReport, SpawnError, SpawnStage, SyscallGroup,
     UserNamespaceSupport, WorkerCommand, WorkerExit, confine, probe,
 };
@@ -80,12 +80,12 @@ impl Walls {
 }
 
 fn main() {
-    // The map writer `confine` starts from this very program (as `my-cm-worker` does).
-    if std::env::args().nth(1).as_deref() == Some(my_cm_sandbox::MAP_WRITER_ROLE) {
+    // The map writer `confine` starts from this very program (as `asya-connect-worker` does).
+    if std::env::args().nth(1).as_deref() == Some(asya_connect_sandbox::MAP_WRITER_ROLE) {
         if writer_hold::parent_is_held_case() {
             writer_hold::wait_for_tracer();
         }
-        std::process::exit(i32::from(my_cm_sandbox::run_map_writer()));
+        std::process::exit(i32::from(asya_connect_sandbox::run_map_writer()));
     }
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(HELPER) {
@@ -900,7 +900,7 @@ mod helper {
         let _sleeper =
             std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(60)));
         match confine(&Policy::new()) {
-            Err(my_cm_sandbox::Error::NotSingleThreaded { threads }) => {
+            Err(asya_connect_sandbox::Error::NotSingleThreaded { threads }) => {
                 println!("threads={threads}");
                 std::process::exit(3)
             }
@@ -957,7 +957,7 @@ mod helper {
     fn canary_confine(walls: Walls) -> ! {
         let mut random = [0u8; 8];
         rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty()).unwrap();
-        let canary = format!("MYCM-CANARY-{:016x}", u64::from_ne_bytes(random)).into_bytes();
+        let canary = format!("ASYC-CANARY-{:016x}", u64::from_ne_bytes(random)).into_bytes();
         println!("addr={:x}", canary.as_ptr() as usize);
         println!("canary={}", String::from_utf8_lossy(&canary));
         let uid = rustix::process::getuid().as_raw();
@@ -1101,7 +1101,7 @@ mod helper {
     /// A directory kept as a plain descriptor would lead past every file system wall.
     fn kept_directory() -> ! {
         match confine(&Policy::new().keep_fd(fd(3))) {
-            Err(my_cm_sandbox::Error::KeptDirectory { fd: 3 }) => std::process::exit(4),
+            Err(asya_connect_sandbox::Error::KeptDirectory { fd: 3 }) => std::process::exit(4),
             other => {
                 println!("unexpected={other:?}");
                 std::process::exit(1)
@@ -1553,7 +1553,7 @@ mod parent {
         (command, read)
     }
 
-    fn finish(worker: my_cm_sandbox::Worker, output: OwnedFd) -> Run {
+    fn finish(worker: asya_connect_sandbox::Worker, output: OwnedFd) -> Run {
         let mut worker = worker;
         let mut text = String::new();
         std::fs::File::from(output)
@@ -1668,7 +1668,7 @@ mod parent {
             rustix::fs::open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).unwrap();
         let (mut command, output) = command("report", walls, &[]);
         command
-            .env("MY_CM_TEST", "1")
+            .env("ASYA_CONNECT_TEST", "1")
             .fd(3, open_dir(rw.path()))
             .fd(4, open_dir(ro.path()))
             .fd(5, not_kept);
@@ -1684,7 +1684,11 @@ mod parent {
             "0,1,2,3,4,5",
             "only the given descriptors"
         );
-        assert_eq!(run.get("env"), "MY_CM_TEST=1", "only the given environment");
+        assert_eq!(
+            run.get("env"),
+            "ASYA_CONNECT_TEST=1",
+            "only the given environment"
+        );
         assert_eq!(run.get("NoNewPrivs"), "1");
         assert_eq!(run.get("Seccomp"), "2");
         for key in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
@@ -1696,7 +1700,7 @@ mod parent {
             libc::EBADF.to_string(),
             "a descriptor not kept is closed"
         );
-        let limit = my_cm_sandbox::DEFAULT_MAX_OPEN_FILES;
+        let limit = asya_connect_sandbox::DEFAULT_MAX_OPEN_FILES;
         assert_eq!(run.get("nofile"), format!("Some({limit})/Some({limit})"));
         assert_eq!(run.get("max_open_files"), limit.to_string());
         assert_eq!(run.get("isolation"), format!("{:?}", Isolation::Full));
@@ -1726,7 +1730,7 @@ mod parent {
             assert_eq!(run.get("empty_root"), "true");
             assert_eq!(run.get("folders_bound"), "true");
             assert_eq!(run.get("hostname_hidden"), "true");
-            assert_eq!(run.get("hostname"), "my-cm");
+            assert_eq!(run.get("hostname"), "asya-connect");
             // Only possible with CAP_SETPCAP in a user namespace of its own.
             assert_eq!(run.get("bounding_cleared"), "true");
             assert_eq!(run.get("CapBnd"), "0000000000000000");
@@ -1887,7 +1891,7 @@ mod parent {
         assert_eq!(run.get("futex_wait"), format!("-1 {}", libc::EAGAIN));
         assert_eq!(run.get("futex_wake"), "0");
         assert_eq!(run.get("fallocate"), "ok");
-        let highest = my_cm_sandbox::DEFAULT_MAX_OPEN_FILES - 1;
+        let highest = asya_connect_sandbox::DEFAULT_MAX_OPEN_FILES - 1;
         assert_eq!(
             run.get("dup_stopped"),
             format!("{} highest={highest}", libc::EMFILE)
@@ -2018,7 +2022,7 @@ mod parent {
 
     /// Starts a worker that confines itself when the returned pipe end gets a byte; its output
     /// and its gate.
-    fn gated_worker(walls: Walls) -> (my_cm_sandbox::Worker, OwnedFd, OwnedFd) {
+    fn gated_worker(walls: Walls) -> (asya_connect_sandbox::Worker, OwnedFd, OwnedFd) {
         let (gate_read, gate_write) =
             rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
         let (mut command, output) = command("gated_confine", walls, &[]);
@@ -2092,7 +2096,7 @@ mod parent {
     /// written by the attacker may make the namespace wall fail (the documented residual), but
     /// never a namespace whose IDs are not the worker's own.
     fn cannot_be_read_through_its_map_writer(walls: Walls) {
-        let rounds: usize = std::env::var("MY_CM_SANDBOX_ROUNDS")
+        let rounds: usize = std::env::var("ASYA_CONNECT_SANDBOX_ROUNDS")
             .ok()
             .and_then(|text| text.parse().ok())
             .unwrap_or(20);
@@ -2287,14 +2291,14 @@ mod parent {
             WorkerCommand::new("relative/worker").spawn(),
             Err(SpawnError::RelativeProgram)
         ));
-        match WorkerCommand::new("/nonexistent/my-cm-worker").spawn() {
+        match WorkerCommand::new("/nonexistent/asya-connect-worker").spawn() {
             Err(SpawnError::Child {
                 stage: SpawnStage::Exec,
                 source,
             }) => assert_eq!(source.raw_os_error(), Some(libc::ENOENT)),
             other => panic!("expected an exec failure, got {other:?}"),
         }
-        let mut command = WorkerCommand::new("/nonexistent/my-cm-worker");
+        let mut command = WorkerCommand::new("/nonexistent/asya-connect-worker");
         command.fd(
             -1,
             rustix::fs::open("/dev/null", OFlags::RDONLY, Mode::empty()).unwrap(),
@@ -2303,10 +2307,10 @@ mod parent {
             command.spawn(),
             Err(SpawnError::InvalidTarget { fd: -1 })
         ));
-        let mut command = WorkerCommand::new("/nonexistent/my-cm-worker");
+        let mut command = WorkerCommand::new("/nonexistent/asya-connect-worker");
         command.env("A=B", "c");
         assert!(matches!(command.spawn(), Err(SpawnError::InvalidEnvName)));
-        let mut command = WorkerCommand::new("/nonexistent/my-cm-worker");
+        let mut command = WorkerCommand::new("/nonexistent/asya-connect-worker");
         command.arg("a\0b");
         assert!(matches!(command.spawn(), Err(SpawnError::NulByte { .. })));
     }
@@ -2434,7 +2438,7 @@ mod parent {
         let folder = tempfile::tempdir().unwrap();
         let unix_path = folder.path().join("listener");
         let unix = std::os::unix::net::UnixListener::bind(&unix_path).unwrap();
-        let abstract_name = format!("my-cm-sandbox-test-{}", std::process::id());
+        let abstract_name = format!("asya-connect-sandbox-test-{}", std::process::id());
         let abstract_address =
             <std::os::unix::net::SocketAddr as std::os::linux::net::SocketAddrExt>::from_abstract_name(
                 abstract_name.as_bytes(),

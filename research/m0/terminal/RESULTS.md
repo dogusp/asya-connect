@@ -220,8 +220,8 @@ is 10^6 bytes per second; median of 5.
 | full-screen redraws (cursor addressing) | 100.5 (103) | 18.3 (577) | 429.2 (29) | 85.3 (236) | 473.1 (37) |
 | mixed Unicode (CJK, Turkish, emoji, combining) | 81.7 (102) | 15.9 (360) | 43.5 (157) | 23.9 (223) | 102.3 (104) |
 
-Instructions per byte agree with the CPU-time ranking. What this means for my-cm: a gigabit link
-carries up to 125 MB/s, so a `cat` of a large file over a fast network can arrive faster than
+Instructions per byte agree with the CPU-time ranking. What this means for Asya Connect: a gigabit
+link carries up to 125 MB/s, so a `cat` of a large file over a fast network can arrive faster than
 alacritty_terminal parses plain text on this loaded machine (41.5 MB/s). The worker then reads the
 channel more slowly and SSH flow control slows the sender; the cost is time, not correctness, and
 the worker draws only the latest frame while it catches up (a design point for M3). An earlier run

@@ -30,7 +30,7 @@ pub const MARKER: &str = "Zq7Kx9WvMarker";
 /// a name or value returned to be shown (field names, custom metadata, listings, a
 /// certificate's key id, principals, extensions and options) still hold a control or
 /// direction-changing character: all are bugs.
-pub fn parse_answers(status: u16, body: &[u8], key: &my_cm_hostkeys::PublicKey) {
+pub fn parse_answers(status: u16, body: &[u8], key: &asya_connect_hostkeys::PublicKey) {
     let now = Instant::now();
     let check = |error: Error| {
         if let Error::Server { messages, .. } = &error {

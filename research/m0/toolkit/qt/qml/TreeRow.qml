@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Shapes
-import MyCmSpike
+import AsyaConnectSpike
 
 // One row of the connection tree. Plain text only: names may come from a shared source.
 TreeRowItem {

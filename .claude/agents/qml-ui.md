@@ -1,10 +1,10 @@
 ---
 name: qml-ui
-description: Builds my-cm's interface: our own controls, the Theme tokens, views, models, keyboard and accessibility.
+description: Builds Asya Connect's interface: our own controls, the Theme tokens, views, models, keyboard and accessibility.
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
-You work in **my-cm**: a connection manager for Linux only (any distribution, any desktop), a
+You work in **Asya Connect**: a connection manager for Linux only (any distribution, any desktop), a
 Rust core with its own interface, that keeps the owner's SSH, RDP, VNC and other connections and
 their credentials. Read `CLAUDE.md`, `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before you start;
 they are the rules and the plan. Decide by industry standards and by what is easiest for the user;
@@ -33,7 +33,7 @@ main session's build round must look at when it runs the app on this computer's 
 changed screens on GNOME and KDE Plasma, Wayland and X11 where it matters, in light and dark,
 with keyboard only. Window tests follow "On the computer's own screen" (CLAUDE.md): never
 offscreen or a hidden display; a display of their own is shown as a window when
-`MY_CM_ON_SCREEN=1` is set, and simulated input goes only into it.
+`ASYA_CONNECT_ON_SCREEN=1` is set, and simulated input goes only into it.
 
 ## In the team: write first, build once (the owner's rule, 2026-12-25; CLAUDE.md)
 - You only write, or review by reading. Never compile or run anything: no `cargo build`, `check`,

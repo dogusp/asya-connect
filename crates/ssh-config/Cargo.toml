@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-ssh-config"
-description = "OpenSSH ssh_config resolution for my-cm's connection editor, quick connect and import"
+name = "asya-connect-ssh-config"
+description = "OpenSSH ssh_config resolution for Asya Connect's connection editor, quick connect and import"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 # Exposes reading the user's own configuration from any file provider to this crate's tests and
-# the cargo-fuzz targets in `fuzz/` (`my_cm_ssh_config::fuzzing`, hidden from the
+# the cargo-fuzz targets in `fuzz/` (`asya_connect_ssh_config::fuzzing`, hidden from the
 # documentation); never enabled by the application, so a configuration it did not read from the
 # user's own files is always handled as someone else's.
 fuzzing = []
@@ -21,7 +21,7 @@ fuzzing = []
 [dependencies]
 # `canonical_host_name`: host names normalised exactly as `ssh` does before using them, the
 # same function the known-hosts check uses, so both agree on the name.
-my-cm-hostkeys = { path = "../hostkeys" }
+asya-connect-hostkeys = { path = "../hostkeys" }
 # `getpwuid_r`: the local user name and home folder from the password database, where `ssh`
 # takes them (`ssh.c`); `rustix` has no password database API, and `libc` is already in the
 # workspace for the sandbox, broker and worker.
@@ -37,6 +37,6 @@ thiserror.workspace = true
 [dev-dependencies]
 # This crate itself with `fuzzing`, for the integration tests that serve the user's own files
 # from memory.
-my-cm-ssh-config = { path = ".", features = ["fuzzing"] }
+asya-connect-ssh-config = { path = ".", features = ["fuzzing"] }
 proptest = { workspace = true, features = ["std"] }
 tempfile.workspace = true

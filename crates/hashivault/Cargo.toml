@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-hashivault"
-description = "my-cm's HashiCorp Vault and OpenBao client: KV v2, SSH certificate signing and sign-in over the HTTP API"
+name = "asya-connect-hashivault"
+description = "Asya Connect's HashiCorp Vault and OpenBao client: KV v2, SSH certificate signing and sign-in over the HTTP API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,9 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Exposes the response parsers to the cargo-fuzz targets in `fuzz/` (`my_cm_hashivault::fuzzing`,
-# hidden from the documentation); never enabled by the application.
+# Exposes the response parsers to the cargo-fuzz targets in `fuzz/`
+# (`asya_connect_hashivault::fuzzing`, hidden from the documentation); never enabled by the
+# application.
 fuzzing = []
 
 [dependencies]
@@ -34,7 +35,7 @@ hyper = { workspace = true, features = ["client", "server", "http1"] }
 # `TokioIo`, the adapter between tokio's and hyper's I/O traits, and nothing else.
 hyper-util = { workspace = true, features = ["tokio"] }
 # Checks a signed SSH certificate's CA signature over the exact bytes received and compares keys.
-my-cm-hostkeys = { path = "../hostkeys" }
+asya-connect-hostkeys = { path = "../hostkeys" }
 # TLS 1.3 and 1.2 with the aws-lc-rs provider, rustls's default, preferring the post-quantum
 # hybrid key exchange X25519MLKEM768 (rustls 0.23.48 deprecated the `ring` provider for lacking
 # it). AWS-LC's code is under Apache-2.0, ISC, MIT and BSD-3-Clause since its OpenSSL-derived
@@ -50,7 +51,8 @@ secrecy.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
 # `raw_value` lets a KV field's JSON be copied once, into wiped memory, from the response buffer.
 serde_json = { workspace = true, features = ["std", "raw_value"] }
-# A signed certificate's extensions and critical options, which `my-cm-hostkeys` does not keep.
+# A signed certificate's extensions and critical options, which `asya-connect-hostkeys` does not
+# keep.
 ssh-key = { workspace = true, features = ["alloc"] }
 thiserror.workspace = true
 # The runtime of the helper (current-thread), timers for every timeout, the callback listener and

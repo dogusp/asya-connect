@@ -1,12 +1,12 @@
-//! my-cm's life on the Linux desktop, through freedesktop standards and portals only
+//! Asya Connect's life on the Linux desktop, through freedesktop standards and portals only
 //! (ARCHITECTURE section 6): nothing here depends on KDE, GNOME or any other desktop.
 //!
 //! - [`SessionBus`]: the connection to the user's D-Bus session bus, shared by everything below.
-//!   Without a session bus my-cm still runs: it has no single instance and follows its default
-//!   look, and the reason is reported in plain words ([`BusError`]).
-//! - [`instance`]: one my-cm per user session. The first start owns the bus name [`APP_ID`] and
-//!   serves the standard `org.freedesktop.Application` interface; a later start checks that the
-//!   owner is my-cm, hands it its request (activate, open these links) with the launcher's
+//!   Without a session bus Asya Connect still runs: it has no single instance and follows its
+//!   default look, and the reason is reported in plain words ([`BusError`]).
+//! - [`instance`]: one Asya Connect per user session. The first start owns the bus name [`APP_ID`]
+//!   and serves the standard `org.freedesktop.Application` interface; a later start checks that the
+//!   owner is Asya Connect, hands it its request (activate, open these links) with the launcher's
 //!   activation token so the window can be raised on Wayland, and exits.
 //! - [`appearance`]: the light or dark and high contrast preferences of the desktop, from the
 //!   Settings portal, read once and then followed as they change.
@@ -26,14 +26,14 @@
 //!
 //! # Example
 //!
-//! How the `my-cm` executable starts:
+//! How the `asya-connect` executable starts:
 //!
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use my_cm_platform::appearance::{AppearanceWatch, Theme};
-//! use my_cm_platform::instance::{self, ActivationRequest, Claim, ClaimOptions, InstanceEvent};
-//! use my_cm_platform::{BusAddress, SessionBus};
+//! use asya_connect_platform::appearance::{AppearanceWatch, Theme};
+//! use asya_connect_platform::instance::{self, ActivationRequest, Claim, ClaimOptions, InstanceEvent};
+//! use asya_connect_platform::{BusAddress, SessionBus};
 //!
 //! # async fn start() -> Result<(), Box<dyn std::error::Error>> {
 //! // What this start asks for: here, just "show the window". Read early in `main`; the
@@ -54,7 +54,7 @@
 //! let mut primary = None;
 //! if let Some(bus) = &bus {
 //!     match instance::claim(bus, &request, &ClaimOptions::default()).await? {
-//!         // The running my-cm has the request: this process is done.
+//!         // The running Asya Connect has the request: this process is done.
 //!         Claim::Forwarded => return Ok(()),
 //!         Claim::Primary(p) => primary = Some(p),
 //!     }
@@ -101,19 +101,19 @@ pub use bus::{
     BusAddress, BusError, DEFAULT_CONNECT_TIMEOUT, DbusFailure, MAX_FAILURE_TEXT, SessionBus,
 };
 
-/// The application ID of my-cm.
+/// The application ID of Asya Connect.
 ///
 /// It is the D-Bus name the running instance owns, the name of the desktop entry
-/// (`data/io.github.dogusp.MyCm.desktop`), the Wayland `app_id` and X11 `WM_CLASS` class of the
-/// window, and later the Flatpak ID. Reverse DNS of the public repository's GitHub Pages
+/// (`data/io.github.dogusp.AsyaConnect.desktop`), the Wayland `app_id` and X11 `WM_CLASS` class of
+/// the window, and later the Flatpak ID. Reverse DNS of the public repository's GitHub Pages
 /// domain, as the owner's other applications are named. Every use in code and tests goes
 /// through this constant; the files in `data/` carry it in their names and a test checks they
 /// match.
-pub const APP_ID: &str = "io.github.dogusp.MyCm";
+pub const APP_ID: &str = "io.github.dogusp.AsyaConnect";
 
 /// The object path of the application, [`APP_ID`] with its dots turned into slashes, as the
 /// Desktop Entry Specification asks for `org.freedesktop.Application`.
-pub const OBJECT_PATH: &str = "/io/github/dogusp/MyCm";
+pub const OBJECT_PATH: &str = "/io/github/dogusp/AsyaConnect";
 
 #[cfg(test)]
 mod tests {

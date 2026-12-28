@@ -15,15 +15,15 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use my_cm_model::{ConnectionId, PowersDigest, SourceId};
-use my_cm_state::{
+use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
+use asya_connect_state::{
     ConnectionKey, Damage, Journal, MAX_DAMAGED_COPIES, Opened, SCHEMA_VERSION, StateError, Store,
 };
 
 /// A private folder for one test, under `TMPDIR`.
 fn folder() -> tempfile::TempDir {
     tempfile::Builder::new()
-        .prefix("my-cm-state-")
+        .prefix("asya-connect-state-")
         .tempdir()
         .unwrap()
 }
@@ -63,11 +63,11 @@ fn names(dir: &Path) -> Vec<String> {
 #[test]
 fn a_new_store_is_private_and_uses_the_write_ahead_log() {
     let root = folder();
-    let path = root.path().join("my-cm").join("state.sqlite");
+    let path = root.path().join("asya-connect").join("state.sqlite");
     let opened = open(&path);
     assert!(opened.recovery.is_none());
     let store = opened.store;
-    assert_eq!(mode(&root.path().join("my-cm")), 0o700);
+    assert_eq!(mode(&root.path().join("asya-connect")), 0o700);
     assert_eq!(mode(&path), 0o600);
     assert_eq!(store.journal(), Journal::WriteAheadLog);
     assert_eq!(store.path(), Some(fs::canonicalize(&path).unwrap()));
@@ -99,7 +99,7 @@ fn what_is_written_is_there_after_reopening() {
 #[test]
 fn wider_modes_of_our_own_files_and_folder_are_narrowed() {
     let root = folder();
-    let dir = root.path().join("my-cm");
+    let dir = root.path().join("asya-connect");
     fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     let path = dir.join("state.sqlite");
@@ -371,7 +371,7 @@ fn a_newer_database_is_refused_and_left_exactly_as_it_is() {
     }
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(names(root.path()), before_names);
-    // my-cm then runs with a store in memory.
+    // Asya Connect then runs with a store in memory.
     let fallback = Store::in_memory().unwrap();
     assert_eq!(fallback.journal(), Journal::Memory);
 }
@@ -471,7 +471,7 @@ fn processes_share_the_lock_file_and_a_link_there_is_refused() {
     symlink(&target, &lock).unwrap();
     match Store::open(&path).unwrap_err() {
         StateError::Io {
-            step: my_cm_state::IoStep::Lock,
+            step: asya_connect_state::IoStep::Lock,
             ..
         } => {}
         other => panic!("{other:?}"),
@@ -582,7 +582,7 @@ fn a_value_larger_than_any_written_is_refused_not_read() {
         let opened = open(&path);
         opened
             .store
-            .save_tree(source, &my_cm_state::TreeState::new())
+            .save_tree(source, &asya_connect_state::TreeState::new())
             .unwrap();
     }
     {

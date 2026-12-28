@@ -16,7 +16,7 @@ use std::os::fd::{BorrowedFd, RawFd};
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
-use my_cm_worker::exit_code;
+use asya_connect_worker::exit_code;
 use rustix::net::SendFlags;
 
 /// The channel's descriptor number while the hook may report on it; -1 otherwise.
@@ -202,8 +202,8 @@ fn hook(info: &PanicHookInfo<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_ipc::vault::FromVaultClient;
-    use my_cm_ipc::{BoundedString, FatalKind, FatalReport, FromWorker, HelperMessage as _};
+    use asya_connect_ipc::vault::FromVaultClient;
+    use asya_connect_ipc::{BoundedString, FatalKind, FatalReport, FromWorker, HelperMessage as _};
 
     use super::*;
 

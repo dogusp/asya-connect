@@ -3,17 +3,18 @@
 //! apply to server text.
 //!
 //! The main process links this crate and never the emulator: everything here is plain data,
-//! checks and pure functions. The worker (`my-cm-terminal`) builds the messages; the main process
-//! receives them through a [`TerminalSession`], which checks each one against what the window
-//! asked for, applies frames to its [`GridModel`] and re-applies the rules on server text
+//! checks and pure functions. The worker (`asya-connect-terminal`) builds the messages; the main
+//! process receives them through a [`TerminalSession`], which checks each one against what the
+//! window asked for, applies frames to its [`GridModel`] and re-applies the rules on server text
 //! ([`text::plain`], [`link::hyperlink_allowed`]). A compromised worker may send anything a
 //! message can encode; the session refuses what breaks a rule, and a refusal ends the session.
 //!
 //! The types use nothing of the emulator: they are `serde` types whose variable-length fields
-//! are `my-cm-ipc`'s bounded strings and lists, so a hostile worker cannot make the main process
-//! allocate more than the bounds in [`limits`] allow. They travel inside `my-cm-ipc`'s messages
-//! as `ToWorker::Terminal(TerminalCommand)` and `FromWorker::Terminal(TerminalOutput)`; every
-//! [`TerminalOutput`] fits one packet with room for that envelope (tested in `tests/wire.rs`).
+//! are `asya-connect-ipc`'s bounded strings and lists, so a hostile worker cannot make the main
+//! process allocate more than the bounds in [`limits`] allow. They travel inside
+//! `asya-connect-ipc`'s messages as `ToWorker::Terminal(TerminalCommand)` and
+//! `FromWorker::Terminal(TerminalOutput)`; every [`TerminalOutput`] fits one packet with room for
+//! that envelope (tested in `tests/wire.rs`).
 //!
 //! # Frames
 //!

@@ -16,7 +16,7 @@ addr_file="$out/session-bus-address.txt"
 # Output to files, not a pipe: leftover services would hold a pipe open.
 "$here/../tools/a11y-session.sh" bash -c '
     printf "%s" "$DBUS_SESSION_BUS_ADDRESS" >"$1"
-    python3 -I "$2/tools/a11y_check.py" --app "$2/target/release/my-cm-spike-slint" --out "$3"
+    python3 -I "$2/tools/a11y_check.py" --app "$2/target/release/asya-connect-spike-slint" --out "$3"
 ' _ "$addr_file" "$here" "$out" >"$out/run.log" 2>&1 || echo "a11y_check exited with $?" >>"$out/run.log"
 
 addr="$(cat "$addr_file" 2>/dev/null || true)"

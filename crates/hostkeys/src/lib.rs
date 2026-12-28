@@ -1,8 +1,8 @@
-//! SSH host-key trust for my-cm's main process (ARCHITECTURE sections 2.5, 3 and 4.1).
+//! SSH host-key trust for Asya Connect's main process (ARCHITECTURE sections 2.5, 3 and 4.1).
 //!
 //! A session worker passes on the host key blob its server offered; the main process decides
-//! here whether it is trusted, against my-cm's own known_hosts file
-//! (`$XDG_DATA_HOME/my-cm/known_hosts`, read and written) and the user's and the system's
+//! here whether it is trusted, against Asya Connect's own known_hosts file
+//! (`$XDG_DATA_HOME/asya-connect/known_hosts`, read and written) and the user's and the system's
 //! OpenSSH files (read only). Nothing here opens a network connection or links russh: the
 //! crate parses keys, certificates and known_hosts files and nothing else.
 //!
@@ -20,8 +20,8 @@
 //!   (`PROTOCOL.krl`: keys, hashes, certificate serials, serial ranges and key ids per CA) and
 //!   lists of keys, checked before everything else; a file that is set but cannot be read,
 //!   or is damaged, stops every connection, as in OpenSSH.
-//! - [`KnownHosts::trust`], [`KnownHosts::replace`] and [`KnownHosts::forget`] change my-cm's
-//!   own file only: under a lock shared by the threads of this process and, through
+//! - [`KnownHosts::trust`], [`KnownHosts::replace`] and [`KnownHosts::forget`] change Asya
+//!   Connect's own file only: under a lock shared by the threads of this process and, through
 //!   `flock(2)` on two sibling files (a gate and the lock), by other processes, each one
 //!   rereads the file, decides
 //!   again on what it holds now ([`KnownHostsError::KeyChangedMeanwhile`]) and replaces it
@@ -34,14 +34,14 @@
 //!
 //! ```
 //! use std::time::SystemTime;
-//! use my_cm_hostkeys::{HostKey, PublicKey, Snapshot, Source, Target, Verdict};
+//! use asya_connect_hostkeys::{HostKey, PublicKey, Snapshot, Source, Target, Verdict};
 //!
 //! let key = PublicKey::from_openssh(
 //!     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJqCYPJAzU3si4cB1C/HSKw4itGEF6d6pi62laOd7U/7",
 //! )?;
 //! let file = format!("web.example.org {}\n", key.to_openssh()?);
 //! let snapshot = Snapshot::from_contents(vec![(
-//!     Source::MyCm,
+//!     Source::AsyaConnect,
 //!     "known_hosts".into(),
 //!     file.into_bytes(),
 //! )])?;

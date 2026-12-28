@@ -2,8 +2,8 @@
 # (ARCHITECTURE section 9). CI runs `cargo deny --locked check`; a failure here blocks the build.
 
 [graph]
-# my-cm is Linux only: crates pulled in only for other systems (windows-sys, wasi, r-efi…) are
-# not built, so they are left out of every check here.
+# Asya Connect is Linux only: crates pulled in only for other systems (windows-sys, wasi, r-efi…)
+# are not built, so they are left out of every check here.
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # Every crate is checked with the features it is really built with.
 all-features = false
@@ -22,7 +22,7 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-# Only licences compatible with GPL-3.0-or-later, the licence of my-cm (the FSF's list of
+# Only licences compatible with GPL-3.0-or-later, the licence of Asya Connect (the FSF's list of
 # GPL-compatible licences). A new licence is added here in the same commit as the crate that
 # brings it, after checking it against that list; a dual-licensed crate passes when one of its
 # choices is here.
@@ -30,7 +30,7 @@ allow = [
     "Apache-2.0",                     # compatible with GPLv3 (not with GPLv2)
     "Apache-2.0 WITH LLVM-exception", # Apache-2.0 plus a permission; rustix, linux-raw-sys
     "BSD-3-Clause",                   # seccompiler
-    "GPL-3.0-or-later",               # my-cm's own crates
+    "GPL-3.0-or-later",               # Asya Connect's own crates
     "ISC",                            # rustls-webpki, untrusted, aws-lc-rs and AWS-LC (hashivault's TLS)
     "MIT",
     "Unicode-3.0",                    # unicode-ident's tables

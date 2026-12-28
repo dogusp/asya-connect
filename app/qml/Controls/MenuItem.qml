@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // One item of our Menu: its name on the left, its keys on the right (`shortcut`, shown only;
 // the keys themselves are read where the shortcut applies). A destructive item (Delete) is

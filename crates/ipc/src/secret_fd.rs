@@ -189,7 +189,7 @@ impl AsFd for SecretFd {
 /// Creates the `memfd`, asking for `MFD_NOEXEC_SEAL` and falling back without it on kernels
 /// older than 6.3, which refuse the unknown flag with `EINVAL`.
 fn create_memfd() -> Result<OwnedFd, Error> {
-    const NAME: &str = "my-cm-secret";
+    const NAME: &str = "asya-connect-secret";
     let base = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
     match rustix::fs::memfd_create(NAME, base | MemfdFlags::NOEXEC_SEAL) {
         Err(Errno::INVAL) => Ok(rustix::fs::memfd_create(NAME, base)?),

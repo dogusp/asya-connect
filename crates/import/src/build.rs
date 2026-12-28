@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use my_cm_model::{
+use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Field, FieldProblem, Folder, Host, MAX_JUMP_HOPS,
     Name, Notes, Port, Protocol, Settings, UserName, sanitize_line,
 };
@@ -217,8 +217,8 @@ impl Draft {
         Ok(())
     }
 
-    /// Sets the user, or leaves it out with a note when my-cm refuses it (the connection then
-    /// asks).
+    /// Sets the user, or leaves it out with a note when Asya Connect refuses it (the connection
+    /// then asks).
     pub(crate) fn set_user(&mut self, raw: &str) {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -425,8 +425,8 @@ impl Builder {
         }
     }
 
-    /// Starts a connection: `raw_name` as the file names it, `raw_host` its host. A host my-cm
-    /// refuses skips it.
+    /// Starts a connection: `raw_name` as the file names it, `raw_host` its host. A host Asya
+    /// Connect refuses skips it.
     pub(crate) fn draft(
         &self,
         protocol: Protocol,

@@ -6,8 +6,8 @@
 //! the freedesktop way on every desktop, inside Flatpak or not; KDE Plasma, GNOME and the other
 //! desktops with `xdg-desktop-portal` answer it.
 //!
-//! When there is no portal, it fails, or it does not offer a key, my-cm follows its own default:
-//! [`Theme::DEFAULT`], dark, and normal contrast. The reason is reported in plain words
+//! When there is no portal, it fails, or it does not offer a key, Asya Connect follows its own
+//! default: [`Theme::DEFAULT`], dark, and normal contrast. The reason is reported in plain words
 //! ([`AppearanceError`], [`AppearanceWatch::color_scheme_offered`]), never guessed from a
 //! desktop's own files.
 
@@ -27,7 +27,7 @@ use crate::wire::{WireSetting, WireUint};
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
 pub enum ColorScheme {
-    /// The desktop has no preference (or did not say): my-cm uses [`Theme::DEFAULT`].
+    /// The desktop has no preference (or did not say): Asya Connect uses [`Theme::DEFAULT`].
     #[default]
     NoPreference,
     /// The desktop prefers dark.
@@ -48,7 +48,7 @@ pub enum Contrast {
     High,
 }
 
-/// The theme my-cm draws with: DESIGN.md's dark or light tokens.
+/// The theme Asya Connect draws with: DESIGN.md's dark or light tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Theme {
     /// The dark tokens.
@@ -75,7 +75,7 @@ pub struct Appearance {
 }
 
 impl Appearance {
-    /// What my-cm assumes when the desktop cannot be asked: no preference, normal contrast.
+    /// What Asya Connect assumes when the desktop cannot be asked: no preference, normal contrast.
     pub const FALLBACK: Self = Self {
         color_scheme: ColorScheme::NoPreference,
         contrast: Contrast::Normal,
@@ -92,7 +92,8 @@ impl Appearance {
     }
 }
 
-/// Why the desktop's appearance cannot be followed. my-cm then uses [`Appearance::FALLBACK`].
+/// Why the desktop's appearance cannot be followed. Asya Connect then uses
+/// [`Appearance::FALLBACK`].
 ///
 /// The texts are fixed; the portal's own words are in the source, escaped and cut.
 #[derive(Debug, thiserror::Error)]
@@ -100,8 +101,8 @@ impl Appearance {
 pub enum AppearanceError {
     /// No `xdg-desktop-portal` runs on the session bus, or it has no Settings portal.
     #[error(
-        "the desktop has no settings portal (xdg-desktop-portal), so my-cm cannot follow its \
-         light or dark setting and uses its own default"
+        "the desktop has no settings portal (xdg-desktop-portal), so Asya Connect cannot follow \
+         its light or dark setting and uses its own default"
     )]
     PortalMissing {
         /// What D-Bus said.
@@ -112,8 +113,8 @@ pub enum AppearanceError {
     /// portal is installed but broken, or crashed as it started). Reported apart from a missing
     /// portal because the fix differs: the portal's own log says why.
     #[error(
-        "the desktop's settings portal (xdg-desktop-portal) could not be started, so my-cm uses \
-         its own default light or dark setting"
+        "the desktop's settings portal (xdg-desktop-portal) could not be started, so Asya Connect \
+         uses its own default light or dark setting"
     )]
     PortalNotStarted {
         /// What D-Bus said.
@@ -122,17 +123,17 @@ pub enum AppearanceError {
     },
     /// The portal did not answer in time.
     #[error(
-        "the desktop's settings portal did not answer within {} ms, so my-cm uses its own \
+        "the desktop's settings portal did not answer within {} ms, so Asya Connect uses its own \
          default light or dark setting",
         waited.as_millis()
     )]
     TimedOut {
-        /// How long my-cm waited.
+        /// How long Asya Connect waited.
         waited: Duration,
     },
     /// The portal answered with an error.
     #[error(
-        "the desktop's settings portal failed, so my-cm uses its own default light or dark \
+        "the desktop's settings portal failed, so Asya Connect uses its own default light or dark \
          setting"
     )]
     Failed {
@@ -226,7 +227,7 @@ impl AppearanceWatch {
     /// # Errors
     ///
     /// [`AppearanceError`] when there is no portal, it cannot be started, fails or does not
-    /// answer in time; my-cm then uses [`Appearance::FALLBACK`] and says why.
+    /// answer in time; Asya Connect then uses [`Appearance::FALLBACK`] and says why.
     pub async fn start(bus: &SessionBus, timeout: Duration) -> Result<Self, AppearanceError> {
         match tokio::time::timeout(timeout, Self::start_now(bus)).await {
             Ok(result) => result,
@@ -287,7 +288,7 @@ impl AppearanceWatch {
     }
 
     /// Whether the portal offers `color-scheme`. When it does not, the desktop cannot tell
-    /// my-cm its light or dark choice; Settings -> Appearance says so.
+    /// Asya Connect its light or dark choice; Settings -> Appearance says so.
     #[must_use]
     pub fn color_scheme_offered(&self) -> bool {
         self.state.borrow().color_scheme_offered

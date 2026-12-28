@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // Our tooltip: the name of an icon-only control, below it, after a short delay. Plain text.
 T.ToolTip {

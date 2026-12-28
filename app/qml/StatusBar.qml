@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // The status bar (DESIGN.md, "Status bar: 28 px"). It shows only what is true now: the
 // session count. The vault, HashiCorp Vault and source states come with those features (M2).

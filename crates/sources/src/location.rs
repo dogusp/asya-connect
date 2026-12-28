@@ -1,5 +1,6 @@
-//! Where the default source lives: `$XDG_DATA_HOME/my-cm/connections`, that is
-//! `~/.local/share/my-cm/connections` by default (ARCHITECTURE section 3, DESIGN `settings.png`).
+//! Where the default source lives: `$XDG_DATA_HOME/asya-connect/connections`, that is
+//! `~/.local/share/asya-connect/connections` by default (ARCHITECTURE section 3, DESIGN
+//! `settings.png`).
 
 use std::ffi::OsString;
 use std::io;
@@ -8,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{CWD, FileType, Mode, OFlags};
 
-/// my-cm's folder in the data directory, which holds the default source and the vault.
-const APP_DIR: &str = "my-cm";
+/// Asya Connect's folder in the data directory, which holds the default source and the vault.
+const APP_DIR: &str = "asya-connect";
 /// The default source's folder in it.
 const DEFAULT_SOURCE_DIR: &str = "connections";
 
@@ -33,10 +34,10 @@ pub fn default_location_from(
 }
 
 /// Makes the default source's folder at first start (and any missing folder above it), and makes
-/// sure it and my-cm's own folder above it (`<data>/my-cm`, where the vault lives too) are private
-/// (mode 0700): new folders are made so, and existing ones lose any group and other permissions
-/// they have. Permissions are only ever taken away, never added, and no other folder is touched.
-/// `location` is the one [`default_location`] gives.
+/// sure it and Asya Connect's own folder above it (`<data>/asya-connect`, where the vault lives
+/// too) are private (mode 0700): new folders are made so, and existing ones lose any group and
+/// other permissions they have. Permissions are only ever taken away, never added, and no other
+/// folder is touched. `location` is the one [`default_location`] gives.
 pub fn create_default_source(location: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
@@ -80,15 +81,19 @@ mod tests {
         };
         assert_eq!(
             at(Some("/data"), Some("/home/u")),
-            Some(PathBuf::from("/data/my-cm/connections"))
+            Some(PathBuf::from("/data/asya-connect/connections"))
         );
         assert_eq!(
             at(Some(""), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share/my-cm/connections"))
+            Some(PathBuf::from(
+                "/home/u/.local/share/asya-connect/connections"
+            ))
         );
         assert_eq!(
             at(Some("relative"), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share/my-cm/connections"))
+            Some(PathBuf::from(
+                "/home/u/.local/share/asya-connect/connections"
+            ))
         );
         assert_eq!(at(None, Some("relative")), None);
         assert_eq!(at(None, None), None);
@@ -132,7 +137,7 @@ mod tests {
         create_default_source(&location).unwrap();
         assert_eq!(mode(&location), 0o500);
         set(&location, 0o700);
-        // Another location's parent is not my-cm's folder and is left alone.
+        // Another location's parent is not Asya Connect's folder and is left alone.
         let other = dir.path().join("elsewhere/connections");
         std::fs::create_dir_all(&other).unwrap();
         set(other.parent().unwrap(), 0o755);

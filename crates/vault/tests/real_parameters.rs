@@ -2,12 +2,14 @@
 //! API only. Slow by design (three derivations), so it is the only test that uses them; every
 //! other test runs on tiny parameters that only the crate's own tests can choose.
 
-use my_cm_vault::{KdfParams, Secret, SecretBytes, SecretString, Vault, VaultError, inspect};
+use asya_connect_vault::{
+    KdfParams, Secret, SecretBytes, SecretString, Vault, VaultError, inspect,
+};
 
 #[test]
 fn create_open_and_refuse_with_the_real_parameters() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault.mycm");
+    let path = dir.path().join("vault.asyc");
     let password = SecretString::from("correct horse battery staple");
 
     let mut vault = Vault::create(&path, &password, KdfParams::DEFAULT).unwrap();

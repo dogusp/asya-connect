@@ -1,6 +1,6 @@
 pragma Singleton
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // Every colour, type style and size the interface draws with: the tokens of docs/DESIGN.md
 // ("Tokens"), with the same names and values (tests/theme_tokens.rs fails on any drift). Views

@@ -186,7 +186,7 @@ patched.
 
 **The owner's check (KDE Plasma, Wayland):**
 
-1. `target/release/my-cm-spike-qt --test interactive`.
+1. `target/release/asya-connect-spike-qt --test interactive`.
 2. Click the remote screen. The status bar says the keyboard is grabbed; the log shows
    `grab-engage ok=true` and `grab-event what=active`.
 3. Press Alt+Tab, then Meta: **pass** if KWin's switcher and the launcher do **not** open and
@@ -230,7 +230,7 @@ What had to be added by hand to pass: `Accessible.onPressAction` on the tab butt
 and the factory above.
 
 **The owner's check with Orca** (KDE Plasma, Wayland): start Orca (`orca`), then
-`target/release/my-cm-spike-qt --test interactive`, and with the keyboard only:
+`target/release/asya-connect-spike-qt --test interactive`, and with the keyboard only:
 
 1. The tree has the focus at start: Orca says "Connections, tree" (or similar) and the
    first row when Down is pressed, with "collapsed" and "level 1".
@@ -293,7 +293,7 @@ logged as `input-method`, and every text change as `text-edited`, in `--test int
 **The owner's check** (KDE Plasma, Wayland). Before: in System Settings → Keyboard → Virtual
 Keyboard choose "IBus Wayland" (on this machine KWin's input method is currently Plasma's own
 virtual keyboard, which does not run IBus engines), and add the Pinyin engine in IBus
-(`ibus-libpinyin` is installed). Then `target/release/my-cm-spike-qt --test interactive`, Tab
+(`ibus-libpinyin` is installed). Then `target/release/asya-connect-spike-qt --test interactive`, Tab
 to the field, and:
 
 1. Turkish layout: type `ğüşıöçĞÜŞİÖÇ`. **Pass** if the field shows exactly that and the log's

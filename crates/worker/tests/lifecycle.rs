@@ -1,6 +1,6 @@
-//! The session lifecycle through the main process's session manager: the shipped `my-cm-worker`
-//! confined as seen from outside, liveness and shutdown; then `my-cm-test-worker` for each way a
-//! running worker can end badly.
+//! The session lifecycle through the main process's session manager: the shipped
+//! `asya-connect-worker` confined as seen from outside, liveness and shutdown; then
+//! `asya-connect-test-worker` for each way a running worker can end badly.
 
 // Test helpers outside `#[test]` functions: failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -9,11 +9,13 @@ mod common;
 
 use std::time::Duration;
 
+use asya_connect_core::{
+    EndCause, IsolationLevel, SessionManager, StartError, Timeouts, WorkerExit,
+};
+use asya_connect_ipc::{FatalKind, NamespaceStatus};
+use asya_connect_sandbox::UserNamespaceSupport;
+use asya_connect_worker::exit_code;
 use common::{ended, fast_timeouts, manager, manager_for, process_gone, status_field, test_worker};
-use my_cm_core::{EndCause, IsolationLevel, SessionManager, StartError, Timeouts, WorkerExit};
-use my_cm_ipc::{FatalKind, NamespaceStatus};
-use my_cm_sandbox::UserNamespaceSupport;
-use my_cm_worker::exit_code;
 
 /// A manager for the test worker under `behaviour`; keep the folder while the session runs.
 fn misbehaving(behaviour: &str, timeouts: Timeouts) -> (tempfile::TempDir, SessionManager) {
@@ -56,7 +58,7 @@ async fn a_session_worker_runs_confined() {
     );
 
     let namespaces_possible =
-        my_cm_sandbox::probe().user_namespaces == UserNamespaceSupport::Available;
+        asya_connect_sandbox::probe().user_namespaces == UserNamespaceSupport::Available;
     assert_eq!(
         session.isolation().namespaces() == NamespaceStatus::Full,
         namespaces_possible,

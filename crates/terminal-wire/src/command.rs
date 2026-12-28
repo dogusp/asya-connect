@@ -1,6 +1,6 @@
 //! What the window asks of a terminal: input, size, scrolling, selection, search.
 
-use my_cm_ipc::BoundedString;
+use asya_connect_ipc::BoundedString;
 use serde::{Deserialize, Serialize};
 
 use crate::grid::CellPosition;

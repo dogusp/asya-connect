@@ -1,7 +1,7 @@
-//! The vault-client helper, driven by the main process's [`VaultClient`] exactly as my-cm drives
-//! it: the real `my-cm-worker` executable against an in-process fake Vault on the loopback
-//! address (plain HTTP and TLS, modelled on `my-cm-hashivault`'s own fake server), and the test
-//! worker for helpers that misbehave or try to break out of their confinement.
+//! The vault-client helper, driven by the main process's [`VaultClient`] exactly as Asya Connect
+//! drives it: the real `asya-connect-worker` executable against an in-process fake Vault on the
+//! loopback address (plain HTTP and TLS, modelled on `asya-connect-hashivault`'s own fake server),
+//! and the test worker for helpers that misbehave or try to break out of their confinement.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,6 +19,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use asya_connect_broker::{AttemptFailure, Broker, BrokerConfig, ConnectError, ListenError};
+use asya_connect_core::{
+    AccountEvent, OpenLinkFailed, ServerTrust, TokenStore, TokenStoreError, UrlOpener,
+    VaultAccount, VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
+    VaultTimeouts, WorkerExit,
+};
+use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri};
+use asya_connect_hashivault::{
+    KvEntry, MountPath, Name, Namespace, SecretPath, SecretText, SecretValue, SignRequest,
+    Timeouts, TokenType, VaultAddress, VaultToken,
+};
+use asya_connect_hostkeys::PublicKey;
+use asya_connect_ipc::vault::{
+    CertificateInfo, KvField, PasswordMethod, ServerProblem, TlsProblem, VaultAnswer, VaultFailure,
+    VersionInfo,
+};
+use asya_connect_ipc::{BoundedString, BoundedVec, WipedText};
+use asya_connect_platform::portal::WebLink;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use http_body_util::{BodyExt, Full};
@@ -26,24 +44,6 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use my_cm_broker::{AttemptFailure, Broker, BrokerConfig, ConnectError, ListenError};
-use my_cm_core::{
-    AccountEvent, OpenLinkFailed, ServerTrust, TokenStore, TokenStoreError, UrlOpener,
-    VaultAccount, VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
-    VaultTimeouts, WorkerExit,
-};
-use my_cm_hashivault::oidc::{CallbackHost, RedirectUri};
-use my_cm_hashivault::{
-    KvEntry, MountPath, Name, Namespace, SecretPath, SecretText, SecretValue, SignRequest,
-    Timeouts, TokenType, VaultAddress, VaultToken,
-};
-use my_cm_hostkeys::PublicKey;
-use my_cm_ipc::vault::{
-    CertificateInfo, KvField, PasswordMethod, ServerProblem, TlsProblem, VaultAnswer, VaultFailure,
-    VersionInfo,
-};
-use my_cm_ipc::{BoundedString, BoundedVec, WipedText};
-use my_cm_platform::portal::WebLink;
 use ssh_key::PrivateKey;
 use ssh_key::certificate::{Builder, CertType};
 use ssh_key::private::{Ed25519Keypair, KeypairData};
@@ -162,7 +162,8 @@ fn client_for(program: &Path, timeouts: VaultTimeouts) -> VaultClient {
     let manager = common::manager(common::fast_timeouts());
     let broker = Broker::new(BrokerConfig::default(), manager.resolver_helper())
         .expect("a valid broker configuration");
-    let program = my_cm_sandbox::WorkerProgram::open(program).expect("the worker program opens");
+    let program =
+        asya_connect_sandbox::WorkerProgram::open(program).expect("the worker program opens");
     VaultClient::new(
         program,
         broker,
@@ -174,7 +175,7 @@ fn client_for(program: &Path, timeouts: VaultTimeouts) -> VaultClient {
     .expect("a valid configuration")
 }
 
-/// The client my-cm ships: the real helper.
+/// The client Asya Connect ships: the real helper.
 fn client() -> VaultClient {
     client_for(&common::worker_program(), timeouts())
 }
@@ -531,7 +532,7 @@ async fn a_signed_certificate_is_checked_in_the_helper_and_again_in_the_main_pro
     assert_eq!(ca_key, public(&ca));
 
     let request = SignRequest::new(public(&user), vec!["alice".into()]);
-    let role = Name::parse("my-cm").unwrap();
+    let role = Name::parse("asya-connect").unwrap();
     let signed = client
         .ssh_sign(
             &server,
@@ -619,7 +620,7 @@ fn lookup_answer() -> Handler {
 
 #[tokio::test]
 async fn tls_is_verified_against_the_users_ca_by_name_and_by_address() {
-    let ca = test_ca("my-cm test CA");
+    let ca = test_ca("Asya Connect test CA");
     let fake = fake_vault(
         lookup_answer(),
         Some(acceptor(&ca, &["localhost", "127.0.0.1"])),
@@ -671,7 +672,7 @@ async fn tls_is_verified_against_the_users_ca_by_name_and_by_address() {
 async fn a_ca_file_above_its_bound_is_refused_before_any_connection() {
     let fake = idle_vault().await;
     let mut server = server(&format!("https://127.0.0.1:{}", fake.addr.port()));
-    server.trust = ServerTrust::CaFile(vec![b'A'; my_cm_ipc::vault::MAX_CA_FILE_BYTES + 1]);
+    server.trust = ServerTrust::CaFile(vec![b'A'; asya_connect_ipc::vault::MAX_CA_FILE_BYTES + 1]);
     let error = client()
         .lookup_self(&server, &token("hvs.root"))
         .await
@@ -685,7 +686,7 @@ async fn a_ca_file_above_its_bound_is_refused_before_any_connection() {
 
 #[tokio::test]
 async fn a_certificate_for_another_name_is_refused() {
-    let ca = test_ca("my-cm test CA");
+    let ca = test_ca("Asya Connect test CA");
     let fake = fake_vault(lookup_answer(), Some(acceptor(&ca, &["vault.example"]))).await;
     let mut server = server(&format!("https://127.0.0.1:{}", fake.addr.port()));
     server.trust = ServerTrust::CaFile(ca.pem.into_bytes());
@@ -1344,7 +1345,7 @@ async fn a_certificate_from_the_helper_must_be_true_and_pass_every_check() {
                 &http_server(&fake),
                 &token("hvs.x"),
                 &mount("ssh"),
-                &Name::parse("my-cm").unwrap(),
+                &Name::parse("asya-connect").unwrap(),
                 &request,
                 Some(&public(&ca)),
             )

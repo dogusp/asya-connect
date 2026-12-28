@@ -2,12 +2,12 @@
 //! vault-client helper: every parser of them (KV reads, metadata and listings, sign-ins and
 //! token lookups, signed SSH certificates, the SSH CA key, the OIDC authorisation URL) must stay
 //! bounded, never panic, and never quote the answer in an error other than Vault's own escaped
-//! messages (`my_cm_hashivault::fuzzing::MARKER` in the dictionary finds the places it could).
-//! The first two bytes are the HTTP status.
+//! messages (`asya_connect_hashivault::fuzzing::MARKER` in the dictionary finds the places it
+//! could). The first two bytes are the HTTP status.
 #![no_main]
 
+use asya_connect_hostkeys::PublicKey;
 use libfuzzer_sys::fuzz_target;
-use my_cm_hostkeys::PublicKey;
 
 /// An Ed25519 test key (generated for the tests; not anyone's real key).
 const KEY: &str =
@@ -27,5 +27,5 @@ fuzz_target!(|data: &[u8]| {
     let Ok(key) = PublicKey::from_openssh(KEY) else {
         return;
     };
-    my_cm_hashivault::fuzzing::parse_answers(status, body, &key);
+    asya_connect_hashivault::fuzzing::parse_answers(status, body, &key);
 });

@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-hostkeys"
-description = "SSH host-key trust for my-cm's main process: OpenSSH known_hosts, host certificates, fingerprints"
+name = "asya-connect-hostkeys"
+description = "SSH host-key trust for Asya Connect's main process: OpenSSH known_hosts, host certificates, fingerprints"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

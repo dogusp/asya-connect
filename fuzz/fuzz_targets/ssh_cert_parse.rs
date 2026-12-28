@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+use asya_connect_hostkeys::{HostKey, Snapshot, Source, Target};
 use libfuzzer_sys::fuzz_target;
-use my_cm_hostkeys::{HostKey, Snapshot, Source, Target};
 
 /// Trusts an Ed25519 test CA for every host and has a revocation and a plain key line, so a
 /// parsed certificate goes through every check.

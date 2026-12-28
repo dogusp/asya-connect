@@ -77,7 +77,7 @@ impl Portals {
         }
     }
 
-    /// Tells the portal that this connection is my-cm ([`APP_ID`]), as a host application
+    /// Tells the portal that this connection is Asya Connect ([`APP_ID`]), as a host application
     /// must before any other portal call for the portal to know which application it is
     /// (notifications are shown under its name and icon, permissions are kept under it). Inside
     /// Flatpak or Snap the sandbox already says so, and the call is skipped.
@@ -270,7 +270,10 @@ impl Portals {
 
     /// A handle token no other request of this connection uses.
     fn token(&self) -> String {
-        format!("my_cm_{}", self.next_token.fetch_add(1, Ordering::Relaxed))
+        format!(
+            "asya_connect_{}",
+            self.next_token.fetch_add(1, Ordering::Relaxed)
+        )
     }
 
     /// Makes a request-based call and waits for its `Response` signal.
@@ -408,14 +411,14 @@ fn portal_left(change: &zbus::Message, portal: &str) -> bool {
         })
 }
 
-/// Whether the portal knows this connection as my-cm.
+/// Whether the portal knows this connection as Asya Connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Registration {
     /// Registered as [`APP_ID`].
     Registered,
     /// The portal has no registry (older than xdg-desktop-portal 1.19.1).
     NoRegistry,
-    /// my-cm runs in Flatpak or Snap, whose sandbox names it.
+    /// Asya Connect runs in Flatpak or Snap, whose sandbox names it.
     Sandboxed,
 }
 
@@ -786,7 +789,7 @@ mod tests {
     fn only_the_portal_s_own_response_is_taken() -> zbus::Result<()> {
         let response = |sender: Option<&'static str>| {
             let builder = zbus::Message::signal(
-                "/org/freedesktop/portal/desktop/request/1_5/my_cm_1",
+                "/org/freedesktop/portal/desktop/request/1_5/asya_connect_1",
                 "org.freedesktop.portal.Request",
                 "Response",
             );
@@ -944,7 +947,7 @@ mod tests {
     #[test]
     fn options_serialize_as_the_portal_expects() -> zbus::Result<()> {
         let options = OpenFileOptions {
-            handle_token: "my_cm_1".to_owned(),
+            handle_token: "asya_connect_1".to_owned(),
             accept_label: None,
             modal: Some(true),
             multiple: Some(false),

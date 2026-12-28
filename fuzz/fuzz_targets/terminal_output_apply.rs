@@ -11,12 +11,12 @@
 
 use std::time::{Duration, Instant};
 
-use libfuzzer_sys::fuzz_target;
-use my_cm_terminal_wire::limits::{MAX_COPY_BYTES, MAX_PENDING_RESIZES};
-use my_cm_terminal_wire::text::is_bidi_control;
-use my_cm_terminal_wire::{
+use asya_connect_terminal_wire::limits::{MAX_COPY_BYTES, MAX_PENDING_RESIZES};
+use asya_connect_terminal_wire::text::is_bidi_control;
+use asya_connect_terminal_wire::{
     SessionEvent, TerminalCommand, TerminalOutput, TerminalSession, TerminalSize,
 };
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&first, mut rest)) = data.split_first() else {

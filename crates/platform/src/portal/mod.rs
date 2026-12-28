@@ -1,4 +1,4 @@
-//! The portal helper: the process that makes my-cm's portal calls (ARCHITECTURE section 6).
+//! The portal helper: the process that makes Asya Connect's portal calls (ARCHITECTURE section 6).
 //!
 //! # Why a helper
 //!
@@ -7,9 +7,9 @@
 //! vault; ARCHITECTURE 2.1), and the kernel refuses that open to every other process of the
 //! user, so every portal call from the main process fails with `AccessDenied` (`Unable to open
 //! /proc/<pid>/root`). The portal helper is a separate, long-lived, dumpable process, the
-//! `portal` role of `my-cm-worker`, that makes those calls instead. It holds no secret; what
+//! `portal` role of `asya-connect-worker`, that makes those calls instead. It holds no secret; what
 //! passes through it is the desktop's light or dark setting, file chooser titles and the paths
-//! chosen, notification text my-cm composed, and sign-in links.
+//! chosen, notification text Asya Connect composed, and sign-in links.
 //!
 //! D-Bus calls that are not portals (the single-instance name, the Secret Service on the host,
 //! logind) stay in the main process: the bus authenticates them by `SO_PEERCRED`, which needs no
@@ -20,13 +20,13 @@
 //! - [`run_portal_helper`], in the helper: connects to the session bus the main process names,
 //!   confines itself, and serves calls (its documentation lists the steps and the sandbox).
 //! - [`PortalClient`], in the main process: takes the main process's end of the channel to a
-//!   running helper (it spawns nothing; `my_cm_core` starts and restarts the process) and gives
-//!   an async API and a stream of [`PortalEvent`]s. It treats the helper as untrusted and
+//!   running helper (it spawns nothing; `asya_connect_core` starts and restarts the process) and
+//!   gives an async API and a stream of [`PortalEvent`]s. It treats the helper as untrusted and
 //!   reports a helper that ended, hung or broke the protocol, so the caller can start another;
 //!   the appearance stays the last one known.
 //!
-//! The messages between them are in `protocol` (on a typed helper channel of `my_cm_ipc`); the
-//! values they carry, with their limits and checks, are in [`values`], and both sides check
+//! The messages between them are in `protocol` (on a typed helper channel of `asya_connect_ipc`);
+//! the values they carry, with their limits and checks, are in [`values`], and both sides check
 //! every value through the same constructors.
 //!
 //! # What it offers
@@ -93,7 +93,7 @@ pub mod exit_code {
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_helper_answer(bytes: &[u8]) -> Result<(), &'static str> {
-    use my_cm_ipc::HelperMessage;
+    use asya_connect_ipc::HelperMessage;
 
     use crate::portal::protocol::Answer;
 
@@ -156,7 +156,8 @@ pub fn fuzz_helper_answer(bytes: &[u8]) -> Result<(), &'static str> {
             let _ = failure.check();
         }
         FromHelper::Fatal { report } => {
-            let shown = crate::text::escape(&report.detail, my_cm_ipc::MAX_FATAL_DETAIL_BYTES);
+            let shown =
+                crate::text::escape(&report.detail, asya_connect_ipc::MAX_FATAL_DETAIL_BYTES);
             if shown.chars().any(char::is_control) {
                 return Err("an escaped fatal detail holds a control character");
             }

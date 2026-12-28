@@ -22,7 +22,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=QMAKE");
 
     let builder = CxxQtBuilder::new_qml_module(
-        QmlModule::new("MyCmSpike")
+        QmlModule::new("AsyaConnectSpike")
             .qml_files(["qml/Main.qml", "qml/TreeRow.qml", "qml/StatusMark.qml"])
             .qml_file(QmlFile::from("qml/Theme.qml").singleton(true)),
     )

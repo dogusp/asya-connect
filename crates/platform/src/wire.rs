@@ -118,8 +118,8 @@ impl<'de> Deserialize<'de> for WireActionName {
     }
 }
 
-/// The parameter of `ActivateAction` (`av`), skipped: my-cm's actions take none. More than the
-/// one parameter the interface allows is refused.
+/// The parameter of `ActivateAction` (`av`), skipped: Asya Connect's actions take none. More than
+/// the one parameter the interface allows is refused.
 pub(crate) struct WireIgnoredParameter;
 
 impl Type for WireIgnoredParameter {

@@ -32,7 +32,7 @@ fn password(bytes: &[u8]) -> Secret {
 }
 
 fn create(dir: &Path) -> (PathBuf, Vault) {
-    let path = dir.join("vault.mycm");
+    let path = dir.join("vault.asyc");
     let vault = Vault::create_impl(&path, &pw(PASSWORD), PARAMS, Policy::TestVectors).unwrap();
     (path, vault)
 }
@@ -729,7 +729,7 @@ fn after_a_recovery_and_a_password_change_no_copy_reveals_the_current_key() {
     // old vault key, which opens nothing written since.
     let old_password = files_opening_with(dir.path(), PASSWORD);
     assert_eq!(old_password.len(), 1, "{old_password:?}");
-    assert!(old_password[0].0.starts_with("vault.mycm.damaged-"));
+    assert!(old_password[0].0.starts_with("vault.asyc.damaged-"));
     assert!(old_password.iter().all(|(_, key)| *key != current));
     // And the interface can list and delete it; nothing else is deleted that way.
     let copies = vault.damaged_copies().unwrap();
@@ -857,7 +857,7 @@ fn crash_while_replacing(change: WayIn, recovered: bool) {
         for (name, key) in old_ways {
             assert_ne!(key, current, "{why}: {name}");
             // Only a damaged file moved aside by the recovery may still open: old contents.
-            assert!(name.starts_with("vault.mycm.damaged-"), "{why}: {name}");
+            assert!(name.starts_with("vault.asyc.damaged-"), "{why}: {name}");
         }
         match &new_keyring {
             Some(key) => {
@@ -872,7 +872,7 @@ fn crash_while_replacing(change: WayIn, recovered: bool) {
                 "{why}"
             ),
         }
-        for leftover in ["vault.mycm.tmp", "vault.mycm.bak.tmp"] {
+        for leftover in ["vault.asyc.tmp", "vault.asyc.bak.tmp"] {
             assert!(!snapshot.path().join(leftover).exists(), "{why}");
         }
     }
@@ -1132,7 +1132,7 @@ fn a_damaged_vault_file_is_recovered_from_the_backup() {
     let aside: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.starts_with("vault.mycm.damaged-"))
+        .filter(|name| name.starts_with("vault.asyc.damaged-"))
         .collect();
     assert_eq!(
         aside.len(),
@@ -1367,7 +1367,7 @@ fn a_failure_at_any_step_keeps_the_vault_usable() {
             }
             assert!(vault.is_dirty(), "{name}, {step:?}: changes kept");
             // No temporary file is left behind.
-            for leftover in ["vault.mycm.tmp", "vault.mycm.bak.tmp"] {
+            for leftover in ["vault.asyc.tmp", "vault.asyc.bak.tmp"] {
                 assert!(!dir.path().join(leftover).exists(), "{name}, {step:?}");
             }
             // The file on disk is complete: the old version or (failure after the rename) the new.
@@ -1415,11 +1415,11 @@ fn a_failure_at_any_step_keeps_the_vault_usable() {
 #[test]
 fn opening_a_missing_vault_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault.mycm");
+    let path = dir.path().join("vault.asyc");
     assert!(matches!(open(&path, PASSWORD), Err(VaultError::NotFound)));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "no lock file");
     // Nor a missing folder: not found, and no folder is made.
-    let deeper = dir.path().join("not-yet").join("vault.mycm");
+    let deeper = dir.path().join("not-yet").join("vault.asyc");
     assert!(matches!(open(&deeper, PASSWORD), Err(VaultError::NotFound)));
     let key = KeyringKey::from_bytes(&[1; 32]).unwrap();
     assert!(matches!(open_key(&deeper, &key), Err(VaultError::NotFound)));
@@ -1496,8 +1496,8 @@ fn a_folder_in_the_place_of_a_vault_file_is_named_clearly() {
 fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let nested = dir.path().join("data").join("my-cm");
-    let path = nested.join("vault.mycm");
+    let nested = dir.path().join("data").join("asya-connect");
+    let path = nested.join("vault.asyc");
     drop(Vault::create_impl(&path, &pw(PASSWORD), PARAMS, Policy::TestVectors).unwrap());
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&nested), 0o700);
@@ -1512,7 +1512,7 @@ fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
             "{shared:o}: {result:?}"
         );
         drop(result);
-        let other = nested.join("other.mycm");
+        let other = nested.join("other.asyc");
         let created = Vault::create_impl(&other, &pw(PASSWORD), PARAMS, Policy::TestVectors);
         assert_eq!(
             matches!(created, Err(VaultError::UnsafeFolder(_))),
@@ -1520,7 +1520,7 @@ fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
             "{shared:o}"
         );
         drop(created);
-        for name in ["other.mycm", "other.mycm.lock"] {
+        for name in ["other.asyc", "other.asyc.lock"] {
             let _ = fs::remove_file(nested.join(name));
         }
     }
@@ -1533,7 +1533,7 @@ fn opening_removes_what_an_interrupted_save_left() {
     vault.add("a", password(b"pa"), "").unwrap();
     vault.save().unwrap();
     drop(vault);
-    let leftovers = ["vault.mycm.tmp", "vault.mycm.bak.tmp"];
+    let leftovers = ["vault.asyc.tmp", "vault.asyc.bak.tmp"];
     for name in leftovers {
         fs::write(dir.path().join(name), b"half written").unwrap();
     }
@@ -1631,7 +1631,7 @@ fn a_backup_that_is_not_this_vaults_previous_version_is_replaced_at_open() {
     );
     let vault = reopen(&path);
 
-    // A backup written by a newer my-cm is left alone.
+    // A backup written by a newer Asya Connect is left alone.
     let mut newer = fs::read(&path).unwrap();
     newer[8..10].copy_from_slice(&2u16.to_be_bytes());
     reseal(&mut newer);
@@ -1665,7 +1665,7 @@ fn a_backup_that_is_not_this_vaults_previous_version_is_replaced_at_open() {
 #[test]
 fn a_crash_while_creating_leaves_no_vault() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault.mycm");
+    let path = dir.path().join("vault.asyc");
     let paths = Paths::open(&path, store::Folder::Create).unwrap();
     let mut calls = 0;
     let result = store::create(&paths, b"bytes", &mut |_| {
@@ -1678,7 +1678,7 @@ fn a_crash_while_creating_leaves_no_vault() {
     });
     assert!(result.is_err());
     assert!(!path.exists());
-    assert!(!dir.path().join("vault.mycm.tmp").exists());
+    assert!(!dir.path().join("vault.asyc.tmp").exists());
     assert!(matches!(open(&path, PASSWORD), Err(VaultError::NotFound)));
 }
 

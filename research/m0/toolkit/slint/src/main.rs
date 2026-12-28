@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! my-cm M0 toolkit spike, Slint side. See ../README.md for how to run each test and
+//! Asya Connect M0 toolkit spike, Slint side. See ../README.md for how to run each test and
 //! ../../SPEC.md for what is measured.
 
 mod frames;
@@ -94,9 +94,11 @@ fn parse_args() -> Result<Args, String> {
             "--focus" => args.focus = Some(value()?),
             "--help" | "-h" => {
                 println!(
-                    "usage: my-cm-spike-slint [--test screen|tree|interactive|control] [--mode partial|scroll|full]\n\
-                     \x20                        [--seconds N] [--warmup N] [--renderer skia-opengl|femtovg] [--no-producer]\n\
-                     \x20                        [--quit-after N] [--focus tree|field|surface]"
+                    "usage: asya-connect-spike-slint [--test screen|tree|interactive|control] \
+                     [--mode partial|scroll|full]\n\x20                        [--seconds N] \
+                     [--warmup N] [--renderer skia-opengl|femtovg] \
+                     [--no-producer]\n\x20                        [--quit-after N] [--focus \
+                     tree|field|surface]"
                 );
                 std::process::exit(0);
             }

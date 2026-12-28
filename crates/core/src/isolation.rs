@@ -16,9 +16,9 @@
 
 use std::fmt;
 
-use my_cm_ipc::{LandlockStatus, NamespaceStatus, SandboxReport};
-use my_cm_sandbox::{MIN_LANDLOCK_ABI, NamespaceFacts, Walls};
-use my_cm_worker::namespace_step;
+use asya_connect_ipc::{LandlockStatus, NamespaceStatus, SandboxReport};
+use asya_connect_sandbox::{MIN_LANDLOCK_ABI, NamespaceFacts, Walls};
+use asya_connect_worker::namespace_step;
 
 /// How strongly a session is isolated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

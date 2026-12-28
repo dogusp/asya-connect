@@ -29,8 +29,8 @@ use rustix::io::Errno;
 
 use crate::error::{Damage, IoStep, StateError};
 
-/// my-cm's folder in the state directory.
-const APP_DIR: &str = "my-cm";
+/// Asya Connect's folder in the state directory.
+const APP_DIR: &str = "asya-connect";
 /// The database's name in it.
 const FILE_NAME: &str = "state.sqlite";
 /// SQLite's own files beside a database: the write-ahead log, its shared-memory index, and the
@@ -46,8 +46,8 @@ const LOCK_SUFFIX: &str = ".lock";
 /// disk that damages it again and again must not fill the folder.
 pub const MAX_DAMAGED_COPIES: usize = 3;
 
-/// The local state's file for this user, from the environment: `$XDG_STATE_HOME/my-cm/
-/// state.sqlite`, else `$HOME/.local/state/my-cm/state.sqlite` (ARCHITECTURE section 3). `None`
+/// The local state's file for this user, from the environment: `$XDG_STATE_HOME/asya-connect/
+/// state.sqlite`, else `$HOME/.local/state/asya-connect/state.sqlite` (ARCHITECTURE section 3). `None`
 /// when neither names a full path.
 pub fn default_path() -> Option<PathBuf> {
     default_path_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
@@ -164,7 +164,7 @@ impl Place {
         let fd = match rustix::fs::openat(&self.dir, &self.name, flags, Mode::from_raw_mode(0o600))
         {
             Ok(fd) => fd,
-            // Made meanwhile by another my-cm: checked as any existing file.
+            // Made meanwhile by another Asya Connect: checked as any existing file.
             Err(Errno::EXIST) => {
                 return match self.inspect(&self.name)? {
                     Inspected::Damaged(damage) => Ok(Some(damage)),
@@ -786,16 +786,23 @@ mod tests {
     #[test]
     fn the_default_path_follows_xdg_and_ignores_relative_values() {
         let path = default_path_from(Some("/state".into()), Some("/home/u".into()));
-        assert_eq!(path, Some(PathBuf::from("/state/my-cm/state.sqlite")));
+        assert_eq!(
+            path,
+            Some(PathBuf::from("/state/asya-connect/state.sqlite"))
+        );
         let path = default_path_from(Some("relative".into()), Some("/home/u".into()));
         assert_eq!(
             path,
-            Some(PathBuf::from("/home/u/.local/state/my-cm/state.sqlite"))
+            Some(PathBuf::from(
+                "/home/u/.local/state/asya-connect/state.sqlite"
+            ))
         );
         let path = default_path_from(Some("".into()), Some("/home/u".into()));
         assert_eq!(
             path,
-            Some(PathBuf::from("/home/u/.local/state/my-cm/state.sqlite"))
+            Some(PathBuf::from(
+                "/home/u/.local/state/asya-connect/state.sqlite"
+            ))
         );
         assert_eq!(default_path_from(None, Some("home".into())), None);
         assert_eq!(default_path_from(None, None), None);
@@ -856,7 +863,7 @@ mod tests {
         // A second page holds a table or a free page.
         assert!(!is_one_empty_page(&header(4096, [0; 4]), 8192));
         // Ours, or another program's.
-        assert!(!is_one_empty_page(&header(4096, *b"mycm"), 4096));
+        assert!(!is_one_empty_page(&header(4096, *b"asyc"), 4096));
         assert!(!is_one_empty_page(&header(4096, [0, 0, 0, 1]), 4096));
         // Not SQLite's header, or no valid page size.
         let mut other = header(4096, [0; 4]);
@@ -885,7 +892,7 @@ mod tests {
     #[test]
     fn copies_within_one_second_keep_the_order_they_were_made_in_through_pruning() {
         let root = tempfile::Builder::new()
-            .prefix("my-cm-state-")
+            .prefix("asya-connect-state-")
             .tempdir()
             .unwrap();
         let place = place_with(root.path(), "copy 0");
@@ -917,7 +924,7 @@ mod tests {
     #[test]
     fn a_new_copy_is_named_above_the_highest_of_its_second() {
         let root = tempfile::Builder::new()
-            .prefix("my-cm-state-")
+            .prefix("asya-connect-state-")
             .tempdir()
             .unwrap();
         let place = place_with(root.path(), "now");

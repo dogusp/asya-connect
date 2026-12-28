@@ -377,7 +377,8 @@ pub struct SandboxReport {
 /// worker itself; there is no PID namespace).
 ///
 /// `step` names the set-up step that failed by a number the worker and the main process agree on
-/// (`my_cm_worker::namespace_step`), so no text travels; `errno` is the kernel's error number.
+/// (`asya_connect_worker::namespace_step`), so no text travels; `errno` is the kernel's error
+/// number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NamespaceStatus {
     /// The worker's policy did without namespaces.
@@ -405,7 +406,8 @@ pub enum NamespaceStatus {
 /// Landlock's state in a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LandlockStatus {
-    /// Landlock is not enforced (the kernel lacks it, or its ABI is below what my-cm requires).
+    /// Landlock is not enforced (the kernel lacks it, or its ABI is below what Asya Connect
+    /// requires).
     NotEnforced,
     /// Enforced at this ABI version.
     Enforced {
@@ -584,7 +586,7 @@ mod tests {
 
     #[test]
     fn the_hellos_are_frozen() {
-        // Variant 0, then the version as a varint: what every version of my-cm can read.
+        // Variant 0, then the version as a varint: what every version of Asya Connect can read.
         assert_eq!(
             ToWorker::Hello { version: 1 }.encode().ok(),
             Some(vec![0, 1])

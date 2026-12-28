@@ -1,5 +1,6 @@
-//! Builds the QML module `MyCm` (the QML files, the Rust QObjects, the C++ glue and the bundled
-//! fonts, all compiled into the executable) and, for the QML tests only, the Qt Quick Test entry.
+//! Builds the QML module `AsyaConnect` (the QML files, the Rust QObjects, the C++ glue and the
+//! bundled fonts, all compiled into the executable) and, for the QML tests only, the Qt Quick Test
+//! entry.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,7 +40,7 @@ const QML_FILES: &[&str] = &[
 /// QML singletons.
 const QML_SINGLETONS: &[&str] = &["qml/Theme.qml", "qml/Controls/Icons.qml"];
 
-/// The bundled fonts (`resources/fonts/README.md`), under `:/my-cm/resources/fonts/` in the
+/// The bundled fonts (`resources/fonts/README.md`), under `:/asya-connect/resources/fonts/` in the
 /// resources.
 const FONTS: &[&str] = &[
     "UbuntuSans-Regular.ttf",
@@ -57,14 +58,14 @@ fn main() {
     let version = qmake_query("QT_VERSION");
     if !version.starts_with(&format!("{QT_PRIVATE_API_MINOR}.")) {
         fail(&format!(
-            "my-cm is built against Qt {QT_PRIVATE_API_MINOR}, this is Qt {version}: \
+            "Asya Connect is built against Qt {QT_PRIVATE_API_MINOR}, this is Qt {version}: \
              cpp/qtprivate.cpp uses Qt's private API, check it for this version first"
         ));
     }
     // For the tests that check the pin (tests/private_api.rs).
-    println!("cargo::rustc-env=MY_CM_QT_VERSION={version}");
+    println!("cargo::rustc-env=ASYA_CONNECT_QT_VERSION={version}");
 
-    let module = QmlModule::new("MyCm")
+    let module = QmlModule::new("AsyaConnect")
         .qml_files(QML_FILES.iter().copied())
         .qml_files(
             QML_SINGLETONS
@@ -73,7 +74,7 @@ fn main() {
         );
 
     let fonts = QResource::new()
-        .prefix("/my-cm")
+        .prefix("/asya-connect")
         .files(FONTS.iter().map(|font| format!("resources/fonts/{font}")));
 
     let builder = CxxQtBuilder::new_qml_module(module)
@@ -150,7 +151,7 @@ fn build_private_api(headers: &Path, version: &str) {
             .include(private.join(module))
             .include(private);
     }
-    build.compile("my_cm_qtprivate");
+    build.compile("asya_connect_qtprivate");
 }
 
 /// Whether Qt Gui was built with `feature` (its `qtgui-config.h`).
@@ -201,8 +202,8 @@ fn build_quick_test_entry(headers: &Path) {
     for module in ["QtCore", "QtGui", "QtQml", "QtQuickTest"] {
         build.include(headers.join(module));
     }
-    build.compile("my_cm_quicktest");
-    println!("cargo::rustc-link-arg-tests={out}/libmy_cm_quicktest.a");
+    build.compile("asya_connect_quicktest");
+    println!("cargo::rustc-link-arg-tests={out}/libasya_connect_quicktest.a");
     println!("cargo::rustc-link-arg-tests=-L{libs}");
     println!("cargo::rustc-link-arg-tests=-lQt6QuickTest");
 }

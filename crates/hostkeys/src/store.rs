@@ -1,6 +1,6 @@
-//! The known-hosts store: my-cm's own file, read and written, and the user's and the system's
-//! OpenSSH files, read only (ARCHITECTURE section 3). The decision follows OpenSSH 10.6p1's
-//! `check_host_key` (`sshconnect.c`) and `check_hostkeys_by_key_or_type` (`hostfile.c`).
+//! The known-hosts store: Asya Connect's own file, read and written, and the user's and the
+//! system's OpenSSH files, read only (ARCHITECTURE section 3). The decision follows OpenSSH
+//! 10.6p1's `check_host_key` (`sshconnect.c`) and `check_hostkeys_by_key_or_type` (`hostfile.c`).
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -35,8 +35,8 @@ const UNSAVABLE: &[char] = &['@', '?', '*', '#', '[', ']', '|', '\'', '"', '\\',
 /// Where an entry was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
-    /// my-cm's own file, which my-cm writes.
-    MyCm,
+    /// Asya Connect's own file, which Asya Connect writes.
+    AsyaConnect,
     /// The user's OpenSSH files (`~/.ssh/known_hosts`, `known_hosts2`): read, never written.
     User,
     /// The system's files (`/etc/ssh/ssh_known_hosts`, `ssh_known_hosts2`): read only.
@@ -67,7 +67,7 @@ pub struct SkippedLine {
 }
 
 /// A file that exists but could not be read. Only the user's and the system's files end up
-/// here; when my-cm's own file cannot be read, nothing is decided at all.
+/// here; when Asya Connect's own file cannot be read, nothing is decided at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadFile {
     /// Which kind of file.
@@ -186,7 +186,7 @@ pub struct SavedKey {
     pub key: PublicKey,
     /// Where it is saved.
     pub entry: EntryRef,
-    /// When my-cm saved it (seconds since the Unix epoch), for keys my-cm wrote.
+    /// When Asya Connect saved it (seconds since the Unix epoch), for keys Asya Connect wrote.
     pub added: Option<u64>,
 }
 
@@ -205,7 +205,7 @@ pub enum Verdict {
         /// The keys saved for this name.
         saved: Vec<SavedKey>,
     },
-    /// The key or its CA is marked `@revoked`: stop; nothing in my-cm overrides this.
+    /// The key or its CA is marked `@revoked`: stop; nothing in Asya Connect overrides this.
     Revoked {
         /// Which key.
         what: RevokedKey,
@@ -251,7 +251,7 @@ pub struct KnownHosts {
 }
 
 impl KnownHosts {
-    /// my-cm's own file (written), and the user's and the system's files (read only), in the
+    /// Asya Connect's own file (written), and the user's and the system's files (read only), in the
     /// order they are read.
     #[must_use]
     pub fn new(own: PathBuf, user: Vec<PathBuf>, system: Vec<PathBuf>) -> Self {
@@ -272,14 +272,14 @@ impl KnownHosts {
         self
     }
 
-    /// The standard places (ARCHITECTURE section 3): `<data_home>/my-cm/known_hosts`,
+    /// The standard places (ARCHITECTURE section 3): `<data_home>/asya-connect/known_hosts`,
     /// `<home>/.ssh/known_hosts` and `known_hosts2`, `/etc/ssh/ssh_known_hosts` and
     /// `ssh_known_hosts2` (OpenSSH's `UserKnownHostsFile` and `GlobalKnownHostsFile` defaults).
     #[must_use]
     pub fn standard(data_home: &Path, home: &Path) -> Self {
         let ssh = home.join(".ssh");
         Self::new(
-            data_home.join("my-cm").join("known_hosts"),
+            data_home.join("asya-connect").join("known_hosts"),
             vec![ssh.join("known_hosts"), ssh.join("known_hosts2")],
             vec![
                 PathBuf::from("/etc/ssh/ssh_known_hosts"),
@@ -288,7 +288,7 @@ impl KnownHosts {
         )
     }
 
-    /// my-cm's own file.
+    /// Asya Connect's own file.
     #[must_use]
     pub fn own_path(&self) -> &Path {
         &self.own
@@ -297,8 +297,8 @@ impl KnownHosts {
     /// Reads every file now. A missing known_hosts file has no entries.
     ///
     /// # Errors
-    /// When my-cm's own file exists but cannot be read or is too large, or is a symbolic link
-    /// to nothing: deciding without it could show a changed key as new. When a revoked-keys
+    /// When Asya Connect's own file exists but cannot be read or is too large, or is a symbolic
+    /// link to nothing: deciding without it could show a changed key as new. When a revoked-keys
     /// file cannot be used ([`KnownHosts::with_revoked_host_keys`]). The other files'
     /// problems are reported in the snapshot instead ([`Check::unread`]), as OpenSSH skips
     /// known_hosts files it cannot open.
@@ -307,7 +307,7 @@ impl KnownHosts {
         let own = own_target(&self.own)?;
         if let Some(contents) = read_bounded(&own, MAX_FILE_SIZE)? {
             snapshot.files.push(File_ {
-                source: Source::MyCm,
+                source: Source::AsyaConnect,
                 path: self.own.clone(),
                 contents,
             });
@@ -361,9 +361,9 @@ impl KnownHosts {
         Ok(self.snapshot()?.check(target, offered, now))
     }
 
-    /// "Trust and connect": saves `key` for the target in my-cm's own file, with the time, in
-    /// OpenSSH's format with the name in clear (`HashKnownHosts no`, OpenSSH's and Fedora's
-    /// default; the connections in my-cm's sources name the same hosts in clear, so hashing
+    /// "Trust and connect": saves `key` for the target in Asya Connect's own file, with the time,
+    /// in OpenSSH's format with the name in clear (`HashKnownHosts no`, OpenSSH's and Fedora's
+    /// default; the connections in Asya Connect's sources name the same hosts in clear, so hashing
     /// would hide nothing and would stop the user from reviewing the file).
     ///
     /// The decision is taken again on the files as they are now, under the writers' lock: a
@@ -398,7 +398,7 @@ impl KnownHosts {
         })
     }
 
-    /// "Replace key and connect": removes the keys my-cm's own file holds for the target and
+    /// "Replace key and connect": removes the keys Asya Connect's own file holds for the target and
     /// saves `key` instead, in one atomic write under the writers' lock. Keys in the user's or
     /// the system's files are not touched (they are never written); the new key wins over
     /// them, since a matching key anywhere makes the host known. Returns how many lines were
@@ -430,7 +430,7 @@ impl KnownHosts {
         })
     }
 
-    /// "Forget": removes the keys my-cm's own file holds for the target, like
+    /// "Forget": removes the keys Asya Connect's own file holds for the target, like
     /// `ssh-keygen -R` (lines that match the name, `@cert-authority` and `@revoked` lines
     /// kept). Returns how many lines were removed; nothing is written when none matched.
     ///
@@ -451,7 +451,7 @@ impl KnownHosts {
         })
     }
 
-    /// Runs a read-modify-write of my-cm's own file (given its resolved path) while holding
+    /// Runs a read-modify-write of Asya Connect's own file (given its resolved path) while holding
     /// the writers' lock ([`lock`]): a fair turn among the threads of this process and `flock`
     /// on two files beside it for other processes, all within one deadline of
     /// [`LOCK_TIMEOUT`]. Temporary files a crashed writer left behind are removed first.
@@ -495,7 +495,7 @@ fn write_own(own: &Path, contents: &[u8]) -> Result<(), KnownHostsError> {
     })
 }
 
-/// The file my-cm's own known_hosts really is: the path itself, or, when it is a symbolic
+/// The file Asya Connect's own known_hosts really is: the path itself, or, when it is a symbolic
 /// link (a user's dotfiles), the file it points to, so the link is kept when the file is
 /// replaced. A link to nothing is an error, never "no keys saved".
 fn own_target(own: &Path) -> Result<PathBuf, KnownHostsError> {
@@ -557,11 +557,11 @@ enum Status {
 
 impl Snapshot {
     /// A snapshot of known_hosts files already in memory: `(source, path, contents)`.
-    /// Contents larger than [`MAX_FILE_SIZE`] are reported as unreadable, except my-cm's own
+    /// Contents larger than [`MAX_FILE_SIZE`] are reported as unreadable, except Asya Connect's own
     /// file's, which fail: deciding without it could show a changed key as new.
     ///
     /// # Errors
-    /// [`KnownHostsError::FileTooLarge`] for my-cm's own file;
+    /// [`KnownHostsError::FileTooLarge`] for Asya Connect's own file;
     /// [`KnownHostsError::RevokedKeysFile`] for a [`Source::RevokedKeys`] file (use
     /// [`Snapshot::with_revoked_keys`] for those).
     pub fn from_contents(files: Vec<(Source, PathBuf, Vec<u8>)>) -> Result<Self, KnownHostsError> {
@@ -574,7 +574,7 @@ impl Snapshot {
                 });
             }
             if u64::try_from(contents.len()).map_or(true, |len| len > MAX_FILE_SIZE) {
-                if source == Source::MyCm {
+                if source == Source::AsyaConnect {
                     return Err(KnownHostsError::FileTooLarge {
                         path,
                         max: MAX_FILE_SIZE,
@@ -1200,10 +1200,10 @@ mod tests {
     #[test]
     fn known_unknown_and_changed() {
         let text = format!("a.example.org {ED}\n");
-        let files = [(Source::MyCm, text.as_str())];
+        let files = [(Source::AsyaConnect, text.as_str())];
         assert!(matches!(
             verdict(&files, "A.Example.ORG", 22, ED),
-            Verdict::Known(TrustedBy::Key(ref e)) if e.line == 1 && e.source == Source::MyCm
+            Verdict::Known(TrustedBy::Key(ref e)) if e.line == 1 && e.source == Source::AsyaConnect
         ));
         assert_eq!(verdict(&files, "b.example.org", 22, ED), Verdict::Unknown);
         // A key of another type counts as changed (OpenSSH 10.6, and the DESIGN screen).
@@ -1220,9 +1220,9 @@ mod tests {
     #[test]
     fn a_match_in_any_file_wins_and_changed_lists_every_saved_key() {
         let mine = format!("a.example.org {EC}\n");
-        let theirs = format!("# x\na.example.org {ED} my-cm-added:2026-12-02T09:32:44Z\n");
+        let theirs = format!("# x\na.example.org {ED} asya-connect-added:2026-12-02T09:32:44Z\n");
         let files = [
-            (Source::MyCm, mine.as_str()),
+            (Source::AsyaConnect, mine.as_str()),
             (Source::User, theirs.as_str()),
         ];
         assert!(matches!(
@@ -1443,7 +1443,7 @@ mod tests {
     #[test]
     fn trust_never_adds_a_second_key_for_a_host() {
         let dir = tempfile::tempdir().unwrap();
-        let own = dir.path().join("my-cm").join("known_hosts");
+        let own = dir.path().join("asya-connect").join("known_hosts");
         let store = KnownHosts::new(own.clone(), vec![], vec![]);
         let target = Target::new("a.example.org", 22).unwrap();
         let ed = PublicKey::from_openssh(ED).unwrap();
@@ -1525,7 +1525,7 @@ mod tests {
     #[test]
     fn leftover_temporary_files_are_removed_under_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let own_dir = dir.path().join("my-cm");
+        let own_dir = dir.path().join("asya-connect");
         fs::create_dir(&own_dir).unwrap();
         let own = own_dir.join("known_hosts");
         // Left by a writer that crashed between creating and renaming.
@@ -1599,7 +1599,11 @@ mod tests {
     fn an_oversized_file_of_ours_fails_closed() {
         let big = vec![b'#'; usize::try_from(MAX_FILE_SIZE).unwrap() + 1];
         assert!(matches!(
-            Snapshot::from_contents(vec![(Source::MyCm, PathBuf::from("own"), big.clone())]),
+            Snapshot::from_contents(vec![(
+                Source::AsyaConnect,
+                PathBuf::from("own"),
+                big.clone()
+            )]),
             Err(KnownHostsError::FileTooLarge { .. })
         ));
         let snapshot =

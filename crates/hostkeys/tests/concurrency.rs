@@ -1,9 +1,9 @@
-//! Several writers of my-cm's known_hosts at once, in several processes and several threads
+//! Several writers of Asya Connect's known_hosts at once, in several processes and several threads
 //! of each, never lose an entry: every "trust" is a read, a change and an atomic rename under
 //! the writers' lock.
 //!
 //! The test runs this same test binary again as the other processes: a child sees
-//! `MY_CM_HOSTKEYS_WRITER` and runs only the writer.
+//! `ASYA_CONNECT_HOSTKEYS_WRITER` and runs only the writer.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::SystemTime;
 
-use my_cm_hostkeys::{KnownHosts, KnownHostsError, PublicKey, Target};
+use asya_connect_hostkeys::{KnownHosts, KnownHostsError, PublicKey, Target};
 
 const PROCESSES: usize = 4;
 const THREADS: usize = 4;
@@ -66,7 +66,7 @@ fn write_all(own: PathBuf, process: usize) {
 #[test]
 fn writer() {
     // Only does something in a child process started by the test below.
-    if let Ok(spec) = std::env::var("MY_CM_HOSTKEYS_WRITER") {
+    if let Ok(spec) = std::env::var("ASYA_CONNECT_HOSTKEYS_WRITER") {
         let (path, process) = spec.rsplit_once('\n').unwrap();
         write_all(PathBuf::from(path), process.parse().unwrap());
     }
@@ -75,7 +75,7 @@ fn writer() {
 #[test]
 fn concurrent_writers_keep_every_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let own = dir.path().join("my-cm").join("known_hosts");
+    let own = dir.path().join("asya-connect").join("known_hosts");
     let exe = std::env::current_exe().unwrap();
     let children: Vec<_> = (1..PROCESSES)
         .map(|process| {
@@ -88,7 +88,7 @@ fn concurrent_writers_keep_every_entry() {
                     "--nocapture",
                 ])
                 .env(
-                    "MY_CM_HOSTKEYS_WRITER",
+                    "ASYA_CONNECT_HOSTKEYS_WRITER",
                     format!("{}\n{process}", own.display()),
                 )
                 .spawn()

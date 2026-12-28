@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use my_cm_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
-use my_cm_sources::ItemPath;
+use asya_connect_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
+use asya_connect_sources::ItemPath;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{
@@ -76,11 +76,12 @@ pub struct Opened {
     /// The store.
     pub store: Store,
     /// Set when the database was damaged and a fresh one was made: the interface says so once
-    /// ("my-cm's local state was damaged and started afresh; approvals will be asked again").
+    /// ("Asya Connect's local state was damaged and started afresh; approvals will be asked
+    /// again").
     pub recovery: Option<Recovery>,
 }
 
-/// my-cm's local state: what is never shared and belongs to this user on this computer
+/// Asya Connect's local state: what is never shared and belongs to this user on this computer
 /// (ARCHITECTURE section 3.4).
 ///
 /// **Every method blocks** on SQLite, and every write waits for the disk (`fsync`), for up to
@@ -92,8 +93,8 @@ pub struct Opened {
 /// SQLite's locks. Each handle also holds a shared lock on `<name>.lock` for its whole life,
 /// which tells a handle that finds the database damaged whether another process has it open.
 ///
-/// my-cm opens its store only after it has taken its single-instance name on the session bus,
-/// so normally one process has it open; a second session of the same user (another seat, a
+/// Asya Connect opens its store only after it has taken its single-instance name on the session
+/// bus, so normally one process has it open; a second session of the same user (another seat, a
 /// nested session) is a second process and shares the file safely.
 pub struct Store {
     pub(crate) conn: Mutex<Connection>,
@@ -132,8 +133,8 @@ fn open_flags() -> OpenFlags {
 }
 
 /// The largest string, blob or row SQLite handles on our connections (`SQLITE_LIMIT_LENGTH`),
-/// and the longest SQL text it compiles. The largest value my-cm writes is a 4,096-byte path,
-/// the largest row (a connection's overrides) under 8.5 KiB, the longest SQL text it sends
+/// and the longest SQL text it compiles. The largest value Asya Connect writes is a 4,096-byte
+/// path, the largest row (a connection's overrides) under 8.5 KiB, the longest SQL text it sends
 /// (version 1's statements) about 4 KiB: 64 KiB leaves room for later versions while a file
 /// written by anything else cannot make SQLite allocate up to its default of 1,000,000,000 bytes
 /// for one value; such a value fails with `SQLITE_TOOBIG`, which opening treats as damage.
@@ -160,7 +161,7 @@ const LIMITS: [(Limit, i32); 11] = [
     (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 32),
     // Not `SQLITE_LIMIT_SCHEMA`: a schema over it fails with a plain `SQLITE_ABORT` ("too many
     // schema objects", measured 2026-12-22), which cannot be told from a passing failure, so a
-    // planted schema would keep my-cm in memory at every start instead of being moved aside.
+    // planted schema would keep Asya Connect in memory at every start instead of being moved aside.
     // Objects that are not ours are found by the schema comparison (`schema::migrate`).
 ];
 
@@ -367,9 +368,9 @@ impl Store {
     /// approvals are asked again, never granted ([`Opened::recovery`]). That happens only when no
     /// other process has the database open; otherwise it is left as it is
     /// ([`StateError::DamagedInUse`]), since moving it would split the state between the two.
-    /// A database written by a newer my-cm is refused and left unchanged
+    /// A database written by a newer Asya Connect is refused and left unchanged
     /// ([`StateError::Newer`]); a file the user cannot read is refused too
-    /// ([`StateError::Unreadable`]). On any of these errors my-cm runs with
+    /// ([`StateError::Unreadable`]). On any of these errors Asya Connect runs with
     /// [`Store::in_memory`]. A second open of the same store in one process is
     /// [`StateError::AlreadyOpen`]: the first handle is the one to share.
     pub fn open(path: &Path) -> Result<Opened, StateError> {
@@ -411,7 +412,8 @@ impl Store {
             // No connection of this handle is open, and no other handle of this process exists;
             // with the lock exclusive, no other process has the file open either.
             if !lock.try_exclusive()? {
-                tracing::warn!(%damage, "local state is damaged but in use by another my-cm: left as it is");
+                tracing::warn!(%damage, "local state is damaged but in use by another Asya \
+                                         Connect: left as it is");
                 return Err(StateError::DamagedInUse(damage));
             }
             let moved = place.move_aside();
@@ -436,7 +438,8 @@ impl Store {
     }
 
     /// A store in memory, kept only while it is open: for when the file cannot be used (a newer
-    /// my-cm's, an unsafe folder), so my-cm still runs and asks what it would have remembered.
+    /// Asya Connect's, an unsafe folder), so Asya Connect still runs and asks what it would have
+    /// remembered.
     pub fn in_memory() -> Result<Self, StateError> {
         let mut conn = Connection::open_in_memory()?;
         configure(&mut conn)?;
@@ -708,7 +711,7 @@ impl Store {
             if saved.is_none() {
                 return Ok(None);
             }
-            // In the order of the key, so a list longer than any my-cm saves (written by
+            // In the order of the key, so a list longer than any Asya Connect saves (written by
             // something else) always gives the same first rows.
             let mut statement =
                 tx.prepare("SELECT path FROM tree_expanded WHERE source = ?1 ORDER BY path")?;
@@ -1104,7 +1107,7 @@ impl Store {
         })
     }
 
-    /// Forgets everything kept for a source, when it is removed from my-cm: its recent
+    /// Forgets everything kept for a source, when it is removed from Asya Connect: its recent
     /// connections, tree, current row, overrides and approvals.
     pub fn forget_source(&self, source: SourceId) -> Result<(), StateError> {
         self.write_on_disk(|tx| {

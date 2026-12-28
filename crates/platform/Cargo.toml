@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-platform"
-description = "my-cm's life on the Linux desktop: single instance over D-Bus and the Settings portal"
+name = "asya-connect-platform"
+description = "Asya Connect's life on the Linux desktop: single instance over D-Bus and the Settings portal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,12 +24,12 @@ ashpd = { workspace = true, features = ["tokio", "settings"] }
 futures-util = { workspace = true, features = ["std"] }
 # The portal helper's channel: a typed helper endpoint (handshake, bounded packets, no
 # descriptors), and the confinement report it shares with the session workers.
-my-cm-ipc = { path = "../ipc" }
+asya-connect-ipc = { path = "../ipc" }
 # The portal helper confines itself as the workers do.
-my-cm-sandbox = { path = "../sandbox" }
+asya-connect-sandbox = { path = "../sandbox" }
 # The one rule for plain text (`is_plain_line`), for every text the portal helper passes on:
 # titles, labels, notification text and chosen paths.
-my-cm-model = { path = "../model" }
+asya-connect-model = { path = "../model" }
 # Bounded decoding of what other programs send over D-Bus (the `wire` module), and the portal
 # helper's messages (`portal::protocol`).
 serde = { workspace = true, features = ["std", "derive"] }

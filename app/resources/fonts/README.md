@@ -1,6 +1,6 @@
 # Bundled fonts
 
-my-cm draws all of its text with these files, compiled into the executable through Qt's
+Asya Connect draws all of its text with these files, compiled into the executable through Qt's
 resource system (`app/build.rs`) and registered at start (`app/cpp/qtglue.cpp`); no font is
 taken from the system (`docs/DESIGN.md`, "Type"). Only the weights the type table of
 `docs/DESIGN.md` uses are here: Ubuntu Sans 400, 500 and 600; Ubuntu Sans Mono 400 and 500.

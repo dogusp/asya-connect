@@ -134,7 +134,7 @@ Checked automatically:
 
 **Owner's checklist** (KDE Plasma, Wayland):
 
-1. `target/release/my-cm-spike-slint --test interactive --no-producer | tee /tmp/grab.jsonl`
+1. `target/release/asya-connect-spike-slint --test interactive --no-producer | tee /tmp/grab.jsonl`
 2. Click the remote screen (right side). The log shows `"ev":"inhibitor","action":"active"`.
 3. Press Alt+Tab: the window switcher must **not** appear; the log shows `"ev":"key"` lines with
    `"key":"Tab"` and `"alt":true`, `"inhibitor_active":true`.
@@ -175,7 +175,8 @@ expanded/collapsed states and the level attribute in AccessKit's AT-SPI adapter.
 
 **Owner's checklist** (Orca, after the upstream gaps; recorded for completeness):
 
-1. Start Orca (Super+Alt+S), run `target/release/my-cm-spike-slint --test interactive --focus tree`.
+1. Start Orca (Super+Alt+S), run
+   `target/release/asya-connect-spike-slint --test interactive --focus tree`.
 2. Down / Up on the tree: Orca reads the row name, "selected", and its position.
 3. Right on "Site 01": expected "expanded"; Left: "collapsed" (today: nothing).
 4. Tab to the tab strip, Left / Right: Orca reads "Session N, page tab, selected".
@@ -219,7 +220,9 @@ no Chinese preedit could be produced; the keyboard layout is `tr`.
 
 1. In System Settings → Keyboard → Virtual Keyboard, choose **IBus Wayland**; in IBus
    preferences add **Chinese – Intelligent Pinyin**. Keep the Turkish (`tr`) layout.
-2. `target/release/my-cm-spike-slint --test interactive --focus field --no-producer | tee /tmp/ime.jsonl`
+2.
+   `target/release/asya-connect-spike-slint --test interactive --focus field --no-producer | tee
+   /tmp/ime.jsonl`
 3. Turkish: type `ğüşıöç`, then with Shift `ĞÜŞIÖÇ`, then `i` / `İ` (Shift+i) and `ı` / `I`.
    Each must appear as typed. Log: `"ev":"field_edited"` with the text.
 4. Dead keys (`tr` layout, AltGr combinations such as AltGr+; then a vowel): the composed

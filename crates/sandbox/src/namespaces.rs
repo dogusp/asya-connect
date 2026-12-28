@@ -77,7 +77,7 @@ pub(crate) const RESOLVER_NAMESPACES: UnshareFlags = UnshareFlags::NEWNS
     .union(UnshareFlags::NEWCGROUP);
 
 /// The host name a worker sees.
-const HOSTNAME: &[u8] = b"my-cm";
+const HOSTNAME: &[u8] = b"asya-connect";
 
 /// Where the new root is built before it becomes `/`. `/tmp` exists on every distribution (FHS);
 /// in the private mount namespace the mount over it is seen by nobody else.
@@ -189,10 +189,10 @@ fn write_whole(path: &std::ffi::CStr, contents: &[u8]) -> Result<(), rustix::io:
 }
 
 /// The first argument that makes a program run [`run_map_writer`] (module documentation).
-pub const MAP_WRITER_ROLE: &str = "__my-cm-map-writer";
+pub const MAP_WRITER_ROLE: &str = "__asya-connect-map-writer";
 
 /// [`MAP_WRITER_ROLE`] as the map writer's `argv[1]`.
-const MAP_WRITER_ROLE_C: &std::ffi::CStr = c"__my-cm-map-writer";
+const MAP_WRITER_ROLE_C: &std::ffi::CStr = c"__asya-connect-map-writer";
 
 /// The descriptor the map writer's socket arrives on.
 const MAP_WRITER_FD: RawFd = 3;
@@ -337,7 +337,7 @@ fn map_writer_namespace() -> Result<OwnedFd, NamespaceFailure> {
     let null = rustix::fs::open(c"/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
         .map_err(failure("starting the map writer"))?;
     let argv = [
-        c"my-cm-map-writer".as_ptr(),
+        c"asya-connect-map-writer".as_ptr(),
         MAP_WRITER_ROLE_C.as_ptr(),
         std::ptr::null(),
     ];

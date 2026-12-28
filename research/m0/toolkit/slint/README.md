@@ -1,4 +1,4 @@
-# my-cm M0 toolkit bake-off: the Slint candidate
+# Asya Connect M0 toolkit bake-off: the Slint candidate
 
 The Slint side of `../SPEC.md`: the same small program as `../qt/`, written with Slint 1.19.1
 (winit backend, Skia OpenGL renderer) and measured the same way. Research code, not product code:
@@ -60,7 +60,7 @@ All output is JSON lines on stdout; every run starts with `start`, `gl`, `waylan
 `first_frame` events and ends with a `summary` (timed tests) and `exit`.
 
 ```text
-my-cm-spike-slint [--test screen|tree|interactive|control] [--mode partial|scroll|full]
+asya-connect-spike-slint [--test screen|tree|interactive|control] [--mode partial|scroll|full]
                   [--seconds N] [--warmup N] [--renderer skia-opengl|femtovg] [--no-producer]
                   [--quit-after N] [--focus tree|field|surface]
 ```
@@ -68,7 +68,7 @@ my-cm-spike-slint [--test screen|tree|interactive|control] [--mode partial|scrol
 ### Test 1: remote screen
 
 ```bash
-target/release/my-cm-spike-slint --test screen --mode partial --seconds 60 --warmup 3
+target/release/asya-connect-spike-slint --test screen --mode partial --seconds 60 --warmup 3
 ```
 
 Three runs of every mode, then tables and the median run:
@@ -89,7 +89,7 @@ presentation times (same clock) are reported next to them.
 ### Test 2: keyboard grab
 
 ```bash
-target/release/my-cm-spike-slint --test interactive
+target/release/asya-connect-spike-slint --test interactive
 ```
 
 Click the remote screen (or Tab to it): the program asks KWin to inhibit system shortcuts on its
@@ -117,7 +117,7 @@ The Orca part needs the owner (checklist in `RESULTS.md`).
 ### Test 4: big tree
 
 ```bash
-target/release/my-cm-spike-slint --test tree       # or: tools/measure.sh tree
+target/release/asya-connect-spike-slint --test tree       # or: tools/measure.sh tree
 ```
 
 Settles 1 s, reads RSS, expands all 10,020 nodes, settles, scrolls top to bottom at 5,000 px/s
@@ -127,7 +127,7 @@ Settles 1 s, reads RSS, expands all 10,020 nodes, settles, scrolls top to bottom
 ### Test 5: text input
 
 ```bash
-target/release/my-cm-spike-slint --test interactive --focus field --no-producer
+target/release/asya-connect-spike-slint --test interactive --focus field --no-producer
 ```
 
 Logs Slint's view (`field_edited`, `field_preedit`, `field_accepted`) and winit's raw
@@ -136,5 +136,5 @@ checklist is in `RESULTS.md`.
 
 ## Licence
 
-GPL-3.0-or-later, like my-cm. Slint is used under its `GPL-3.0-only` option, which this licence
-allows; a program that links it is distributed under GPL-3.0.
+GPL-3.0-or-later, like Asya Connect. Slint is used under its `GPL-3.0-only` option, which this
+licence allows; a program that links it is distributed under GPL-3.0.

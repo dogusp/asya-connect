@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // A flat button that is a word in the accent colour ("Undo" in the in-window message). Space,
 // Enter and Return press it; it takes the focus from the keyboard only, as IconButton does, and

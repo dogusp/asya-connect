@@ -1,5 +1,5 @@
-//! my-cm's connection model: connections, folders and their validation (ARCHITECTURE sections 3.1
-//! and 8).
+//! Asya Connect's connection model: connections, folders and their validation (ARCHITECTURE
+//! sections 3.1 and 8).
 //!
 //! This crate owns what a connection *is*, independent of where it is stored (crates/sources
 //! writes it to files) and of how it is shown (the interface):
@@ -22,7 +22,7 @@
 //!
 //! **No secret lives here.** A connection names its credential ([`CredentialName`]) or a key
 //! file's path ([`KeyPath`]); there is no field that holds a password, a passphrase, a private key
-//! or a token, so no source file can carry one written by my-cm (CLAUDE.md, "Credentials are
+//! or a token, so no source file can carry one written by Asya Connect (CLAUDE.md, "Credentials are
 //! referenced, not copied"; the test `no_secrets` proves it field by field).
 
 mod connection;

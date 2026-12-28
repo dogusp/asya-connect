@@ -61,7 +61,7 @@ pub struct NamespaceReport {
     /// Every allowed folder is bound into that root, and the folder descriptors refer to the
     /// bound copies, so `..` from a folder stops at the empty root.
     pub folders_bound: bool,
-    /// The host name seen by the process is `my-cm`, not the computer's.
+    /// The host name seen by the process is `asya-connect`, not the computer's.
     pub hostname_hidden: bool,
     /// The first step that failed, if one did (for example a security module that lets a user
     /// own a namespace but not mount in it).

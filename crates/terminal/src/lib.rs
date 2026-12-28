@@ -1,4 +1,4 @@
-//! The terminal core of my-cm's session workers (ARCHITECTURE sections 2.2, 2.4 and 4.4).
+//! The terminal core of Asya Connect's session workers (ARCHITECTURE sections 2.2, 2.4 and 4.4).
 //!
 //! It wraps `alacritty_terminal`'s `Term` (pinned at 0.26.0; nothing of its pty or event loop is
 //! used) and its `vte` parser (pinned at 0.15.0), runs inside the confined session worker, and turns what a server
@@ -28,8 +28,8 @@
 //! while [`Terminal::output_pending`] says a split repeat is not finished),
 //! [`Terminal::take_replies`] for what goes back, [`Terminal::handle`] for each
 //! [`wire::TerminalCommand`] from the window, and [`Terminal::take_frame`] at the display's
-//! refresh rate at most. The [`wire`] types (`my-cm-terminal-wire`) travel through `my-cm-ipc`;
-//! the main process links only that crate and checks every message with a
+//! refresh rate at most. The [`wire`] types (`asya-connect-terminal-wire`) travel through
+//! `asya-connect-ipc`; the main process links only that crate and checks every message with a
 //! [`wire::TerminalSession`].
 
 #[cfg(test)]
@@ -41,10 +41,10 @@ pub mod limits;
 mod search;
 mod snapshot;
 
+/// The messages to and from the window, shared with the main process.
+pub use asya_connect_terminal_wire as wire;
+pub use asya_connect_terminal_wire::{Palette, palette, text};
 pub use emulator::{
     DEFAULT_SEARCH_BUDGET, MemoryEstimate, Outbox, Terminal, TerminalConfig, TerminalError,
     memory_estimate,
 };
-/// The messages to and from the window, shared with the main process.
-pub use my_cm_terminal_wire as wire;
-pub use my_cm_terminal_wire::{Palette, palette, text};

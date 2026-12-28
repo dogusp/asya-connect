@@ -111,6 +111,211 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect-broker"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-sandbox",
+ "futures-util",
+ "libc",
+ "rustix",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "asya-connect-fuzz"
+version = "0.0.0"
+dependencies = [
+ "asya-connect-broker",
+ "asya-connect-hashivault",
+ "asya-connect-hostkeys",
+ "asya-connect-import",
+ "asya-connect-ipc",
+ "asya-connect-platform",
+ "asya-connect-sources",
+ "asya-connect-ssh-config",
+ "asya-connect-terminal",
+ "asya-connect-terminal-wire",
+ "asya-connect-vault",
+ "libfuzzer-sys",
+ "postcard",
+ "secrecy",
+ "ssh-key",
+]
+
+[[package]]
+name = "asya-connect-hashivault"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-hostkeys",
+ "base64ct",
+ "bytes",
+ "getrandom 0.4.4",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pki-types",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "ssh-key",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-hostkeys"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "hmac",
+ "rsa",
+ "rustix",
+ "sha1",
+ "signature",
+ "ssh-key",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "asya-connect-import"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "asya-connect-model",
+ "asya-connect-ssh-config",
+ "base64ct",
+ "cbc",
+ "des",
+ "pbkdf2",
+ "quick-xml",
+ "secrecy",
+ "serde_json",
+ "sha1",
+ "thiserror",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-ipc"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "rustix",
+ "serde",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-model"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "asya-connect-platform"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "asya-connect-ipc",
+ "asya-connect-model",
+ "asya-connect-sandbox",
+ "futures-util",
+ "rustix",
+ "serde",
+ "thiserror",
+ "tokio",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "asya-connect-sandbox"
+version = "0.1.0"
+dependencies = [
+ "landlock",
+ "libc",
+ "rustix",
+ "seccompiler",
+ "thiserror",
+]
+
+[[package]]
+name = "asya-connect-sources"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-model",
+ "blake2",
+ "rustix",
+ "thiserror",
+ "tokio",
+ "toml_edit",
+ "tracing",
+]
+
+[[package]]
+name = "asya-connect-ssh-config"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-hostkeys",
+ "libc",
+ "rustix",
+ "sha1",
+ "thiserror",
+]
+
+[[package]]
+name = "asya-connect-terminal"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "asya-connect-ipc",
+ "asya-connect-terminal-wire",
+ "cursor-icon",
+ "thiserror",
+ "tracing",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "asya-connect-terminal-wire"
+version = "0.1.0"
+dependencies = [
+ "asya-connect-ipc",
+ "serde",
+ "thiserror",
+ "unicode-width",
+]
+
+[[package]]
+name = "asya-connect-vault"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "asya-connect-model",
+ "blake2",
+ "chacha20poly1305",
+ "getrandom 0.4.4",
+ "rustix",
+ "secrecy",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -971,211 +1176,6 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-broker"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "libc",
- "my-cm-sandbox",
- "rustix",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "my-cm-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "my-cm-broker",
- "my-cm-hashivault",
- "my-cm-hostkeys",
- "my-cm-import",
- "my-cm-ipc",
- "my-cm-platform",
- "my-cm-sources",
- "my-cm-ssh-config",
- "my-cm-terminal",
- "my-cm-terminal-wire",
- "my-cm-vault",
- "postcard",
- "secrecy",
- "ssh-key",
-]
-
-[[package]]
-name = "my-cm-hashivault"
-version = "0.1.0"
-dependencies = [
- "base64ct",
- "bytes",
- "getrandom 0.4.4",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "my-cm-hostkeys",
- "rustls",
- "rustls-pki-types",
- "secrecy",
- "serde",
- "serde_json",
- "ssh-key",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-hostkeys"
-version = "0.1.0"
-dependencies = [
- "base64ct",
- "hmac",
- "rsa",
- "rustix",
- "sha1",
- "signature",
- "ssh-key",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "my-cm-import"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "base64ct",
- "cbc",
- "des",
- "my-cm-model",
- "my-cm-ssh-config",
- "pbkdf2",
- "quick-xml",
- "secrecy",
- "serde_json",
- "sha1",
- "thiserror",
- "unicode-normalization",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-ipc"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "rustix",
- "serde",
- "thiserror",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-model"
-version = "0.1.0"
-dependencies = [
- "blake2",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "my-cm-platform"
-version = "0.1.0"
-dependencies = [
- "ashpd",
- "futures-util",
- "my-cm-ipc",
- "my-cm-model",
- "my-cm-sandbox",
- "rustix",
- "serde",
- "thiserror",
- "tokio",
- "zbus",
- "zeroize",
-]
-
-[[package]]
-name = "my-cm-sandbox"
-version = "0.1.0"
-dependencies = [
- "landlock",
- "libc",
- "rustix",
- "seccompiler",
- "thiserror",
-]
-
-[[package]]
-name = "my-cm-sources"
-version = "0.1.0"
-dependencies = [
- "blake2",
- "my-cm-model",
- "rustix",
- "thiserror",
- "tokio",
- "toml_edit",
- "tracing",
-]
-
-[[package]]
-name = "my-cm-ssh-config"
-version = "0.1.0"
-dependencies = [
- "libc",
- "my-cm-hostkeys",
- "rustix",
- "sha1",
- "thiserror",
-]
-
-[[package]]
-name = "my-cm-terminal"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "cursor-icon",
- "my-cm-ipc",
- "my-cm-terminal-wire",
- "thiserror",
- "tracing",
- "unicode-width",
- "vte",
-]
-
-[[package]]
-name = "my-cm-terminal-wire"
-version = "0.1.0"
-dependencies = [
- "my-cm-ipc",
- "serde",
- "thiserror",
- "unicode-width",
-]
-
-[[package]]
-name = "my-cm-vault"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "blake2",
- "chacha20poly1305",
- "getrandom 0.4.4",
- "my-cm-model",
- "rustix",
- "secrecy",
- "thiserror",
  "zeroize",
 ]
 

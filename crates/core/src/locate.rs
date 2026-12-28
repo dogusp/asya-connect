@@ -1,34 +1,34 @@
-//! Finding the `my-cm-worker` executable.
+//! Finding the `asya-connect-worker` executable.
 //!
 //! The worker is looked for **only** where the package put it, never through `PATH` or the
 //! working folder, so no other program of the same name can be started in its place. In order:
 //!
-//! 0. `<MY_CM_LIBEXECDIR>/my-cm-worker`, when the package was built with the environment variable
-//!    `MY_CM_LIBEXECDIR` set to an absolute folder (read when compiling, `option_env!`): a
-//!    distribution package names its own place;
-//! 1. `<folder of my-cm>/my-cm-worker`, by the absolute path the kernel reports for the running
-//!    program (`/proc/self/exe`): development builds (`target/debug`), Flatpak (`/app/bin`)
-//!    and packages that put both programs in one folder;
-//! 2. `<folder of my-cm>/../libexec/my-cm/my-cm-worker`: the Filesystem Hierarchy Standard place
-//!    for programs only other programs run, used by distribution packages
-//!    (`/usr/bin/my-cm` and `/usr/libexec/my-cm/my-cm-worker`).
+//! 0. `<ASYA_CONNECT_LIBEXECDIR>/asya-connect-worker`, when the package was built with the
+//!    environment variable `ASYA_CONNECT_LIBEXECDIR` set to an absolute folder (read when
+//!    compiling, `option_env!`): a distribution package names its own place;
+//! 1. `<folder of Asya Connect>/asya-connect-worker`, by the absolute path the kernel reports for
+//!    the running program (`/proc/self/exe`): development builds (`target/debug`), Flatpak
+//!    (`/app/bin`) and packages that put both programs in one folder;
+//! 2. `<folder of Asya Connect>/../libexec/asya-connect/asya-connect-worker`: the Filesystem
+//!    Hierarchy Standard place for programs only other programs run, used by distribution packages
+//!    (`/usr/bin/asya-connect` and `/usr/libexec/asya-connect/asya-connect-worker`).
 //!
 //! The first that is a regular, executable file wins. The caller opens it once at start-up with
-//! `my_cm_sandbox::WorkerProgram::open`, which checks its owner and permissions up the path and
-//! pins the file: every worker runs that very file, so a worker installed by an update while
-//! my-cm runs is used after a restart, and the two programs always share one protocol version.
-//! (If my-cm itself was replaced, the kernel's path ends in ` (deleted)`; its folder is still
-//! right.)
+//! `asya_connect_sandbox::WorkerProgram::open`, which checks its owner and permissions up the path
+//! and pins the file: every worker runs that very file, so a worker installed by an update while
+//! Asya Connect runs is used after a restart, and the two programs always share one protocol
+//! version. (If Asya Connect itself was replaced, the kernel's path ends in ` (deleted)`; its
+//! folder is still right.)
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use my_cm_worker::EXECUTABLE_NAME;
+use asya_connect_worker::EXECUTABLE_NAME;
 
 use crate::error::LocateError;
 
 /// The folder a package put the worker in, set when compiling; ignored unless absolute.
-const PACKAGED_LIBEXECDIR: Option<&str> = option_env!("MY_CM_LIBEXECDIR");
+const PACKAGED_LIBEXECDIR: Option<&str> = option_env!("ASYA_CONNECT_LIBEXECDIR");
 
 /// The places the worker is looked for, in order, for a running program at `program` (an
 /// absolute path).
@@ -47,7 +47,12 @@ fn candidates_with(packaged: Option<&str>, program: &Path) -> Vec<PathBuf> {
     if let Some(folder) = program.parent() {
         candidates.push(folder.join(EXECUTABLE_NAME));
         if let Some(prefix) = folder.parent() {
-            candidates.push(prefix.join("libexec").join("my-cm").join(EXECUTABLE_NAME));
+            candidates.push(
+                prefix
+                    .join("libexec")
+                    .join("asya-connect")
+                    .join(EXECUTABLE_NAME),
+            );
         }
     }
     candidates
@@ -87,32 +92,32 @@ mod tests {
     #[test]
     fn candidates_are_next_to_the_program_then_in_libexec() {
         assert_eq!(
-            candidates_with(None, Path::new("/usr/bin/my-cm")),
+            candidates_with(None, Path::new("/usr/bin/asya-connect")),
             vec![
-                PathBuf::from("/usr/bin/my-cm-worker"),
-                PathBuf::from("/usr/libexec/my-cm/my-cm-worker"),
+                PathBuf::from("/usr/bin/asya-connect-worker"),
+                PathBuf::from("/usr/libexec/asya-connect/asya-connect-worker"),
             ]
         );
         assert_eq!(
-            candidates_with(None, Path::new("/my-cm")),
-            vec![PathBuf::from("/my-cm-worker")]
+            candidates_with(None, Path::new("/asya-connect")),
+            vec![PathBuf::from("/asya-connect-worker")]
         );
         assert!(candidates_with(None, Path::new("/")).is_empty());
     }
 
     #[test]
     fn a_packaged_folder_comes_first_when_absolute() {
-        let program = Path::new("/usr/bin/my-cm");
+        let program = Path::new("/usr/bin/asya-connect");
         assert_eq!(
-            candidates_with(Some("/usr/lib/my-cm"), program),
+            candidates_with(Some("/usr/lib/asya-connect"), program),
             vec![
-                PathBuf::from("/usr/lib/my-cm/my-cm-worker"),
-                PathBuf::from("/usr/bin/my-cm-worker"),
-                PathBuf::from("/usr/libexec/my-cm/my-cm-worker"),
+                PathBuf::from("/usr/lib/asya-connect/asya-connect-worker"),
+                PathBuf::from("/usr/bin/asya-connect-worker"),
+                PathBuf::from("/usr/libexec/asya-connect/asya-connect-worker"),
             ]
         );
         assert_eq!(
-            candidates_with(Some("lib/my-cm"), program),
+            candidates_with(Some("lib/asya-connect"), program),
             candidates_with(None, program)
         );
         assert_eq!(
@@ -124,8 +129,8 @@ mod tests {
     #[test]
     fn a_replaced_program_still_finds_its_folder() {
         assert_eq!(
-            candidates_with(None, Path::new("/usr/bin/my-cm (deleted)"))[0],
-            PathBuf::from("/usr/bin/my-cm-worker")
+            candidates_with(None, Path::new("/usr/bin/asya-connect (deleted)"))[0],
+            PathBuf::from("/usr/bin/asya-connect-worker")
         );
     }
 
@@ -138,10 +143,10 @@ mod tests {
     fn the_first_executable_candidate_wins() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let bin = root.path().join("bin");
-        let libexec = root.path().join("libexec").join("my-cm");
+        let libexec = root.path().join("libexec").join("asya-connect");
         fs::create_dir_all(&bin)?;
         fs::create_dir_all(&libexec)?;
-        let program = bin.join("my-cm");
+        let program = bin.join("asya-connect");
 
         assert!(matches!(
             locate_with(None, &program),
@@ -165,7 +170,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join(EXECUTABLE_NAME))?;
         assert!(matches!(
-            locate_with(None, &root.path().join("my-cm")),
+            locate_with(None, &root.path().join("asya-connect")),
             Err(LocateError::NotFound { .. })
         ));
         Ok(())
@@ -174,7 +179,7 @@ mod tests {
     #[test]
     fn a_relative_program_path_is_refused() {
         assert!(matches!(
-            locate_with(None, Path::new("bin/my-cm")),
+            locate_with(None, Path::new("bin/asya-connect")),
             Err(LocateError::NotAbsolute)
         ));
     }

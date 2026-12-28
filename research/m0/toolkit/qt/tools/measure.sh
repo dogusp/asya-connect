@@ -18,7 +18,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 raw="$here/results/raw"
-bin="$here/target/release/my-cm-spike-qt"
+bin="$here/target/release/asya-connect-spike-qt"
 runs="${RUNS:-3}"
 duration="${DURATION:-60}"
 what="${1:-all}"
@@ -28,12 +28,12 @@ mkdir -p "$raw"
 [[ -x "$bin" ]] || { echo "build first: cargo build --release" >&2; exit 2; }
 
 settle() {
-    while pgrep -f 'target/release/my-cm-spike-(qt|slint) ' >/dev/null; do sleep 5; done
+    while pgrep -f 'target/release/asya-connect-spike-(qt|slint) ' >/dev/null; do sleep 5; done
     local waited=0
     while awk -v m="$max_load" '{ exit !($1 >= m) }' /proc/loadavg && ((waited < wait_s)); do
         sleep 10
         waited=$((waited + 10))
-        pgrep -f 'target/release/my-cm-spike-slint ' >/dev/null && { settle; return; }
+        pgrep -f 'target/release/asya-connect-spike-slint ' >/dev/null && { settle; return; }
     done
     if awk -v m="$max_load" '{ exit !($1 >= m) }' /proc/loadavg; then echo "   loaded"; fi
 }

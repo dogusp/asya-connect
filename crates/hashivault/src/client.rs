@@ -48,7 +48,7 @@ impl std::fmt::Debug for Client {
 
 impl Client {
     /// Starts a client on `stream`, a connection to the server of `config.address` that the
-    /// caller made (in my-cm, the socket the broker opened). The caller connects to
+    /// caller made (in Asya Connect, the socket the broker opened). The caller connects to
     /// [`VaultAddress::connect_target`](crate::VaultAddress::connect_target) and nothing else:
     /// in particular it never hands `localhost` to the system resolver, which may ask DNS, and
     /// for a plain `http://` address would send the token to whoever answered. For an `https`

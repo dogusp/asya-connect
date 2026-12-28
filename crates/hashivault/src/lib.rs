@@ -1,5 +1,5 @@
-//! my-cm's client for HashiCorp Vault and OpenBao, over their HTTP API only (no code of theirs
-//! is linked): KV version 2 secrets, the SSH secrets engine as a certificate authority, and
+//! Asya Connect's client for HashiCorp Vault and OpenBao, over their HTTP API only (no code of
+//! theirs is linked): KV version 2 secrets, the SSH secrets engine as a certificate authority, and
 //! signing in by token, user name and password (`userpass`, `ldap`) or OIDC in the browser
 //! (ARCHITECTURE sections 2.3, 2.5 and 9).
 //!
@@ -10,9 +10,9 @@
 //! connection and resolves no name of its own.
 //!
 //! ```no_run
-//! # async fn example(socket: tokio::net::TcpStream, token: my_cm_hashivault::VaultToken)
+//! # async fn example(socket: tokio::net::TcpStream, token: asya_connect_hashivault::VaultToken)
 //! #     -> Result<(), Box<dyn std::error::Error>> {
-//! use my_cm_hashivault::{Client, ClientConfig, MountPath, SecretPath, Timeouts, Trust, VaultAddress};
+//! use asya_connect_hashivault::{Client, ClientConfig, MountPath, SecretPath, Timeouts, Trust, VaultAddress};
 //!
 //! let config = ClientConfig {
 //!     address: VaultAddress::parse("https://vault.example.org:8200")?,
@@ -20,7 +20,7 @@
 //!     trust: Trust::system()?,
 //!     timeouts: Timeouts::default(),
 //! };
-//! // `socket` is connected to `config.address.connect_target()` (in my-cm: by the broker).
+//! // `socket` is connected to `config.address.connect_target()` (in Asya Connect: by the broker).
 //! let mut client = Client::connect(config, socket).await?;
 //! let secret = client
 //!     .kv_read(&token, &MountPath::parse("secret")?, &SecretPath::parse("team/db")?, None)

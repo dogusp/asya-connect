@@ -28,7 +28,12 @@
 //! | `openat` (and `open` on x86_64) | without `O_CREAT` or `O_TMPFILE`, or with a mode that has no execute, set-user-ID, set-group-ID or sticky bit: never a new executable |
 //! | `fchmod` | a mode without execute, set-user-ID, set-group-ID or sticky bits |
 //! | `memfd_create` | without `MFD_EXEC` or `MFD_HUGETLB` |
-//! | `socketpair` | `AF_UNIX`, `SOCK_STREAM` (with `SOCK_NONBLOCK` and `SOCK_CLOEXEC` only), protocol 0: Tokio's signal driver creates one such pair per process when its runtime starts, whenever tokio's `signal` or `process` feature is compiled in, which Cargo does for every crate built together with one that asks for either (my-cm's interface asks for `signal`; zbus's `tokio` feature, used by crates/platform, asks for `process`). A pair is connected only to itself: it reaches nothing outside the process |
+//! | `socketpair` | `AF_UNIX`, `SOCK_STREAM` (with `SOCK_NONBLOCK` and `SOCK_CLOEXEC` only),
+//! protocol 0: Tokio's signal driver creates one such pair per process when its runtime starts,
+//! whenever tokio's `signal` or `process` feature is compiled in, which Cargo does for every crate
+//! built together with one that asks for either (Asya Connect's interface asks for `signal`; zbus's
+//! `tokio` feature, used by crates/platform, asks for `process`). A pair is connected only to
+//! itself: it reaches nothing outside the process |
 //! | `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET` (private or shared, either clock): never the priority-inheritance or requeue operations, the kernel's most error-prone futex code |
 //! | `fallocate` | with mode 0 (preallocation): never `FALLOC_FL_PUNCH_HOLE` or other modes that free or move data |
 //! | `madvise` | any advice but `MADV_REMOVE`, which frees a shared file's pages |
@@ -71,7 +76,7 @@ const ARCH: TargetArch = TargetArch::x86_64;
 #[cfg(target_arch = "aarch64")]
 const ARCH: TargetArch = TargetArch::aarch64;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("my-cm's sandbox supports x86_64 and aarch64");
+compile_error!("Asya Connect's sandbox supports x86_64 and aarch64");
 
 /// The `clone` flags glibc's `pthread_create` uses (`sysdeps/unix/sysv/linux/createthread.c`).
 const GLIBC_THREAD_FLAGS: u64 = (libc::CLONE_VM
@@ -389,7 +394,7 @@ fn base(list: &mut AllowList, spec: &FilterSpec) -> Result<(), BackendError> {
         any_of(0, &[GLIBC_THREAD_FLAGS, MUSL_THREAD_FLAGS])?,
     );
     // Tokio's signal driver: `UnixStream::pair()` at the first runtime start whenever tokio's
-    // `signal` or `process` feature is compiled in, as in any build together with my-cm's
+    // `signal` or `process` feature is compiled in, as in any build together with Asya Connect's
     // interface (`signal`) or with zbus's `tokio` feature (`process`; module documentation).
     // Only that form: a pair connected to itself.
     list.allow_when(SYS_socketpair, vec![socket_rule(AF_UNIX, SOCK_STREAM, 0)?]);

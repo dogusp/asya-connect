@@ -9,7 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use my_cm_ipc::{
+use asya_connect_ipc::{
     BoundedVec, BufferId, DamageRect, FatalKind, FatalReport, FromWorker, MAX_DAMAGE_RECTS,
     MAX_FATAL_DETAIL_BYTES, ToWorker,
 };
@@ -103,7 +103,7 @@ fn seeds() -> Vec<Vec<u8>> {
     }
     let fatal = FatalReport {
         kind: FatalKind::Internal,
-        detail: my_cm_ipc::BoundedString::truncating(&"x".repeat(MAX_FATAL_DETAIL_BYTES)),
+        detail: asya_connect_ipc::BoundedString::truncating(&"x".repeat(MAX_FATAL_DETAIL_BYTES)),
     };
     seeds.extend(FromWorker::Fatal { report: fatal }.encode().ok());
     seeds.extend(ToWorker::Ping { nonce: u64::MAX }.encode().ok());

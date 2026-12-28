@@ -1,4 +1,4 @@
-//! The messages on the wire: every output fits one `my-cm-ipc` packet with room for its
+//! The messages on the wire: every output fits one `asya-connect-ipc` packet with room for its
 //! envelope, encodings round-trip, and the decoder refuses fields above their bounds.
 
 #![allow(
@@ -8,19 +8,19 @@
     reason = "test helpers outside `#[test]` functions stop at the line that failed"
 )]
 
-use my_cm_ipc::{BoundedString, BoundedVec, MAX_PACKET_BYTES};
-use my_cm_terminal::Palette;
-use my_cm_terminal::limits::{
+use asya_connect_ipc::{BoundedString, BoundedVec, MAX_PACKET_BYTES};
+use asya_connect_terminal::Palette;
+use asya_connect_terminal::limits::{
     MAX_HIGHLIGHTS, MAX_HYPERLINK_URI_BYTES, MAX_ROWS, MAX_TEXT_CHUNK_BYTES, MAX_TITLE_BYTES,
 };
-use my_cm_terminal::wire::{
+use asya_connect_terminal::wire::{
     CaseMode, CellPosition, CopyChunk, Cursor, CursorShape, FrameEnd, GridSize, Highlight,
     HyperlinkInfo, Key, KeyInput, KeypadKey, Modes, Modifiers, MouseEncoding, MouseTracking,
     PasteChunk, PastePart, Rgb, RowSegment, SearchCommand, SearchOverlay, SearchQuery,
     SelectionOverlay, TerminalCommand, TerminalOutput, TerminalSize, Viewport,
 };
 
-/// Room left for `my-cm-ipc`'s enum tag around a terminal message.
+/// Room left for `asya-connect-ipc`'s enum tag around a terminal message.
 const ENVELOPE: usize = 64;
 
 fn segment(i: usize) -> RowSegment {

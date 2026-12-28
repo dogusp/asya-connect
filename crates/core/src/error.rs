@@ -4,8 +4,8 @@
 use std::io;
 use std::path::PathBuf;
 
-use my_cm_ipc::FatalReport;
-use my_cm_sandbox::KernelSupport;
+use asya_connect_ipc::FatalReport;
+use asya_connect_sandbox::KernelSupport;
 
 use crate::exit::WorkerExit;
 use crate::isolation::Isolation;
@@ -15,13 +15,14 @@ use crate::isolation::Isolation;
 #[non_exhaustive]
 pub enum LocateError {
     /// The path of the running program could not be read (`/proc/self/exe`).
-    #[error("could not find where my-cm itself is installed")]
+    #[error("could not find where Asya Connect itself is installed")]
     OwnPath(#[source] io::Error),
     /// The running program's path is not absolute.
-    #[error("the path of my-cm itself is not absolute")]
+    #[error("the path of Asya Connect itself is not absolute")]
     NotAbsolute,
     /// No candidate is an executable file: the installation is incomplete.
-    #[error("my-cm-worker is not installed next to my-cm (looked at {})", display_paths(.tried))]
+    #[error("asya-connect-worker is not installed next to Asya Connect (looked at \
+             {})", display_paths(.tried))]
     NotFound {
         /// The places looked at, in order.
         tried: Vec<PathBuf>,
@@ -63,7 +64,7 @@ pub enum StartError {
     #[error(
         "this computer cannot isolate sessions fully (no Landlock ABI {min} and no user \
          namespaces), and reduced isolation is not allowed",
-        min = my_cm_sandbox::MIN_LANDLOCK_ABI
+        min = asya_connect_sandbox::MIN_LANDLOCK_ABI
     )]
     InsufficientIsolation {
         /// What the kernel offers.
@@ -71,10 +72,10 @@ pub enum StartError {
     },
     /// The worker's channel could not be created.
     #[error("could not create the session's channel")]
-    Channel(#[source] my_cm_ipc::Error),
+    Channel(#[source] asya_connect_ipc::Error),
     /// The worker process could not be started.
     #[error("could not start the session's worker")]
-    Spawn(#[source] my_cm_sandbox::SpawnError),
+    Spawn(#[source] asya_connect_sandbox::SpawnError),
     /// The worker process could not be watched (its pidfd on the reactor).
     #[error("could not watch the session's worker")]
     Watch(#[source] io::Error),
@@ -84,9 +85,9 @@ pub enum StartError {
     /// The worker did not answer the handshake in time.
     #[error("the session's worker did not answer in time")]
     HandshakeTimeout,
-    /// The worker is from another build of my-cm.
+    /// The worker is from another build of Asya Connect.
     #[error(
-        "my-cm was updated while it was running; restart it (this side speaks protocol \
+        "Asya Connect was updated while it was running; restart it (this side speaks protocol \
          {ours}, the worker {theirs})"
     )]
     VersionMismatch {
@@ -97,7 +98,7 @@ pub enum StartError {
     },
     /// The handshake failed otherwise.
     #[error("the session's worker failed its handshake")]
-    Handshake(#[source] my_cm_ipc::Error),
+    Handshake(#[source] asya_connect_ipc::Error),
     /// The worker did not report its confinement in time.
     #[error("the session's worker did not report its sandbox in time")]
     ReadyTimeout,
@@ -125,7 +126,7 @@ pub enum StartError {
     },
     /// The worker sent something the protocol does not allow before it was ready.
     #[error("the session's worker broke the protocol")]
-    Protocol(#[source] my_cm_ipc::Error),
+    Protocol(#[source] asya_connect_ipc::Error),
     /// The worker claimed no seccomp filter, which no worker that confined itself can.
     #[error("the session's worker reported no system call filter")]
     NoSeccomp,
@@ -148,16 +149,16 @@ pub enum StartError {
 }
 
 /// Text a worker wrote, made safe to show as plain text: every character a one-line text field
-/// of my-cm refuses (`my_cm_model::is_plain_line`: control characters, line and paragraph
-/// separators, direction controls, format and other invisible characters) is written as an
-/// escape (`\u{…}`); everything else stays as it is. Characters are judged one at a time, so
+/// of Asya Connect refuses (`asya_connect_model::is_plain_line`: control characters, line and
+/// paragraph separators, direction controls, format and other invisible characters) is written as
+/// an escape (`\u{…}`); everything else stays as it is. Characters are judged one at a time, so
 /// the few that writing needs between neighbours (a joiner inside an emoji) are escaped too:
 /// for an error message, too much escaping is harmless and too little is not.
 pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut one = [0u8; 4];
     for c in text.chars() {
-        if my_cm_model::is_plain_line(c.encode_utf8(&mut one)) {
+        if asya_connect_model::is_plain_line(c.encode_utf8(&mut one)) {
             out.push(c);
         } else {
             out.extend(c.escape_unicode());
@@ -234,8 +235,8 @@ mod tests {
     fn a_report_s_control_characters_are_escaped_in_the_error() {
         let error = StartError::SandboxSetup {
             report: FatalReport {
-                kind: my_cm_ipc::FatalKind::SandboxSetup,
-                detail: my_cm_ipc::BoundedString::truncating("bad\u{1b}]0;title\u{7}"),
+                kind: asya_connect_ipc::FatalKind::SandboxSetup,
+                detail: asya_connect_ipc::BoundedString::truncating("bad\u{1b}]0;title\u{7}"),
             },
             exit: WorkerExit::Failed { status: 70 },
         };

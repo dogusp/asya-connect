@@ -1,10 +1,11 @@
 //! Imported `.rdp` files are written by whoever sent them (ARCHITECTURE 3.3): reading them must
 //! never panic, hang or grow without bound, and what they give must hold together
-//! ([`my_cm_import::Import::check`]). The input is up to eight files, split at the byte 0x1E.
+//! ([`asya_connect_import::Import::check`]). The input is up to eight files, split at the byte
+//! 0x1E.
 #![no_main]
 
+use asya_connect_import::{InputFile, rdp};
 use libfuzzer_sys::fuzz_target;
-use my_cm_import::{InputFile, rdp};
 
 fuzz_target!(|data: &[u8]| {
     let files: Vec<InputFile<'_>> = data

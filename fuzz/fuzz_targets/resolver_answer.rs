@@ -8,9 +8,9 @@
 
 use std::net::SocketAddr;
 
+use asya_connect_broker::fuzzing::{decode_resolver_answer, resolver_answer_round_trips};
+use asya_connect_broker::{Family, MAX_ADDRESSES_PER_FAMILY};
 use libfuzzer_sys::fuzz_target;
-use my_cm_broker::fuzzing::{decode_resolver_answer, resolver_answer_round_trips};
-use my_cm_broker::{Family, MAX_ADDRESSES_PER_FAMILY};
 
 fuzz_target!(|bytes: &[u8]| {
     for family in [Family::Ipv4, Family::Ipv6] {

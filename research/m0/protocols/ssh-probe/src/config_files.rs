@@ -1,6 +1,7 @@
-//! Offline checks of the OpenSSH files my-cm has to read: `known_hosts` (sshd(8) "SSH_KNOWN_HOSTS
-//! FILE FORMAT") and `ssh_config` (ssh_config(5)). The reference is OpenSSH itself on this
-//! machine: `ssh-keygen -F` for known_hosts lookups and `ssh -G` for the evaluated configuration.
+//! Offline checks of the OpenSSH files Asya Connect has to read: `known_hosts` (sshd(8)
+//! "SSH_KNOWN_HOSTS FILE FORMAT") and `ssh_config` (ssh_config(5)). The reference is OpenSSH itself
+//! on this machine: `ssh-keygen -F` for known_hosts lookups and `ssh -G` for the evaluated
+//! configuration.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

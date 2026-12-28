@@ -1,4 +1,4 @@
-//! The portal helper's side: [`run_portal_helper`], the `portal` role of `my-cm-worker`.
+//! The portal helper's side: [`run_portal_helper`], the `portal` role of `asya-connect-worker`.
 
 use std::collections::HashMap;
 use std::io;
@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use my_cm_ipc::{
+use asya_connect_ipc::{
     AsyncHelperEndpoint, BoundedString, Channel, FatalKind, FatalReport, HelperEndpoint,
     LandlockStatus, MAX_FATAL_DETAIL_BYTES, NamespaceStatus, SandboxReport,
 };
+use futures_util::StreamExt;
 use tokio::task::{AbortHandle, JoinSet};
 use zbus::address::transport::{Transport, UnixSocket};
 
@@ -60,28 +60,28 @@ type Endpoint = AsyncHelperEndpoint<ToHelper, FromHelper>;
 ///    ([`ToHelper::Start`]): the helper reads no environment variable;
 /// 2. while still unconfined: connect to the bus's Unix socket (`unix:path=` or
 ///    `unix:abstract=`; the first of a `;`-separated list that connects), and note whether
-///    my-cm runs in Flatpak or Snap (`/.flatpak-info`, the process's cgroup);
-/// 3. confine itself (`my_cm_sandbox::confine`) **staying dumpable**: no namespaces (the portal
-///    must see the helper's real root to know whether it is a Flatpak); Landlock where the
+///    Asya Connect runs in Flatpak or Snap (`/.flatpak-info`, the process's cgroup);
+/// 3. confine itself (`asya_connect_sandbox::confine`) **staying dumpable**: no namespaces (the
+///    portal must see the helper's real root to know whether it is a Flatpak); Landlock where the
 ///    kernel has it, with no file access and (from ABI 4) no network access; seccomp's base
 ///    allow-list (no `socket`, `connect`, `open`, `execve`…), which alone covers the network
 ///    below ABI 4 and, with the process hygiene below, is all there is on a kernel without
 ///    Landlock (reduced isolation is allowed for the helper); only the channel and the bus
 ///    socket kept, no core dumps, no file writes;
-/// 4. authenticate on the bus, register with the portal as my-cm, read the appearance, and
+/// 4. authenticate on the bus, register with the portal as Asya Connect, read the appearance, and
 ///    report [`FromHelper::Ready`] with the confinement's facts;
 /// 5. serve calls until the main process says to stop, closes the channel, or the bus goes away.
 ///
 /// **No secret ever passes through it**, in either direction: what does is titles, notification
-/// text my-cm composed, chosen paths and sign-in links. Being dumpable, it can be traced and its
-/// memory read by the programs Yama allows: its ancestors with `ptrace_scope` 1 (the kernel's
+/// text Asya Connect composed, chosen paths and sign-in links. Being dumpable, it can be traced and
+/// its memory read by the programs Yama allows: its ancestors with `ptrace_scope` 1 (the kernel's
 /// default when Yama is built in), and **every program of the user** with `ptrace_scope` 0,
 /// which some distributions ship. Its inputs are the main process, the portal, and any program
 /// of the user on the session bus, which can call it and send it signals; and its bus
 /// connection can do whatever the user's can. Its walls are defence in depth: everyone who can
 /// reach or trace it is already an unconfined program of the same user (Flatpak applications
 /// without full session-bus access, behind `xdg-dbus-proxy`, cannot), which is why
-/// `my_cm_core` accepts reduced isolation for it.
+/// `asya_connect_core` accepts reduced isolation for it.
 pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
     let channel = match Channel::from_fd(channel) {
         Ok(channel) => channel,
@@ -99,7 +99,10 @@ pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
             return fatal(
                 &endpoint,
                 FatalKind::Protocol,
-                &format!("{} before Start", my_cm_ipc::HelperMessage::name(&other)),
+                &format!(
+                    "{} before Start",
+                    asya_connect_ipc::HelperMessage::name(&other)
+                ),
             );
         }
         Err(_) => return ExitCode::from(exit_code::FATAL),
@@ -122,14 +125,14 @@ pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
     }
 
     let report = {
-        let policy = my_cm_sandbox::Policy::new()
+        let policy = asya_connect_sandbox::Policy::new()
             .without_namespaces()
             .stay_dumpable()
             .allow_reduced_isolation()
             .keep_fd(endpoint.as_fd())
             .keep_fd(stream.as_fd())
             .max_open_files(MAX_OPEN_FILES);
-        match my_cm_sandbox::confine(&policy) {
+        match asya_connect_sandbox::confine(&policy) {
             Ok(report) => report,
             Err(error) => {
                 return fatal(&endpoint, FatalKind::SandboxSetup, &error_chain(&error));
@@ -156,7 +159,7 @@ pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
 
 /// The confinement facts, as a worker reports them: no namespaces (the policy does without),
 /// Landlock at the ABI enforced, seccomp always (confinement fails without it).
-fn sandbox_report(report: &my_cm_sandbox::SandboxReport) -> SandboxReport {
+fn sandbox_report(report: &asya_connect_sandbox::SandboxReport) -> SandboxReport {
     SandboxReport {
         landlock: match report.landlock.as_ref().map(|l| l.enforced_abi) {
             Some(abi) => LandlockStatus::Enforced {
@@ -323,7 +326,7 @@ async fn serve(
                 let message = match message {
                     Ok(message) => message,
                     // The main process closed its end: done.
-                    Err(my_cm_ipc::Error::Closed) => return ExitCode::from(exit_code::SUCCESS),
+                    Err(asya_connect_ipc::Error::Closed) => return ExitCode::from(exit_code::SUCCESS),
                     Err(error) => {
                         return fatal_async(&endpoint, FatalKind::Protocol, &error_chain(&error)).await;
                     }

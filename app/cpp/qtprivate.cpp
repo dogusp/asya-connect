@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The one use of Qt's private API in my-cm; see qtprivate.h for why and how it is pinned.
+// The one use of Qt's private API in Asya Connect; see qtprivate.h for why and how it is pinned.
 #include "qtprivate.h"
 #include "treerow.h"
 
@@ -22,7 +22,7 @@
 #error "cpp/qtprivate.cpp uses Qt 6.12's private QtWaylandClient API: check it for this Qt"
 #endif
 
-namespace mycm::qtprivate {
+namespace asyaconnect::qtprivate {
 
 bool runtimeMatches()
 {
@@ -181,4 +181,4 @@ void installTreeRowAccessibility()
     QAccessible::installFactory(treeRowFactory);
 }
 
-} // namespace mycm::qtprivate
+} // namespace asyaconnect::qtprivate

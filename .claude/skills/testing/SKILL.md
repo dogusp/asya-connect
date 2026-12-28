@@ -1,6 +1,6 @@
 ---
 name: testing
-description: How my-cm is tested: unit, integration, property and fuzz tests, live tests against containerised test servers (SSH, RDP, VNC), and running the app, all in the main session's one build round. Read before writing tests, before claiming anything works and before every commit.
+description: How Asya Connect is tested: unit, integration, property and fuzz tests, live tests against containerised test servers (SSH, RDP, VNC), and running the app, all in the main session's one build round. Read before writing tests, before claiming anything works and before every commit.
 ---
 
 # Testing
@@ -15,8 +15,8 @@ build round is green, written code is "not built".
 | Integration | crates together, protocol code against in-process fakes | `cargo test --workspace` |
 | Property | invariants with random input (`proptest`) | part of `cargo test`; more cases with `PROPTEST_CASES=10000` |
 | Fuzz | parsers of untrusted input (`cargo fuzz`) | `cargo +nightly fuzz run <target> -- -max_total_time=120` |
-| Live | real servers in local containers (OpenSSH, xrdp, a VNC server, HashiCorp Vault, OpenBao…) | `MY_CM_LIVE=1 cargo test --workspace -- --ignored --test-threads=1` |
-| App | the window, run and used, on this computer's screen | `MY_CM_ON_SCREEN=1 cargo test -p my-cm`; `cargo run` on GNOME and KDE Plasma |
+| Live | real servers in local containers (OpenSSH, xrdp, a VNC server, HashiCorp Vault, OpenBao…) | `ASYA_CONNECT_LIVE=1 cargo test --workspace -- --ignored --test-threads=1` |
+| App | the window, run and used, on this computer's screen | `ASYA_CONNECT_ON_SCREEN=1 cargo test -p asya-connect`; `cargo run` on GNOME and KDE Plasma |
 
 **Write first, build once** (the owner, 2026-12-25; CLAUDE.md). Agents write the tests with the
 code and never run them, nor anything else that compiles (`cargo fmt` is fine). The build starts
@@ -41,7 +41,7 @@ the owner asks how far it is, give the round, the number of errors and what is l
 Live tests are not optional: a change to a protocol is done only after that protocol's live tests
 ran green in the build round (SSH changes run the SSH live tests, not RDP's or VNC's).
 
-- Marked `#[ignore]` and gated on `MY_CM_LIVE=1`, so public CI and contributors without the
+- Marked `#[ignore]` and gated on `ASYA_CONNECT_LIVE=1`, so public CI and contributors without the
   containers skip them. That is the only skipping there is.
 - The servers run in rootless containers (podman) started by a script in `tools/`, with throwaway
   keys and passwords generated at start; nothing about the owner's real machines is used or written
@@ -57,11 +57,11 @@ the owner can watch: no Xvfb, no `kwin_wayland --virtual`, no headless browser, 
 `QT_QPA_PLATFORM=offscreen`. The main session runs it in the build round, on the owner's Fedora
 machine, on GNOME and KDE Plasma (Wayland first, X11 when the change touches windows or input).
 
-- **The switch** is `MY_CM_ON_SCREEN=1`, always set on this computer. With it, a test that starts
-  a display of its own runs that display as a window on the owner's desktop: a nested
+- **The switch** is `ASYA_CONNECT_ON_SCREEN=1`, always set on this computer. With it, a test that
+  starts a display of its own runs that display as a window on the owner's desktop: a nested
   `kwin_wayland --wayland-display=<the desktop's display>` (never `--virtual`), or a rootful
-  Xwayland window (`Xwayland :9 -rootful`, my-cm with `QT_QPA_PLATFORM=xcb DISPLAY=:9`). Without
-  it (CI, which has no screen) the window tests stay hidden.
+  Xwayland window (`Xwayland :9 -rootful`, Asya Connect with `QT_QPA_PLATFORM=xcb DISPLAY=:9`).
+  Without it (CI, which has no screen) the window tests stay hidden.
 - **Simulated input** (XTest, `xdotool`, `ydotool`, a virtual keyboard, AT-SPI actions) goes only
   into the test's own window or display, or `tools/a11y-session.sh`'s private bus; never into the
   owner's other windows (`:0`, `$WAYLAND_DISPLAY`, the session bus): the focus there is the

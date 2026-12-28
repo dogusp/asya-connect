@@ -7,8 +7,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use my_cm_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, Protocol, SourceId};
-use my_cm_sources::ItemPath;
+use asya_connect_model::{
+    ConnectionId, CredentialName, Host, Port, PowersDigest, Protocol, SourceId,
+};
+use asya_connect_sources::ItemPath;
 
 use crate::error::InvalidValue;
 
@@ -188,7 +190,11 @@ impl SchemeName {
         let name = name.into();
         let count = name.chars().count();
         let trimmed = name.trim() == name;
-        if count == 0 || count > Self::MAX_CHARS || !trimmed || !my_cm_model::is_plain_line(&name) {
+        if count == 0
+            || count > Self::MAX_CHARS
+            || !trimmed
+            || !asya_connect_model::is_plain_line(&name)
+        {
             return Err(InvalidValue::SchemeName);
         }
         Ok(Self(name))
@@ -432,7 +438,7 @@ impl CredentialTarget {
 
 /// A credential the user allowed to be sent to a target (ARCHITECTURE section 10.3: the first
 /// time a shared connection uses a credential name with a service, host and port it has not been
-/// used with, my-cm asks).
+/// used with, Asya Connect asks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialUse {
     /// The credential's name (never the credential).

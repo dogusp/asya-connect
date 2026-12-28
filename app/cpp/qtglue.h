@@ -9,7 +9,7 @@
 
 class QQmlApplicationEngine;
 
-namespace mycm {
+namespace asyaconnect {
 
 // Before QGuiApplication exists, while the process has one thread. Also removes the launcher's
 // activation token and startup ID from the environment (read them before).
@@ -55,8 +55,8 @@ void install_accessibility();
 // Puts `text` on the clipboard (the "Copy the address" of the connection menu). On the Qt thread.
 void set_clipboard_text(rust::Str text);
 
-// Ends an X11 startup notification without raising the window (a request my-cm ignores still
+// Ends an X11 startup notification without raising the window (a request Asya Connect ignores still
 // stops the launcher's "starting" feedback). Does nothing outside X11.
 void end_startup_notification(rust::Str startup_remove);
 
-} // namespace mycm
+} // namespace asyaconnect

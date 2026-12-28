@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // Our text. Always plain text: names, banners and anything from a server or a shared source
 // may be written by an attacker and must never be read as markup (DESIGN.md, principle 7).

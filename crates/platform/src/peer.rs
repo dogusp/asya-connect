@@ -1,14 +1,14 @@
-//! Is the owner of my-cm's bus name my-cm?
+//! Is the owner of Asya Connect's bus name Asya Connect?
 //!
 //! Before a start hands its request (its links, its activation token) to the owner of
 //! [`APP_ID`], it asks the bus for the owner's process ID and compares the owner's executable
 //! with its own. This **raises the bar; it is not a security boundary**: any program of the same
-//! user can run the my-cm executable, the process ID can be reused between the question and the
-//! look, and a process that made itself non-dumpable (as my-cm does while the vault is unlocked)
-//! hides its executable, so then only the process names (`comm`, which a program can set) are
-//! compared. Other programs of the same user are outside the threat model (ARCHITECTURE 10.4);
+//! user can run the Asya Connect executable, the process ID can be reused between the question and
+//! the look, and a process that made itself non-dumpable (as Asya Connect does while the vault is
+//! unlocked) hides its executable, so then only the process names (`comm`, which a program can set)
+//! are compared. Other programs of the same user are outside the threat model (ARCHITECTURE 10.4);
 //! the check keeps a careless or squatting program from silently receiving what is meant for
-//! my-cm.
+//! Asya Connect.
 //!
 //! Inside Flatpak the check is skipped: the bus there only lets the application own names under
 //! its own ID, and the process IDs the bus gives are not those of the sandbox's process view.
@@ -69,7 +69,7 @@ pub(crate) fn compare_with_self(proc: &Path, pid: u32) -> Owner {
 }
 
 /// The target of an `exe` link, without the " (deleted)" the kernel adds once the file was
-/// replaced (an update installed while my-cm runs).
+/// replaced (an update installed while Asya Connect runs).
 fn executable(link: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -115,14 +115,18 @@ mod tests {
     }
 
     #[test]
-    fn the_same_executable_is_my_cm_even_after_an_update() -> TestResult {
+    fn the_same_executable_is_asya_connect_even_after_an_update() -> TestResult {
         let proc = fake_proc(
-            "/usr/bin/my-cm",
-            Some("/usr/bin/my-cm (deleted)"),
+            "/usr/bin/asya-connect",
+            Some("/usr/bin/asya-connect (deleted)"),
             ("a", "b"),
         )?;
         assert_eq!(compare_with_self(proc.path(), 42), Owner::Same);
-        let proc = fake_proc("/usr/bin/my-cm", Some("/usr/bin/my-cm"), ("a", "b"))?;
+        let proc = fake_proc(
+            "/usr/bin/asya-connect",
+            Some("/usr/bin/asya-connect"),
+            ("a", "b"),
+        )?;
         assert_eq!(compare_with_self(proc.path(), 42), Owner::Same);
         Ok(())
     }
@@ -130,9 +134,9 @@ mod tests {
     #[test]
     fn another_executable_is_another_program() -> TestResult {
         let proc = fake_proc(
-            "/usr/bin/my-cm",
+            "/usr/bin/asya-connect",
             Some("/usr/bin/python3"),
-            ("my-cm", "my-cm"),
+            ("asya-connect", "asya-connect"),
         )?;
         assert_eq!(compare_with_self(proc.path(), 42), Owner::Other { pid: 42 });
         Ok(())
@@ -140,7 +144,11 @@ mod tests {
 
     #[test]
     fn a_hidden_executable_falls_back_to_the_process_name() -> TestResult {
-        let proc = fake_proc("/usr/bin/my-cm", None, ("my-cm", "my-cm"))?;
+        let proc = fake_proc(
+            "/usr/bin/asya-connect",
+            None,
+            ("asya-connect", "asya-connect"),
+        )?;
         // No exe link at all reads as NotFound: the process is gone.
         assert_eq!(compare_with_self(proc.path(), 42), Owner::Gone);
         // An exe that is not a link (as unreadable as a hidden one) compares the names.
@@ -153,7 +161,11 @@ mod tests {
 
     #[test]
     fn a_vanished_process_is_gone() -> TestResult {
-        let proc = fake_proc("/usr/bin/my-cm", Some("/usr/bin/my-cm"), ("a", "a"))?;
+        let proc = fake_proc(
+            "/usr/bin/asya-connect",
+            Some("/usr/bin/asya-connect"),
+            ("a", "a"),
+        )?;
         assert_eq!(compare_with_self(proc.path(), 7), Owner::Gone);
         Ok(())
     }

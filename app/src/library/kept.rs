@@ -4,8 +4,8 @@
 //! loss in between loses nothing: the next start does what is left. While a source has one
 //! here, or while the file cannot be read, nothing is swept in that source.
 //!
-//! One file in my-cm's private data folder (`<data>/my-cm/undo-later`), one line per item:
-//! the source's folder, the folder the item is in and its hidden name, each as hexadecimal
+//! One file in Asya Connect's private data folder (`<data>/asya-connect/undo-later`), one line per
+//! item: the source's folder, the folder the item is in and its hidden name, each as hexadecimal
 //! bytes (a path may hold any byte but NUL, a newline too). It holds paths only, never a secret.
 //! It is written whole, atomically (a temporary file, then a rename), so a crash leaves the old
 //! version or the new one.
@@ -19,9 +19,9 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use my_cm_sources::ItemPath;
+use asya_connect_sources::ItemPath;
 
-/// The file's name in my-cm's data folder.
+/// The file's name in Asya Connect's data folder.
 pub const FILE_NAME: &str = "undo-later";
 
 /// The largest the file may be (it holds a few lines): a larger one is not read, and nothing
@@ -115,7 +115,7 @@ fn read(path: &Path) -> io::Result<File> {
     }
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::other(
-            "the file is larger than my-cm ever writes it",
+            "the file is larger than Asya Connect ever writes it",
         ));
     }
     let mut file = File::default();
@@ -175,8 +175,8 @@ fn write(path: &Path, file: &File) -> io::Result<()> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("too many Undos are kept already"));
     }
-    // The tasks write one at a time (the lock), and one my-cm runs per user: the name is free
-    // unless a crash left it, which is replaced.
+    // The tasks write one at a time (the lock), and one Asya Connect runs per user: the name is
+    // free unless a crash left it, which is replaced.
     let temp = dir.join(format!(".{FILE_NAME}.tmp"));
     let _ = std::fs::remove_file(&temp);
     let written = (|| {
@@ -232,8 +232,12 @@ mod tests {
     fn entries_are_kept_per_source_and_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let kept = Kept::new(dir.path().join(FILE_NAME));
-        let a = entry("/srv/a b\nc", "team/web", ".my-cm-deleted.x.web-01.toml");
-        let b = entry("/srv/other", "", ".my-cm-deleted.y.db");
+        let a = entry(
+            "/srv/a b\nc",
+            "team/web",
+            ".asya-connect-deleted.x.web-01.toml",
+        );
+        let b = entry("/srv/other", "", ".asya-connect-deleted.y.db");
         kept.add(a.clone()).unwrap();
         kept.add(a.clone()).unwrap();
         kept.add(b.clone()).unwrap();
@@ -266,12 +270,12 @@ mod tests {
     fn a_damaged_line_is_skipped_and_the_rest_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let good = entry("/srv/a", "", ".my-cm-deleted.x.web");
+        let good = entry("/srv/a", "", ".asya-connect-deleted.x.web");
         let line = format!(
             "{} {} {}\n",
             hex(b"/srv/a"),
             hex(b""),
-            hex(b".my-cm-deleted.x.web")
+            hex(b".asya-connect-deleted.x.web")
         );
         let bad = [
             "zz 00 00\n".to_owned(),
@@ -301,20 +305,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
         let kept = Kept::new(path.clone());
-        let old = entry("/srv/a", "", ".my-cm-deleted.x.web");
+        let old = entry("/srv/a", "", ".asya-connect-deleted.x.web");
         kept.add(old.clone()).unwrap();
         let before = std::fs::read(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(kept.for_source(Path::new("/srv/a")).is_err());
         assert!(
-            kept.add(entry("/srv/a", "", ".my-cm-deleted.y.db"))
+            kept.add(entry("/srv/a", "", ".asya-connect-deleted.y.db"))
                 .is_err()
         );
         assert!(kept.remove(&old).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
 
-        // Larger than my-cm ever writes it: an error too.
+        // Larger than Asya Connect ever writes it: an error too.
         std::fs::write(&path, vec![b'a'; usize::try_from(MAX_BYTES).unwrap() + 1]).unwrap();
         assert!(kept.for_source(Path::new("/srv/a")).is_err());
     }

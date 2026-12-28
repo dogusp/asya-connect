@@ -1,8 +1,8 @@
 //! HTTP/1.1 over one connected stream, with TLS when the address says `https`.
 //!
-//! The stream is whatever the caller connected: in my-cm the socket the broker opened and handed
-//! to the vault-client helper (ARCHITECTURE section 2.3); in the tests a socket of their own or
-//! an in-memory pipe. Nothing here resolves a name or opens a connection.
+//! The stream is whatever the caller connected: in Asya Connect the socket the broker opened and
+//! handed to the vault-client helper (ARCHITECTURE section 2.3); in the tests a socket of their own
+//! or an in-memory pipe. Nothing here resolves a name or opens a connection.
 //!
 //! Every request carries `X-Vault-Request: true` (Vault Agent and proxies require it against
 //! request forgery), the namespace when there is one, and the token only in `X-Vault-Token`,
@@ -238,7 +238,10 @@ fn build_request(
         .method(method.clone())
         .uri(target)
         .header(HOST, host)
-        .header(USER_AGENT, concat!("my-cm/", env!("CARGO_PKG_VERSION")))
+        .header(
+            USER_AGENT,
+            concat!("asya-connect/", env!("CARGO_PKG_VERSION")),
+        )
         .header(ACCEPT, "application/json")
         .header("X-Vault-Request", "true");
     if let Some(namespace) = namespace {

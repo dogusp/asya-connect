@@ -1,11 +1,11 @@
-//! The core of my-cm's main process, without the interface toolkit (ARCHITECTURE section 8).
+//! The core of Asya Connect's main process, without the interface toolkit (ARCHITECTURE section 8).
 //!
 //! It owns the application's state and the sessions; the interface draws what it reports and
 //! hands it the user's input. So far it holds the **session manager** (ARCHITECTURE 2.2):
 //!
-//! - [`locate_worker`] finds the `my-cm-worker` executable where the package put it (never in
-//!   `PATH`), and the caller opens it once with `my_cm_sandbox::WorkerProgram::open`, which
-//!   checks it and pins the file every worker then runs;
+//! - [`locate_worker`] finds the `asya-connect-worker` executable where the package put it (never
+//!   in `PATH`), and the caller opens it once with `asya_connect_sandbox::WorkerProgram::open`,
+//!   which checks it and pins the file every worker then runs;
 //! - [`SessionManager::start`] starts one confined worker per session, with a cleared
 //!   environment and only its IPC channel, does the version handshake with a deadline, and reads
 //!   the facts of the worker's confinement report into the session's [`Isolation`] with the

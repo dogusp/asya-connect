@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use my_cm_platform::APP_ID;
+use asya_connect_platform::APP_ID;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -66,7 +66,7 @@ fn the_desktop_entry_matches_the_app_id_and_the_instance() -> TestResult {
     let entry = desktop_entry(&text)?;
     let get = |key: &str| entry.get(key).map(String::as_str);
     assert_eq!(get("Type"), Some("Application"));
-    assert_eq!(get("Name"), Some("my-cm"));
+    assert_eq!(get("Name"), Some("Asya Connect"));
     assert_eq!(get("GenericName"), Some("Connection Manager"));
     // The window carries the app ID as its WM_CLASS class on X11 (Wayland uses the file name).
     assert_eq!(get("StartupWMClass"), Some(APP_ID));

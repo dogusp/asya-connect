@@ -251,6 +251,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect-spike-slint"
+version = "0.0.0"
+dependencies = [
+ "fontique",
+ "glow",
+ "libc",
+ "raw-window-handle",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "x11-dl",
+ "x11rb",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2557,26 +2577,6 @@ dependencies = [
  "png",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "my-cm-spike-slint"
-version = "0.0.0"
-dependencies = [
- "fontique",
- "glow",
- "libc",
- "raw-window-handle",
- "rustix 1.1.7",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "x11-dl",
- "x11rb",
 ]
 
 [[package]]

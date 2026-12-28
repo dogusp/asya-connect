@@ -11,7 +11,7 @@ use crate::config::KeepAlive;
 use crate::error::{AttemptFailure, Family};
 
 /// A connected TCP socket the broker opened, ready to be handed to a worker
-/// (`my_cm_ipc::MainEndpoint::send_socket`).
+/// (`asya_connect_ipc::MainEndpoint::send_socket`).
 ///
 /// What it is:
 ///
@@ -19,7 +19,7 @@ use crate::error::{AttemptFailure, Family};
 /// - **blocking** (`O_NONBLOCK` clear), the mode a descriptor has by default: a worker does its
 ///   first steps blocking, before it starts a runtime. The flag belongs to the open file
 ///   description the worker's copy shares, so the worker still sets the mode it needs itself
-///   (`my_cm_ipc::ConnectedSocket` says so); the broker never changes it after the handover;
+///   (`asya_connect_ipc::ConnectedSocket` says so); the broker never changes it after the handover;
 /// - **`TCP_NODELAY`** on: interactive sessions send small writes (a key press, a mouse move)
 ///   that must leave at once, not wait for an acknowledgement under Nagle's algorithm (RFC 896);
 ///   SSH and RDP frame and batch their own data, and OpenSSH and FreeRDP set it too;

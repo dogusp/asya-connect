@@ -2,10 +2,10 @@
 //!
 //! The remote side controls the byte stream a terminal parses, so every quantity it can make grow
 //! (strings, marks on a cell, replies, matches, work per step) has a maximum. The bounds on the
-//! messages between worker and window live in `my-cm-terminal-wire` and are re-exported here;
-//! the ones below concern only the worker.
+//! messages between worker and window live in `asya-connect-terminal-wire` and are re-exported
+//! here; the ones below concern only the worker.
 
-pub use my_cm_terminal_wire::limits::*;
+pub use asya_connect_terminal_wire::limits::*;
 
 /// The longest OSC string passed to the emulator, in bytes. A longer one is dropped whole, never
 /// cut: a cut hyperlink or colour would be a different, wrong one. An endless OSC string grew to

@@ -9,12 +9,12 @@
 //! touches the files.
 //!
 //! A deleted item stays recoverable in its folder (`Source::delete_connection`) while the
-//! interface offers Undo; when the offer ends, or my-cm closes, it is removed for good. A crash
-//! leaves it to `Source::sweep_leftovers`, which runs when the source is first read.
+//! interface offers Undo; when the offer ends, or Asya Connect closes, it is removed for good. A
+//! crash leaves it to `Source::sweep_leftovers`, which runs when the source is first read.
 //!
 //! An Undo that was asked for is never turned into a final delete (decided 2026-12-22): if it
 //! cannot be done now (the source went offline or read-only), the item stays held, Undo stays
-//! offered, and it is tried again whenever the source is read and may be written. If my-cm
+//! offered, and it is tried again whenever the source is read and may be written. If Asya Connect
 //! closes first, the item is kept under a name no sweep removes (`Source::keep_for_restore`);
 //! if the source cannot be written at all then, the Undo is kept on this computer instead
 //! ([`Kept`]), and the source is not swept until it is done. Both are done at the next start,
@@ -30,8 +30,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use my_cm_model::{ConnectionId, Folder, Name};
-use my_cm_sources::{
+use asya_connect_model::{ConnectionId, Folder, Name};
+use asya_connect_sources::{
     Conflict, Deleted, Item, ItemPath, POLL_INTERVAL, Source, WatchMethod, Watcher, WriteError,
 };
 use tokio::sync::mpsc;
@@ -59,8 +59,8 @@ pub const REFRESH_COALESCE: Duration = Duration::from_secs(2);
 pub const DEFAULT_SOURCE_NAME: &str = "My connections";
 
 /// What the tree says when there is no folder for the default source.
-pub const NO_DATA_FOLDER: &str = "my-cm cannot find a folder for its connections: set HOME (or \
-     XDG_DATA_HOME) to a full path and start it again.";
+pub const NO_DATA_FOLDER: &str = "Asya Connect cannot find a folder for its connections: set HOME \
+                                  (or XDG_DATA_HOME) to a full path and start it again.";
 
 /// A source to read.
 #[derive(Clone, Debug)]
@@ -70,7 +70,7 @@ pub struct SourceConfig {
     /// Its folder.
     pub root: PathBuf,
     /// Whether this is the default source, whose folder is made at first start
-    /// (`my_cm_sources::create_default_source`).
+    /// (`asya_connect_sources::create_default_source`).
     pub default: bool,
 }
 
@@ -305,7 +305,7 @@ struct Pending {
     name: String,
     /// The version (a connection's) or the contents (a folder's) the delete was asked over.
     shown: (
-        Option<my_cm_sources::Revision>,
+        Option<asya_connect_sources::Revision>,
         crate::view::snapshot::Contents,
     ),
     /// Undo was asked for: it is brought back, never made final.
@@ -379,9 +379,9 @@ async fn run(
     let root = config.root.clone();
     let default = config.default;
     let source = tokio::task::spawn_blocking(move || {
-        if default && let Err(error) = my_cm_sources::create_default_source(&root) {
+        if default && let Err(error) = asya_connect_sources::create_default_source(&root) {
             // The source then reads as offline, and the tree says why.
-            tracing::warn!("my-cm could not make its connections folder: {error}");
+            tracing::warn!("Asya Connect could not make its connections folder: {error}");
         }
         Source::open(root)
     })
@@ -798,7 +798,7 @@ impl Task {
             }
             Some(Err(error)) => Err(UndoError::NotNow(error.to_string())),
             None => Err(UndoError::NotNow(
-                "Something went wrong inside my-cm.".to_owned(),
+                "Something went wrong inside Asya Connect.".to_owned(),
             )),
         }
     }
@@ -878,7 +878,7 @@ impl Task {
                         Ok(swept) if swept.removed > 0 || swept.failed > 0 => tracing::info!(
                             removed = swept.removed,
                             failed = swept.failed,
-                            "old leftovers of my-cm swept from a source"
+                            "old leftovers of Asya Connect swept from a source"
                         ),
                         Ok(_) => {}
                         Err(error) => tracing::debug!("leftovers not swept: {error}"),
@@ -975,7 +975,7 @@ impl Task {
         }
     }
 
-    /// my-cm is closing: the items whose Undo was asked for are brought back, or kept to be
+    /// Asya Connect is closing: the items whose Undo was asked for are brought back, or kept to be
     /// brought back at the next start; every other deleted item is made final. The Undos go
     /// first: they matter more than a removal, which the sweep does later anyway.
     async fn finish_all(&mut self) {
@@ -1224,7 +1224,7 @@ impl Refused {
 /// stopping).
 fn went_wrong(name: &str, done: &str) -> String {
     format!(
-        "{} was not {done}. Something went wrong inside my-cm; try again.",
+        "{} was not {done}. Something went wrong inside Asya Connect; try again.",
         isolate(name)
     )
 }
@@ -1260,8 +1260,8 @@ fn not_done(name: &str, done: &str, error: &WriteError) -> String {
             let count = unshown.entries().len() + unshown.more();
             let files = if count == 1 { "file" } else { "files" };
             format!(
-                "{} was not {done}: it holds {count} {files} my-cm does not show. Remove them in \
-                 a file manager first.",
+                "{} was not {done}: it holds {count} {files} Asya Connect does not show. Remove \
+                 them in a file manager first.",
                 isolate(name)
             )
         }

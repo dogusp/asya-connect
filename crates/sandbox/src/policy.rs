@@ -95,7 +95,7 @@ pub(crate) struct AllowedDir<'fd> {
 /// # use std::os::fd::AsFd;
 /// # let dir = std::fs::File::open(std::env::temp_dir()).unwrap();
 /// # let ipc = std::fs::File::open("/dev/null").unwrap();
-/// use my_cm_sandbox::{DirAccess, Policy, SyscallGroup};
+/// use asya_connect_sandbox::{DirAccess, Policy, SyscallGroup};
 ///
 /// let policy = Policy::new()
 ///     .keep_fd(ipc.as_fd())
@@ -191,7 +191,7 @@ impl<'fd> Policy<'fd> {
     }
 
     /// Leaves the process dumpable (`PR_SET_DUMPABLE` stays as it is; core dumps are still off,
-    /// `RLIMIT_CORE` 0). For my-cm's portal helper only: `xdg-desktop-portal` tells host,
+    /// `RLIMIT_CORE` 0). For Asya Connect's portal helper only: `xdg-desktop-portal` tells host,
     /// Flatpak and Snap programs apart by opening the caller's `/proc/<pid>/root`, which the
     /// kernel refuses for a process that is not dumpable, so every portal call of one fails.
     ///
@@ -217,8 +217,9 @@ impl<'fd> Policy<'fd> {
     ///
     /// - before confining, [`confine`](crate::confine) loads the NSS modules the `hosts:` line of
     ///   `/etc/nsswitch.conf` names, since no new code can be mapped afterwards (`dlopen` searches
-    ///   the program's `RUNPATH`, so the program that confines itself must have none; my-cm's
-    ///   worker is tested for that, and its environment is empty, so no `LD_LIBRARY_PATH`);
+    ///   the program's `RUNPATH`, so the program that confines itself must have none; Asya
+    ///   Connect's worker is tested for that, and its environment is empty, so no
+    ///   `LD_LIBRARY_PATH`);
     /// - a file wall, always: Landlock (any ABI) reading `/etc/hosts`, `/etc/nsswitch.conf`,
     ///   `/etc/resolv.conf` (and the file it links to), `/etc/host.conf`, `/etc/gai.conf`,
     ///   `/etc/mdns.allow` and `/proc/sys/net/ipv6/conf/all/disable_ipv6`, nothing else; or,

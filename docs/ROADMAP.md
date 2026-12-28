@@ -1,4 +1,4 @@
-# my-cm roadmap
+# Asya Connect roadmap
 
 The order of work, what each milestone delivers and how we know it is done. A milestone is done
 only when every layer of it (core, interface, tests including live tests, docs, CI) is finished to
@@ -36,8 +36,8 @@ The workspace of `docs/ARCHITECTURE.md` section 8, building and tested in CI:
 - CI on GitHub Actions: fmt, clippy, tests, `cargo-deny` (licences, RustSec advisories daily, sources), fuzz smoke runs;
 - the single-instance D-Bus name and the `.desktop` file.
 
-**Done when** an empty my-cm window opens on KDE and GNOME (Wayland and X11), a test worker runs
-confined, and CI is green.
+**Done when** an empty Asya Connect window opens on KDE and GNOME (Wayland and X11), a test worker
+runs confined, and CI is green.
 
 ## Where the work stopped (2026-12-22, pushed unchecked at the owner's request)
 
@@ -67,9 +67,16 @@ pre-commit checks; CI may be red until it is finished:
 - **Imports** (`crates/import`, `docs/import-csv.md`, fuzz `import_*`): finished by its agent
   (tests, clippy, 60 s fuzz per format); its one full security review was stopped and is to be
   run again, then fixes, a fix-look, and the import helper role and screen.
+- **The new name, Asya Connect** (2026-12-28, the owner; CLAUDE.md "Name"): written everywhere,
+  not built. In the build round: write the vault's test vectors again with
+  `node crates/vault/tests/vectors/check.mjs --write`, because the magic is now `ASYCVLT` (the
+  Argon2id inputs are unchanged, the header and so every tag are new), then check them both ways
+  as `docs/VAULT-FORMAT.md` section 13 says; watch for Unix socket paths in tests that grew past
+  108 bytes with the longer name. The approved drawings that show the old name in the window
+  (`welcome.png` and others) are drawn again with "Asya Connect" at the next drawing step.
 - **Window tests to the on-screen rule** (CLAUDE.md "On the computer's own screen",
   2026-12-25): `app/tests/lifecycle.rs` forces `QT_QPA_PLATFORM=offscreen` and `app/tests/qml.rs`
-  defaults to it. With `MY_CM_ON_SCREEN=1` they are to run on this computer's screen, in a
+  defaults to it. With `ASYA_CONNECT_ON_SCREEN=1` they are to run on this computer's screen, in a
   display of their own shown as a window (a nested `kwin_wayland --wayland-display=…`, never
   `--virtual`) with a private bus, `HOME` and `XDG_*` folders; offscreen only without the switch
   (CI). Written first, then run in the next build round.
@@ -111,12 +118,12 @@ pre-commit checks; CI may be red until it is finished:
   - [ ] Sources other than the default (the settings screen) and the status bar's source text.
     Adding and moving a source as decided 2026-12-22 (DESIGN "Adding and moving a source"): a
     local source id kept in the settings, so local state survives a move; the name filled from
-    the folder and edited in place; an existing my-cm folder opened as it is, an empty one made
-    a new source, unknown files left alone, a folder that is, holds or lies inside a source
+    the folder and edited in place; an existing Asya Connect folder opened as it is, an empty one
+    made a new source, unknown files left alone, a folder that is, holds or lies inside a source
     refused; Move… copies to an empty folder, verifies each copy by content, then switches, and
     never deletes the old folder.
-  - [ ] Deleting a folder that holds files my-cm does not show: refused with a message now; the
-    confirmation listing them (`delete-folder.png`) was approved 2026-12-22 and is to be built.
+  - [ ] Deleting a folder that holds files Asya Connect does not show: refused with a message now;
+    the confirmation listing them (`delete-folder.png`) was approved 2026-12-22 and is to be built.
   - [ ] Draw, owner approves, then build: the approval card's "Allowed on … · Withdraw" state
     and the approval question at connect time, with the credential questions asked at connect
     time (DESIGN "Not drawn yet").
@@ -131,15 +138,15 @@ pre-commit checks; CI may be red until it is finished:
     permission away or make a check stricter, SQLite's limits lowered and extension loading off,
     damaged files moved aside so approvals are asked again (only while no other handle holds
     the lock file; files that never held data removed, unreadable ones refused);
-    `my_cm_model::SourceId`. Unit, property, migration (a frozen fixture per version), damage,
-    lock and concurrency tests; the security review's findings fixed the same day.
+    `asya_connect_model::SourceId`. Unit, property, migration (a frozen fixture per version),
+    damage, lock and concurrency tests; the security review's findings fixed the same day.
   - [ ] Used by the app and the core: the source list in the settings with each source's
     `SourceId`; the window, pane and tree saved (debounced) and restored; recent connections
     recorded by the session manager; the editor's Terminal and Files pages reading and writing
     overrides; the approval card and the connect-time questions on approvals and credential
     uses; forgetting a connection after its Undo ends and a source when it is removed; the
     message after a recovery, and a store in memory when the file is newer, unusable or in
-    use by another my-cm while damaged; the store opened only after the single-instance name
+    use by another Asya Connect while damaged; the store opened only after the single-instance name
     is taken.
 - The vault: format spec (`docs/VAULT-FORMAT.md`) with test vectors, first start, unlock, lock on
   idle and screen lock, Secret Service unlock, credentials settings, credential names and their
@@ -164,10 +171,10 @@ pre-commit checks; CI may be red until it is finished:
     fake-server tests, the `hashivault_answers` fuzz target, and live tests
     (`tools/hashivault-live.py`) against Vault 2.2.3, OpenBao 2.7.4, a TLS Vault, Dex and
     glauth.
-  - [x] The `vault-client` role of `my-cm-worker` and its IPC messages (2026-12-22, ARCHITECTURE
-    4.5, "The vault-client helper"), the broker's fixed-address connect and loopback listener
-    for the OIDC callback, the core's `VaultClient` (requests, the OIDC flow through the portal
-    helper, the certificate checked again) and `VaultAccount` (renewal timer, sign-out with
+  - [x] The `vault-client` role of `asya-connect-worker` and its IPC messages (2026-12-22,
+    ARCHITECTURE 4.5, "The vault-client helper"), the broker's fixed-address connect and loopback
+    listener for the OIDC callback, the core's `VaultClient` (requests, the OIDC flow through the
+    portal helper, the certificate checked again) and `VaultAccount` (renewal timer, sign-out with
     revoke), and the token in the Secret Service through the platform crate's own client.
     Fake-server, hostile-helper and confinement tests, the `ipc_vault_client` fuzz target, and
     the live tests through the real helper.
@@ -183,9 +190,9 @@ pre-commit checks; CI may be red until it is finished:
     was taken, skipped and not carried. Unit, property and fixture tests, one fuzz target per
     format (`import_*`).
   - [ ] The import helper (ARCHITECTURE 3.3 "The import helper"): the `import` role of
-    `my-cm-worker`, its messages in `crates/ipc` with the files and secrets in sealed `memfd`s
-    (fd passing on helper channels), `Import::check` on the answer in the main process, and the
-    hostile-helper and confinement tests.
+    `asya-connect-worker`, its messages in `crates/ipc` with the files and secrets in sealed
+    `memfd`s (fd passing on helper channels), `Import::check` on the answer in the main process, and
+    the hostile-helper and confinement tests.
   - [ ] The import screen (to be drawn and approved): pick files, the report, which secrets to
     keep and under which names, where the import goes.
   - [ ] `crates/ssh-config` gaps found by the import: it does not give `ForwardAgent`,
@@ -199,9 +206,9 @@ pre-commit checks; CI may be red until it is finished:
   work): `HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile` and `RevokedHostKeys`
   become fields of an SSH connection and of each jump hop, covered by the Powers digest, instead
   of being dropped on import. Dropping `HostKeyAlias` would look a key up under the wrong name
-  and show a "key changed" stop for a good server, which teaches people to replace keys. my-cm
-  writes only to its own known-hosts file; the others are read. The import screen decides how
-  to show the longer "not used" list (`NOT_CARRIED` now names every ignored keyword).
+  and show a "key changed" stop for a good server, which teaches people to replace keys. Asya
+  Connect writes only to its own known-hosts file; the others are read. The import screen decides
+  how to show the longer "not used" list (`NOT_CARRIED` now names every ignored keyword).
 
 ## M3: SSH terminal
 
@@ -337,13 +344,13 @@ Findings that are neither credential, security, data-loss nor crash problems wai
   `retry_undos` at `library.rs:927`); remember that nothing changed since the last try.
 - [ ] L9: items brought back at start (Undos kept from the last run) come back silently, with a
   log line only (`library.rs:887`); say so in the window ("web-01 was brought back, as asked
-  before my-cm closed").
+  before Asya Connect closed").
 
 **`crates/state`**
 - [ ] Before the first migration that alters a table, stop comparing the schema as SQLite's
   stored text (`crates/state/src/schema.rs:229`, `expected_objects` at `:198`): `ALTER TABLE`
   rewrites that text, possibly differently in another SQLite version, so a database migrated by
-  an older my-cm could be taken for another program's and moved aside. Compare a normalised
+  an older Asya Connect could be taken for another program's and moved aside. Compare a normalised
   structure instead, or keep a binary fixture per version made by the SQLite of its release
   (the rule is in the module documentation of `schema.rs`).
 

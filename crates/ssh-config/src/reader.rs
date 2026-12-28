@@ -828,7 +828,7 @@ impl<'a> Resolution<'a> {
                     let value = if name == "tagged" {
                         self.options.tag.clone().unwrap_or_default()
                     } else {
-                        // my-cm gives no command on the command line.
+                        // Asya Connect gives no command on the command line.
                         String::new()
                     };
                     let matched = if value.is_empty() {

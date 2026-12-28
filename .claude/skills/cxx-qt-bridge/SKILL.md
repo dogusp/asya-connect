@@ -1,6 +1,6 @@
 ---
 name: cxx-qt-bridge
-description: How my-cm connects its Rust core to Qt Quick with cxx-qt: QObjects, properties, invokables, signals, list models, threading, the build. Read before touching app/src or adding anything QML calls.
+description: How Asya Connect connects its Rust core to Qt Quick with cxx-qt: QObjects, properties, invokables, signals, list models, threading, the build. Read before touching app/src or adding anything QML calls.
 ---
 
 # The cxx-qt bridge

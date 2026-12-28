@@ -2,7 +2,7 @@
 //! order mark), splitting `host:port`, reading the booleans and numbers other programs write,
 //! and making free text fit the model's notes.
 
-use my_cm_model::{Notes, sanitize_line};
+use asya_connect_model::{Notes, sanitize_line};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 

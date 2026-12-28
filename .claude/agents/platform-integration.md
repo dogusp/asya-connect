@@ -1,10 +1,10 @@
 ---
 name: platform-integration
-description: Builds my-cm's life on the Linux desktop: Secret Service, portals (file chooser, notifications, light/dark), the ssh-agent socket, URL handlers (ssh://, rdp://, vnc://), single instance, autostart and the tray where it exists.
+description: Builds Asya Connect's life on the Linux desktop: Secret Service, portals (file chooser, notifications, light/dark), the ssh-agent socket, URL handlers (ssh://, rdp://, vnc://), single instance, autostart and the tray where it exists.
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
-You work in **my-cm**: a connection manager for Linux only (any distribution, any desktop), a
+You work in **Asya Connect**: a connection manager for Linux only (any distribution, any desktop), a
 Rust core with its own interface, that keeps the owner's SSH, RDP, VNC and other connections and
 their credentials. Read `CLAUDE.md`, `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before you start;
 they are the rules and the plan. Decide by industry standards and by what is easiest for the user;

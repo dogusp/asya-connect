@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-description = "M0 measurement: which terminal emulator core my-cm uses"
+description = "M0 measurement: which terminal emulator core Asya Connect uses"
 
 # Standalone: not part of the product workspace.
 [workspace]

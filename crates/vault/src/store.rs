@@ -229,7 +229,7 @@ fn check_ancestors(dir: &Path, home: Option<&Path>) -> Result<(), VaultError> {
 }
 
 /// The vault's lock: an exclusive `flock` on `<vault>.lock`, held while the vault is open, so a
-/// second my-cm cannot open (and later overwrite) the same vault. Released when dropped.
+/// second Asya Connect cannot open (and later overwrite) the same vault. Released when dropped.
 #[derive(Debug)]
 pub(crate) struct Lock {
     _file: File,
@@ -399,7 +399,7 @@ pub(crate) fn remove_damaged(paths: &Paths, path: &Path) -> Result<bool, VaultEr
 
 /// Moves the damaged vault file aside, to a name no file has: `renameat2(RENAME_NOREPLACE)`
 /// never replaces one (an earlier damaged copy from the same second, say). On a file system
-/// without it (EINVAL), the name is checked first; the lock keeps other my-cm processes out.
+/// without it (EINVAL), the name is checked first; the lock keeps other Asya Connect processes out.
 fn move_damaged(paths: &Paths) -> io::Result<()> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -621,12 +621,12 @@ mod tests {
     fn siblings_sit_next_to_the_vault() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().canonicalize().unwrap();
-        let paths = open_paths(&dir.path().join("vault.mycm")).unwrap();
-        assert_eq!(paths.main, folder.join("vault.mycm"));
-        assert_eq!(paths.backup(), folder.join("vault.mycm.bak"));
-        assert_eq!(paths.temp(), folder.join("vault.mycm.tmp"));
-        assert_eq!(paths.backup_temp(), folder.join("vault.mycm.bak.tmp"));
-        assert_eq!(paths.lock_path(), folder.join("vault.mycm.lock"));
+        let paths = open_paths(&dir.path().join("vault.asyc")).unwrap();
+        assert_eq!(paths.main, folder.join("vault.asyc"));
+        assert_eq!(paths.backup(), folder.join("vault.asyc.bak"));
+        assert_eq!(paths.temp(), folder.join("vault.asyc.tmp"));
+        assert_eq!(paths.backup_temp(), folder.join("vault.asyc.bak.tmp"));
+        assert_eq!(paths.lock_path(), folder.join("vault.asyc.lock"));
         // `..` and `.` in the folder's path are resolved before anything is opened.
         fs::create_dir(dir.path().join("sub")).unwrap();
         let roundabout = dir
@@ -634,10 +634,10 @@ mod tests {
             .join("sub")
             .join("..")
             .join(".")
-            .join("vault.mycm");
+            .join("vault.asyc");
         assert_eq!(
             open_paths(&roundabout).unwrap().main,
-            folder.join("vault.mycm")
+            folder.join("vault.asyc")
         );
         assert_eq!(
             io_kind(Paths::open(Path::new("/"), Folder::Existing)),
@@ -654,13 +654,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target_dir = dir.path().join("real");
         fs::create_dir(&target_dir).unwrap();
-        fs::write(target_dir.join("vault.mycm"), b"x").unwrap();
-        let link = dir.path().join("link.mycm");
-        std::os::unix::fs::symlink(target_dir.join("vault.mycm"), &link).unwrap();
+        fs::write(target_dir.join("vault.asyc"), b"x").unwrap();
+        let link = dir.path().join("link.asyc");
+        std::os::unix::fs::symlink(target_dir.join("vault.asyc"), &link).unwrap();
         let paths = open_paths(&link).unwrap();
         assert_eq!(
             paths.main,
-            target_dir.canonicalize().unwrap().join("vault.mycm")
+            target_dir.canonicalize().unwrap().join("vault.asyc")
         );
         assert_eq!(paths.backup().parent(), paths.main.parent());
     }

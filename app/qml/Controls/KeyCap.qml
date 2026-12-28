@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // The keys of a shortcut, as on a key cap ("Ctrl Z"): DESIGN.md `key` type. Decorative next to
 // the control it belongs to, which names the shortcut itself.

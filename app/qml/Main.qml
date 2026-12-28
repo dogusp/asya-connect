@@ -1,5 +1,5 @@
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // The main window: frameless, drawn entirely by us (client-side decorations on every desktop,
 // DESIGN.md principle 4), with a transparent surface for its rounded corners. It reports its

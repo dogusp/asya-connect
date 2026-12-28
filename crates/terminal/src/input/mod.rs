@@ -7,8 +7,8 @@
 mod keys;
 mod mouse;
 
-pub use keys::{KeyModes, encode_key};
-pub use mouse::{WHEEL_SCROLL_LINES, WheelAction, encode_focus, encode_mouse, wheel_action};
-pub use my_cm_terminal_wire::paste::{
+pub use asya_connect_terminal_wire::paste::{
     BRACKET_END, BRACKET_START, PasteEncoder, PasteReview, encode_typed_text, inspect_paste,
 };
+pub use keys::{KeyModes, encode_key};
+pub use mouse::{WHEEL_SCROLL_LINES, WheelAction, encode_focus, encode_mouse, wheel_action};

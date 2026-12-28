@@ -12,7 +12,7 @@ use crate::kdf::{ARGON2_VERSION, KdfParams, Policy, SALT_LEN};
 use crate::secret::Key32;
 
 /// The first 8 bytes of every vault file, in every format version.
-pub const MAGIC: [u8; 8] = *b"MYCMVLT\0";
+pub const MAGIC: [u8; 8] = *b"ASYCVLT\0";
 /// The format version this crate reads and writes.
 pub const FORMAT_VERSION: u16 = 1;
 /// The largest vault file read or written, in bytes (64 MiB).
@@ -426,7 +426,7 @@ pub(crate) mod tests {
             let parsed = parse(&bytes, Policy::TestVectors).unwrap();
             assert_eq!(parsed.header, sample_header(keyring));
             assert_eq!(parsed.body_nonce, [0x88; 24]);
-            assert_eq!(&bytes[..8], b"MYCMVLT\0");
+            assert_eq!(&bytes[..8], b"ASYCVLT\0");
             assert_eq!(&bytes[8..10], &[0, 1]);
             // Production refuses the test parameters.
             assert!(matches!(
@@ -460,7 +460,7 @@ pub(crate) mod tests {
             other => panic!("not damage: {other:?}"),
         };
         assert_eq!(damage(&[]), Damage::Truncated);
-        assert_eq!(damage(b"MYCM"), Damage::Truncated);
+        assert_eq!(damage(b"ASYC"), Damage::Truncated);
         assert_eq!(damage(b"PK\x03\x04"), Damage::NotAVault);
         assert_eq!(damage(b"not a vault at all, longer"), Damage::NotAVault);
         assert_eq!(damage(&good[..good.len() - 1]), Damage::ChecksumMismatch);

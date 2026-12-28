@@ -1,6 +1,6 @@
 #include "hooks.h"
 
-#include "my-cm-spike-qt/src/ffi.cxx.h"
+#include "asya-connect-spike-qt/src/ffi.cxx.h"
 #include "remotesurface.h"
 #include "treerow.h"
 

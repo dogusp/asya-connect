@@ -261,7 +261,7 @@ fn checked_text(
 
 /// Checks an entry name for writing: 1 to [`MAX_NAME_CHARS`] characters, no white space at
 /// either end, none of the characters the text rule refuses; that is, a valid
-/// `my_cm_model::CredentialName`.
+/// `asya_connect_model::CredentialName`.
 pub(crate) fn validate_name(name: &str) -> Result<(), EntryError> {
     check_name(name, Rule::Write)
 }
@@ -1497,7 +1497,7 @@ pub(crate) mod tests {
         let same = |name: &str| {
             assert_eq!(
                 validate_name(name).is_ok(),
-                my_cm_model::CredentialName::new(name).is_ok(),
+                asya_connect_model::CredentialName::new(name).is_ok(),
                 "{name:?}"
             );
         };

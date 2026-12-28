@@ -9,7 +9,7 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 raw="$here/results/raw"
 mkdir -p "$raw"
 n="${1:-1}"
-bin="$here/target/release/my-cm-spike-qt"
+bin="$here/target/release/asya-connect-spike-qt"
 [[ -x "$bin" ]] || { echo "build first: cargo build --release" >&2; exit 2; }
 
 status=0
@@ -28,7 +28,7 @@ status=0
 # carry the session's marker, and only those.
 for pid in $(pgrep -u "$(id -u)" || true); do
     [[ "$pid" == "$$" ]] && continue
-    if { tr '\0' '\n' <"/proc/$pid/environ"; } 2>/dev/null | grep -qx 'MY_CM_A11Y_INNER=1'; then
+    if { tr '\0' '\n' <"/proc/$pid/environ"; } 2>/dev/null | grep -qx 'ASYA_CONNECT_A11Y_INNER=1'; then
         kill "$pid" 2>/dev/null || true
     fi
 done

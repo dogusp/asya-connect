@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Templates as T
-import MyCm
+import AsyaConnect
 
 // A context menu (DESIGN.md `context-menu.png`): `raised` with a `bstrong` edge, items 32 px
 // high. Up, Down, Enter and Escape are the Menu template's; it gives the focus back to where

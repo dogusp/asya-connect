@@ -46,7 +46,7 @@ pub enum Damage {
     /// Something other than a regular file was at its name, or at the name of one of SQLite's
     /// files beside it (a link, a folder, a pipe).
     NotARegularFile,
-    /// It belonged to another user (left by `sudo my-cm`, say).
+    /// It belonged to another user (left by `sudo Asya Connect`, say).
     OtherOwner,
     /// It had other names too (hard links): a file shared with another path is not ours alone.
     HardLinked,
@@ -54,10 +54,10 @@ pub enum Damage {
     NotADatabase,
     /// SQLite found it corrupt.
     Corrupt,
-    /// It was an SQLite database, but not my-cm's local state: another program's application
+    /// It was an SQLite database, but not Asya Connect's local state: another program's application
     /// id, or a schema other than the one its version has.
     NotOurs,
-    /// It held a value larger than any my-cm writes ([`crate::MAX_VALUE_BYTES`]).
+    /// It held a value larger than any Asya Connect writes ([`crate::MAX_VALUE_BYTES`]).
     OutOfBounds,
 }
 
@@ -69,8 +69,8 @@ impl fmt::Display for Damage {
             Self::HardLinked => "it had other names (hard links)",
             Self::NotADatabase => "it was not a database",
             Self::Corrupt => "it was corrupt",
-            Self::NotOurs => "it was not my-cm's local state",
-            Self::OutOfBounds => "it held a value larger than my-cm writes",
+            Self::NotOurs => "it was not Asya Connect's local state",
+            Self::OutOfBounds => "it held a value larger than Asya Connect writes",
         })
     }
 }
@@ -118,7 +118,8 @@ pub enum InvalidValue {
 pub enum StateError {
     /// Neither `XDG_STATE_HOME` nor `HOME` names a full path.
     #[error(
-        "my-cm cannot find a folder for its local state: set HOME or XDG_STATE_HOME to a full path"
+        "Asya Connect cannot find a folder for its local state: set HOME or XDG_STATE_HOME to a \
+         full path"
     )]
     NoLocation,
     /// The folder, or one above it, can be changed by another user.
@@ -133,10 +134,10 @@ pub enum StateError {
         #[source]
         source: io::Error,
     },
-    /// The database was written by a newer my-cm. It is left exactly as it is.
+    /// The database was written by a newer Asya Connect. It is left exactly as it is.
     #[error(
-        "the local state was written by a newer my-cm (version {found}; this one reads up to \
-         {supported}) and is left unchanged"
+        "the local state was written by a newer Asya Connect (version {found}; this one reads up \
+         to {supported}) and is left unchanged"
     )]
     Newer {
         /// The schema version found.
@@ -148,24 +149,27 @@ pub enum StateError {
     /// file, a security module). Not damage: the file is left as it is.
     #[error("the local state file cannot be read or written; it is left as it is")]
     Unreadable(#[source] io::Error),
-    /// The database is damaged, but another process (another my-cm of this user) has it open, so
-    /// it cannot be moved aside without splitting the state between them. It is left as it is.
-    #[error("the local state is damaged ({0}) but another my-cm is using it; it is left as it is")]
+    /// The database is damaged, but another process (another Asya Connect of this user) has it
+    /// open, so it cannot be moved aside without splitting the state between them. It is left as it
+    /// is.
+    #[error(
+        "the local state is damaged ({0}) but another Asya Connect is using it; it is left as it is"
+    )]
     DamagedInUse(Damage),
-    /// This process has the store open already. my-cm opens it once and shares that handle; a
-    /// second open is a mistake of the caller, refused so the lock keeps its meaning on every
+    /// This process has the store open already. Asya Connect opens it once and shares that handle;
+    /// a second open is a mistake of the caller, refused so the lock keeps its meaning on every
     /// file system ([`crate::Store::open`]).
     #[error("the local state is already open in this process")]
     AlreadyOpen,
     /// Another process held the store's lock file exclusively for longer than the busy timeout.
-    #[error("the local state is busy: another my-cm kept it locked for too long")]
+    #[error("the local state is busy: another Asya Connect kept it locked for too long")]
     InUse,
     /// SQLite did not take a safety setting the store asks for.
     #[error("SQLite refused a safety setting of the local state: {0}")]
     Refused(&'static str),
     /// Another handle kept the database locked longer than the busy timeout
     /// ([`crate::BUSY_TIMEOUT`]).
-    #[error("the local state is busy: another my-cm kept it locked for too long")]
+    #[error("the local state is busy: another Asya Connect kept it locked for too long")]
     Busy(#[source] rusqlite::Error),
     /// The database was damaged again right after a fresh one was made in its place.
     #[error("a fresh local state file was damaged at once ({0}); the disk may be failing")]

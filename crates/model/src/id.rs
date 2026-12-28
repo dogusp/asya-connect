@@ -1,5 +1,5 @@
-//! Stable ids of connections, folders, tunnels and sources: UUIDs, version 7 when my-cm makes
-//! them.
+//! Stable ids of connections, folders, tunnels and sources: UUIDs, version 7 when Asya Connect
+//! makes them.
 //!
 //! An id is what local state (recent connections, tree state, pinned certificates, the approval of
 //! a `ProxyCommand`) is keyed by, so a rename or a move keeps it. Local state is keyed by
@@ -85,7 +85,7 @@ id_type!(
 );
 id_type!(
     /// The stable id of a tunnel inside its connection, so a rewrite can keep the keys a newer
-    /// my-cm wrote into that tunnel even when the list was reordered.
+    /// Asya Connect wrote into that tunnel even when the list was reordered.
     TunnelId
 );
 id_type!(

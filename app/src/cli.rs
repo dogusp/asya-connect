@@ -1,8 +1,8 @@
 //! The command line.
 //!
 //! ```text
-//! my-cm [--color-scheme light|dark]
-//! my-cm --help | --version
+//! asya-connect [--color-scheme light|dark]
+//! asya-connect --help | --version
 //! ```
 //!
 //! Qt's own command-line options (`-platform`, `-style`…) are not accepted: the window looks
@@ -60,8 +60,8 @@ pub enum CliError {
 
 /// The usage text for `--help` and after an error.
 pub const USAGE: &str = "\
-Usage: my-cm [--color-scheme light|dark]
-       my-cm --help | --version
+Usage: asya-connect [--color-scheme light|dark]
+       asya-connect --help | --version
 
 Options:
   --color-scheme light|dark  Draw light or dark instead of following the desktop

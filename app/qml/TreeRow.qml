@@ -1,6 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import MyCm
+import AsyaConnect
 
 // One row of the connection tree (DESIGN.md `main.png`, "Tree row": 28 px, 16 px per level,
 // the 32 px protocol badge). Everything it shows comes from the core's row (bridge/tree.rs); it

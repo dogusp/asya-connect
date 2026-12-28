@@ -4,11 +4,11 @@
 
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
-use my_cm_ipc::{
+use asya_connect_ipc::{
     FromWorker, MAX_BUFFER_BYTES, MAX_DAMAGE_RECTS, MAX_DIMENSION, MAX_FATAL_DETAIL_BYTES,
     MAX_PACKET_BYTES,
 };
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {
     if let Ok(message) = FromWorker::decode(bytes) {

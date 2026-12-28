@@ -1,7 +1,7 @@
 # Source format, version 1
 
-How my-cm keeps connections in a **source**: a folder of plain TOML files that people may edit
-by hand, keep on a share, or generate with a script. This is the specification
+How Asya Connect keeps connections in a **source**: a folder of plain TOML files that people may
+edit by hand, keep on a share, or generate with a script. This is the specification
 `crates/sources` implements; ARCHITECTURE section 3.1 has the decisions behind it.
 
 A source never holds a secret. A connection names the credential it signs in with
@@ -28,18 +28,18 @@ connections/                    the source's folder (the default source; any fol
 - **A connection** is a file whose name ends in `.toml`, other than `folder.toml`.
 - **A folder** is a directory. Its `folder.toml`, if there is one, gives it an id, a name and
   notes. A directory without one is still a folder: its name is the directory's name, and it has
-  no id until my-cm saves its properties.
+  no id until Asya Connect saves its properties.
 - **Which folder** a connection is in is the directory its file is in; there is no key for it.
 - A `folder.toml` directly in the source's own folder is reserved and ignored.
 - Everything else is ignored without a message: other files (`README.md`, an editor's backup),
   sockets, FIFOs and devices.
 
-The **default source** is `$XDG_DATA_HOME/my-cm/connections`, that is
-`~/.local/share/my-cm/connections` when `XDG_DATA_HOME` is not set (an empty or relative
-`XDG_DATA_HOME` is ignored, as the XDG Base Directory specification says). my-cm makes it at first
-start, and makes sure, at every start, that it and `~/.local/share/my-cm` are private to the user
-(mode 0700): group and other permissions are taken off folders that have them, never added, and
-no other folder is touched.
+The **default source** is `$XDG_DATA_HOME/asya-connect/connections`, that is
+`~/.local/share/asya-connect/connections` when `XDG_DATA_HOME` is not set (an empty or relative
+`XDG_DATA_HOME` is ignored, as the XDG Base Directory specification says). Asya Connect makes it at
+first start, and makes sure, at every start, that it and `~/.local/share/asya-connect` are private
+to the user (mode 0700): group and other permissions are taken off folders that have them, never
+added, and no other folder is touched.
 
 ## Names
 
@@ -50,25 +50,25 @@ no other folder is touched.
   that is not allowed shown as U+FFFD.
 - **Paths** inside a source are at most 4,096 bytes (Linux `PATH_MAX`). What a folder holds
   beyond that is not read, and the folder is reported once.
-- **Hidden names** (starting with `.`) are never read. my-cm uses them for its own work:
-  - `.my-cm-tmp.<uuid>.<name>`: a file or folder being written (see Writes);
-  - `.my-cm-deleted.<uuid>.<name>`: a deleted item kept for Undo (see Deleting);
-  - `.my-cm-restore.<uuid>.<name>`: a deleted item whose Undo was asked for but could not be
-    done yet, kept until it can be brought back (see Deleting); never removed by my-cm.
+- **Hidden names** (starting with `.`) are never read. Asya Connect uses them for its own work:
+  - `.asya-connect-tmp.<uuid>.<name>`: a file or folder being written (see Writes);
+  - `.asya-connect-deleted.<uuid>.<name>`: a deleted item kept for Undo (see Deleting);
+  - `.asya-connect-restore.<uuid>.<name>`: a deleted item whose Undo was asked for but could not be
+    done yet, kept until it can be brought back (see Deleting); never removed by Asya Connect.
   The `<uuid>` is a UUID version 7, which carries the time it was made.
-- **File names my-cm makes** come from the item's name: lower-case ASCII letters, digits and `_`
-  kept, everything else (spaces, punctuation, other scripts) turned into `-`, runs of `-` made
+- **File names Asya Connect makes** come from the item's name: lower-case ASCII letters, digits and
+  `_` kept, everything else (spaces, punctuation, other scripts) turned into `-`, runs of `-` made
   one, at most 64 bytes, then `.toml` for a connection. `Home lab` becomes `home-lab`, `Web 01`
   becomes `web-01.toml`. A name with nothing left becomes `connection` or `folder`. If the name is
   taken, `-2`, `-3`… is added (`web-01-2.toml`). A connection never gets `folder.toml`. Lower
   case, so two names never differ only in case on a case-insensitive share (SMB).
 - File names do not have to follow this: a file named by hand keeps its name until the
-  connection is renamed in my-cm, which then renames the file to match.
+  connection is renamed in Asya Connect, which then renames the file to match.
 
 ## Connection files
 
 ```toml
-# Comments are kept when my-cm rewrites the file.
+# Comments are kept when Asya Connect rewrites the file.
 format = 1
 id = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0d"
 name = "web-01"
@@ -101,8 +101,8 @@ enabled = true
 
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `format` | integer | yes | `1`. A file with a higher number is not read and never rewritten ("written by a newer my-cm"). |
-| `id` | string | yes | The connection's stable id: a UUID, 36 characters, `8-4-4-4-12` hexadecimal digits with hyphens. my-cm makes version 7 ids; any version is read, but never the nil (`000…`) or max (`fff…`) UUID. Local state (recent connections, pinned certificates, approved powers) is kept by (source, id), never by the id alone, so a rename or a move keeps it and a copy of a source does not share it. |
+| `format` | integer | yes | `1`. A file with a higher number is not read and never rewritten ("written by a newer Asya Connect"). |
+| `id` | string | yes | The connection's stable id: a UUID, 36 characters, `8-4-4-4-12` hexadecimal digits with hyphens. Asya Connect makes version 7 ids; any version is read, but never the nil (`000…`) or max (`fff…`) UUID. Local state (recent connections, pinned certificates, approved powers) is kept by (source, id), never by the id alone, so a rename or a move keeps it and a copy of a source does not share it. |
 | `name` | string | yes | The name in the tree: 1 to 128 characters, one line, no spaces at the ends. |
 | `protocol` | string | yes | `ssh`, `rdp` or `vnc`. |
 | `host` | string | yes | A DNS name, an IPv4 address or an IPv6 address (see Hosts). |
@@ -110,7 +110,7 @@ enabled = true
 | `user` | string | no | The user to sign in as: 1 to 256 characters, one line (`@` and `\` allowed). No whitespace, none of `` ' ` " $ ; & < > \| ( ) { } ``, no `-` first and no `\` last: a user name is expanded into commands (`%r` in a `ProxyCommand`), and these are the characters OpenSSH 9.6 refuses there for that reason (CVE-2023-51385), plus `$` and whitespace. |
 | `jump` | string | no | The id of the SSH connection to go through. Its own `jump`, if any, comes before it; at most 8 hops, no cycles, every hop SSH (checked when connecting, since hops may be in other sources). For RDP and VNC the session runs in an SSH tunnel through it. |
 | `notes` | string | no | 1 to 2,048 characters; new lines and tabs allowed, otherwise as Text says. CRLF line ends are read as LF. Notes that look like they hold a secret (a private key block, `password=…`, a password given to a command) load with a warning. |
-| `ssh`, `rdp`, `vnc` | table | no | The protocol's settings; absent means all defaults. Only the table of `protocol` is read; my-cm removes the others when it rewrites the file. |
+| `ssh`, `rdp`, `vnc` | table | no | The protocol's settings; absent means all defaults. Only the table of `protocol` is read; Asya Connect removes the others when it rewrites the file. |
 
 ### `[ssh]`
 
@@ -125,8 +125,8 @@ enabled = true
 | `proxy_command` | string | | A `ProxyCommand` kept from an import, 1 to 1,024 characters, one line. **It never runs because a file says so**: it is a power (see Powers). A command that looks like it holds a secret (`sshpass -p`, `-pw`, `--password`) loads with a warning. |
 | `tunnels` | array of tables | none | At most 32, see below. |
 
-`credential`, `vault_role` and `key_file` are ignored unless `sign_in` names them; my-cm removes
-them when it rewrites the file with another `sign_in`.
+`credential`, `vault_role` and `key_file` are ignored unless `sign_in` names them; Asya Connect
+removes them when it rewrites the file with another `sign_in`.
 
 ### `[[ssh.tunnels]]`
 
@@ -175,8 +175,8 @@ them when it rewrites the file with another `sign_in`.
   that did not parse (`10.0.0.256`, `010.1.1.1`, `127.1`), and resolvers disagree on such forms.
 - An **IPv4 address** in dotted decimal, four parts, no leading zeros.
 - An **IPv6 address**, with an optional zone after `%` (an interface name of 1 to 15 letters,
-  digits, `.`, `_`, `-`): `fe80::1%eth0`. my-cm writes it without brackets and reads it with or
-  without.
+  digits, `.`, `_`, `-`): `fe80::1%eth0`. Asya Connect writes it without brackets and reads it with
+  or without.
 
 ### Text
 
@@ -215,8 +215,8 @@ properties are the Unicode Character Database's, generated into
 ### Tables in other forms
 
 Any table may also be written inline (`vnc = { view_only = true }`) or with dotted keys
-(`vnc.view_only = true`), and the tunnel list as an array of inline tables. my-cm reads all of
-them; when it rewrites the file, an inline table becomes a standard one (keeping its keys).
+(`vnc.view_only = true`), and the tunnel list as an array of inline tables. Asya Connect reads all
+of them; when it rewrites the file, an inline table becomes a standard one (keeping its keys).
 
 ## Folder files (`folder.toml`)
 
@@ -235,8 +235,8 @@ notes = "Owned by the platform team."
 | `notes` | string | no | As for connections. |
 
 Defaults that a folder's connections inherit (ARCHITECTURE section 3.1 mentions them) are not in
-format 1: no screen for a folder's properties is drawn yet, and they come with it. A newer my-cm
-that adds them keeps format 1 readable by this one, through unknown keys.
+format 1: no screen for a folder's properties is drawn yet, and they come with it. A newer Asya
+Connect that adds them keeps format 1 readable by this one, through unknown keys.
 
 ## Powers
 
@@ -249,7 +249,7 @@ their own computer**. The approval is local state, kept by (source, connection i
 exactly those settings and of whom they go to), never written to a source. Powers are given to a
 server, so the digest covers the connection's protocol, host, effective port (the protocol's
 default when `port` is absent) and user too, whenever there is at least one power: when any power
-changes, or the same powers point at another server or user, my-cm asks again. Until a
+changes, or the same powers point at another server or user, Asya Connect asks again. Until a
 connection's powers are approved its tunnels start only by hand, and nothing else of the list is
 used. The digest is BLAKE2b-256 over a canonical encoding, specified in
 `crates/model/src/powers.rs`: it does not change with key order, comments, tunnel order, ids or
@@ -262,14 +262,14 @@ When a `proxy_command` is run (M3), an expanded value can never become shell syn
 a shell gives meaning to is refused, as OpenSSH 9.6 and later do.
 
 A key file named here is read only as a regular file of bounded size, opened non-blocking, so a
-FIFO or a device put at its path cannot stall my-cm.
+FIFO or a device put at its path cannot stall Asya Connect.
 
 ## Unknown keys
 
 A key this version does not know is **kept**: it is listed (at most 64 per file) for the editor's
-Advanced page, and when my-cm rewrites the file it leaves the key, its value and its comments
-where they were. So a file written by a newer my-cm keeps the newer fields when an older my-cm
-saves it.
+Advanced page, and when Asya Connect rewrites the file it leaves the key, its value and its comments
+where they were. So a file written by a newer Asya Connect keeps the newer fields when an older Asya
+Connect saves it.
 
 An unknown key is listed as a key path, such as `ssh.tunnels[2].priority`: each key cut to 128
 characters, every character a one-line text field refuses (see Text) replaced by U+FFFD, and in
@@ -285,10 +285,10 @@ An unknown key whose name means a secret (`password`, `passwd`, `passphrase`, `s
 `privatekey`, `apikey`, case aside: as the whole key once everything but letters and digits is
 taken out, as one of its words split at other characters and at a lower-case letter followed by
 an upper-case one, or, for the words longer than six letters, anywhere in it) is reported as a
-warning. my-cm never writes such a key and never uses it. It is still **kept when my-cm rewrites
-the file**, like every unknown key (my-cm does not delete what someone else wrote); the warning
-asks whoever keeps the source to remove it, since everyone who can read the source can read it.
-Its value is never shown.
+warning. Asya Connect never writes such a key and never uses it. It is still **kept when Asya
+Connect rewrites the file**, like every unknown key (Asya Connect does not delete what someone else
+wrote); the warning asks whoever keeps the source to remove it, since everyone who can read the
+source can read it. Its value is never shown.
 
 ## Limits
 
@@ -305,17 +305,17 @@ Its value is never shown.
 | Problems reported | 1,000 per refresh | counted, not listed |
 
 The largest connection these limits allow fits in 64 KiB (a test proves it); only unknown keys
-kept from a newer my-cm can make a rewrite too large, and then the save fails with a message
+kept from a newer Asya Connect can make a rewrite too large, and then the save fails with a message
 instead of writing.
 
 ## Reading
 
 - The source's own folder may be reached through symbolic links (the user chose the path).
   **Inside it, no symbolic link is followed**: every name is opened relative to its folder with
-  `O_NOFOLLOW`, one at a time, so a link (or a name swapped for one while my-cm looks) cannot lead
-  outside the source. A link is reported and ignored.
+  `O_NOFOLLOW`, one at a time, so a link (or a name swapped for one while Asya Connect looks) cannot
+  lead outside the source. A link is reported and ignored.
 - Files are opened non-blocking and checked to be regular files after opening, so a FIFO put in
-  place of a file cannot stall my-cm.
+  place of a file cannot stall Asya Connect.
 - Folders are read depth first, and only the folders on the way down are open at once (one per
   level), however many folders a folder holds.
 - **A file that cannot be used** (not UTF-8, not TOML, a missing or wrong key, a value the model
@@ -323,7 +323,7 @@ instead of writing.
   it is about; the rest of the source loads. Its error is remembered and the file is not parsed
   again until it changes.
 - **Two files with one id** (a copied file): the file at the path that held the id at the
-  previous refresh keeps it, and the other is reported and not loaded (a move made by my-cm
+  previous refresh keeps it, and the other is reported and not loaded (a move made by Asya Connect
   carries the id's path along). Files that appear together with one id,
   none of which held it (two copies, or a copy found at the first read), are all reported and
   none is loaded until one of them gets a new id: a newcomer never takes an id, nor the local
@@ -340,13 +340,13 @@ instead of writing.
 
 ## Writes
 
-- **Atomic**: the new content goes to `.my-cm-tmp.<uuid>.<name>` in the same folder, is synced
-  (`fsync`), renamed over the file, and the folder is synced. A crash leaves the old file or the
-  new one, never a mix; an interrupted write leaves only a hidden temporary file. A replaced file
-  keeps its permission bits; its owner becomes the user who saved it.
+- **Atomic**: the new content goes to `.asya-connect-tmp.<uuid>.<name>` in the same folder, is
+  synced (`fsync`), renamed over the file, and the folder is synced. A crash leaves the old file or
+  the new one, never a mix; an interrupted write leaves only a hidden temporary file. A replaced
+  file keeps its permission bits; its owner becomes the user who saved it.
 - **Never over someone else's change**: an edit carries the *revision* it started from (the
-  BLAKE2b-256 hash of the file's bytes). Before writing, my-cm reads the file again; if its hash
-  differs, or the file is gone, nothing is written and both versions are handed to the conflict
+  BLAKE2b-256 hash of the file's bytes). Before writing, Asya Connect reads the file again; if its
+  hash differs, or the file is gone, nothing is written and both versions are handed to the conflict
   screen (DESIGN `conflict.png`), which saves over their version once the user chose. A
   cryptographic hash, so a writer cannot craft a change that keeps the hash. Between that check
   and the rename there is a window of microseconds in which another computer's save could still
@@ -375,7 +375,7 @@ instead of writing.
 
 Deleting does not ask; the window offers Undo for 8 seconds (DESIGN principle 8, `deleted.png`).
 During those seconds the item is kept **in its own folder under a hidden name**,
-`.my-cm-deleted.<uuid v7>.<name>` (a folder with everything in it):
+`.asya-connect-deleted.<uuid v7>.<name>` (a folder with everything in it):
 
 - it is gone for everyone at once (hidden names are never read), and nothing was copied: a rename
   in the same folder is atomic and cannot fail for lack of space or cross a file system;
@@ -387,23 +387,24 @@ During those seconds the item is kept **in its own folder under a hidden name**,
   be done now (the source went offline or read-only), the window says so and keeps Undo offered
   (decided 2026-12-22: an Undo asked for is never turned into a final delete);
 - **an Undo asked for is written down on this computer before it is tried**, in the file
-  `undo-later` in my-cm's data folder (next to the default source, never in a source): one line
-  per Undo, the source's folder, the item's folder and its hidden name, each in hexadecimal; the
-  file is only this user's (mode 0600) and is replaced whole, atomically, at every change. The
+  `undo-later` in Asya Connect's data folder (next to the default source, never in a source): one
+  line per Undo, the source's folder, the item's folder and its hidden name, each in hexadecimal;
+  the file is only this user's (mode 0600) and is replaced whole, atomically, at every change. The
   line goes once the Undo is done or the item is nowhere in the source. So a crash, a kill or a
-  power loss after Undo was pressed loses nothing: my-cm brings the item back the next time it
-  reads that source and may write it. While a line for a source is left, or while the file
-  cannot be read, my-cm sweeps nothing in that source (an item named there could be one the
+  power loss after Undo was pressed loses nothing: Asya Connect brings the item back the next time
+  it reads that source and may write it. While a line for a source is left, or while the file
+  cannot be read, Asya Connect sweeps nothing in that source (an item named there could be one the
   sweep removes); a line it cannot read is kept as it is, and a file it cannot read is never
   rewritten;
-- when my-cm closes with an Undo still not done and the source can be written, the item is
-  renamed to `.my-cm-restore.<uuid v7>.<name>`, which no sweep removes, and is brought back at
-  the next start;
-- when Undo is no longer offered, my-cm removes it for good (never following a link inside it);
-- if my-cm stopped before that (a crash), the leftover is removed later: my-cm removes its hidden
-  leftovers older than a week (below), taking the age from the UUID v7 in the name (a rename
-  keeps a file's dates, and dates can be set by anyone). Hidden files that are not my-cm's are
-  never touched.
+- when Asya Connect closes with an Undo still not done and the source can be written, the item is
+  renamed to `.asya-connect-restore.<uuid v7>.<name>`, which no sweep removes, and is brought back
+  at the next start;
+- when Undo is no longer offered, Asya Connect removes it for good (never following a link inside
+  it);
+- if Asya Connect stopped before that (a crash), the leftover is removed later: Asya Connect removes
+  its hidden leftovers older than a week (below), taking the age from the UUID v7 in the name (a
+  rename keeps a file's dates, and dates can be set by anyone). Hidden files that are not Asya
+  Connect's are never touched.
 
 A folder that holds items this window deleted a moment ago and still offers to undo can be
 deleted: those hidden items are its own, not entries the user did not see, and go with the
@@ -430,21 +431,22 @@ left for the next time, and does not stop the others; folders are read entry by 
 holding their listing.
 
 **A shared source has one gap**, written down here because it cannot be closed without a server:
-the `undo-later` file protects an Undo only from this user's own sweeps. Another user's my-cm,
-sharing the source, does not know of it and sweeps a `.my-cm-deleted` item once it is old enough;
-and an Undo asked for while the source is offline cannot be renamed to its `.my-cm-restore` name
-until the source is back. So an item whose Undo was asked for on a computer that then stays away
-from the shared source for longer than the leftover age can be removed by a colleague's my-cm.
-That is why the age is a week, not a day (decided 2026-12-22): it covers a weekend or a holiday
-away from the share, and a longer age costs only that a crash's leftovers stay hidden longer
-(they take some space, and deleting the folder that holds one asks first).
+the `undo-later` file protects an Undo only from this user's own sweeps. Another user's Asya
+Connect, sharing the source, does not know of it and sweeps a `.asya-connect-deleted` item once it
+is old enough; and an Undo asked for while the source is offline cannot be renamed to its
+`.asya-connect-restore` name until the source is back. So an item whose Undo was asked for on a
+computer that then stays away from the shared source for longer than the leftover age can be removed
+by a colleague's Asya Connect. That is why the age is a week, not a day (decided 2026-12-22): it
+covers a weekend or a holiday away from the share, and a longer age costs only that a crash's
+leftovers stay hidden longer (they take some space, and deleting the folder that holds one asks
+first).
 
 ## Watching for changes by others
 
-- On a **local** file system my-cm watches every folder of the source with inotify and refreshes
-  when something changes (after 200 ms of quiet, at most 1 s after the first change; events about
-  hidden names alone are ignored). New folders are watched after the refresh that finds them, and
-  one more refresh catches what was written into them before.
+- On a **local** file system Asya Connect watches every folder of the source with inotify and
+  refreshes when something changes (after 200 ms of quiet, at most 1 s after the first change;
+  events about hidden names alone are ignored). New folders are watched after the refresh that finds
+  them, and one more refresh catches what was written into them before.
 - On **NFS, SMB/CIFS, FUSE** (sshfs, rclone, gvfs) and other network or cluster file systems
   (9p, Ceph, AFS, Coda, GFS2, OCFS2, Lustre, GPFS, VirtualBox shared folders, OrangeFS, NCP),
   found by the `statfs` magic number, inotify does not see other computers' changes, so the
@@ -463,8 +465,8 @@ away from the share, and a longer age costs only that a crash's leftovers stay h
   (an unmounted or unreachable share: `EIO`, `ESTALE`, `ENOTCONN`, timeouts) is **offline**: it
   keeps the connections of its last read, marked offline and read-only, and can still be opened;
   edits wait until it is back. It is read again at the next refresh.
-- A source my-cm may not write (folder permissions, or a read-only mount) is **read-only**: read
-  normally, never written.
+- A source Asya Connect may not write (folder permissions, or a read-only mount) is **read-only**:
+  read normally, never written.
 - A hard-mounted NFS share whose server is down makes every file call wait until the server is
   back. So every call into a source is made on a blocking thread, never on the window's or the
   async runtime's threads, and no second call is started on a source whose last one has not
@@ -472,7 +474,7 @@ away from the share, and a longer age costs only that a crash's leftovers stay h
 
 ## Compatibility
 
-- `format` changes only when an older my-cm could misread a file. New keys do not change it:
-  they are unknown keys to an older my-cm, which keeps them.
-- A file with a higher `format` is shown as a problem ("written by a newer my-cm") and never
+- `format` changes only when an older Asya Connect could misread a file. New keys do not change it:
+  they are unknown keys to an older Asya Connect, which keeps them.
+- A file with a higher `format` is shown as a problem ("written by a newer Asya Connect") and never
   rewritten.

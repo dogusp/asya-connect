@@ -1,5 +1,5 @@
-//! my-cm on the desktop, through `my_cm_platform`: one instance per session, the desktop's
-//! light or dark preference, requests from later starts, and the signals that end the
+//! Asya Connect on the desktop, through `asya_connect_platform`: one instance per session, the
+//! desktop's light or dark preference, requests from later starts, and the signals that end the
 //! program.
 //!
 //! Everything here runs on the core's Tokio runtime. What reaches the window goes through the
@@ -9,12 +9,12 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use my_cm_platform::appearance::{AppearanceWatch, Theme};
-use my_cm_platform::instance::{
+use asya_connect_platform::appearance::{AppearanceWatch, Theme};
+use asya_connect_platform::instance::{
     self, ActivationRequest, Claim, ClaimOptions, InstanceError, InstanceEvent, Primary, Request,
     StopAccepting,
 };
-use my_cm_platform::{BusAddress, SessionBus};
+use asya_connect_platform::{BusAddress, SessionBus};
 use tokio::sync::Notify;
 
 /// How long the first frame waits for the Settings portal before drawing with the default
@@ -45,13 +45,13 @@ impl Default for StartOptions {
 /// The outcome of starting on the desktop.
 #[derive(Debug)]
 pub enum Start {
-    /// Another my-cm runs and took this start's request: this process exits.
+    /// Another Asya Connect runs and took this start's request: this process exits.
     Forwarded,
-    /// This process is my-cm: open the window.
+    /// This process is Asya Connect: open the window.
     Run(Desktop),
 }
 
-/// What the running my-cm keeps of the desktop.
+/// What the running Asya Connect keeps of the desktop.
 #[derive(Debug)]
 pub struct Desktop {
     /// The desktop's theme now, or the default when it could not be asked.
@@ -63,7 +63,7 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// Whether this my-cm holds the single-instance name (false when it runs without a
+    /// Whether this Asya Connect holds the single-instance name (false when it runs without a
     /// session bus).
     #[must_use]
     pub fn is_instance(&self) -> bool {
@@ -71,13 +71,13 @@ impl Desktop {
     }
 }
 
-/// Connects to the session bus, settles which process is my-cm and reads the desktop's
-/// theme. Without a session bus or a portal my-cm runs alone with the default look, and the
+/// Connects to the session bus, settles which process is Asya Connect and reads the desktop's
+/// theme. Without a session bus or a portal Asya Connect runs alone with the default look, and the
 /// log says why.
 ///
 /// # Errors
 ///
-/// [`InstanceError`] when another my-cm runs but could not take the request (it hangs, is
+/// [`InstanceError`] when another Asya Connect runs but could not take the request (it hangs, is
 /// busy, refused it, or the name belongs to another program): the user is told and this
 /// start fails.
 pub async fn start(
@@ -113,7 +113,7 @@ pub async fn start(
                 }
                 watch = Some(w);
             }
-            // The error says what my-cm does instead.
+            // The error says what Asya Connect does instead.
             Err(error) => tracing::warn!("{error}"),
         }
     }
@@ -126,8 +126,8 @@ pub async fn start(
     }))
 }
 
-/// [`start`], unless `quit` comes first (a signal asking my-cm to quit): then the start is
-/// dropped where it is, nothing more is sent to a running my-cm, and the result is `None`.
+/// [`start`], unless `quit` comes first (a signal asking Asya Connect to quit): then the start is
+/// dropped where it is, nothing more is sent to a running Asya Connect, and the result is `None`.
 ///
 /// # Errors
 ///
@@ -185,7 +185,7 @@ impl Desktop {
     }
 }
 
-/// The running desktop side, until my-cm quits.
+/// The running desktop side, until Asya Connect quits.
 #[derive(Debug)]
 pub struct Following {
     quit: Arc<Notify>,
@@ -201,8 +201,8 @@ pub struct Quitter {
 }
 
 impl Quitter {
-    /// my-cm is quitting: from the moment this returns, later starts are told so, wait, and
-    /// become my-cm themselves instead of handing their request to a window that is closing.
+    /// Asya Connect is quitting: from the moment this returns, later starts are told so, wait, and
+    /// become Asya Connect themselves instead of handing their request to a window that is closing.
     pub fn quit(&self) {
         // At once, on the caller's thread: no start may be accepted between the window's
         // close and the instance task waking up.
@@ -234,7 +234,7 @@ impl Following {
     }
 }
 
-/// Serves requests from later starts until my-cm quits or the bus goes, then gives the name
+/// Serves requests from later starts until Asya Connect quits or the bus goes, then gives the name
 /// up.
 async fn serve_instance(
     mut primary: Primary,
@@ -258,7 +258,8 @@ async fn serve_instance(
                     }
                 }
                 Some(InstanceEvent::NameLost) => tracing::warn!(
-                    "my-cm lost its name on the session bus: a later start will open a second window"
+                    "Asya Connect lost its name on the session bus: a later start will open a \
+                     second window"
                 ),
                 None => return,
             },
@@ -269,14 +270,14 @@ async fn serve_instance(
         // so there is nothing left to show them in. Said in the log.
         Ok(pending) if !pending.is_empty() => tracing::info!(
             count = pending.len(),
-            "my-cm quit with requests from later starts it had not handled yet"
+            "Asya Connect quit with requests from later starts it had not handled yet"
         ),
         Ok(_) => {}
         Err(error) => tracing::warn!("{error}"),
     }
 }
 
-/// What `SIGTERM` and `SIGINT` do: they ask my-cm to quit the way the window's Close button
+/// What `SIGTERM` and `SIGINT` do: they ask Asya Connect to quit the way the window's Close button
 /// does. Installed as soon as the core's runtime exists, so a signal that comes before the
 /// window does is kept and acted on once the window is there (or the window is never opened).
 #[derive(Clone)]
@@ -326,17 +327,17 @@ impl Termination {
                 if handler.requested() {
                     // Asked again while quitting (a quit that hangs, Ctrl+C twice): the user
                     // means it, so the process ends now, as the signal would have ended it.
-                    tracing::warn!("{name} again: my-cm ends at once");
+                    tracing::warn!("{name} again: Asya Connect ends at once");
                     exit_at_once(128 + number);
                 }
-                tracing::info!("{name}: my-cm is quitting");
+                tracing::info!("{name}: Asya Connect is quitting");
                 handler.request();
             }
         });
         Ok(termination)
     }
 
-    /// Waits until a signal asks my-cm to quit; at once if one has already.
+    /// Waits until a signal asks Asya Connect to quit; at once if one has already.
     pub async fn wait(&self) {
         let notified = self.requested.notified();
         if self.requested() {
@@ -345,7 +346,7 @@ impl Termination {
         notified.await;
     }
 
-    /// Whether a signal has asked my-cm to quit.
+    /// Whether a signal has asked Asya Connect to quit.
     #[must_use]
     pub fn requested(&self) -> bool {
         self.lock().requested
@@ -398,7 +399,7 @@ pub struct Response {
     pub raise: bool,
 }
 
-/// Decides what a request does. Starting my-cm again brings the window forward. Links
+/// Decides what a request does. Starting Asya Connect again brings the window forward. Links
 /// (`ssh://`, `rdp://`, `vnc://`) and actions have nothing to do until M7: they never connect
 /// by themselves, and until their dialog exists they are ignored (and logged).
 #[must_use]
@@ -457,7 +458,7 @@ pub fn startup_remove_message(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_platform::instance::UntrustedLink;
+    use asya_connect_platform::instance::UntrustedLink;
 
     use super::*;
 

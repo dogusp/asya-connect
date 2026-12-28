@@ -1,6 +1,6 @@
 //! The core's start against workers that lie, break the protocol or fail before they are ready
-//! (`my-cm-test-worker`): each ends in its own typed error, and the worker is always killed and
-//! collected.
+//! (`asya-connect-test-worker`): each ends in its own typed error, and the worker is always killed
+//! and collected.
 
 // Test helpers outside `#[test]` functions: failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -9,10 +9,10 @@ mod common;
 
 use std::time::Duration;
 
+use asya_connect_core::{EndCause, SessionManager, StartError, Timeouts, WorkerExit};
+use asya_connect_ipc::{FatalKind, PROTOCOL_VERSION};
+use asya_connect_worker::exit_code;
 use common::{children, ended, fast_timeouts, manager_for, test_worker};
-use my_cm_core::{EndCause, SessionManager, StartError, Timeouts, WorkerExit};
-use my_cm_ipc::{FatalKind, PROTOCOL_VERSION};
-use my_cm_worker::exit_code;
 
 const LIMIT: Duration = Duration::from_secs(10);
 

@@ -1,10 +1,10 @@
-# my-cm architecture
+# Asya Connect architecture
 
-How my-cm is built and why. This is the plan every change follows; a change that needs a
+How Asya Connect is built and why. This is the plan every change follows; a change that needs a
 different plan changes this document first. Decisions carry their date; the measurements behind
 them are in `research/m0/`, each with a `RESULTS.md` that says how to reproduce it.
 
-## 1. What my-cm is
+## 1. What Asya Connect is
 
 One window that keeps remote connections (SSH, RDP, VNC) in folders, opens them in tabs, and keeps
 their credentials safe; native on Linux, the same on every distribution and desktop. The look and
@@ -21,7 +21,7 @@ Three properties shape everything below, in this order:
 ## 2. Processes
 
 ```
-                         ┌─────────────────────────────── main process: my-cm ────────────────────────────────┐
+                         ┌───────────────────────────── main process: Asya Connect ─────────────────────────────┐
  Secret Service ◄─D-Bus─►│  interface (draws, reports input)                                                   │
  portals        ◄─D-Bus─►│  core: sources · vault · credential resolution · known hosts · settings · sessions  │
  ssh-agent      ◄─unix──►│  broker: opens sockets, files and folders for workers; signs for SSH auth           │
@@ -60,22 +60,22 @@ secret, and never turns them back on**: a tracer that attached while a process w
 review of `crates/sandbox`). It keeps secrets in zeroising types (`zeroize`, `secrecy`).
 
 The first thing `main` does (`app/src/process.rs`), before any thread starts or any argument is
-read: `PR_SET_DUMPABLE` 0 and `RLIMIT_CORE` 0/0 (my-cm does not start if either fails). The
+read: `PR_SET_DUMPABLE` 0 and `RLIMIT_CORE` 0/0 (Asya Connect does not start if either fails). The
 launcher's activation token (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`) is read and removed
 from the environment while the process still has one thread, and the environment is never
 written after that. Before the runtime starts, the soft `RLIMIT_NOFILE` is raised to the hard
 limit (a source folder tree and many sessions need descriptors; every worker sets its own lower
 limit). SIGTERM and SIGINT take the same path as closing the window, so the single-instance name
 is released and the vault locked the same way; a signal that arrives before the window is
-created ends my-cm without showing it, and one that arrives while it is being created closes it
-as soon as it is shown.
+created ends Asya Connect without showing it, and one that arrives while it is being created closes
+it as soon as it is shown.
 
 ### 2.2 Session workers
 
-One process per session (`my-cm-worker`, a separate executable started with `clone3` and `execve`, so
-it gets a fresh address space and ASLR layout, never a `fork` of the main process). A worker runs
-the protocol (SSH with its terminal, SFTP and tunnels; RDP; VNC), decodes everything the server
-sends and produces only: terminal grids and damage, framebuffer damage in shared memory, file
+One process per session (`asya-connect-worker`, a separate executable started with `clone3` and
+`execve`, so it gets a fresh address space and ASLR layout, never a `fork` of the main process). A
+worker runs the protocol (SSH with its terminal, SFTP and tunnels; RDP; VNC), decodes everything the
+server sends and produces only: terminal grids and damage, framebuffer damage in shared memory, file
 transfer progress, and typed events.
 
 It is confined **before it reads a single byte from the network**:
@@ -155,8 +155,8 @@ How it is built (`crates/sandbox`, 2026-12-22):
 and reaps it if it can (a writer held by another program's tracer stays a harmless zombie). The worker's
   memory stays owned by the original namespace throughout. No PID namespace: a worker can neither fork, signal others
   nor read `/proc`, and PID 1 would change how it dies. The worker uses the namespace's
-  capabilities once: host name `my-cm`, a new `tmpfs` root holding only the allowed folders, each
-  bound in (`open_tree` with `AT_RECURSIVE`, checked to be the same directory,
+  capabilities once: host name `asya-connect`, a new `tmpfs` root holding only the allowed folders,
+  each bound in (`open_tree` with `AT_RECURSIVE`, checked to be the same directory,
   `nosuid,nodev,noexec`, read-only when the folder is) at `/0`, `/1`…, `pivot_root`, the old root
   detached, the root made read-only, and the folders reopened from inside, so `..` ends at the
   empty root. Then it drops every capability, the bounding set included.
@@ -207,13 +207,13 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   `CLOSE_RANGE_CLOEXEC`), 5.12 for the namespace wall (`mount_setattr`), 6.7 for Landlock ABI 4.
 
 **The life of a worker** (`crates/worker`, `crates/core`, 2026-12-22). The main process finds
-`my-cm-worker` by its own absolute path (`/proc/self/exe`), never through `PATH`: a directory
-set by the packager at build time, next to the `my-cm` binary, then `../libexec/my-cm/`. It opens
-the file once at start (`O_PATH`), checks that it and every folder above it are owned by root or
-the user and writable by no one else (as OpenSSH's `StrictModes`), and starts every worker from
-that descriptor (`execveat`): a program replaced later by a new file (as package updates do) is
-never run by this my-cm; the descriptor fixes the file, not its contents, so an in-place rewrite
-by its owner would be. The
+`asya-connect-worker` by its own absolute path (`/proc/self/exe`), never through `PATH`: a directory
+set by the packager at build time, next to the `asya-connect` binary, then
+`../libexec/asya-connect/`. It opens the file once at start (`O_PATH`), checks that it and every
+folder above it are owned by root or the user and writable by no one else (as OpenSSH's
+`StrictModes`), and starts every worker from that descriptor (`execveat`): a program replaced later
+by a new file (as package updates do) is never run by this Asya Connect; the descriptor fixes the
+file, not its contents, so an in-place rewrite by its owner would be. The
 session manager in `core` spawns it with an empty environment and only its IPC channel
 (descriptor 3), the role on its command line (`session`, `resolver` for the resolver helper
 of 2.3, or `portal` for the portal helper of 6, which share the executable). The worker's first
@@ -233,10 +233,10 @@ pidfd; a timeout may not exceed one hour. The worker runs one current-thread run
 revisit this) and exits when its channel closes. A panic sends a `Fatal` report naming only the
 place, never the message, and ends with exit 101. Exits are classified for the interface: ended,
 failed (with its code), stopped by its sandbox (`SIGSYS`), crashed (any other signal, including
-a `SIGKILL` my-cm did not send, such as the OOM killer's), killed by my-cm. Test-only behaviours
-(a forbidden call, a hang, a panic, a lying report) live in a separate program,
-`my-cm-test-worker`, built only for the tests; the shipped `my-cm-worker` has no test role with
-any features, and CI checks the release binary for the test program's marker string.
+a `SIGKILL` Asya Connect did not send, such as the OOM killer's), killed by Asya Connect. Test-only
+behaviours (a forbidden call, a hang, a panic, a lying report) live in a separate program,
+`asya-connect-test-worker`, built only for the tests; the shipped `asya-connect-worker` has no test
+role with any features, and CI checks the release binary for the test program's marker string.
 
 If the kernel cannot give both walls (for example neither Landlock ABI 4 nor user namespaces, or
 a folder that could be bound into the empty root only with Landlock missing), sessions do not
@@ -345,14 +345,14 @@ All paths follow the XDG base directories.
 
 | What | Where | Format |
 | --- | --- | --- |
-| Default source | `$XDG_DATA_HOME/my-cm/connections/` | folders and TOML files (3.1) |
+| Default source | `$XDG_DATA_HOME/asya-connect/connections/` | folders and TOML files (3.1) |
 | Other sources | any folder the user adds, local or mounted (NFS, SMB, synced) | same |
-| The vault | `$XDG_DATA_HOME/my-cm/vault.mycm` and `vault.mycm.bak` | 3.2 |
-| Known hosts | `$XDG_DATA_HOME/my-cm/known_hosts` | OpenSSH format; `~/.ssh/known_hosts` read, never written |
-| Pinned certificates | `$XDG_DATA_HOME/my-cm/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
-| Settings | `$XDG_CONFIG_HOME/my-cm/settings.toml` | TOML, versioned |
-| Local state | `$XDG_STATE_HOME/my-cm/state.sqlite` (folder 0700, file 0600) | SQLite (3.4): recent connections, window and tree state, per-user overrides and switches, approvals of powers, credentials allowed for a service, host and port; never a secret |
-| Logs | `$XDG_STATE_HOME/my-cm/logs/` | rotating, redacted (section 7) |
+| The vault | `$XDG_DATA_HOME/asya-connect/vault.asyc` and `vault.asyc.bak` | 3.2 |
+| Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; `~/.ssh/known_hosts` read, never written |
+| Pinned certificates | `$XDG_DATA_HOME/asya-connect/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
+| Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned |
+| Local state | `$XDG_STATE_HOME/asya-connect/state.sqlite` (folder 0700, file 0600) | SQLite (3.4): recent connections, window and tree state, per-user overrides and switches, approvals of powers, credentials allowed for a service, host and port; never a secret |
+| Logs | `$XDG_STATE_HOME/asya-connect/logs/` | rotating, redacted (section 7) |
 
 ### 3.1 Sources
 
@@ -378,14 +378,14 @@ per-user overrides in local state, so one person's choices never change a team's
   in both or in neither; the user is told to try again.
 - **Names** (2026-12-22): a name is used once per folder (connections and folders together) and
   once among the sources, compared after NFC normalisation under Unicode's full, locale-free
-  case folding; my-cm writes names in NFC. Imports add " (2)" to a colliding name. A duplicate
-  someone else wrote into a shared folder is loaded, marked and left to the user to rename,
-  never refused or renamed silently (DESIGN "Names").
+  case folding; Asya Connect writes names in NFC. Imports add " (2)" to a colliding name. A
+  duplicate someone else wrote into a shared folder is loaded, marked and left to the user to
+  rename, never refused or renamed silently (DESIGN "Names").
 - **A source is known by a local id** (UUID v7, in the settings with its folder and name), not
   by its path, so local state keyed by (source, id) survives moving the source (2026-12-22).
   Adding a folder that is already a source, inside one or holding one is refused. Moving a
   source copies everything to an empty folder, verifies each copy by content, then switches;
-  the old folder is never deleted by my-cm (DESIGN "Adding and moving a source").
+  the old folder is never deleted by Asya Connect (DESIGN "Adding and moving a source").
 - **A jump host that is not found** (moved to another source, deleted, changed by someone else)
   is reported on every connection that names it and stops their connecting at that step; a jump
   is never skipped and never resolved to another connection of the same name (2026-12-22).
@@ -437,7 +437,7 @@ they open no file, reach no network, log nothing and run nothing.
 | Format | Read | Not read (the import says so) |
 | --- | --- | --- |
 | `~/.ssh/config` | every concrete `Host` name, resolved by `crates/ssh-config` as `ssh` would: `HostName`, `Port`, `User` (empty when it is the local user), the first `IdentityFile` by path (home written `~/`), `ProxyJump` and `ProxyCommand` | patterns; the keywords `crates/ssh-config` reads but does not carry (`NOT_CARRIED`: agent and X11 forwarding, forwardings, algorithms…); the host-key settings (`HostKeyAlias`, known-hosts files, `RevokedHostKeys`: ROADMAP M2); unevaluated `Match` criteria, which are listed |
-| `.rdp` (one connection per file, named after it) | UTF-16LE with its byte order mark, or UTF-8; `full address`, `alternate full address`, `server port`, `username`, `domain`, the gateway (`gatewayusagemethod` 1, or 2 always used), the screen, `use multimon`, clipboard, sound, printers, smart cards, drives as a chosen folder | `password 51` (DPAPI, one Windows account), commands and RemoteApp, the redirections my-cm lacks, unknown settings (each listed), display and performance settings (one note); a signature is not checked |
+| `.rdp` (one connection per file, named after it) | UTF-16LE with its byte order mark, or UTF-8; `full address`, `alternate full address`, `server port`, `username`, `domain`, the gateway (`gatewayusagemethod` 1, or 2 always used), the screen, `use multimon`, clipboard, sound, printers, smart cards, drives as a chosen folder | `password 51` (DPAPI, one Windows account), commands and RemoteApp, the redirections Asya Connect lacks, unknown settings (each listed), display and performance settings (one note); a signature is not checked |
 | Remmina `.remmina` (one connection per file) and `remmina.pref` | SSH, SFTP (as SSH), RDP, VNC; `group` as folders; SSH sign-in (password, identity file with passphrase, agent); the SSH tunnel as a jump host shared by the profiles that use it; RDP and VNC settings; passwords (3DES-CBC under `remmina.pref`'s `secret`) | SPICE, X2Go, web, commands, local sockets (`unix://`); passwords kept in the desktop keyring (`.`) |
 | mRemoteNG `confCons.xml`, format 2.6 to 2.9 (mRemoteNG 1.75 and later) | folders, RDP, VNC and SSH-2 connections, inheritance, `SSHTunnelConnectionName` as the jump host; passwords (AES-256-GCM, PBKDF2-HMAC-SHA1) under mRemoteNG's built-in password or the user's; full-file encryption with the user's password | Telnet, rlogin, raw, SSH-1, web, PowerShell and the other protocols; passwords under a Windows (DPAPI) key, Twofish, Serpent, CCM, EAX, or the encryption of files older than 2.6 (the connections are imported without them) |
 | Remote Desktop Manager `.rdm` (XML) and its JSON form | `RDPConfigured`, `SSHShell` and `VNC` entries, `Group` folders and paths, `Url`/`Host`, user, domain, description, a password in clear text, `CredentialConnectionID` to a `Credential` entry; `Terminal/Host`, `Terminal/HostPort`, `VNC/Host`, `VNC/Port` and `RDP/UserName` from exported files (Devolutions publishes no schema) | `SafePassword` (encrypted by a scheme Devolutions does not document), files encrypted with a master key (refused with a hint to export without one), other entry types; unknown fields listed |
@@ -480,7 +480,7 @@ they open no file, reach no network, log nothing and run nothing.
 - **Names** follow DESIGN "Names": unique per folder under Unicode's canonical caseless match
   (`NFD(fold(NFD(x)))`, full case folding without the Turkic mappings), written in NFC; a name
   taken in the import gets " (2)", " (3)"…, and `Import::place_into` does the same against the
-  folder the import goes into. `Import::skip_present` leaves out connections my-cm has (same
+  folder the import goes into. `Import::skip_present` leaves out connections Asya Connect has (same
   protocol, host, port and user) and points jump hosts at them. The comparison lives in
   `crates/import/src/names.rs` with its folding table generated from `CaseFolding.txt` at the
   Unicode version of `unicode-normalization` (18.0, checked by a test); it moves to
@@ -519,7 +519,7 @@ event loop starts), never on the interface thread.
   (10.3) with their time and Withdraw; credentials the user allowed for a service, host and port
   (10.3). Everything
   about a connection is keyed by (the source's local id, the connection id), never by the id
-  alone; a source's local id is `my_cm_model::SourceId`.
+  alone; a source's local id is `asya_connect_model::SourceId`.
 - **What it does not hold**, by this document: the list of sources with their local ids,
   folders and names is in the settings (3.1); pinned certificates stay in `pins.toml` beside the
   known hosts, because losing local state only asks again, while losing a pin would turn a
@@ -539,7 +539,7 @@ event loop starts), never on the interface thread.
 - **One handle per process, several processes**: a process opens the store once and shares
   that handle between its threads; a second open of the same store (by device and inode of its
   lock file, so another spelling of the path counts too) is refused (`AlreadyOpen`), a mistake
-  of the caller rather than a second user. my-cm opens the store only after it has taken its
+  of the caller rather than a second user. Asya Connect opens the store only after it has taken its
   single-instance name on the session bus, so normally one process has it open; a second
   graphical session of the same user (another seat, a nested session) is a second process and
   shares the file through SQLite's locks. Every handle holds a shared `flock` on
@@ -548,8 +548,8 @@ event loop starts), never on the interface thread.
   processes on a local file system). One handle per process is what keeps that meaning on
   every file system: `flock(2)` documents that NFS clients carry a `flock` as a POSIX lock on
   the whole file, which belongs to the process and is dropped when any of its descriptors of the
-  file closes; with one descriptor per process, neither matters. my-cm has not been run with its
-  state on NFS.
+  file closes; with one descriptor per process, neither matters. Asya Connect has not been run with
+  its state on NFS.
 - **Journal and durability**: the write-ahead log with `synchronous = NORMAL` on local file
   systems (measured on btrfs: 0.03 ms a commit, 24.8 ms with `FULL`, during which another handle
   waits); writes that take a permission away or make a check stricter (a withdrawn approval or
@@ -575,13 +575,13 @@ event loop starts), never on the interface thread.
   objects, whose error (`SQLITE_ABORT`) cannot be told from a passing failure, so extra objects
   are left to the schema comparison below. Tables are
   `STRICT` with `CHECK`s on every bound, besides the typed values' own checks.
-- **Versions**: the header's application id (`mycm`) says the file is ours and the user version
+- **Versions**: the header's application id (`asyc`) says the file is ours and the user version
   which schema it holds; at opening, the schema (`sqlite_schema`: every object's type, name,
   table and statement) must be exactly the one that version has, as its migrations make it on an
   empty database, or the file is not ours. Migrations are appended, never edited, each in one immediate
   transaction with its version number, and never drop data; each version keeps a frozen fixture
   that every later version must open with its data (`tests/migrations.rs`). A database of a
-  newer version is refused and not written at all, and my-cm runs with a store in memory.
+  newer version is refused and not written at all, and Asya Connect runs with a store in memory.
 - **Damage**: a database that is not a regular file (nor its `-wal`, `-shm` or `-journal`),
   belongs to another user, has other names (hard links), is not a database, fails SQLite's
   `quick_check`, holds a value over the length limit, is another program's or has a schema
@@ -593,17 +593,17 @@ event loop starts), never on the interface thread.
   the clock gave its name), and a fresh one made; the interface says so once. A set that never held data (an empty
   file, or one SQLite page with no application id, and no log) is removed instead of kept, so it
   can never push a real copy out. Moving happens only with the lock file held exclusively: if
-  another process has the database open, it is left as it is and this my-cm runs with a store in
-  memory, since moving it would split the state (a Withdraw in one would not reach the other). A
+  another process has the database open, it is left as it is and this Asya Connect runs with a store
+  in memory, since moving it would split the state (a Withdraw in one would not reach the other). A
   file of the user's that the user still cannot read or write (an immutable file, a security
   module) is not damage either: moving it aside would not help, and every start would push a
-  real copy out; it is refused and my-cm runs in memory. Being local and unshared, nothing of the
-  store is precious: approvals are asked again, never granted.
+  real copy out; it is refused and Asya Connect runs in memory. Being local and unshared, nothing of
+  the store is precious: approvals are asked again, never granted.
 - **Bounds** on what came from a source or a user: item paths 4,096 bytes (the sources' own
   rule, `ItemPath`), colour scheme names 64 characters on one plain line, download folders full
   paths of 4,096 bytes, font sizes 6 to 72 points, scrollback 100,000 lines, window sides 32,767.
-  Reading is bounded too: a tree with more expanded rows than my-cm saves gives its first 100,000
-  in the order of their paths, the same every time; the recent list's order numbers are
+  Reading is bounded too: a tree with more expanded rows than Asya Connect saves gives its first
+  100,000 in the order of their paths, the same every time; the recent list's order numbers are
   renumbered from 1 when they reach the end of their range.
 
 ## 4. Protocols
@@ -642,7 +642,7 @@ tools: `@revoked` wins over everything (for a certificate, both the key and its 
 `@cert-authority` lines apply only to certificates, and a certificate that fails is judged as its
 plain key; a different key type for a known host counts as changed; certificate checks in
 OpenSSH's order, empty principals refused, CA signatures by SHA-1 RSA or DSA never accepted.
-my-cm writes its own file in OpenSSH's format with names in clear (`HashKnownHosts no`, the
+Asya Connect writes its own file in OpenSSH's format with names in clear (`HashKnownHosts no`, the
 upstream and Fedora default: the source file already names the host), atomically, mode 0600,
 never touching the user's `~/.ssh/known_hosts`, which is read; an unreadable file of ours fails
 closed. Writers hold a lock across read, change and rename (a first-come, first-served turn
@@ -670,7 +670,7 @@ characters.
 **`ssh_config` gets our own reader** (decided 2026-12-22), following OpenSSH 10.6's
 `readconf.c`: its tokeniser (`argv_split`), `Host` and every `Match` criterion with the active
 block restored after `Include`, the final pass, user and system include rules and `glob(3)`
-semantics (`**` is not recursive), typed values for the options my-cm uses and every other
+semantics (`**` is not recursive), typed values for the options Asya Connect uses and every other
 OpenSSH keyword recognised for the "not used" report. Each file is read exactly once, through
 the same descriptor its type, size and owner were checked on (OpenSSH's owner and mode rule for
 `~/.ssh/config` and its includes), so no file can be swapped between our check and the parse.
@@ -703,7 +703,7 @@ OpenSSH's owner and mode rule checked before their content is parsed. `HostKeyAl
 `CASignatureAlgorithms` that can widen the defaults are powers too (a connection has no
 algorithm lists of its own to edit: the defaults are secure and follow upstream, 2026-12-22);
 options that apply but
-that my-cm does not carry (`SendEnv`, `SetEnv`, `RemoteCommand`, forwardings) are listed.
+that Asya Connect does not carry (`SendEnv`, `SetEnv`, `RemoteCommand`, forwardings) are listed.
 `ProxyCommand` and `Match exec` run only after the user approved that exact command on this
 computer, whether it comes from `~/.ssh/config`, an import or a shared source; the approval is
 local state keyed by the source, the connection and a digest of the command, and any change asks
@@ -981,7 +981,7 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   request path, whose query holds the OIDC code and client nonce at the completion, is built in
   wiped memory of its final size. What cannot be wiped is listed in 10.5; the helper ends after
   its request, which is what contains it.
-- **Signed SSH certificates** are decoded with `my-cm-hostkeys`'s bounds and its CA-signature
+- **Signed SSH certificates** are decoded with `asya-connect-hostkeys`'s bounds and its CA-signature
   check over the exact bytes received (SHA-1 RSA and DSA signatures never accepted). What is
   compared, all of it before the certificate is used:
   - the type: a user certificate, and its type word names the encoded type;
@@ -992,7 +992,7 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
     name (no space, comma, control or direction-changing character);
   - the validity: `valid_after` no more than 60 s in the future, `valid_before` in the future
     and no later than now plus the time to live plus 60 s. A time to live is always sent: the
-    caller's, or my-cm's default of 10 minutes, never the role's `ttl`, which may be days
+    caller's, or Asya Connect's default of 10 minutes, never the role's `ttl`, which may be days
     (Vault refuses a time to live above the role's `max_ttl`, so the default is kept short);
   - the extensions: either exactly the set asked for, names and values (`Extensions::Exactly`,
     which needs them in the role's `allowed_extensions`), or, taking the role's
@@ -1009,7 +1009,7 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
 - **OIDC**, checked against Vault's `vault-plugin-auth-jwt` and OpenBao's
   `builtin/credential/jwt` sources (2026-12-22): Vault is the OIDC client, so it generates the
   `state`, the OIDC `nonce` and the PKCE verifier (`oidc.WithPKCE` for the code flow) and checks
-  the ID token itself. my-cm sends a random 256-bit client nonce with `auth_url`, which Vault
+  the ID token itself. Asya Connect sends a random 256-bit client nonce with `auth_url`, which Vault
   requires back at the callback, so an intercepted code is useless to anyone else; checks that
   the authorisation URL is `https` (or `http` to this computer), carries exactly one `state` and
   one `redirect_uri`, and that the redirect URI is ours; and answers the browser on listeners on
@@ -1050,8 +1050,8 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
 
 **The vault-client helper** (2026-12-22; `crates/worker`, `crates/ipc`, `crates/broker`,
 `crates/core`, `crates/platform`). Every request to a Vault or OpenBao server runs in a
-`vault-client` role of `my-cm-worker` started for that one request, so the main process parses
-nothing the server sent:
+`vault-client` role of `asya-connect-worker` started for that one request, so the main process
+parses nothing the server sent:
 
 - **The role** (`crates/worker/src/worker/vault_client.rs`): the handshake, then the system's CA
   store read from its fixed paths (the only files it ever reads; a failure is reported only to a
@@ -1061,7 +1061,7 @@ nothing the server sent:
   every socket comes from the broker), non-dumpable, no core dumps; reduced isolation only when
   the user allowed it for sessions. Then `Ready` with the facts, one request, its answer, exit. A
   channel that closes ends it at once, whatever it was doing, and a panic is reported as `Fatal`.
-- **The messages** (`my_cm_ipc::vault`, protocol version 1, each bounded and checked while it
+- **The messages** (`asya_connect_ipc::vault`, protocol version 1, each bounded and checked while it
   is decoded): main → helper `Request` (address, namespace, trust, the two timeouts, the
   operation and its names) with its descriptors in a fixed order (`VaultRequest::fd_layout`):
   the broker's connected socket, the OIDC listeners, the token or password in a sealed one-shot
@@ -1079,7 +1079,7 @@ nothing the server sent:
   is always `https`). For OIDC it opens the redirect URI's listeners (`listen_loopback`:
   `127.0.0.1`, and `::1` with `IPV6_V6ONLY` for `localhost`, left out only when the computer has
   no IPv6 loopback); a port another program holds stops the sign-in before any helper starts.
-- **The main process** (`my_cm_core::VaultClient`): the isolation probe, the connection and
+- **The main process** (`asya_connect_core::VaultClient`): the isolation probe, the connection and
   listeners, the helper started with no environment and the channel on descriptor 3, its report
   read into an `Isolation` and the kernel's view checked (seccomp, `no_new_privs`, no tracer) as
   for a session worker; then the request, after which its copies of the descriptors are closed.
@@ -1096,7 +1096,7 @@ nothing the server sent:
   turn) is a protocol break: the helper is killed. Every request has a deadline (its two server
   timeouts, the OIDC wait, and 10 s); a helper still there then is killed, one that answered is
   given 2 s to exit, and dropping the request kills and collects it.
-- **The account** (`my_cm_core::VaultAccount`): the token lives only in the Secret Service
+- **The account** (`asya_connect_core::VaultAccount`): the token lives only in the Secret Service
   (`SecretServiceStore`, through the platform crate's own client, section 6), one item per
   server address and namespace; it is read from there at each use and dropped, wiped, right
   after. While the account exists and is signed in, a timer renews the token at two thirds of
@@ -1170,7 +1170,7 @@ The price of Qt, and how it is kept small:
   same tag, so the program is tied to its Qt minor version in any case: packages build against
   the Qt they ship with. Each of these is proposed to Qt as public API.
 - Qt loads KDE's platform theme and 27 KDE Frameworks libraries unless desktop-settings
-  awareness is off; my-cm turns it off and reads light/dark from the Settings portal, keeping
+  awareness is off; Asya Connect turns it off and reads light/dark from the Settings portal, keeping
   "no dependency on any desktop" true (318 → 277 shared objects).
 - C++ in the main process: the shim and the Qt libraries draw only what we produce.
 
@@ -1185,10 +1185,10 @@ does not depend on them.
 
 ## 6. Desktop integration
 
-**Application ID `io.github.dogusp.MyCm`** (2026-12-22): reverse-DNS for the public GitHub
+**Application ID `io.github.dogusp.AsyaConnect`** (2026-12-22): reverse-DNS for the public GitHub
 repository, as Flatpak and the Desktop Entry Specification ask. The same string is the D-Bus
 name, the Wayland `app_id` and X11 `WM_CLASS`, the `.desktop` file name and, later, the Flatpak
-ID; the D-Bus object path is `/io/github/dogusp/MyCm`.
+ID; the D-Bus object path is `/io/github/dogusp/AsyaConnect`.
 
 Through freedesktop standards and portals only, so it works the same in KDE, GNOME and the rest,
 and inside Flatpak.
@@ -1199,8 +1199,8 @@ the caller, which a non-dumpable process refuses to the portal, so every portal 
 process fails with `AccessDenied` (shown by the review of `app/`, and measured on KDE Plasma 6.8
 with xdg-desktop-portal 1.22.2; a connection that called while still dumpable keeps working, but
 only until the portal restarts, which is no design to build on). The main process stays
-non-dumpable (2.1); a long-lived helper, the `portal` role of `my-cm-worker`, started from the
-pinned program at start-up, holds the session-bus connection for the portals: the Settings
+non-dumpable (2.1); a long-lived helper, the `portal` role of `asya-connect-worker`, started from
+the pinned program at start-up, holds the session-bus connection for the portals: the Settings
 portal (light or dark and its changes), the file chooser (it returns the chosen **paths**, which
 the main process opens itself by the rules written on `PortalPath`: off the interface thread,
 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` for the type, bounded reads, saves through a
@@ -1215,8 +1215,8 @@ is the reduced isolation allowed for it); only its channel and the bus socket ke
 dumps, no file writes. Its answers are plain
 bounded values that the main process checks like any other process's message; it takes a
 `Response` only from the connection that answered the call that opened it; if it dies it is
-restarted (pauses doubling up to a minute), and until then my-cm keeps its last light or dark
-state; without a session bus, or with a bus address it cannot pass on, my-cm says so once and
+restarted (pauses doubling up to a minute), and until then Asya Connect keeps its last light or dark
+state; without a session bus, or with a bus address it cannot pass on, Asya Connect says so once and
 goes on without portals.
 
 What it is exposed to, said plainly (from the security review, 2026-12-22): its inputs are the
@@ -1265,8 +1265,8 @@ D-Bus calls that are not portals (the single-instance name, the Secret Service o
 logind) stay in the main process: the bus authenticates them by `SO_PEERCRED`, which needs no
 `/proc` access.
 
-The Secret Service client (`my_cm_platform::secret_service`, 2026-12-22) is the smallest one the
-specification (Secret Service API 0.2) allows, on the session bus connection the crate already
+The Secret Service client (`asya_connect_platform::secret_service`, 2026-12-22) is the smallest one
+the specification (Secret Service API 0.2) allows, on the session bus connection the crate already
 has: a `plain` session (every service must offer it; the secret crosses the bus unencrypted,
 visible only to programs of the same user, which can read the keyring anyway, 10.4), items
 found by attributes only (`xdg:schema` first, as libsecret does; attributes hold names, never
@@ -1284,7 +1284,7 @@ checked when configured: longer than zero, at most an hour.
 | Need | How | Crate |
 | --- | --- | --- |
 | Vault key for automatic unlock | Secret Service (D-Bus), or the Secret portal inside Flatpak | `oo7` |
-| Vault or OpenBao token | Secret Service (D-Bus), one item per server and namespace, schema `io.github.dogusp.MyCm.VaultToken` | `my_cm_platform::secret_service` (`zbus`) |
+| Vault or OpenBao token | Secret Service (D-Bus), one item per server and namespace, schema `io.github.dogusp.AsyaConnect.VaultToken` | `asya_connect_platform::secret_service` (`zbus`) |
 | Notifications while not in front | Notification portal, through the portal helper | `zbus` in the portal helper |
 | Choosing files to import, download targets, shared folders | File chooser portal (returns paths; the main process opens them by the rules on `PortalPath`) | `zbus` in the portal helper |
 | Light or dark | Settings portal `color-scheme`, through the portal helper, with a manual override | `zbus` in the portal helper |
@@ -1322,9 +1322,9 @@ crates/
   import/       other managers' formats (helper)
   hashivault/   HashiCorp Vault / OpenBao client (helper)
   platform/     Secret Service, portals, single instance, screen lock
-  worker/       the my-cm-worker executable (sessions and the resolver helper); its library is
+  worker/       the asya-connect-worker executable (sessions and the resolver helper); its library is
                 only the launch contract the main process needs
-app/            the my-cm executable: interface and bridge
+app/            the Asya Connect executable: interface and bridge
 tools/          test-server containers, scripts
 fuzz/           cargo-fuzz targets
 ```
@@ -1421,10 +1421,10 @@ nothing in `crates/` depends on the interface toolkit).
 | Adversary | Can |
 | --- | --- |
 | **A malicious or compromised server** | send anything over SSH, RDP or VNC: escape sequences, crafted images and codecs, huge or malformed messages, file names, clipboard data; try to exploit a parser bug |
-| **A network attacker** | intercept, change and redirect traffic between my-cm and a server or HashiCorp Vault |
+| **A network attacker** | intercept, change and redirect traffic between Asya Connect and a server or HashiCorp Vault |
 | **A writer of a shared source** (a colleague, or whoever took over their machine) | put any content into connection files: misleading names, hostile host names, `ProxyCommand`-like fields, huge files |
 | **A crafted import file** | the same, in other managers' formats |
-| **A malicious link** (`ssh://…` on a web page) | ask my-cm to connect somewhere |
+| **A malicious link** (`ssh://…` on a web page) | ask Asya Connect to connect somewhere |
 | **Another program of the same user on the session bus** (2026-12-22) | call the portal helper's bus connection and send it unicast signals, such as a forged `NameOwnerChanged` or a forged portal `Response` |
 | **Another local user** | read files with weak permissions, watch process lists |
 | **Thieves of a disk or a backup** | read the vault file offline |
@@ -1440,22 +1440,22 @@ nothing in `crates/` depends on the interface toolkit).
 | Terminal output acts outside the screen | dangerous sequences off or filtered (untrusted-remote skill): no clipboard write by default, no reports that echo input, links only on click |
 | A shared source or import carries a command | nothing in a source or import runs by itself; a command such as `ProxyCommand` runs only after the user approved that exact command on this computer |
 | A shared source turns on settings that act on the user's computer (2026-12-22, from the review of `crates/sources`) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, a jump host that is one of the user's own connections, RDP printer and smart card sharing, and commands are **powers**: a connection from a shared source uses them only after the user approved them locally, keyed by (source, connection id, digest of exactly those settings) and asked again whenever the digest changes; until then its tunnels start by hand. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
-| A shared source names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a shared connection uses a credential name with a service, host and port it has not been used with before, my-cm asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
+| A shared source names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a shared connection uses a credential name with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |
 | Secrets leak to disk or other processes | zeroising types, no core dumps, `PR_SET_DUMPABLE` 0, no secrets in argv, environment, logs or files; clipboard copies cleared after 30 s and marked sensitive |
-| A network attacker between my-cm and HashiCorp Vault, or a hostile proxy or load balancer (2026-12-22) | TLS always verified (system CA store or the chosen CA; neither can be changed through the environment), plain `http://` only to this computer and `localhost` never resolved, redirects followed only to the same server under its API root, answers bounded and parsed only in the vault-client helper; a forged OIDC callback (another `state`, another `Host`, a page on the web posting to the loopback port) is refused, and a stolen code is useless without the client nonce (4.5) |
+| A network attacker between Asya Connect and HashiCorp Vault, or a hostile proxy or load balancer (2026-12-22) | TLS always verified (system CA store or the chosen CA; neither can be changed through the environment), plain `http://` only to this computer and `localhost` never resolved, redirects followed only to the same server under its API root, answers bounded and parsed only in the vault-client helper; a forged OIDC callback (another `state`, another `Host`, a page on the web posting to the loopback port) is refused, and a stolen code is useless without the client nonce (4.5) |
 | A web page or local program flooding the OIDC callback port (2026-12-22) | requests that are not the callback are answered and ignored, never counted towards ending the sign-in; at most 16 connections at once, each at most 10 s, so the browser's own return still gets through; both loopback addresses are held for `localhost`, so no other program receives the callback (4.5) |
 | Supply-chain compromise of a dependency | few dependencies, chosen deliberately; `cargo-deny` (RustSec advisories daily in CI, also unmaintained, unsound and yanked; `cargo-audit` reads the same database and is not run separately, so accepted advisories live in one list), committed lock file; workers confined so a compromised protocol crate is still contained |
 
 ### 10.4 Out of scope
 
 - Malware running as the same user with the session unlocked: it can read the screen and the
-  keyboard (on X11 trivially) and ask the Secret Service; my-cm raises the bar (no dumps, no
+  keyboard (on X11 trivially) and ask the Secret Service; Asya Connect raises the bar (no dumps, no
   ptrace) but cannot win against it.
 - A compromised kernel, root, or a compromised desktop compositor.
-- A compromised HashiCorp Vault server: it is trusted for the secrets it holds; my-cm still
+- A compromised HashiCorp Vault server: it is trusted for the secrets it holds; Asya Connect still
   parses its answers only in a confined helper.
 - Physical attacks on an unlocked, unattended computer.
 
@@ -1470,18 +1470,18 @@ nothing in `crates/` depends on the interface toolkit).
   worker stays non-dumpable and its memory belongs to the original namespace.
 - Text a server hides (concealed, or the same colour as its background) is copied with the rest:
   the classic attack of copying a harmless-looking command from a hostile terminal and pasting it
-  into another session. my-cm marks such a copy and the paste review says so, but cannot know
+  into another session. Asya Connect marks such a copy and the paste review says so, but cannot know
   what the user meant to copy.
 - With `kernel.yama.ptrace_scope` 0 (Yama off or set to classic ptrace), any program of the user
-  can attach to a my-cm process between `execve` and its own `PR_SET_DUMPABLE` 0, the main process
-  included; a worker that is already traced refuses to confine itself, but a `/proc/<pid>/mem`
-  descriptor opened in that moment cannot be detected. This is Linux's gap, not ours; Settings →
-  Security says so when the setting is 0.
+  can attach to an Asya Connect process between `execve` and its own `PR_SET_DUMPABLE` 0, the main
+  process included; a worker that is already traced refuses to confine itself, but a
+  `/proc/<pid>/mem` descriptor opened in that moment cannot be detected. This is Linux's gap, not
+  ours; Settings → Security says so when the setting is 0.
 - The portal helper stays dumpable and is reachable by every program of the user on the session
-  bus (section 6). Such a program can see the paths the user chooses and the notifications my-cm
-  shows, and could answer a file chooser in the portal's place if it also defeated the sender
-  check; it gains nothing it could not get as the same user, and no secret ever passes through
-  the helper.
+  bus (section 6). Such a program can see the paths the user chooses and the notifications Asya
+  Connect shows, and could answer a file chooser in the portal's place if it also defeated the
+  sender check; it gains nothing it could not get as the same user, and no secret ever passes
+  through the helper.
 - Inside Flatpak, automatic unlock takes its key from the Secret portal through a helper started
   for that one call (section 6). The pipe keeps the key out of an honest helper; a helper that
   another program of the user exploits or traces at that moment can read the key, or put a key
@@ -1526,8 +1526,8 @@ nothing in `crates/` depends on the interface toolkit).
   read: such a program could sign in to the provider with its own account through that URL and
   race the browser to the listener, signing the user in as someone else. That is malware
   running as the user (10.4); the session header shows whom the token belongs to.
-- A user can allow reduced isolation on a kernel without Landlock; my-cm then says so on every
-  session.
+- A user can allow reduced isolation on a kernel without Landlock; Asya Connect then says so on
+  every session.
 
 ## 11. Decisions
 
@@ -1547,11 +1547,11 @@ nothing in `crates/` depends on the interface toolkit).
 | 2026-12-22 | Terminal core `alacritty_terminal` with our caps on grid width, OSC length and combining marks | 4.4 |
 | 2026-12-22 | Terminal replies never echo server data; no OSC 52; Kitty keyboard off; the `vte` split-character bug worked around by a hold-back in our filter, approved by the owner, not reported upstream | 4.4 |
 | 2026-12-22 | Interface: Qt Quick through cxx-qt (Slint failed the screen-reader test) | 5 |
-| 2026-12-22 | Application ID `io.github.dogusp.MyCm` | 6 |
+| 2026-12-22 | Application ID `io.github.dogusp.AsyaConnect` | 6 |
 | 2026-12-22 | One async runtime: tokio | 8 |
 | 2026-12-22 | Broker: Happy Eyeballs v2 through the system resolver; 10 s / 15 s timeouts; keep-alive and user timeout | 2.2 |
 | 2026-12-22 | Workers: namespaces by `unshare` inside the worker (never before `execve`), folders bound into an empty root, Landlock, then seccomp with argument filters | 2.2 |
-| 2026-12-22 | One `my-cm-worker` executable for sessions and helpers, found next to `my-cm` or in `libexec`, never through `PATH`; current-thread runtime; exits on channel close | 2.2 |
+| 2026-12-22 | One `asya-connect-worker` executable for sessions and helpers, found next to `asya-connect` or in `libexec`, never through `PATH`; current-thread runtime; exits on channel close | 2.2 |
 | 2026-12-22 | Name resolution in a confined resolver helper, never in the main process | 2.3 |
 | 2026-12-22 | Portal calls from a portal helper; the main process stays non-dumpable | 6 |
 | 2026-12-22 | No secret ever passes through the portal helper; the Secret portal's key reaches the main process through a pipe whose write end is the one descriptor a helper message may carry | 6 |
@@ -1564,7 +1564,7 @@ nothing in `crates/` depends on the interface toolkit).
 | 2026-12-22 | HashiCorp Vault / OpenBao client (`crates/hashivault`): hyper 1's HTTP/1.1 connection API over the broker's socket; rustls with aws-lc-rs (post-quantum key exchange; AWS-LC's licence checked GPL-compatible), the system's CA bundle read from fixed paths (never from `SSL_CERT_FILE`) or a chosen CA file, no way to accept any certificate, `http://` only to this computer and `localhost` never resolved; bounded answers, redirects only to the same server under its API root | 4.5, 9 |
 | 2026-12-22 | Vault requests in a `vault-client` helper started per request (no files, no sockets of its own, sealed one-shot `memfd`s for credentials and answers); the main process checks a signed certificate again; the token only in the Secret Service | 4.5 |
 | 2026-12-22 | The Vault token in the Secret Service through our own small client on `zbus` (`plain` session), not `oo7`: no second crypto stack and no file keyring in the main process | 6 |
-| 2026-12-22 | Vault OIDC sign-in as Vault's CLI does it (loopback callback, `localhost:8250` by default, held on both `127.0.0.1` and `::1`), with a client nonce, the `state`, `redirect_uri` and `Host` checked by my-cm, stray requests ignored; Vault itself does PKCE and the ID-token nonce | 4.5 |
+| 2026-12-22 | Vault OIDC sign-in as Vault's CLI does it (loopback callback, `localhost:8250` by default, held on both `127.0.0.1` and `::1`), with a client nonce, the `state`, `redirect_uri` and `Host` checked by Asya Connect, stray requests ignored; Vault itself does PKCE and the ID-token nonce | 4.5 |
 | 2026-12-22 | Signed SSH certificates from Vault checked before use: key, principals, validity, time to live (always sent, 10 minutes by default), extensions (exactly as asked, or no permission beyond those accepted), serial, pinned CA; critical options shown | 4.5 |
 | 2026-12-22 | Local state in one SQLite file (`crates/state`, `rusqlite` with bundled SQLite): keyed by (source local id, connection id); write-ahead log with `synchronous = NORMAL`, `FULL` for writes that take a permission away or make a check stricter, rollback journal on network file systems; newer schemas refused unchanged, a schema other than its version's not ours; damaged files moved aside (only while no other handle holds the lock file) and approvals asked again, files that never held data removed, unreadable files refused; sources list in the settings, pins in `pins.toml` | 3.4, 9 |
 | 2026-12-22 | Credentials allowed by the user are keyed by (credential name, service, host, port), not by name and host: another port of the same host may be another person's server | 3.4, 10.3 |

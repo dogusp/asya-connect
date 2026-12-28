@@ -1,10 +1,10 @@
 //! An imported CSV file is written by whoever sent it (ARCHITECTURE 3.3): reading it must never
 //! panic, hang or grow without bound, and what it gives must hold together ([`Import::check`]),
-//! also after it is placed into a folder and compared with connections my-cm has.
+//! also after it is placed into a folder and compared with connections Asya Connect has.
 #![no_main]
 
+use asya_connect_import::{Import, NameSet, csv};
 use libfuzzer_sys::fuzz_target;
-use my_cm_import::{Import, NameSet, csv};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(import) = csv::import(data) {

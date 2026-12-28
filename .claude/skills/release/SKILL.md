@@ -1,6 +1,6 @@
 ---
 name: release
-description: How my-cm is versioned, built in CI and released: GitHub Actions, packages, changelog, tags, third-party licences. Linux only. Read before changing CI or cutting a release.
+description: How Asya Connect is versioned, built in CI and released: GitHub Actions, packages, changelog, tags, third-party licences. Linux only. Read before changing CI or cutting a release.
 ---
 
 # CI and releases
@@ -26,7 +26,7 @@ they are chosen. What follows holds whatever they are.
   profiles (they refuse `clone3` and `mount` and would test Docker, not the kernel); no capability
   is added. The host keeps Ubuntu's AppArmor restriction, so here the sandbox runs its
   Landlock-and-seccomp path.
-- `sandbox`: every crate but the interface (`--exclude my-cm`) on the Ubuntu 26.04 host with
+- `sandbox`: every crate but the interface (`--exclude asya-connect`) on the Ubuntu 26.04 host with
   `kernel.apparmor_restrict_unprivileged_userns=0`, so the sandbox runs its full path with user
   namespaces. Both jobs first run `.github/scripts/sandbox-environment.sh`, which prints the kernel,
   the Landlock ABI and the namespace switches and fails when the job is not the environment it

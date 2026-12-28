@@ -1,4 +1,4 @@
-# my-cm M0 toolkit spike: Qt Quick through cxx-qt
+# Asya Connect M0 toolkit spike: Qt Quick through cxx-qt
 
 The Qt Quick half of the toolkit bake-off in [`../SPEC.md`](../SPEC.md): one 1600×1000 window
 with a 10,020-node connection tree, a tab strip of 8 tabs, a one-line text field and a
@@ -48,7 +48,7 @@ Every run writes JSON lines on standard output (one event per line, `t_ms` since
 `main`) and a `summary` line at the end; standard error carries Qt's own messages.
 
 ```text
-target/release/my-cm-spike-qt [--test surface|tree|baseline|a11y|interactive]
+target/release/asya-connect-spike-qt [--test surface|tree|baseline|a11y|interactive]
                               [--mode partial|scroll|full|none] [--duration S] [--warmup S]
                               [--verify] [--grab-at-start] [--scheme system|light|dark]
                               [--screenshot FILE.png] [--keys Tab,Right,…]
@@ -62,8 +62,8 @@ Frameworks library is loaded for the theme; light or dark follows the portal's `
 ### Looking at it, light and dark, keyboard only
 
 ```bash
-target/release/my-cm-spike-qt --test interactive --duration 4 --scheme light --screenshot light.png
-target/release/my-cm-spike-qt --test interactive --duration 4 \
+target/release/asya-connect-spike-qt --test interactive --duration 4 --scheme light --screenshot light.png
+target/release/asya-connect-spike-qt --test interactive --duration 4 \
     --keys Tab,Tab,Right,Right,Tab,Tab,Backtab,Down,Down,Right,Down
 ```
 
@@ -76,7 +76,7 @@ count and whether the current row is expanded.
 ### Test 1, remote screen
 
 ```bash
-target/release/my-cm-spike-qt --test surface --mode partial --duration 60
+target/release/asya-connect-spike-qt --test surface --mode partial --duration 60
 ```
 
 One second to settle, `--warmup` seconds (default 2) of frames that are not counted, then
@@ -94,7 +94,7 @@ shows what the desktop's own frame pacing gives before any upload.
 ### Test 2, keyboard grab
 
 ```bash
-target/release/my-cm-spike-qt --test interactive
+target/release/asya-connect-spike-qt --test interactive
 ```
 
 Click the remote screen to grab the keyboard (the status bar says so), press Right Ctrl to let
@@ -120,7 +120,7 @@ every check passed. Orca itself needs a person: see the checklist in RESULTS.md.
 ### Test 4, big tree
 
 ```bash
-target/release/my-cm-spike-qt --test tree
+target/release/asya-connect-spike-qt --test tree
 ```
 
 Measures RSS after start, expands all 10,020 nodes, scrolls the whole tree at a steady
@@ -130,7 +130,7 @@ intervals of each phase and the longest gap around expand all and collapse all.
 ### Test 5, text input
 
 ```bash
-target/release/my-cm-spike-qt --test interactive
+target/release/asya-connect-spike-qt --test interactive
 ```
 
 Type into the field under the tree; every `input-method` event (preedit, commit, replacement,

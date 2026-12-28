@@ -1,5 +1,5 @@
 [package]
-name = "my-cm"
+name = "asya-connect"
 description = "A connection manager for Linux: SSH, RDP and VNC in one window"
 version.workspace = true
 edition.workspace = true
@@ -12,11 +12,11 @@ build = "build.rs"
 # The library holds everything (bridge, view state, C++ glue) so the integration tests, the QML
 # tests among them, link the same code as the executable.
 [lib]
-name = "my_cm"
+name = "asya_connect"
 path = "src/lib.rs"
 
 [[bin]]
-name = "my-cm"
+name = "asya-connect"
 path = "src/main.rs"
 
 # Qt Quick Test runs the QML tests in `tests/qml/` (a Qt test runner, not libtest).
@@ -32,9 +32,9 @@ cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml"] }
 # `_exit` for a second SIGTERM or SIGINT while quitting (src/desktop.rs).
 libc.workspace = true
 # Connections and their source folders: the connection tree (src/view/tree.rs, src/library.rs).
-my-cm-model = { path = "../crates/model" }
-my-cm-platform = { path = "../crates/platform" }
-my-cm-sources = { path = "../crates/sources" }
+asya-connect-model = { path = "../crates/model" }
+asya-connect-platform = { path = "../crates/platform" }
+asya-connect-sources = { path = "../crates/sources" }
 # Not dumpable, no core dumps, the open files limit (src/process.rs).
 rustix = { workspace = true, features = ["process", "std"] }
 thiserror.workspace = true

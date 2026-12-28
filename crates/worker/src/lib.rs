@@ -1,5 +1,5 @@
-//! How the main process starts `my-cm-worker`: the launch contract both sides compile against
-//! (ARCHITECTURE sections 2.2 and 2.3).
+//! How the main process starts `asya-connect-worker`: the launch contract both sides compile
+//! against (ARCHITECTURE sections 2.2 and 2.3).
 //!
 //! This library owns only the contract, so the main process links none of the worker's code:
 //!
@@ -13,21 +13,22 @@
 //! - the numbers that name a failed namespace step in a confinement report
 //!   ([`namespace_step`]).
 //!
-//! The worker itself is the `my-cm-worker` binary of this package: a session worker, or the
+//! The worker itself is the `asya-connect-worker` binary of this package: a session worker, or the
 //! broker's resolver helper ([`Role::Resolver`]), the portal helper ([`Role::Portal`]) or the
 //! vault-client helper ([`Role::VaultClient`]), so a package ships one helper program, not four.
 //!
 //! # Tests
 //!
-//! There are no test roles here and none in `my-cm-worker`. Misbehaving workers for the tests are
-//! a separate binary of this package, `my-cm-test-worker`, built only with the `test-support`
-//! feature (which only this package's own dev-dependencies turn on) and never installed.
+//! There are no test roles here and none in `asya-connect-worker`. Misbehaving workers for the
+//! tests are a separate binary of this package, `asya-connect-test-worker`, built only with the
+//! `test-support` feature (which only this package's own dev-dependencies turn on) and never
+//! installed.
 
 use std::ffi::{OsStr, OsString};
 use std::os::fd::RawFd;
 
 /// The worker executable's file name.
-pub const EXECUTABLE_NAME: &str = "my-cm-worker";
+pub const EXECUTABLE_NAME: &str = "asya-connect-worker";
 
 /// The descriptor number of the worker's end of its channel: a `SOCK_SEQPACKET` socket, the IPC
 /// channel of a session worker or the resolver helper's request socket. Standard input, output
@@ -51,14 +52,14 @@ pub mod exit_code {
 }
 
 /// The numbers that name the namespace set-up step that failed, in a confinement report
-/// (`my_cm_ipc::NamespaceStatus`), so that no text crosses the channel.
+/// (`asya_connect_ipc::NamespaceStatus`), so that no text crosses the channel.
 ///
-/// The table is the sandbox's own list, [`my_cm_sandbox::NAMESPACE_STEPS`] (a sandbox test keeps
-/// it equal to the steps it can fail at); a step's code is its position there, from 1. The
+/// The table is the sandbox's own list, [`asya_connect_sandbox::NAMESPACE_STEPS`] (a sandbox test
+/// keeps it equal to the steps it can fail at); a step's code is its position there, from 1. The
 /// worker and the main process are one build of one package, so they share the list. 0 is a
 /// step the list does not hold, shown as "another step".
 pub mod namespace_step {
-    use my_cm_sandbox::NAMESPACE_STEPS as STEPS;
+    use asya_connect_sandbox::NAMESPACE_STEPS as STEPS;
 
     /// The code of a step, 0 if the table does not know it.
     pub fn code(step: &str) -> u8 {
@@ -116,21 +117,21 @@ pub enum Role {
     /// arrives it serves the session's lifecycle only: it confines itself, reports, answers
     /// liveness checks and ends when asked or when the channel closes.
     Session,
-    /// The broker's resolver helper (`my_cm_broker::run_resolver_helper`): one `getaddrinfo`
+    /// The broker's resolver helper (`asya_connect_broker::run_resolver_helper`): one `getaddrinfo`
     /// lookup outside the main process, answered in its own wire format on [`CHANNEL_FD`]. It
     /// takes no flags.
     Resolver,
-    /// The portal helper (`my_cm_platform::portal::run_portal_helper`, ARCHITECTURE 6): the
-    /// long-lived process that makes my-cm's portal calls, because the portal refuses a caller
-    /// that is not dumpable and the main process is not. It stays dumpable (with no core dumps)
-    /// and holds no secret; it gets the session bus address on its channel, not on the command
-    /// line. It takes no flags.
+    /// The portal helper (`asya_connect_platform::portal::run_portal_helper`, ARCHITECTURE 6): the
+    /// long-lived process that makes Asya Connect's portal calls, because the portal refuses a
+    /// caller that is not dumpable and the main process is not. It stays dumpable (with no core
+    /// dumps) and holds no secret; it gets the session bus address on its channel, not on the
+    /// command line. It takes no flags.
     Portal,
     /// The vault-client helper (ARCHITECTURE 4.5): one request to a HashiCorp Vault or OpenBao
     /// server (a KV read, an SSH certificate, a sign-in, a token's renewal or revocation) on a
     /// socket the broker connected, with the token handed over in a sealed `memfd`, answered in
-    /// `my_cm_ipc::vault`'s messages on [`CHANNEL_FD`]. It parses what the server sends, so it
-    /// is confined as a session worker is, without files; it takes
+    /// `asya_connect_ipc::vault`'s messages on [`CHANNEL_FD`]. It parses what the server sends, so
+    /// it is confined as a session worker is, without files; it takes
     /// `--allow-reduced-isolation` as a session does, by the user's same choice.
     VaultClient,
 }

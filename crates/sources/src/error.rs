@@ -9,7 +9,7 @@
 use std::fmt;
 use std::io;
 
-use my_cm_model::{Connection, FieldError, FieldProblem};
+use asya_connect_model::{Connection, FieldError, FieldProblem};
 
 use crate::Revision;
 use crate::names::ItemPath;
@@ -74,12 +74,13 @@ pub enum FileError {
         /// plain (no control or invisible characters) and cut to 200 characters before it is kept.
         message: String,
     },
-    /// No `format` key: not a my-cm file.
-    #[error("The file has no `format` key, so it is not a my-cm file.")]
+    /// No `format` key: not an Asya Connect file.
+    #[error("The file has no `format` key, so it is not an Asya Connect file.")]
     NoFormat,
     /// A format this version does not read.
     #[error(
-        "The file is in format {found}, which this version of my-cm does not read; it is left as it is."
+        "The file is in format {found}, which this version of Asya Connect does not read; it is \
+         left as it is."
     )]
     UnsupportedFormat {
         /// The format the file names.
@@ -139,13 +140,13 @@ fn join_errors(errors: &[FieldError]) -> String {
 /// A finding about a file that was loaded anyway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileWarning {
-    /// A key my-cm does not know, whose name says it holds a secret (`password`, `token`…).
-    /// my-cm never writes one and never uses it; the person who keeps the source should remove
-    /// it, because everyone who can read the source can read it. Its value is never shown.
+    /// A key Asya Connect does not know, whose name says it holds a secret (`password`, `token`…).
+    /// Asya Connect never writes one and never uses it; the person who keeps the source should
+    /// remove it, because everyone who can read the source can read it. Its value is never shown.
     SecretLikeKey(String),
-    /// A value my-cm knows, free text (notes, a proxy command), that looks like it holds a secret
-    /// (a private key block, a password given to a command): everyone who can read the source can
-    /// read it. The key path is given; the value is never shown.
+    /// A value Asya Connect knows, free text (notes, a proxy command), that looks like it holds a
+    /// secret (a private key block, a password given to a command): everyone who can read the
+    /// source can read it. The key path is given; the value is never shown.
     SecretLikeValue(String),
 }
 
@@ -153,8 +154,8 @@ impl fmt::Display for FileWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SecretLikeKey(_) => f.write_str(
-                "The file has a key that looks like a secret. my-cm does not use it; remove it \
-                 from the file, because everyone who can read the source can read it.",
+                "The file has a key that looks like a secret. Asya Connect does not use it; remove \
+                 it from the file, because everyone who can read the source can read it.",
             ),
             Self::SecretLikeValue(_) => f.write_str(
                 "Some text in this file looks like a password or a private key. Keep secrets in \
@@ -243,7 +244,7 @@ pub enum OfflineReason {
     #[error("The path is not a folder.")]
     NotAFolder,
     /// The folder may not be read.
-    #[error("my-cm may not read the folder.")]
+    #[error("Asya Connect may not read the folder.")]
     PermissionDenied,
     /// The file system did not answer, or answered with an error.
     #[error("The folder could not be read: {0}")]
@@ -325,14 +326,15 @@ pub enum WriteError {
     /// was replaced); nothing was written. Refresh the source first.
     #[error("The source's folder was replaced since it was read; nothing was written.")]
     SourceReplaced,
-    /// The file would be larger than the limit (unknown keys kept from a newer my-cm can make
-    /// it so).
+    /// The file would be larger than the limit (unknown keys kept from a newer Asya Connect can
+    /// make it so).
     #[error("The file would be larger than {max} bytes.")]
     TooLarge {
         /// The limit.
         max: u64,
     },
-    /// The file on disk cannot be read as a my-cm file of this format, so it is not rewritten.
+    /// The file on disk cannot be read as an Asya Connect file of this format, so it is not
+    /// rewritten.
     #[error("The file on disk cannot be rewritten: {0}")]
     Unreadable(FileError),
     /// The system refused or failed.

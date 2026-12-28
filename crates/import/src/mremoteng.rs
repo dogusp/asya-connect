@@ -24,8 +24,8 @@ use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::U16;
 use aes_gcm::aes::Aes256;
 use aes_gcm::{AeadInOut, AesGcm, KeyInit};
+use asya_connect_model::{Domain, Field, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings};
 use base64ct::{Base64, Encoding};
-use my_cm_model::{Domain, Field, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings};
 use secrecy::{ExposeSecret, SecretString};
 use sha1::Sha1;
 use zeroize::{Zeroize, Zeroizing};
@@ -277,7 +277,7 @@ impl Root {
 /// # Errors
 /// [`ImportError`] for a file that is too large, not text, not mRemoteNG XML, of an unknown
 /// version or key derivation, or encrypted as a whole without the right password or with a
-/// cipher my-cm does not read. Connections that cannot be imported are reported in
+/// cipher Asya Connect does not read. Connections that cannot be imported are reported in
 /// [`Import::skipped`]; passwords that cannot be opened, on their connections.
 pub fn import(bytes: &[u8], password: Option<&SecretString>) -> Result<Import, ImportError> {
     check_size(bytes)?;
@@ -580,7 +580,7 @@ fn gateway(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) -> Option<Rd
     }
     let host = resolved.get("RDGatewayHostname")?;
     let host = draft.typed(Field::RdpGatewayHost, host, |h| {
-        my_cm_model::Host::parse(&h)
+        asya_connect_model::Host::parse(&h)
     })?;
     if detect {
         draft.note(Note::Adjusted(Adjustment::GatewayAlways));
@@ -591,7 +591,7 @@ fn gateway(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) -> Option<Rd
     if credentials.eq_ignore_ascii_case("No") {
         let user = resolved
             .get("RDGatewayUsername")
-            .and_then(|u| my_cm_model::UserName::new(u).ok());
+            .and_then(|u| asya_connect_model::UserName::new(u).ok());
         password(
             keys,
             resolved,
@@ -645,7 +645,7 @@ fn ssh(resolved: &Resolved, draft: &mut Draft) {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_model::{Host, Port, SshSignIn};
+    use asya_connect_model::{Host, Port, SshSignIn};
     use proptest::prelude::*;
 
     use super::*;
@@ -749,7 +749,7 @@ mod tests {
         assert_eq!(import.secrets[1].value.expose_secret(), "hunter2");
         assert_eq!(import.secrets[1].suggested_name.as_str(), "Screen");
         let mut import = import;
-        let name = my_cm_model::CredentialName::new("team").unwrap();
+        let name = asya_connect_model::CredentialName::new("team").unwrap();
         assert_eq!(import.assign_credential(0, &name), Ok(2));
         let Settings::Ssh(ssh) = &import.connections[1].connection.settings else {
             panic!()

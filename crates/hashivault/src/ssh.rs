@@ -1,10 +1,10 @@
 //! The SSH secrets engine as a certificate authority: sign the user's public key
 //! (`POST /v1/<mount>/sign/<role>`) and check the certificate before it is used.
 //!
-//! The private key never leaves my-cm's main process (ARCHITECTURE section 2.5): only the public
-//! key is sent, and the certificate that comes back is public. It is decoded by `ssh-key` with
-//! `my-cm-hostkeys`'s bounds, its CA signature verified over the exact bytes received, and it is
-//! used only if all of these hold:
+//! The private key never leaves Asya Connect's main process (ARCHITECTURE section 2.5): only the
+//! public key is sent, and the certificate that comes back is public. It is decoded by `ssh-key`
+//! with `asya-connect-hostkeys`'s bounds, its CA signature verified over the exact bytes received,
+//! and it is used only if all of these hold:
 //!
 //! - it is a user certificate, for exactly the key that was sent;
 //! - its principals are exactly the ones asked for; when none were asked for (the role's
@@ -25,9 +25,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use asya_connect_hostkeys::{CertificateKind, HostKey, MAX_KEY_BLOB, PublicKey};
 use base64ct::{Base64, Encoding};
 use http::Method;
-use my_cm_hostkeys::{CertificateKind, HostKey, MAX_KEY_BLOB, PublicKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -281,10 +281,10 @@ impl UserCertificate {
     }
 
     /// Decodes a certificate from its wire encoding, with the checks [`Client::ssh_sign`] makes
-    /// on the one Vault returns: `my-cm-hostkeys`'s bounds, the CA's signature over these exact
-    /// bytes, a user certificate, names and values escaped. For a process that receives a
-    /// certificate from another (in my-cm, the main process from the vault-client helper) and
-    /// checks it again before it uses it, with [`check`](Self::check).
+    /// on the one Vault returns: `asya-connect-hostkeys`'s bounds, the CA's signature over these
+    /// exact bytes, a user certificate, names and values escaped. For a process that receives a
+    /// certificate from another (in Asya Connect, the main process from the vault-client helper)
+    /// and checks it again before it uses it, with [`check`](Self::check).
     ///
     /// # Errors
     /// [`CertificateCheckError::Unreadable`], [`CertificateCheckError::BadSignature`] or
@@ -549,7 +549,7 @@ pub(crate) fn decode_certificate(line: &str) -> Result<UserCertificate, Certific
     let blob = Base64::decode_vec(encoded).map_err(|_| E::Unreadable)?;
     // Signature, bounds and key type: the checks the main process applies to host certificates.
     let checked = HostKey::from_wire(&blob).map_err(|error| match error {
-        my_cm_hostkeys::KeyError::BadCertificateSignature => E::BadSignature,
+        asya_connect_hostkeys::KeyError::BadCertificateSignature => E::BadSignature,
         _ => E::Unreadable,
     })?;
     let Some(host_certificate) = checked.certificate() else {
@@ -561,7 +561,7 @@ pub(crate) fn decode_certificate(line: &str) -> Result<UserCertificate, Certific
     if host_certificate.kind() != CertificateKind::User {
         return Err(E::NotAUserCertificate);
     }
-    // The fields `my-cm-hostkeys` does not keep (extensions, critical option values).
+    // The fields `asya-connect-hostkeys` does not keep (extensions, critical option values).
     let decoded = ssh_key::PublicKey::from_bytes(&blob).map_err(|_| E::Unreadable)?;
     let ssh_key::public::KeyData::Certificate(full) = decoded.key_data() else {
         return Err(E::Unreadable);

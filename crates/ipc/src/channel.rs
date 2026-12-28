@@ -275,8 +275,8 @@ impl Channel {
     ///
     /// # Panics
     ///
-    /// Tokio panics if the runtime was built without I/O (`enable_io`); my-cm's runtimes always
-    /// enable it.
+    /// Tokio panics if the runtime was built without I/O (`enable_io`); Asya Connect's runtimes
+    /// always enable it.
     pub(crate) fn into_async(self) -> Result<AsyncChannel, Error> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::NoRuntime);

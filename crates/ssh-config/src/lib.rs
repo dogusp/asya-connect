@@ -1,4 +1,4 @@
-//! OpenSSH `ssh_config` resolution for my-cm (ARCHITECTURE section 4.1): what the connection
+//! OpenSSH `ssh_config` resolution for Asya Connect (ARCHITECTURE section 4.1): what the connection
 //! editor, quick connect (`ssh db` reads `~/.ssh/config`) and the import need to know about a
 //! host. The files are read and evaluated by this crate's own reader, written after OpenSSH
 //! 10.6p1's `readconf.c` and `ssh.c` and compared with `ssh -G` by its tests.
@@ -34,7 +34,7 @@
 //!   through its own configuration (its own jump hosts come before it), each later hop as
 //!   `ssh -J <earlier hops> <hop>`, so its own `ProxyJump` and `ProxyCommand` do not apply;
 //!   of `ProxyJump` and `ProxyCommand`, the first one set applies, as in OpenSSH.
-//! - `StrictHostKeyChecking` is reported but changes nothing: my-cm always checks host keys.
+//! - `StrictHostKeyChecking` is reported but changes nothing: Asya Connect always checks host keys.
 //! - **Powers** ([`ResolvedHost::powers`]): what a configuration written by someone else could
 //!   make act on the user's computer (commands, local files read, which known-hosts files and
 //!   which name decide the host key, expanded tokens and variables), for local approval
@@ -50,7 +50,7 @@
 //! # Example
 //!
 //! ```
-//! use my_cm_ssh_config::{LocalContext, Query, SshConfig};
+//! use asya_connect_ssh_config::{LocalContext, Query, SshConfig};
 //!
 //! let local = LocalContext::new("alice", 1000, "/home/alice", "desk.example.org");
 //! let config = SshConfig::from_text(
@@ -61,7 +61,7 @@
 //! assert_eq!(host.host_name, "db1.example.org");
 //! assert_eq!(host.user, "deploy");
 //! assert_eq!(host.jump().len(), 1);
-//! # Ok::<(), my_cm_ssh_config::ConfigError>(())
+//! # Ok::<(), asya_connect_ssh_config::ConfigError>(())
 //! ```
 
 mod algorithms;
@@ -567,16 +567,16 @@ impl Query {
     }
 }
 
-/// `StrictHostKeyChecking` as configured. Reported only: my-cm checks every host key.
+/// `StrictHostKeyChecking` as configured. Reported only: Asya Connect checks every host key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrictHostKeyChecking {
     /// `yes`.
     Yes,
-    /// `no` (ignored: my-cm never accepts a key silently).
+    /// `no` (ignored: Asya Connect never accepts a key silently).
     No,
     /// `ask`.
     Ask,
-    /// `accept-new` (ignored: my-cm never accepts a key silently).
+    /// `accept-new` (ignored: Asya Connect never accepts a key silently).
     AcceptNew,
 }
 
@@ -587,7 +587,7 @@ pub enum Proxy {
     Direct,
     /// Through these jump hosts, first hop first, each resolved through the configuration.
     Jump(Vec<ResolvedHost>),
-    /// Through a command. Never run by my-cm without the user's approval in that connection;
+    /// Through a command. Never run by Asya Connect without the user's approval in that connection;
     /// tokens are left as written.
     Command(String),
 }
@@ -636,7 +636,7 @@ pub struct ResolvedHost {
     /// `StrictHostKeyChecking`, if set (reported only).
     pub strict_host_key_checking: Option<StrictHostKeyChecking>,
     /// `RevokedHostKeys` files, expanded (empty when unset or `none`). Key revocation lists or
-    /// key lists, as `my_cm_hostkeys::KnownHosts::with_revoked_host_keys` reads them; a file
+    /// key lists, as `asya_connect_hostkeys::KnownHosts::with_revoked_host_keys` reads them; a file
     /// that is set but cannot be read stops the connection, as in OpenSSH.
     pub revoked_host_keys: Vec<PathBuf>,
     /// `Match` criteria that were not evaluated for this host.
@@ -1499,7 +1499,7 @@ pub mod fuzzing {
 /// `ssh` lower-cases host names and writes addresses in canonical form, exactly as the
 /// known-hosts check names the host.
 fn normalise_host(name: &str) -> String {
-    my_cm_hostkeys::canonical_host_name(name)
+    asya_connect_hostkeys::canonical_host_name(name)
 }
 
 /// `%C`: SHA-1 of `%l%h%p%r%j`, in lower-case hex (`ssh_connection_hash`).

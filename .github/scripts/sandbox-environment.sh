@@ -11,8 +11,8 @@
 #   no-user-namespaces  it cannot (Ubuntu 23.10 and later with its AppArmor restriction, many
 #                       containers): the sandbox's Landlock plus seccomp path.
 #
-# Both need Landlock ABI 4 or newer (my_cm_sandbox::MIN_LANDLOCK_ABI). Runs as the unprivileged
-# user the tests run as; as root every namespace check would pass and prove nothing.
+# Both need Landlock ABI 4 or newer (asya_connect_sandbox::MIN_LANDLOCK_ABI). Runs as the
+# unprivileged user the tests run as; as root every namespace check would pass and prove nothing.
 set -euo pipefail
 
 readonly MIN_LANDLOCK_ABI=4
@@ -49,7 +49,7 @@ print(abi if abi >= 0 else "none (" + os.strerror(ctypes.get_errno()) + ")")
 errors="$(mktemp)"
 trap 'rm -f "$errors"' EXIT
 if unshare --user --map-root-user --mount --pid --ipc --net --uts --fork \
-    sh -c 'mount -t tmpfs -o size=4k none /tmp && python3 -I -c "import socket; socket.sethostname(\"my-cm\")"' 2>"$errors"; then
+    sh -c 'mount -t tmpfs -o size=4k none /tmp && python3 -I -c "import socket; socket.sethostname(\"asya-connect\")"' 2>"$errors"; then
     namespaces="usable"
 else
     namespaces="not usable: $(tr '\n' ' ' <"$errors")"

@@ -1,10 +1,10 @@
-//! The QML tests: Qt Quick Test runs every `tests/qml/tst_*.qml` against the `MyCm` module
+//! The QML tests: Qt Quick Test runs every `tests/qml/tst_*.qml` against the `AsyaConnect` module
 //! compiled into this executable (keyboard, focus and accessible names of our controls and of
 //! the window's regions). Headless (`offscreen`) unless `QT_QPA_PLATFORM` says otherwise.
 
 // The library holds the QML module and the Rust side of its QObjects; nothing here calls it by
 // name, so it is linked in explicitly.
-extern crate my_cm;
+extern crate asya_connect;
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::PathBuf;
@@ -12,24 +12,24 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use my_cm::library::{KEPT_FILE_NAME, Kept, Library, Sink, SourceConfig};
-use my_cm::view::appearance::Theme;
-use my_cm::view::snapshot::{Availability, SourceSnapshot};
-use my_cm_model::{Connection, Folder, Host, Name, Protocol};
-use my_cm_sources::{ItemPath, Source};
+use asya_connect::library::{KEPT_FILE_NAME, Kept, Library, Sink, SourceConfig};
+use asya_connect::view::appearance::Theme;
+use asya_connect::view::snapshot::{Availability, SourceSnapshot};
+use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
+use asya_connect_sources::{ItemPath, Source};
 
 unsafe extern "C" {
     /// `cpp/quicktest.cpp`: `quick_test_main` on `source_dir`; returns the number of failures.
-    fn my_cm_run_quick_tests(source_dir: *const c_char) -> c_int;
+    fn asya_connect_run_quick_tests(source_dir: *const c_char) -> c_int;
 }
 
 /// `TestDesktop.setDark` (cpp/quicktest.cpp): the desktop's preference changes, delivered to the
 /// live `Shell` the way the program delivers the Settings portal's changes (queued to the Qt
 /// thread), so a test waits for it with `tryCompare`.
 #[unsafe(no_mangle)]
-pub extern "C" fn my_cm_test_set_desktop_dark(dark: bool) {
+pub extern "C" fn asya_connect_test_set_desktop_dark(dark: bool) {
     let theme = if dark { Theme::Dark } else { Theme::Light };
-    if let Some(shell) = my_cm::bridge::shell::shell_thread() {
+    if let Some(shell) = asya_connect::bridge::shell::shell_thread() {
         // A test that sees no change fails on its own; nothing to add here.
         let _ = shell.queue(move |shell| shell.set_desktop_theme(theme));
     }
@@ -93,8 +93,8 @@ unsafe fn text(text: *const c_char) -> Option<String> {
 /// `Tree`, as the program does at start. Runs on the Qt thread; the tree changes when the queued
 /// calls run, so a test waits with `tryCompare`.
 #[unsafe(no_mangle)]
-pub extern "C" fn my_cm_test_sources_reset() -> bool {
-    let (Some(tree), Some(runtime)) = (my_cm::bridge::tree::tree_thread(), runtime()) else {
+pub extern "C" fn asya_connect_test_sources_reset() -> bool {
+    let (Some(tree), Some(runtime)) = (asya_connect::bridge::tree::tree_thread(), runtime()) else {
         return false;
     };
     let Ok(mut guard) = sources().lock() else {
@@ -147,7 +147,7 @@ pub extern "C" fn my_cm_test_sources_reset() -> bool {
 /// # Safety
 /// The strings are null or NUL-terminated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn my_cm_test_add_connection(
+pub unsafe extern "C" fn asya_connect_test_add_connection(
     source: c_int,
     folder: *const c_char,
     name: *const c_char,
@@ -186,7 +186,7 @@ pub unsafe extern "C" fn my_cm_test_add_connection(
 /// # Safety
 /// The strings are null or NUL-terminated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn my_cm_test_add_folder(
+pub unsafe extern "C" fn asya_connect_test_add_folder(
     source: c_int,
     parent: *const c_char,
     name: *const c_char,
@@ -208,7 +208,7 @@ pub unsafe extern "C" fn my_cm_test_add_folder(
 /// # Safety
 /// `path` is null or NUL-terminated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn my_cm_test_exists(source: c_int, path: *const c_char) -> bool {
+pub unsafe extern "C" fn asya_connect_test_exists(source: c_int, path: *const c_char) -> bool {
     // SAFETY: the caller's promise above.
     let path = unsafe { text(path) };
     match (source_root(source), path) {
@@ -223,7 +223,7 @@ fn main() -> ExitCode {
     };
     // SAFETY: `dir` is a NUL-terminated string that outlives the call; the function only reads
     // it, and runs Qt on this (the main) thread as Qt requires.
-    let failures = unsafe { my_cm_run_quick_tests(dir.as_ptr()) };
+    let failures = unsafe { asya_connect_run_quick_tests(dir.as_ptr()) };
     // Pending deletes of the last test are made final and its folder removed.
     if let Ok(mut guard) = sources().lock()
         && let Some(last) = guard.take()

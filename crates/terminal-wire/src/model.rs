@@ -632,7 +632,7 @@ fn check_end(end: &FrameEnd) -> Result<(), ModelError> {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_ipc::{BoundedString, BoundedVec};
+    use asya_connect_ipc::{BoundedString, BoundedVec};
 
     use super::*;
     use crate::grid::{

@@ -1,4 +1,4 @@
-# my-cm
+# Asya Connect
 
 The owner's own connection manager **for Linux, and only Linux**, written in Rust: one window that
 keeps the owner's remote connections (SSH, RDP, VNC and more) in folders, opens them in tabs, and
@@ -111,8 +111,8 @@ skeleton.
   2. **A display of the test's own stays isolated but visible**: it runs as a window on the
      owner's desktop (a nested `kwin_wayland --wayland-display=<the desktop's>` instead of
      `--virtual`, a rootful Xwayland window, a browser in headed mode). The switch is the
-     environment variable `MY_CM_ON_SCREEN=1`; the main session always sets it on this computer.
-     CI has no screen: without the switch the window tests stay hidden there.
+     environment variable `ASYA_CONNECT_ON_SCREEN=1`; the main session always sets it on this
+     computer. CI has no screen: without the switch the window tests stay hidden there.
   3. **Simulated keys and clicks go only into the test's own window or display**, never into the
      owner's other windows. If that cannot be guaranteed for a test, tell the owner and ask
      before running it.
@@ -162,13 +162,20 @@ skeleton.
 - Development and testing happen on the owner's Fedora machine.
 - Small, tested steps that follow the roadmap's milestones; mark a milestone done in ROADMAP.md in
   the change that finishes it.
-- **Self-contained.** This project shares no code with the owner's other projects (`my-mail`,
-  `my-drive`, `my-kde`). Their `.claude/` setup was the starting point of this one (2026-12-16);
-  what looks similar is written here again, the way this project needs it.
+- **Self-contained.** This project shares no code with the owner's other projects (Asya Mail,
+  Asya Drive, Asya KDE and the rest). Their `.claude/` setup was the starting point of this one
+  (2026-12-16); what looks similar is written here again, the way this project needs it.
 
 ## Design decisions
 
-- **Name: `my-cm`** (2026-12-16), a technical name: "my connection manager".
+- **Name: Asya Connect** (2026-12-28, the owner; until then `my-cm`, "my connection manager",
+  from 2026-12-16). "Asya Connect" wherever a person reads it; `asya-connect` for packages,
+  programs, folders and the repository (github.com/dogusp/asya-connect); `AsyaConnect` in
+  `io.github.dogusp.AsyaConnect` and the QML module; `ASYA_CONNECT_` for variables; `ASYC` and
+  `asyc` where a format needs four bytes (the vault's magic `ASYCVLT`, the local state's SQLite
+  application id); thread names short (`connect-core`), as Linux keeps 15 bytes of them. No
+  migration from the old names: nothing was released. The project folder stays
+  `/work/my-dev/my-cm`, as the owner's other renamed projects keep theirs.
 - **Rust, Linux only, native** (2026-12-16, the owner).
 - **The direction, approved by the owner** (2026-12-16); chosen for quality and safety, not for
   speed. Each point is measured in M0 and written into ARCHITECTURE with its numbers:
@@ -231,15 +238,16 @@ skeleton.
     sources marked), sessions as tabs, a session header with its verified identity, a status bar.
   - Our own title bar: the tab strip is the title bar, our window buttons on the right, client-side
     decorations on every desktop.
-  - While a session has the focus every key goes to it; my-cm's own shortcuts use Ctrl+Shift
+  - While a session has the focus every key goes to it; Asya Connect's own shortcuts use Ctrl+Shift
     (quick connect is Ctrl+Shift+K), and Right Ctrl lets go of the keyboard in RDP and VNC.
   - Status is never shown by colour alone: filled circle connected, ring connecting, triangle lost
     or failed, each with an accessible name; selection is an accent background plus a 3 px bar.
   - Connecting shows its steps; errors say what happened and what to do, details behind Show log.
   - Host keys: a new key is compared by fingerprint; a changed key stops the connection, and
     replacing it means typing the host's name.
-  - In-window messages with Undo; desktop notifications through the portal only while my-cm is not
-    in front, never quoting server output; text from a server or a shared source is shown plain.
+  - In-window messages with Undo; desktop notifications through the portal only while Asya Connect
+    is not in front, never quoting server output; text from a server or a shared source is shown
+    plain.
 - **The M2 screens, approved by the owner** (2026-12-22): `editor-terminal`, `editor-files`,
   `editor-advanced`, `move-to`, `delete-folder`, with the owner's answers (DESIGN "The M2
   screens"): the line-break paste question can be switched off per user, large, invisible,

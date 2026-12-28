@@ -1,6 +1,6 @@
 [package]
-name = "my-cm-vault"
-description = "my-cm's own credential vault: the file format, its cryptography and atomic saving"
+name = "asya-connect-vault"
+description = "Asya Connect's own credential vault: the file format, its cryptography and atomic saving"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -29,7 +29,7 @@ chacha20poly1305 = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
 # The connection model's text rule, applied to what is written (src/text.rs): an entry's name is
 # a valid credential name, the name connections refer to it by.
-my-cm-model = { path = "../model" }
+asya-connect-model = { path = "../model" }
 # Opening the vault's files without following links or blocking (`O_NOFOLLOW`, `O_NONBLOCK`),
 # `renameat2(RENAME_NOREPLACE)` for damaged copies, the user id for the folder check.
 rustix = { workspace = true, features = ["std", "fs", "process"] }

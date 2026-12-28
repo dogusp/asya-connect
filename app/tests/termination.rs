@@ -1,7 +1,7 @@
-//! SIGTERM and SIGINT close the window (`my_cm::desktop::Termination`), and a second one while
-//! quitting ends the process at once. The handlers stay installed for the rest of a process, so
-//! each case that sends more than one signal runs in a child process of its own: this test
-//! executable again, with `MY_CM_TERMINATION_CHILD` naming the test to run there.
+//! SIGTERM and SIGINT close the window (`asya_connect::desktop::Termination`), and a second one
+//! while quitting ends the process at once. The handlers stay installed for the rest of a process,
+//! so each case that sends more than one signal runs in a child process of its own: this test
+//! executable again, with `ASYA_CONNECT_TERMINATION_CHILD` naming the test to run there.
 
 #![allow(
     clippy::expect_used,
@@ -15,11 +15,11 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use my_cm::desktop::Termination;
+use asya_connect::desktop::Termination;
 use rustix::process::{Pid, Signal, getpid, kill_process};
 
 /// Names the test a child process runs.
-const CHILD: &str = "MY_CM_TERMINATION_CHILD";
+const CHILD: &str = "ASYA_CONNECT_TERMINATION_CHILD";
 const PROMPTLY: Duration = Duration::from_secs(10);
 
 /// Whether this process is the child for `test`.

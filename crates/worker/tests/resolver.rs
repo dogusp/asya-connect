@@ -1,4 +1,4 @@
-//! The resolver role: the broker looks a name up through the real `my-cm-worker` executable,
+//! The resolver role: the broker looks a name up through the real `asya-connect-worker` executable,
 //! started as the session manager describes it, and connects to the address it answered.
 
 // Failing loudly at the line that failed is the point.
@@ -6,8 +6,8 @@
 
 mod common;
 
+use asya_connect_broker::{Broker, BrokerConfig, SessionId, Target};
 use common::{fast_timeouts, manager};
-use my_cm_broker::{Broker, BrokerConfig, SessionId, Target};
 
 #[tokio::test]
 async fn the_broker_resolves_through_the_worker_executable() {

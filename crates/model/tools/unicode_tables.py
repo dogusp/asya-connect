@@ -11,7 +11,7 @@ standard says and can be regenerated for a new Unicode version:
              extracted/DerivedCombiningClass.txt extracted/DerivedGeneralCategory.txt \
              emoji/emoji-data.txt; do curl -sSfLO "$UCD/$f"; done
     python3 -I unicode_tables.py ucd > ../src/unicode_tables.rs
-    cargo fmt -p my-cm-model
+    cargo fmt -p asya-connect-model
 
 The data files are under the Unicode License v3, which allows this use as long as its notice
 travels with the copies: the generated file carries it in its header (taken from

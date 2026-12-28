@@ -9,9 +9,9 @@
 //! The rules:
 //!
 //! - **Text** (titles, labels, notification text) is plain: one line with no control, direction
-//!   or invisible characters ([`my_cm_model::is_plain_line`], the rule every name in my-cm
-//!   follows), or for a notification's body several such lines separated by `\n`; never empty
-//!   where a title is needed, and never longer than its limit.
+//!   or invisible characters ([`asya_connect_model::is_plain_line`], the rule every name in Asya
+//!   Connect follows), or for a notification's body several such lines separated by `\n`; never
+//!   empty where a title is needed, and never longer than its limit.
 //! - **Paths** are absolute, UTF-8, plain (a path is shown to the user, and a path that cannot be
 //!   shown as it is could hide what it names), at most [`MAX_PATH_LEN`] bytes, and normal: no
 //!   empty, `.` or `..` components and no `/` at the end, except for `/` itself. The main
@@ -143,7 +143,7 @@ fn check_line(
     if text.len() > max {
         return Err(ValueError::new(what, ValueProblem::TooLong { max }));
     }
-    if !my_cm_model::is_plain_line(text) {
+    if !asya_connect_model::is_plain_line(text) {
         return Err(ValueError::new(what, ValueProblem::NotPlain));
     }
     Ok(())
@@ -154,7 +154,7 @@ fn check_lines(what: &'static str, text: &str, max: usize) -> Result<(), ValueEr
     if text.len() > max {
         return Err(ValueError::new(what, ValueProblem::TooLong { max }));
     }
-    if !text.split('\n').all(my_cm_model::is_plain_line) {
+    if !text.split('\n').all(asya_connect_model::is_plain_line) {
         return Err(ValueError::new(what, ValueProblem::NotPlain));
     }
     Ok(())
@@ -175,7 +175,7 @@ fn check_path(what: &'static str, path: &Path) -> Result<(), ValueError> {
         ));
     }
     // NUL is a control character, so this also keeps out the one byte no path can hold.
-    if !my_cm_model::is_plain_line(text) {
+    if !asya_connect_model::is_plain_line(text) {
         return Err(ValueError::new(what, ValueProblem::NotPlain));
     }
     if !text.starts_with('/') {
@@ -367,7 +367,7 @@ impl FileFilter {
 
 /// The window a portal dialog belongs to, as the portals name it: `x11:<XID in hex>` or
 /// `wayland:<handle exported with xdg-foreign>`. With it the desktop keeps the dialog above
-/// my-cm's window and modal to it.
+/// Asya Connect's window and modal to it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParentWindow(String);
 
@@ -683,14 +683,15 @@ impl NotificationKey {
     }
 }
 
-/// A desktop notification. Its text is composed by my-cm and never quotes what a server wrote
-/// (DESIGN): the portal shows it outside my-cm's window, where nothing marks it as remote text.
+/// A desktop notification. Its text is composed by Asya Connect and never quotes what a server
+/// wrote (DESIGN): the portal shows it outside Asya Connect's window, where nothing marks it as
+/// remote text.
 ///
 /// **No markup reaches the desktop.** The portal's `title` and `body` are plain text, and the
 /// specification says they "must not contain markup"; but `xdg-desktop-portal` passes them to
 /// the desktop's backend unchanged (seen on KDE Plasma 6.8 with xdg-desktop-portal 1.22.2:
 /// `<b>` and `&amp;` arrive as written), and a backend built on a notification server with
-/// `body-markup` (Plasma's has it) may read them as markup. Text my-cm composes may include
+/// `body-markup` (Plasma's has it) may read them as markup. Text Asya Connect composes may include
 /// names from a shared source, written by someone else. So `<`, `>` and `&` are replaced by
 /// look-alikes that no server reads as markup (`‹`, `›`, `＆`): the text reads the same under
 /// either interpretation. Escaping instead (`&lt;`) would show the entities on a backend that
@@ -966,14 +967,14 @@ pub enum PortalFailure {
     #[error("the desktop's portal did not answer in time")]
     TimedOut,
     /// The portal's answer did not make sense.
-    #[error("the desktop's portal gave an answer my-cm cannot use")]
+    #[error("the desktop's portal gave an answer Asya Connect cannot use")]
     InvalidAnswer,
     /// The file chooser gave something that is not a file on this computer, or whose name
     /// cannot be shown as plain text.
     #[error("the chosen file is not a local file with a plain-text name")]
     NotLocal,
-    /// The file chooser gave more files than my-cm takes at once.
-    #[error("more files were chosen than my-cm takes at once")]
+    /// The file chooser gave more files than Asya Connect takes at once.
+    #[error("more files were chosen than Asya Connect takes at once")]
     TooManyFiles,
     /// The portal failed in another way.
     #[error("the desktop's portal failed")]

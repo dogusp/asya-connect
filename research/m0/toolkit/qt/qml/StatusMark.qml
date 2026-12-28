@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Shapes
-import MyCmSpike
+import AsyaConnectSpike
 
 // Connection status by shape, never colour alone: filled circle connected, ring connecting,
 // triangle lost or failed. 0 draws nothing (folders, idle connections).

@@ -11,8 +11,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use my_cm_model::{Connection, Folder, Host, Name, Port, Protocol};
-use my_cm_sources::{
+use asya_connect_model::{Connection, Folder, Host, Name, Port, Protocol};
+use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
     OfflineReason, ProblemKind, Source, SourceState, Swept, WriteError, parse_connection,
     render_connection,
@@ -68,7 +68,7 @@ fn folders_and_connections_load_and_other_files_are_ignored() {
     let folder = Folder::new(Name::new("Production").unwrap());
     fs::write(
         dir.path().join("production/folder.toml"),
-        my_cm_sources::render_folder(&folder, None),
+        asya_connect_sources::render_folder(&folder, None),
     )
     .unwrap();
     write_connection(&dir.path().join("production"), "db.toml", &connection("db"));
@@ -226,7 +226,7 @@ fn a_copy_never_takes_the_place_of_the_original() {
 }
 
 #[test]
-fn the_original_keeps_its_id_when_my_cm_moves_it_or_its_folder() {
+fn the_original_keeps_its_id_when_asya_connect_moves_it_or_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = Source::open(dir.path());
     let web = source
@@ -245,7 +245,7 @@ fn the_original_keeps_its_id_when_my_cm_moves_it_or_its_folder() {
     .unwrap();
     source.refresh();
     assert_eq!(connections(&source), ["web/web.toml"]);
-    // Moved by my-cm, the original is still the one that holds the id.
+    // Moved by Asya Connect, the original is still the one that holds the id.
     let moved = source.move_item(&saved.path, &lab).unwrap();
     assert_eq!(connections(&source), [moved.to_string()]);
     // And so when its folder is renamed.
@@ -306,7 +306,7 @@ fn files_that_appear_with_one_id_are_none_of_them_loaded() {
         fs::create_dir(dir.path().join(name)).unwrap();
         fs::write(
             dir.path().join(name).join("folder.toml"),
-            my_cm_sources::render_folder(&folder, None),
+            asya_connect_sources::render_folder(&folder, None),
         )
         .unwrap();
     }
@@ -326,7 +326,7 @@ fn files_that_appear_with_one_id_are_none_of_them_loaded() {
     fs::create_dir(dir.path().join("a-copy")).unwrap();
     fs::write(
         dir.path().join("a-copy/folder.toml"),
-        my_cm_sources::render_folder(&folder, None),
+        asya_connect_sources::render_folder(&folder, None),
     )
     .unwrap();
     source.refresh();
@@ -393,7 +393,7 @@ fn paths_longer_than_path_max_are_not_read() {
 }
 
 /// Set in the child process of [`many_sibling_folders_load_with_few_open_files`].
-const FEW_FILES: &str = "MY_CM_TEST_FEW_OPEN_FILES";
+const FEW_FILES: &str = "ASYA_CONNECT_TEST_FEW_OPEN_FILES";
 
 /// A source with 3,000 folders side by side loads under a limit of 256 open files: the scan
 /// keeps only the folders on its way down open. The limit is set in a child process (this test
@@ -461,12 +461,16 @@ fn create_and_save_are_atomic_and_keep_unknown_keys_and_comments() {
     assert_eq!(saved.path, path("web-01.toml"));
     assert_eq!(hidden_entries(dir.path()), Vec::<String>::new());
 
-    // Someone with a newer my-cm adds a key and a comment.
+    // Someone with a newer Asya Connect adds a key and a comment.
     let file = dir.path().join("web-01.toml");
     let text = fs::read_to_string(&file).unwrap();
     let text = format!(
         "# Kept by the web team\n{}",
-        text.replacen("[ssh]", "colour = \"blue\" # newer my-cm\n\n[ssh]", 1)
+        text.replacen(
+            "[ssh]",
+            "colour = \"blue\" # newer Asya Connect\n\n[ssh]",
+            1
+        )
     );
     fs::write(&file, &text).unwrap();
     assert_eq!(source.refresh(), [Change::Changed(path("web-01.toml"))]);
@@ -491,7 +495,7 @@ fn create_and_save_are_atomic_and_keep_unknown_keys_and_comments() {
     let written = fs::read_to_string(&file).unwrap();
     assert!(written.starts_with("# Kept by the web team\n"), "{written}");
     assert!(
-        written.contains("colour = \"blue\" # newer my-cm"),
+        written.contains("colour = \"blue\" # newer Asya Connect"),
         "{written}"
     );
     assert!(written.contains("port = 2222"));
@@ -541,7 +545,7 @@ fn a_change_by_someone_else_is_never_overwritten() {
     let their_text = fs::read(&file).unwrap();
 
     let mut edited = mine.clone();
-    edited.user = Some(my_cm_model::UserName::new("deploy").unwrap());
+    edited.user = Some(asya_connect_model::UserName::new("deploy").unwrap());
     let error = source
         .save_connection(&saved.path, &saved.revision, &edited)
         .unwrap_err();
@@ -563,7 +567,7 @@ fn a_change_by_someone_else_is_never_overwritten() {
 
     // Resolved on the conflict screen: saved over their version.
     let mut merged = edited.clone();
-    merged.take(my_cm_model::Field::Port, &theirs);
+    merged.take(asya_connect_model::Field::Port, &theirs);
     source
         .save_connection(&saved.path, &revision, &merged)
         .unwrap();
@@ -669,7 +673,9 @@ fn an_undo_that_fails_keeps_the_item_until_it_can_come_back() {
     let names = hidden_entries(dir.path());
     assert_eq!(names.len(), 2);
     assert!(
-        names.iter().all(|n| n.starts_with(".my-cm-restore.")),
+        names
+            .iter()
+            .all(|n| n.starts_with(".asya-connect-restore.")),
         "{names:?}"
     );
     assert_eq!(source.items().count(), 0);
@@ -678,7 +684,7 @@ fn an_undo_that_fails_keeps_the_item_until_it_can_come_back() {
     assert_eq!(hidden_entries(dir.path()).len(), 2);
     drop(kept_folder);
 
-    // A new start of my-cm brings them back.
+    // A new start of Asya Connect brings them back.
     let mut later = Source::open(dir.path());
     let restored = later.restore_kept().unwrap();
     assert_eq!(restored.failed, 0);
@@ -690,14 +696,14 @@ fn an_undo_that_fails_keeps_the_item_until_it_can_come_back() {
 
     // A name made by someone else to bring back something under a name no item may have is
     // left alone.
-    let odd = ".my-cm-restore.0193b2c4-5d6e-7f80-9a1b-2c3d4e5f6a7b...";
+    let odd = ".asya-connect-restore.0193b2c4-5d6e-7f80-9a1b-2c3d4e5f6a7b...";
     fs::write(dir.path().join(odd), "x").unwrap();
     let restored = later.restore_kept().unwrap();
     assert!(restored.restored.is_empty());
     assert_eq!(hidden_entries(dir.path()), [odd]);
 }
 
-/// A deleted item can be brought back by its hidden name alone, by a later run of my-cm that
+/// A deleted item can be brought back by its hidden name alone, by a later run of Asya Connect that
 /// kept that name (outside the source) when it could not write the source.
 #[test]
 fn a_deleted_item_comes_back_by_its_hidden_name() {
@@ -971,7 +977,7 @@ fn items_are_saved_and_deleted_only_as_what_they_are() {
         Err(WriteError::NotFound)
     ));
     // A stale revision does not delete.
-    let other = my_cm_sources::Revision::of(b"something else");
+    let other = asya_connect_sources::Revision::of(b"something else");
     assert!(matches!(
         source.delete_connection(&saved.path, &other),
         Err(WriteError::Conflict(Conflict::Changed { .. }))
@@ -994,7 +1000,7 @@ fn a_folder_file_that_is_not_a_file_is_not_written_over() {
     source.refresh();
     fs::write(
         dir.path().join("lab/folder.toml"),
-        my_cm_sources::render_folder(&Folder::new(Name::new("Lab").unwrap()), None),
+        asya_connect_sources::render_folder(&Folder::new(Name::new("Lab").unwrap()), None),
     )
     .unwrap();
     assert!(matches!(
@@ -1039,7 +1045,7 @@ fn leftovers_of_a_crash_are_swept() {
     let saved = source
         .create_connection(&ItemPath::root(), &connection("web"))
         .unwrap();
-    // Deleted, and my-cm stopped before Undo ran out: too new to sweep.
+    // Deleted, and Asya Connect stopped before Undo ran out: too new to sweep.
     let _ = source
         .delete_connection(&saved.path, &saved.revision)
         .unwrap();
@@ -1051,12 +1057,14 @@ fn leftovers_of_a_crash_are_swept() {
     // and the one does not stop the other.
     let old = "00000000-0001-7000-8000-000000000001";
     fs::create_dir(dir.path().join("a")).unwrap();
-    let planted = dir.path().join(format!("a/.my-cm-deleted.{old}.x"));
+    let planted = dir.path().join(format!("a/.asya-connect-deleted.{old}.x"));
     fs::create_dir_all(planted.join("locked")).unwrap();
     fs::write(planted.join("locked/f"), b"x").unwrap();
     fs::set_permissions(planted.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
     fs::create_dir(dir.path().join("z")).unwrap();
-    let genuine = dir.path().join(format!("z/.my-cm-tmp.{old}.web.toml"));
+    let genuine = dir
+        .path()
+        .join(format!("z/.asya-connect-tmp.{old}.web.toml"));
     fs::write(&genuine, b"x").unwrap();
     source.refresh();
     let swept = source.sweep_leftovers().unwrap();

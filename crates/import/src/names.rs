@@ -1,6 +1,6 @@
 //! The name rule (DESIGN "Names", ARCHITECTURE 3.1): a name is used once per folder, compared
-//! after Unicode normalisation under full, locale-free case folding, and my-cm writes names in
-//! NFC. Imports add " (2)", " (3)" and on to a name that is taken.
+//! after Unicode normalisation under full, locale-free case folding, and Asya Connect writes names
+//! in NFC. Imports add " (2)", " (3)" and on to a name that is taken.
 //!
 //! Two names are the same when their **canonical caseless match** holds (Unicode 16.0, chapter
 //! 3.13, D145): `NFD(fold(NFD(a))) == NFD(fold(NFD(b)))`, with `fold` the full case folding of
@@ -12,12 +12,12 @@
 //! or as "e" and a combining accent is one name; "ﬁ" and "fi" are two (NFKC would join them).
 //!
 //! This lives here because no other crate compares names yet; it belongs in `crates/model`, next
-//! to [`my_cm_model::Name`], once rename, move and copy follow the rule too (ROADMAP M2, "Names
-//! once per folder"), and the table moves with it.
+//! to [`asya_connect_model::Name`], once rename, move and copy follow the rule too (ROADMAP M2,
+//! "Names once per folder"), and the table moves with it.
 
 use std::collections::HashSet;
 
-use my_cm_model::Name;
+use asya_connect_model::Name;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::fold_table::FOLDS;
@@ -60,7 +60,7 @@ pub fn same_name(a: &str, b: &str) -> bool {
     name_key(a) == name_key(b)
 }
 
-/// `text` in NFC, the form my-cm writes names in.
+/// `text` in NFC, the form Asya Connect writes names in.
 #[must_use]
 pub fn to_nfc(text: &str) -> String {
     text.nfc().collect()

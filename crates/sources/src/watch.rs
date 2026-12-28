@@ -333,7 +333,8 @@ impl Inotify {
 }
 
 /// Reads every queued event. Returns the notice they add up to, if any is relevant: events about
-/// hidden names (my-cm's own temporary files) are not, since the rename that ends a write is.
+/// hidden names (Asya Connect's own temporary files) are not, since the rename that ends a write
+/// is.
 fn drain(
     fd: &OwnedFd,
     buffer: &mut [MaybeUninit<u8>],

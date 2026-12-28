@@ -1,5 +1,5 @@
-//! Shared helpers of the worker's integration tests: the real `my-cm-worker` binary, a session
-//! manager with short timeouts, and readers of `/proc`.
+//! Shared helpers of the worker's integration tests: the real `asya-connect-worker` binary, a
+//! session manager with short timeouts, and readers of `/proc`.
 
 // Each test binary uses some of these; failing loudly at the line that failed is the point.
 #![allow(dead_code, unreachable_pub, clippy::expect_used, clippy::panic)]
@@ -7,20 +7,20 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use my_cm_core::{SessionConfig, SessionEnded, SessionEvent, SessionManager, Timeouts};
+use asya_connect_core::{SessionConfig, SessionEnded, SessionEvent, SessionManager, Timeouts};
 
 /// The worker the application ships.
 pub fn worker_program() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_my-cm-worker"))
+    PathBuf::from(env!("CARGO_BIN_EXE_asya-connect-worker"))
 }
 
-/// The test worker under a behaviour's name (`my-cm-test-worker` reads its behaviour from the name
-/// it is started by): a link in a fresh folder inside the target folder, alive as long as the
-/// returned folder.
+/// The test worker under a behaviour's name (`asya-connect-test-worker` reads its behaviour from
+/// the name it is started by): a link in a fresh folder inside the target folder, alive as long as
+/// the returned folder.
 pub fn test_worker(behaviour: &str) -> (tempfile::TempDir, PathBuf) {
     let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder for the link");
     let path = folder.path().join(behaviour);
-    let program = env!("CARGO_BIN_EXE_my-cm-test-worker");
+    let program = env!("CARGO_BIN_EXE_asya-connect-test-worker");
     if std::fs::hard_link(program, &path).is_err() {
         // Copied by `cp`, in a process of its own: a copy written here would hold a writable
         // descriptor that a child forked by another test thread inherits until its `exec`, and
@@ -38,7 +38,8 @@ pub fn test_worker(behaviour: &str) -> (tempfile::TempDir, PathBuf) {
 
 /// A manager that starts `program` with `timeouts`.
 pub fn manager_for(program: PathBuf, timeouts: Timeouts) -> SessionManager {
-    let program = my_cm_sandbox::WorkerProgram::open(&program).expect("the worker program opens");
+    let program =
+        asya_connect_sandbox::WorkerProgram::open(&program).expect("the worker program opens");
     SessionManager::new(
         program,
         SessionConfig {
@@ -66,7 +67,7 @@ pub fn manager(timeouts: Timeouts) -> SessionManager {
 }
 
 /// Waits for the session's end, at most `limit`.
-pub async fn ended(session: &mut my_cm_core::Session, limit: Duration) -> SessionEnded {
+pub async fn ended(session: &mut asya_connect_core::Session, limit: Duration) -> SessionEnded {
     match tokio::time::timeout(limit, session.next_event()).await {
         Ok(Some(SessionEvent::Ended(ended))) => ended,
         Ok(Some(other)) => panic!("unexpected event {other:?}"),

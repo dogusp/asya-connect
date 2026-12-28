@@ -13,13 +13,13 @@
 //! `audiomode`, `redirectprinters`, `redirectsmartcards`, and drives (`drivestoredirect`,
 //! `redirectdrives`) as a folder chosen when connecting. Reported: a saved password (`password
 //! 51`, encrypted for one Windows account), commands (`alternate shell`, `shell working
-//! directory`, RemoteApp programs), the redirections my-cm does not have, a signature, and every
+//! directory`, RemoteApp programs), the redirections Asya Connect does not have, a signature, and every
 //! setting it does not know. Display and performance settings (`session bpp`, `compression`…)
-//! are my-cm's own and are passed over with one note.
+//! are Asya Connect's own and are passed over with one note.
 
 use std::collections::HashMap;
 
-use my_cm_model::{
+use asya_connect_model::{
     Domain, Field, Host, Port, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings,
 };
 
@@ -33,7 +33,7 @@ use crate::report::{
 use crate::text::{check_files, decode, flag, int, split_host_port};
 use crate::{Import, InputFile};
 
-/// The display and performance settings my-cm decides itself.
+/// The display and performance settings Asya Connect decides itself.
 const APPEARANCE: &[&str] = &[
     "allow desktop composition",
     "allow font smoothing",
@@ -67,7 +67,7 @@ const APPEARANCE: &[&str] = &[
 ];
 
 /// Settings that are understood and need no note: what the carried ones depend on, and those
-/// whose only effect my-cm has anyway.
+/// whose only effect Asya Connect has anyway.
 const HANDLED: &[&str] = &[
     "full address",
     "alternate full address",
@@ -319,7 +319,7 @@ fn gateway(settings: &FileSettings, draft: &mut Draft) -> Option<RdpGateway> {
         Some(None) => {
             draft.note(Note::Dropped {
                 field: Field::RdpGatewayPort,
-                problem: my_cm_model::FieldProblem::PortOutOfRange,
+                problem: asya_connect_model::FieldProblem::PortOutOfRange,
                 value: Label::new(address),
             });
             return None;
@@ -420,7 +420,7 @@ fn report(settings: &FileSettings, draft: &mut Draft) {
 
 #[cfg(test)]
 mod tests {
-    use my_cm_model::{FieldProblem, RdpShare};
+    use asya_connect_model::{FieldProblem, RdpShare};
     use proptest::prelude::*;
 
     use super::*;
@@ -438,7 +438,7 @@ mod tests {
         import(&[InputFile { name, bytes }]).unwrap()
     }
 
-    fn rdp(import: &Import) -> &my_cm_model::RdpSettings {
+    fn rdp(import: &Import) -> &asya_connect_model::RdpSettings {
         match &import.connections[0].connection.settings {
             Settings::Rdp(rdp) => rdp,
             other => panic!("not RDP: {other:?}"),

@@ -1,15 +1,15 @@
 //! What the worker tells the main process: its confinement, and the detail of a fatal error.
 
-use my_cm_ipc::{
+use asya_connect_ipc::{
     BoundedString, LandlockStatus, MAX_FATAL_DETAIL_BYTES, NamespaceStatus, SandboxReport,
 };
-use my_cm_sandbox::NamespaceFacts;
-use my_cm_worker::namespace_step;
+use asya_connect_sandbox::NamespaceFacts;
+use asya_connect_worker::namespace_step;
 
 /// The confinement report sent in `Ready`: the facts `confine` established, never a verdict
 /// (the main process works out the walls from them). `seccomp` is always true: `confine`
 /// installs its filter last and fails if it cannot.
-pub(crate) fn to_ipc(report: &my_cm_sandbox::SandboxReport) -> SandboxReport {
+pub(crate) fn to_ipc(report: &asya_connect_sandbox::SandboxReport) -> SandboxReport {
     let namespaces = match &report.namespaces {
         None => NamespaceStatus::NotUsed,
         Some(namespaces) => namespace_status(
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(
             namespace_status(
                 NamespaceFacts::NotEntered,
-                Some((my_cm_sandbox::NAMESPACE_STEPS[0], 22))
+                Some((asya_connect_sandbox::NAMESPACE_STEPS[0], 22))
             ),
             NamespaceStatus::NotEntered { step: 1, errno: 22 }
         );

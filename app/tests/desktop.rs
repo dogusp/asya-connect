@@ -1,17 +1,17 @@
-//! The program on the desktop (`my_cm::desktop`) against a private session bus: settling which
-//! start is my-cm, delivering later starts' requests and the desktop's theme to the window, and
-//! giving the name up when the window closes or goes away.
+//! The program on the desktop (`asya_connect::desktop`) against a private session bus: settling
+//! which start is Asya Connect, delivering later starts' requests and the desktop's theme to the
+//! window, and giving the name up when the window closes or goes away.
 
 mod common;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use asya_connect::desktop::{self, Start, StartOptions};
+use asya_connect_platform::BusAddress;
+use asya_connect_platform::appearance::Theme;
+use asya_connect_platform::instance::{ActivationRequest, ClaimOptions, PlatformData, Request};
 use common::{PrivateBus, TestResult};
-use my_cm::desktop::{self, Start, StartOptions};
-use my_cm_platform::BusAddress;
-use my_cm_platform::appearance::Theme;
-use my_cm_platform::instance::{ActivationRequest, ClaimOptions, PlatformData, Request};
 use tokio::sync::mpsc;
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, Variant};
@@ -42,7 +42,7 @@ fn activate(token: Option<&str>) -> ActivationRequest {
 async fn run(bus: &PrivateBus) -> AnyResult<desktop::Desktop> {
     match desktop::start(&activate(None), &options(bus)).await? {
         Start::Run(desktop) => Ok(desktop),
-        Start::Forwarded => Err("the start did not become my-cm".into()),
+        Start::Forwarded => Err("the start did not become Asya Connect".into()),
     }
 }
 
@@ -97,11 +97,13 @@ async fn closing_the_window_hands_the_name_to_the_next_start() -> TestResult {
     let bus = PrivateBus::start()?;
     let (following, _themes, mut requests) = follow(run(&bus).await?);
 
-    // The window accepted its close: from now on a start waits and becomes my-cm itself.
+    // The window accepted its close: from now on a start waits and becomes Asya Connect itself.
     following.quitter().quit();
     match tokio::time::timeout(PROMPTLY, desktop::start(&activate(None), &options(&bus))).await?? {
         Start::Run(next) => assert!(next.is_instance()),
-        Start::Forwarded => return Err("a start was handed to a my-cm that is quitting".into()),
+        Start::Forwarded => {
+            return Err("a start was handed to an Asya Connect that is quitting".into());
+        }
     }
     assert!(
         requests.try_recv().is_err(),
@@ -136,7 +138,7 @@ async fn a_window_that_is_gone_ends_the_instance() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_signal_during_the_start_sends_nothing_to_the_running_my_cm() -> TestResult {
+async fn a_signal_during_the_start_sends_nothing_to_the_running_asya_connect() -> TestResult {
     let bus = PrivateBus::start()?;
     let (following, _themes, mut requests) = follow(run(&bus).await?);
 
@@ -158,7 +160,7 @@ async fn a_signal_during_the_start_sends_nothing_to_the_running_my_cm() -> TestR
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_a_session_bus_my_cm_runs_alone_with_the_default_look() -> TestResult {
+async fn without_a_session_bus_asya_connect_runs_alone_with_the_default_look() -> TestResult {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let options = StartOptions {
         bus: BusAddress::Address(format!("unix:path={}", dir.path().join("none").display())),
@@ -182,7 +184,7 @@ async fn without_a_portal_the_look_is_the_default() -> TestResult {
     Ok(())
 }
 
-// The Settings portal, as much of it as my-cm reads.
+// The Settings portal, as much of it as Asya Connect reads.
 
 const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";

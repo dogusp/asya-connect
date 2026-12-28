@@ -15,9 +15,9 @@ pub const MIN_COLUMNS: u16 = 2;
 /// clamped.
 pub const MAX_COLUMNS: u16 = 2048;
 
-/// The largest side of the terminal's surface in pixels, the largest side `my-cm-ipc` accepts
-/// for a surface. Cell sizes are clamped so that columns times the cell width (and rows times
-/// the cell height) stay within it: size reports to the server (`CSI 14 t`) then always fit.
+/// The largest side of the terminal's surface in pixels, the largest side `asya-connect-ipc`
+/// accepts for a surface. Cell sizes are clamped so that columns times the cell width (and rows
+/// times the cell height) stay within it: size reports to the server (`CSI 14 t`) then always fit.
 pub const MAX_SURFACE_PIXELS: u32 = 16_384;
 
 /// The fewest rows.
@@ -31,7 +31,7 @@ pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 
 /// The most scrollback a terminal keeps; larger settings are clamped. This is Alacritty's own
 /// maximum; at 200 columns it is about 480 MB of cells, which is why the worker caps its address
-/// space (`RLIMIT_AS`, see `my_cm_terminal::memory_estimate`).
+/// space (`RLIMIT_AS`, see `asya_connect_terminal::memory_estimate`).
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
 /// The most zero-width characters (combining marks, variation selectors, joiners) kept on one
@@ -52,7 +52,7 @@ pub const MAX_HYPERLINK_URI_BYTES: usize = 2083;
 /// The longest hyperlink id accepted (VTE's limit).
 pub const MAX_HYPERLINK_ID_BYTES: usize = 250;
 
-/// The estimated encoded size of one [`crate::RowsChunk`], leaving room for the `my-cm-ipc`
+/// The estimated encoded size of one [`crate::RowsChunk`], leaving room for the `asya-connect-ipc`
 /// envelope inside its 64 KiB packet.
 pub const ROWS_CHUNK_BUDGET: usize = 48 * 1024;
 

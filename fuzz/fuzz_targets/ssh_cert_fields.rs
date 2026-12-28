@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
 
+use asya_connect_hostkeys::{HostKey, Snapshot, Source, Target, TrustedBy, Verdict};
 use libfuzzer_sys::fuzz_target;
-use my_cm_hostkeys::{HostKey, Snapshot, Source, Target, TrustedBy, Verdict};
 use ssh_key::PrivateKey;
 use ssh_key::certificate::{Builder, CertType};
 use ssh_key::private::Ed25519Keypair;

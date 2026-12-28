@@ -5,17 +5,17 @@
 //! asking for it). Two rules apply, one for writing and one for reading:
 //!
 //! - **Writing** (adding, renaming, approving a host, changing notes) uses the connection
-//!   model's rule for one-line text, [`my_cm_model::is_plain_line`] (ARCHITECTURE section 10.2):
-//!   no control characters, no direction controls ("Trojan Source", CVE-2021-42574), no
+//!   model's rule for one-line text, [`asya_connect_model::is_plain_line`] (ARCHITECTURE section
+//!   10.2): no control characters, no direction controls ("Trojan Source", CVE-2021-42574), no
 //!   character that draws nothing (General Category Cf, Default_Ignorable_Code_Point) except where
 //!   real writing needs it. An entry name is therefore exactly a valid
-//!   [`my_cm_model::CredentialName`], the type a connection names its credential with. Notes are
-//!   checked line by line, with tabs allowed.
+//!   [`asya_connect_model::CredentialName`], the type a connection names its credential with. Notes
+//!   are checked line by line, with tabs allowed.
 //! - **Reading** a file applies only the part of that rule that is fixed forever, which format
 //!   version 1 states: no control characters (except a line break and a tab in the notes), no
 //!   line or paragraph separator, no direction control. The invisible characters follow the
 //!   Unicode version the model is built with; a vault written under an older one must still open,
-//!   so they are not checked again when reading. A file can only have been written by my-cm
+//!   so they are not checked again when reading. A file can only have been written by Asya Connect
 //!   (the contents are authenticated with the vault key), so nothing else reaches the reader.
 
 /// What is wrong with a character.
@@ -67,9 +67,10 @@ pub(crate) fn first_problem(text: &str, multi_line: bool, rule: Rule) -> Option<
     // A line break or a tab is never what makes an invisible character needed, so the lines
     // and the stretches between tabs are checked on their own.
     let plain = if multi_line {
-        text.split(['\n', '\t']).all(my_cm_model::is_plain_line)
+        text.split(['\n', '\t'])
+            .all(asya_connect_model::is_plain_line)
     } else {
-        my_cm_model::is_plain_line(text)
+        asya_connect_model::is_plain_line(text)
     };
     (!plain).then_some(CharProblem::Invisible)
 }
@@ -137,7 +138,7 @@ pub(crate) mod tests {
             ] {
                 assert_eq!(
                     first_problem(&text, true, Rule::Write).is_none(),
-                    my_cm_model::Notes::new(text.as_str()).is_ok(),
+                    asya_connect_model::Notes::new(text.as_str()).is_ok(),
                     "U+{:04X} in {text:?}",
                     u32::from(c)
                 );

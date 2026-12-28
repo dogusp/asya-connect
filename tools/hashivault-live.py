@@ -4,14 +4,14 @@ mode, one Vault with TLS, Dex as the OIDC provider and glauth as the LDAP direct
 one rootless podman pod whose ports are published on 127.0.0.1 only.
 
     python3 -I tools/hashivault-live.py start   # start, configure, write the state file
-    MY_CM_LIVE=1 cargo test -p my-cm-hashivault --test live -- --ignored --test-threads=1
+    ASYA_CONNECT_LIVE=1 cargo test -p asya-connect-hashivault --test live -- --ignored --test-threads=1
     python3 -I tools/hashivault-live.py stop    # remove the containers and the state
 
 Every password, client secret and test secret is generated for this run; the root tokens are
 the ones the dev servers generate. None of them goes on a command line or into an environment:
 they reach the servers through files in a private folder (mode 0700) and HTTP request bodies,
 and reach the tests through `state.json` (mode 0600) in that folder, under
-`$XDG_RUNTIME_DIR/my-cm-hashivault-live` (the script refuses to run without
+`$XDG_RUNTIME_DIR/asya-connect-hashivault-live` (the script refuses to run without
 `XDG_RUNTIME_DIR`, a per-user tmpfs). The containers' output, where the dev servers print their
 root tokens, goes to log files in that folder (`--log-driver k8s-file`), never to the system
 journal. The images are pinned by digest. Nothing about any real server is used. `start`
@@ -51,8 +51,8 @@ GLAUTH_IMAGE = (
     "@sha256:075172abb6bbb675994c426c9f0eddd010cabb3a93dd44c45956e1bb206c5590"
 )
 
-PREFIX = "my-cm-hv-"
-POD = "my-cm-hv"
+PREFIX = "asya-connect-hv-"
+POD = "asya-connect-hv"
 CONTAINERS = ["vault", "openbao", "vault-tls", "dex", "ldap"]
 
 
@@ -63,7 +63,7 @@ def run_dir():
             "XDG_RUNTIME_DIR is not set: the root tokens and test secrets need a private "
             "per-user folder"
         )
-    return os.path.join(base, "my-cm-hashivault-live")
+    return os.path.join(base, "asya-connect-hashivault-live")
 
 
 def podman(*args, check=True, capture=True):
@@ -170,11 +170,11 @@ def healthy(address, context=None):
 
 
 POLICY = """
-path "secret/data/my-cm-test/*" { capabilities = ["read"] }
-path "secret/metadata/my-cm-test/*" { capabilities = ["read", "list"] }
-path "secret/metadata/my-cm-test" { capabilities = ["list"] }
+path "secret/data/asya-connect-test/*" { capabilities = ["read"] }
+path "secret/metadata/asya-connect-test/*" { capabilities = ["read", "list"] }
+path "secret/metadata/asya-connect-test" { capabilities = ["list"] }
 path "team/kv/data/*" { capabilities = ["read"] }
-path "ssh-client-signer/sign/my-cm" { capabilities = ["update"] }
+path "ssh-client-signer/sign/asya-connect" { capabilities = ["update"] }
 """
 
 
@@ -188,16 +188,16 @@ def configure(api, secrets_out, ssh_key_type, dex, ldap, oidc_callback, namespac
         fields = {"password": value, "port": 22}
         if version == 3:
             fields["user"] = "alice"
-        api.call("POST", "secret/data/my-cm-test/db", {"data": fields}, ok=(200,))
-    api.call("POST", "secret/delete/my-cm-test/db", {"versions": [1]})
-    api.call("PUT", "secret/destroy/my-cm-test/db", {"versions": [2]})
-    api.call("POST", "secret/data/my-cm-test/folder/inner", {"data": {"k": "v"}}, ok=(200,))
+        api.call("POST", "secret/data/asya-connect-test/db", {"data": fields}, ok=(200,))
+    api.call("POST", "secret/delete/asya-connect-test/db", {"versions": [1]})
+    api.call("PUT", "secret/destroy/asya-connect-test/db", {"versions": [2]})
+    api.call("POST", "secret/data/asya-connect-test/folder/inner", {"data": {"k": "v"}}, ok=(200,))
     api.call("POST", "secret/data/outside", {"data": {"k": "v"}}, ok=(200,))
     # A custom mount path with a slash in it.
     api.call("POST", "sys/mounts/team/kv", {"type": "kv", "options": {"version": "2"}})
     kv["team_token"] = secrets.token_urlsafe(24)
     api.call("POST", "team/kv/data/app", {"data": {"token": kv["team_token"]}}, ok=(200,))
-    api.call("PUT", "sys/policies/acl/my-cm-read", {"policy": POLICY})
+    api.call("PUT", "sys/policies/acl/asya-connect-read", {"policy": POLICY})
 
     # The SSH engine as a CA.
     api.call("POST", "sys/mounts/ssh-client-signer", {"type": "ssh"})
@@ -209,7 +209,7 @@ def configure(api, secrets_out, ssh_key_type, dex, ldap, oidc_callback, namespac
     )
     api.call(
         "POST",
-        "ssh-client-signer/roles/my-cm",
+        "ssh-client-signer/roles/asya-connect",
         {
             "key_type": "ca",
             "allow_user_certificates": True,
@@ -230,7 +230,7 @@ def configure(api, secrets_out, ssh_key_type, dex, ldap, oidc_callback, namespac
         "auth/userpass/users/alice",
         {
             "password": password,
-            "token_policies": "my-cm-read",
+            "token_policies": "asya-connect-read",
             "token_ttl": "1h",
             "token_max_ttl": "2h",
         },
@@ -261,7 +261,7 @@ def configure(api, secrets_out, ssh_key_type, dex, ldap, oidc_callback, namespac
             "user_claim": "sub",
             "bound_audiences": "vault",
             "allowed_redirect_uris": [f"http://127.0.0.1:{oidc_callback}/oidc/callback"],
-            "token_policies": "my-cm-read",
+            "token_policies": "asya-connect-read",
             "oidc_scopes": "openid,email,profile",
         },
     )
@@ -289,13 +289,13 @@ def configure_ldap(api, ldap):
         "auth/ldap/config",
         {
             "url": f"ldap://127.0.0.1:{ldap['port']}",
-            "userdn": "ou=people,dc=my-cm,dc=test",
+            "userdn": "ou=people,dc=Asya Connect,dc=test",
             "userattr": "cn",
-            "binddn": "cn=search,ou=svc,dc=my-cm,dc=test",
+            "binddn": "cn=search,ou=svc,dc=Asya Connect,dc=test",
             "bindpass": ldap["search_password"],
             "discoverdn": True,
-            "groupdn": "ou=people,dc=my-cm,dc=test",
-            "token_policies": "my-cm-read",
+            "groupdn": "ou=people,dc=Asya Connect,dc=test",
+            "token_policies": "asya-connect-read",
         },
     )
     # glauth listens only inside the pod, so its readiness is checked where it is used: a real
@@ -333,7 +333,7 @@ def start():
   enabled = false
 [backend]
   datastore = "config"
-  baseDN = "dc=my-cm,dc=test"
+  baseDN = "dc=Asya Connect,dc=test"
 [[users]]
   name = "carol"
   uidnumber = 5001
@@ -397,8 +397,8 @@ staticClients:
                "--log-opt", f"path={directory}/{name}.log", *arguments)
 
     run("ldap", "--volume", f"{directory}/glauth.cfg:/app/config/config.cfg:ro,Z", GLAUTH_IMAGE)
-    run("dex", "--volume", f"{directory}/dex.yaml:/etc/dex/my-cm.yaml:ro,Z",
-        DEX_IMAGE, "dex", "serve", "/etc/dex/my-cm.yaml")
+    run("dex", "--volume", f"{directory}/dex.yaml:/etc/dex/asya-connect.yaml:ro,Z",
+        DEX_IMAGE, "dex", "serve", "/etc/dex/asya-connect.yaml")
     run("vault", "--env", "SKIP_SETCAP=true", VAULT_IMAGE,
         "server", "-dev", f"-dev-listen-address=0.0.0.0:{ports['vault']}")
     run("openbao", "--env", "SKIP_SETCAP=true", OPENBAO_IMAGE,
@@ -461,7 +461,7 @@ staticClients:
     tls_token = root_token(PREFIX + "vault-tls")
     tls_secret = secrets.token_urlsafe(24)
     Api(tls_address, tls_token, context).call(
-        "POST", "secret/data/my-cm-test/tls", {"data": {"password": tls_secret}}, ok=(200,))
+        "POST", "secret/data/asya-connect-test/tls", {"data": {"password": tls_secret}}, ok=(200,))
     state["tls"] = {
         "address": tls_address,
         "address_by_ip": f"https://127.0.0.1:{ports['vault_tls']}",

@@ -9,12 +9,12 @@
 
 use std::path::Path;
 
-use my_cm_import::{
+use asya_connect_import::{
     CredentialRole, FileNote, Import, InputFile, NameSet, Note, SecretKind, SkipReason, csv,
     mremoteng, rdm, rdp, remmina, ssh_config,
 };
-use my_cm_model::{Connection, Host, Port, RdpScreen, Settings, SshSignIn};
-use my_cm_ssh_config::{LocalContext, SshConfig};
+use asya_connect_model::{Connection, Host, Port, RdpScreen, Settings, SshSignIn};
+use asya_connect_ssh_config::{LocalContext, SshConfig};
 use secrecy::ExposeSecret;
 
 fn fixture(name: &str) -> Vec<u8> {

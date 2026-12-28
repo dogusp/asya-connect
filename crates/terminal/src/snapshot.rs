@@ -12,7 +12,7 @@
 //!   (left there by insertions or reflow, without room for its second half) it is sent as one
 //!   replacement character (U+FFFD), as is any base character whose width is not the cell's;
 //!   the window refuses spans that would not draw in the cells they claim
-//!   (`my_cm_terminal_wire::Span`);
+//!   (`asya_connect_terminal_wire::Span`);
 //! - an orphan wide-character spacer and the spacer before a wrapped wide character are blanks;
 //! - a tab cell (`alacritty_terminal` keeps `\t` where a tab moved over) is a blank;
 //! - zero-width characters join their cell as a cluster, at most
@@ -25,7 +25,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{COUNT, Colors};
-use my_cm_ipc::{BoundedString, BoundedVec};
+use asya_connect_ipc::{BoundedString, BoundedVec};
 use unicode_width::UnicodeWidthChar;
 use vte::ansi::Color;
 

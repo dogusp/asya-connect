@@ -5,8 +5,8 @@
 //! `execveat(fd, "", …, AT_EMPTY_PATH)`. The descriptor pins the inode, not its contents: a file
 //! put in its place by rename (how package managers and installers update, and the only way
 //! someone without write access to the file could) is not what runs; an update takes effect when
-//! my-cm restarts, and until then the workers stay the version the main process was built with
-//! (the IPC protocol version they share). The file's owner, who may write it in place, could
+//! Asya Connect restarts, and until then the workers stay the version the main process was built
+//! with (the IPC protocol version they share). The file's owner, who may write it in place, could
 //! change what runs; the checks below make sure that owner is root or the user.
 //!
 //! The checks follow OpenSSH's `safe_path`: the program must be a regular file owned by root or

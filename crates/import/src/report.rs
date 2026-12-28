@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use my_cm_model::{Field, FieldProblem, sanitize_line};
+use asya_connect_model::{Field, FieldProblem, sanitize_line};
 
 use crate::limits::MAX_LABEL_CHARS;
 
@@ -78,8 +78,8 @@ pub enum Note {
         /// Why.
         reason: RenameReason,
     },
-    /// A value of the file that my-cm refuses, left out; the connection asks for it or uses the
-    /// default instead.
+    /// A value of the file that Asya Connect refuses, left out; the connection asks for it or uses
+    /// the default instead.
     Dropped {
         /// The field it was for.
         field: Field,
@@ -140,17 +140,17 @@ pub enum Note {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NotCarriedReason {
-    /// my-cm has no such setting.
+    /// Asya Connect has no such setting.
     NotSupported,
-    /// my-cm has no field for it yet (ROADMAP M2: the SSH host-key settings).
+    /// Asya Connect has no field for it yet (ROADMAP M2: the SSH host-key settings).
     NotYet,
     /// A command run on this computer or the server (pre-connection scripts, start programs):
     /// never imported.
     Command,
     /// The setting is not one the format's documentation or the reader knows.
     Unknown,
-    /// my-cm always checks host keys; `StrictHostKeyChecking` and `ignore certificate` settings
-    /// cannot switch that off.
+    /// Asya Connect always checks host keys; `StrictHostKeyChecking` and `ignore certificate`
+    /// settings cannot switch that off.
     AlwaysChecked,
     /// Shown only by the program that wrote the file (its window, colours, icons, tabs).
     Appearance,
@@ -179,16 +179,16 @@ pub enum RenameReason {
 #[non_exhaustive]
 pub enum Adjustment {
     /// The file uses its gateway only when a direct connection fails (or as the program's
-    /// default says); my-cm always goes through it.
+    /// default says); Asya Connect always goes through it.
     GatewayAlways,
-    /// The file shares drives; my-cm shares a folder the user chooses when connecting.
+    /// The file shares drives; Asya Connect shares a folder the user chooses when connecting.
     DrivesAsFolder,
-    /// The file plays sound on the remote computer; my-cm plays it here or not at all, and has
-    /// it off.
+    /// The file plays sound on the remote computer; Asya Connect plays it here or not at all, and
+    /// has it off.
     SoundOnRemoteOff,
-    /// The file sizes the screen as this computer's screen; my-cm fits it to the window.
+    /// The file sizes the screen as this computer's screen; Asya Connect fits it to the window.
     ScreenFitsWindow,
-    /// A Remmina SFTP connection is an SSH connection in my-cm, which has files too.
+    /// A Remmina SFTP connection is an SSH connection in Asya Connect, which has files too.
     SftpAsSsh,
     /// A Remmina tunnel to the tunnel host's own loopback address: the connection's host is
     /// `127.0.0.1` as the tunnel host sees it.
@@ -219,8 +219,8 @@ pub enum CredentialProblem {
     Keyring,
     /// Remote Desktop Manager encrypts it in a way it does not document.
     Undocumented,
-    /// An mRemoteNG file older than version 1.75 (format 2.6), whose encryption my-cm does not
-    /// read.
+    /// An mRemoteNG file older than version 1.75 (format 2.6), whose encryption Asya Connect does
+    /// not read.
     OldEncryption,
     /// An mRemoteNG cipher other than AES-GCM (Serpent, Twofish, CCM, EAX).
     UnsupportedCipher,
@@ -231,7 +231,7 @@ pub enum CredentialProblem {
     Unusable,
     /// A key passphrase for a connection that names no key file.
     NoKeyFile,
-    /// A smart card PIN: my-cm asks for it when the card is used.
+    /// A smart card PIN: Asya Connect asks for it when the card is used.
     SmartCardPin,
 }
 
@@ -248,17 +248,17 @@ pub struct Skipped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// A protocol my-cm does not have (Telnet, SPICE, a web page…).
+    /// A protocol Asya Connect does not have (Telnet, SPICE, a web page…).
     UnsupportedProtocol {
         /// The protocol as the file names it.
         protocol: Label,
     },
     /// No host is set.
     NoHost,
-    /// The server is a local socket (Remmina's `unix://` for VNC), which my-cm does not
+    /// The server is a local socket (Remmina's `unix://` for VNC), which Asya Connect does not
     /// connect to.
     LocalSocket,
-    /// The host is not a host name or an address my-cm takes.
+    /// The host is not a host name or an address Asya Connect takes.
     Host {
         /// What is wrong.
         problem: FieldProblem,
@@ -292,7 +292,7 @@ pub enum SkipReason {
         jump: Label,
     },
     /// Its jump hosts go round in a circle, or are more than
-    /// [`my_cm_model::MAX_JUMP_HOPS`] deep.
+    /// [`asya_connect_model::MAX_JUMP_HOPS`] deep.
     JumpChain,
     /// An `ssh_config` chain of jump hosts that one connection per hop cannot say: a hop that is
     /// one of the file's hosts reaches it through other jump hosts than its own.
@@ -308,10 +308,10 @@ pub enum SkipReason {
         /// Why.
         problem: FileProblem,
     },
-    /// my-cm already has this connection ([`crate::Import::skip_present`]).
+    /// Asya Connect already has this connection ([`crate::Import::skip_present`]).
     AlreadyPresent {
-        /// The connection my-cm has.
-        existing: my_cm_model::ConnectionId,
+        /// The connection Asya Connect has.
+        existing: asya_connect_model::ConnectionId,
     },
     /// The import already holds [`crate::limits::MAX_ITEMS`] items.
     TooMany,
@@ -350,7 +350,7 @@ pub enum FileNote {
     /// Manager `Password`): whoever can read the file can read them. The interface suggests
     /// deleting it once the import is done.
     PasswordsInClearText,
-    /// The `.rdp` file is signed; my-cm does not check the signature, and reads it as any
+    /// The `.rdp` file is signed; Asya Connect does not check the signature, and reads it as any
     /// other file.
     SignatureNotChecked,
     /// The file's passwords could not be opened (the reason is on each connection).

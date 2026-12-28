@@ -9,10 +9,10 @@ use rustix::process::{
 #[derive(Debug, thiserror::Error)]
 pub enum HardenError {
     /// `prctl(PR_SET_DUMPABLE, 0)` failed.
-    #[error("my-cm could not stop other programs from reading its memory: {0}")]
+    #[error("Asya Connect could not stop other programs from reading its memory: {0}")]
     NotDumpable(#[source] rustix::io::Errno),
     /// `setrlimit(RLIMIT_CORE, 0)` failed.
-    #[error("my-cm could not turn its core dumps off: {0}")]
+    #[error("Asya Connect could not turn its core dumps off: {0}")]
     NoCoreDumps(#[source] rustix::io::Errno),
 }
 
@@ -29,7 +29,7 @@ pub enum HardenError {
 ///
 /// # Errors
 ///
-/// [`HardenError`] when the kernel refuses either; my-cm then does not start.
+/// [`HardenError`] when the kernel refuses either; Asya Connect then does not start.
 pub fn harden() -> Result<(), HardenError> {
     set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(HardenError::NotDumpable)?;
     setrlimit(
@@ -44,8 +44,8 @@ pub fn harden() -> Result<(), HardenError> {
 
 /// Raises the soft limit of open files to the hard limit, as far as the kernel allows: every
 /// watched source holds directory descriptors, and the default soft limit (1024 on most
-/// distributions) is a number from the days of `select`, which my-cm does not use. Returns the
-/// limit now in force.
+/// distributions) is a number from the days of `select`, which Asya Connect does not use. Returns
+/// the limit now in force.
 ///
 /// # Errors
 ///

@@ -42,11 +42,11 @@ use crate::wiped::WipedText;
 /// whenever an encoded message or answer changes.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// The longest server address, in bytes (`my_cm_hashivault::MAX_ADDRESS_LEN`).
+/// The longest server address, in bytes (`asya_connect_hashivault::MAX_ADDRESS_LEN`).
 pub const MAX_ADDRESS_LEN: usize = 2048;
-/// The longest namespace, mount or secret path, in bytes (`my_cm_hashivault::MAX_PATH_LEN`).
+/// The longest namespace, mount or secret path, in bytes (`asya_connect_hashivault::MAX_PATH_LEN`).
 pub const MAX_PATH_LEN: usize = 4096;
-/// The longest role or user name, in bytes (`my_cm_hashivault::MAX_SEGMENT_LEN`).
+/// The longest role or user name, in bytes (`asya_connect_hashivault::MAX_SEGMENT_LEN`).
 pub const MAX_NAME_LEN: usize = 512;
 /// The longest public key, in its wire encoding (an RSA key of 16,384 bits is about 2 KiB).
 pub const MAX_KEY_BYTES: usize = 8 * 1024;
@@ -62,23 +62,23 @@ pub const MAX_EXTENSION_NAME: usize = 128;
 /// The longest extension value a request names, in bytes. Shorter than the library's 1,024, for
 /// the packet; OpenSSH's own extensions have empty values.
 pub const MAX_EXTENSION_VALUE: usize = 256;
-/// The longest authorisation URL, in bytes (`my_cm_hashivault::oidc::MAX_AUTH_URL`).
+/// The longest authorisation URL, in bytes (`asya_connect_hashivault::oidc::MAX_AUTH_URL`).
 pub const MAX_AUTH_URL_LEN: usize = 16 * 1024;
 /// The longest credential handed to the helper (a token or a password), in bytes.
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
-/// The largest CA file handed to the helper, in bytes (`my_cm_hashivault::MAX_CA_FILE`).
+/// The largest CA file handed to the helper, in bytes (`asya_connect_hashivault::MAX_CA_FILE`).
 pub const MAX_CA_FILE_BYTES: usize = 1 << 20;
 /// The largest answer, in bytes: a KV answer is at most 1 MiB from the server, its field names
 /// escaped.
 pub const MAX_ANSWER_BYTES: usize = crate::secret_fd::MAX_SECRET_FD_BYTES;
-/// The most messages of Vault's kept in a failure (`my_cm_hashivault::MAX_SERVER_MESSAGES`).
+/// The most messages of Vault's kept in a failure (`asya_connect_hashivault::MAX_SERVER_MESSAGES`).
 pub const MAX_SERVER_MESSAGES: usize = 4;
 /// The longest message of Vault's kept, in bytes: 256 characters, each escaped as at most
 /// `\u{feff}`, and the `…` of a cut one.
 pub const MAX_SERVER_MESSAGE_BYTES: usize = 256 * 8 + 3;
 /// The longest description the helper gives of what it was reading, in bytes.
 pub const MAX_WHAT_LEN: usize = 64;
-/// The most fields of a KV secret (`my_cm_hashivault::MAX_FIELDS`).
+/// The most fields of a KV secret (`asya_connect_hashivault::MAX_FIELDS`).
 pub const MAX_FIELDS: usize = 4096;
 /// The longest field name, escaped, in bytes: 1,024 bytes from the server, each character
 /// written as at most an 8-byte escape.
@@ -87,33 +87,33 @@ pub const MAX_FIELD_NAME_BYTES: usize = 8 * 1024;
 pub const MAX_FIELD_VALUE_BYTES: usize = 1 << 20;
 /// The longest time stamp, in bytes (RFC 3339 with nanoseconds is 35).
 pub const MAX_TIME_LEN: usize = 64;
-/// The most custom metadata entries (`my_cm_hashivault::MAX_CUSTOM_METADATA`).
+/// The most custom metadata entries (`asya_connect_hashivault::MAX_CUSTOM_METADATA`).
 pub const MAX_METADATA_ENTRIES: usize = 256;
 /// The longest custom metadata key or value, escaped, in bytes.
 pub const MAX_METADATA_TEXT: usize = 4096;
-/// The most versions of a secret's metadata (`my_cm_hashivault::MAX_VERSIONS`).
+/// The most versions of a secret's metadata (`asya_connect_hashivault::MAX_VERSIONS`).
 pub const MAX_VERSIONS: usize = 10_000;
-/// The most names of a listing (`my_cm_hashivault::MAX_LIST_ENTRIES`).
+/// The most names of a listing (`asya_connect_hashivault::MAX_LIST_ENTRIES`).
 pub const MAX_LIST_ENTRIES: usize = 100_000;
 /// The longest name in a listing, in bytes.
 pub const MAX_LIST_NAME: usize = 4096;
-/// The largest certificate, in its wire encoding (`my_cm_hostkeys::MAX_KEY_BLOB`).
+/// The largest certificate, in its wire encoding (`asya_connect_hostkeys::MAX_KEY_BLOB`).
 pub const MAX_CERTIFICATE_BYTES: usize = 32 * 1024;
-/// The most principals of a signed certificate (`my_cm_hostkeys`' bound).
+/// The most principals of a signed certificate (`asya_connect_hostkeys`' bound).
 pub const MAX_CERTIFICATE_PRINCIPALS: usize = 256;
 /// The longest key id, extension or critical option name or value of a certificate, escaped, in
 /// bytes.
 pub const MAX_CERTIFICATE_TEXT: usize = 8 * 1024;
 /// The most extensions or critical options of a signed certificate.
 pub const MAX_CERTIFICATE_OPTIONS: usize = 64;
-/// The longest token, in bytes (`my_cm_hashivault::MAX_TOKEN_LEN`).
+/// The longest token, in bytes (`asya_connect_hashivault::MAX_TOKEN_LEN`).
 pub const MAX_TOKEN_BYTES: usize = 4096;
 /// The longest time to live taken from a server, in seconds: ten years
-/// (`my_cm_hashivault::MAX_TTL`).
+/// (`asya_connect_hashivault::MAX_TTL`).
 pub const MAX_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 /// The longest timeout a request may carry, in milliseconds: an hour.
 pub const MAX_TIMEOUT_MS: u32 = 3_600_000;
-/// The longest wait for the browser, in seconds (`my_cm_hashivault::MAX_CALLBACK_TIMEOUT`).
+/// The longest wait for the browser, in seconds (`asya_connect_hashivault::MAX_CALLBACK_TIMEOUT`).
 pub const MAX_OIDC_WAIT_SECS: u32 = 600;
 
 /// A namespace, mount path or secret path, as text the helper parses with the library's rules.
@@ -354,7 +354,7 @@ pub enum Credential {
     Password,
 }
 
-/// What the helper does: one request of `my_cm_hashivault`.
+/// What the helper does: one request of `asya_connect_hashivault`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     /// Read a KV version 2 secret: the newest version, or `version`. Answered with
@@ -474,7 +474,7 @@ pub struct SshSign {
     pub expected_ca: Option<KeyBytes>,
 }
 
-/// The extensions of a signing request (`my_cm_hashivault::Extensions`).
+/// The extensions of a signing request (`asya_connect_hashivault::Extensions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignExtensions {
     /// The role's defaults, granting no permission beyond these.
@@ -520,7 +520,7 @@ pub struct OidcSignIn {
     pub wait_secs: OidcWait,
 }
 
-/// The host a redirect URI names (`my_cm_hashivault::CallbackHost`).
+/// The host a redirect URI names (`asya_connect_hashivault::CallbackHost`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallbackHostKind {
     /// `localhost`: listeners on `127.0.0.1` and, where this computer has it, `::1`.
@@ -911,7 +911,7 @@ impl From<Lease> for LeaseWire {
     }
 }
 
-/// The kind of token (`my_cm_hashivault::TokenType`).
+/// The kind of token (`asya_connect_hashivault::TokenType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenKind {
     /// Renewable and revocable.
@@ -954,7 +954,7 @@ impl fmt::Display for ServerMessages {
     }
 }
 
-/// Why a request failed: the library's error kinds (`my_cm_hashivault::Error`), with Vault's
+/// Why a request failed: the library's error kinds (`asya_connect_hashivault::Error`), with Vault's
 /// messages escaped, and the helper's own. No variant holds a secret or a response body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum VaultFailure {
@@ -1018,8 +1018,10 @@ pub enum VaultFailure {
     /// The version asked for was destroyed.
     #[error("this version of the secret was destroyed")]
     VersionDestroyed,
-    /// The sign-in needs Vault's login MFA, which my-cm does not support yet.
-    #[error("the sign-in needs a second factor (login MFA), which my-cm does not support yet")]
+    /// The sign-in needs Vault's login MFA, which Asya Connect does not support yet.
+    #[error(
+        "the sign-in needs a second factor (login MFA), which Asya Connect does not support yet"
+    )]
     MfaRequired,
     /// The helper could not read the kernel's random number generator.
     #[error("the random number generator could not be read")]
@@ -1034,15 +1036,15 @@ pub enum VaultFailure {
     /// characters a header cannot carry).
     #[error("the credential is not one Vault takes")]
     CredentialRefused,
-    /// The answer is larger than my-cm's limits for the helper's answers.
-    #[error("Vault's answer is larger than my-cm can take")]
+    /// The answer is larger than Asya Connect's limits for the helper's answers.
+    #[error("Vault's answer is larger than Asya Connect can take")]
     AnswerTooLarge,
     /// A library error this build of the helper does not name.
     #[error("the request failed")]
     Other,
 }
 
-/// Why an address, namespace, path or name was refused (`my_cm_hashivault::AddressError`).
+/// Why an address, namespace, path or name was refused (`asya_connect_hashivault::AddressError`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum AddressProblem {
     /// Not `https://` (or `http://`).
@@ -1079,7 +1081,7 @@ pub enum AddressProblem {
     Other,
 }
 
-/// Why the TLS handshake failed (`my_cm_hashivault::TlsError`).
+/// Why the TLS handshake failed (`asya_connect_hashivault::TlsError`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum TlsProblem {
     /// Not signed by a trusted authority.
@@ -1140,7 +1142,7 @@ pub enum ConnectionProblem {
     Other,
 }
 
-/// What was being waited for (`my_cm_hashivault::Stage`).
+/// What was being waited for (`asya_connect_hashivault::Stage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum TimeoutStage {
     /// The TLS handshake.
@@ -1157,7 +1159,7 @@ pub enum TimeoutStage {
     Other,
 }
 
-/// What an HTTP error status means (`my_cm_hashivault::ServerErrorKind`).
+/// What an HTTP error status means (`asya_connect_hashivault::ServerErrorKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum ServerProblem {
     /// 400.
@@ -1193,7 +1195,7 @@ pub enum ServerProblem {
 }
 
 /// Why a certificate or a signing request was refused
-/// (`my_cm_hashivault::CertificateCheckError`).
+/// (`asya_connect_hashivault::CertificateCheckError`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum CertificateProblem {
     /// A principal that may not be.
@@ -1252,7 +1254,7 @@ pub enum CertificateProblem {
     Other,
 }
 
-/// Why an OIDC sign-in stopped (`my_cm_hashivault::OidcError`).
+/// Why an OIDC sign-in stopped (`asya_connect_hashivault::OidcError`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum OidcProblem {
     /// No authorisation URL.

@@ -349,8 +349,8 @@ text_type!(
 
 text_type!(
     /// The path of an SSH private key file the connection signs in with, as `IdentityFile` names
-    /// it: absolute, or starting with `~/`, 1 to 1,024 characters on one line. my-cm keeps only
-    /// the path; the key stays where it is and is read by the main process when it signs.
+    /// it: absolute, or starting with `~/`, 1 to 1,024 characters on one line. Asya Connect keeps
+    /// only the path; the key stays where it is and is read by the main process when it signs.
     ///
     /// A key path is a power ([`crate::Powers`]): a shared source could point it at any file of
     /// the user's. Whoever reads the file it names (M3) must therefore: use it only after the

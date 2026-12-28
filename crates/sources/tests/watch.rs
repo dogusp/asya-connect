@@ -10,8 +10,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use my_cm_model::{Connection, Host, Name, Protocol};
-use my_cm_sources::{
+use asya_connect_model::{Connection, Host, Name, Protocol};
+use asya_connect_sources::{
     Change, FsKind, ItemPath, Notice, POLL_INTERVAL, Source, WatchError, WatchMethod, Watcher,
     render_connection,
 };
@@ -88,11 +88,15 @@ async fn hidden_names_alone_give_no_notice() {
     let source = Source::open(dir.path());
     let mut watcher = Watcher::new(dir.path(), WatchMethod::Inotify).unwrap();
     watcher.watch(source.directories()).unwrap();
-    // my-cm's own temporary files are hidden; only the rename that ends a write counts.
-    fs::write(dir.path().join(".my-cm-tmp.x"), "partial").unwrap();
+    // Asya Connect's own temporary files are hidden; only the rename that ends a write counts.
+    fs::write(dir.path().join(".asya-connect-tmp.x"), "partial").unwrap();
     let quiet = tokio::time::timeout(Duration::from_millis(500), watcher.changed()).await;
     assert!(quiet.is_err(), "a hidden file gave a notice: {quiet:?}");
-    fs::rename(dir.path().join(".my-cm-tmp.x"), dir.path().join("web.toml")).unwrap();
+    fs::rename(
+        dir.path().join(".asya-connect-tmp.x"),
+        dir.path().join("web.toml"),
+    )
+    .unwrap();
     tokio::time::timeout(PATIENCE, watcher.changed())
         .await
         .unwrap()

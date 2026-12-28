@@ -2,7 +2,7 @@
 # Run with `cargo +nightly fuzz run <target>`; a workspace of its own, so the main workspace
 # builds on stable without libFuzzer.
 [package]
-name = "my-cm-fuzz"
+name = "asya-connect-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -15,17 +15,17 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-my-cm-broker = { path = "../crates/broker", features = ["fuzzing"] }
-my-cm-hashivault = { path = "../crates/hashivault", features = ["fuzzing"] }
-my-cm-hostkeys = { path = "../crates/hostkeys" }
-my-cm-import = { path = "../crates/import" }
-my-cm-ipc = { path = "../crates/ipc" }
-my-cm-platform = { path = "../crates/platform", features = ["fuzzing"] }
-my-cm-sources = { path = "../crates/sources" }
-my-cm-ssh-config = { path = "../crates/ssh-config", features = ["fuzzing"] }
-my-cm-terminal = { path = "../crates/terminal" }
-my-cm-terminal-wire = { path = "../crates/terminal-wire" }
-my-cm-vault = { path = "../crates/vault", features = ["fuzzing"] }
+asya-connect-broker = { path = "../crates/broker", features = ["fuzzing"] }
+asya-connect-hashivault = { path = "../crates/hashivault", features = ["fuzzing"] }
+asya-connect-hostkeys = { path = "../crates/hostkeys" }
+asya-connect-import = { path = "../crates/import" }
+asya-connect-ipc = { path = "../crates/ipc" }
+asya-connect-platform = { path = "../crates/platform", features = ["fuzzing"] }
+asya-connect-sources = { path = "../crates/sources" }
+asya-connect-ssh-config = { path = "../crates/ssh-config", features = ["fuzzing"] }
+asya-connect-terminal = { path = "../crates/terminal" }
+asya-connect-terminal-wire = { path = "../crates/terminal-wire" }
+asya-connect-vault = { path = "../crates/vault", features = ["fuzzing"] }
 # Passes a made-up password to the mRemoteNG reader (`import_mremoteng`); the version the
 # workspace uses.
 secrecy = { version = "0.10.3", default-features = false }
@@ -33,7 +33,7 @@ secrecy = { version = "0.10.3", default-features = false }
 # the version the workspace uses.
 postcard = { version = "1.2.0", default-features = false }
 # Builds and signs certificates with fuzzed fields and a fixed test CA (`ssh_cert_fields`,
-# `krl_parse`); the version `my-cm-hostkeys` uses.
+# `krl_parse`); the version `asya-connect-hostkeys` uses.
 ssh-key = { version = "=0.7.1", default-features = false, features = ["alloc", "ed25519"] }
 
 [[bin]]

@@ -24,7 +24,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Child, Command, ExitCode};
 use std::time::Duration;
 
-use my_cm_ipc::{
+use asya_connect_ipc::{
     AsyncMainEndpoint, BufferGeometry, BufferId, Channel, Error, FdRejection, FromWorker,
     LandlockStatus, MAX_FDS_PER_PACKET, MAX_PACKET_BYTES, MainCommand, NamespaceStatus,
     PROTOCOL_VERSION, PixelFormat, SandboxReport, SocketId, WorkerEndpoint, WorkerEvent,
@@ -501,10 +501,10 @@ fn worker_hostile(channel: Channel) -> TestResult {
         &[],
     )?;
     // A frame for a buffer the main process never got.
-    let rect = my_cm_ipc::DamageRect::new(0, 0, 1, 1).ok_or("rect")?;
+    let rect = asya_connect_ipc::DamageRect::new(0, 0, 1, 1).ok_or("rect")?;
     let damage = FromWorker::Damage {
         buffer: id,
-        rects: my_cm_ipc::BoundedVec::new(vec![rect])?,
+        rects: asya_connect_ipc::BoundedVec::new(vec![rect])?,
     };
     raw_send(&channel, &damage.encode()?, &[])?;
     // And one valid buffer to show the channel still works.

@@ -1,6 +1,6 @@
 import QtQuick
 import QtTest
-import MyCm
+import AsyaConnect
 
 // The connection pane against real sources (TestLibrary: temporary folders read and watched by
 // the library, as in the program): sections, live changes by another writer, the keyboard, the
@@ -348,7 +348,7 @@ Item {
         }
 
         // The review's probe (2026-12-22): a folder deleted right after an item in it was
-        // refused for holding "1 file my-cm does not show" (the item's own hidden name), and
+        // refused for holding "1 file Asya Connect does not show" (the item's own hidden name), and
         // that failure made the item's delete final. Now both go, and Undo brings both back,
         // the folder first.
         function test_a_folder_deleted_after_an_item_in_it_comes_back_with_it() {

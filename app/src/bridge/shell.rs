@@ -4,9 +4,9 @@
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use asya_connect_platform::instance::ActivationRequest;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use my_cm_platform::instance::ActivationRequest;
 
 use crate::bridge::qtglue;
 use crate::desktop;
@@ -236,7 +236,7 @@ impl qobject::Shell {
         });
     }
 
-    /// A later start, or the desktop, asked the running my-cm for something.
+    /// A later start, or the desktop, asked the running Asya Connect for something.
     pub fn handle_request(self: Pin<&mut Self>, request: &ActivationRequest) {
         let response = desktop::respond(&request.request);
         let data = &request.platform_data;

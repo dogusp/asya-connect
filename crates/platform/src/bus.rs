@@ -72,20 +72,20 @@ pub struct SessionBus {
     connection: zbus::Connection,
 }
 
-/// How long connecting to the session bus may take before my-cm goes on without it.
+/// How long connecting to the session bus may take before Asya Connect goes on without it.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why there is no session bus.
 ///
-/// Without one my-cm runs alone: no single instance, the default look. The `Display` text says
-/// so in plain words; the source chain has the technical details for the log.
+/// Without one Asya Connect runs alone: no single instance, the default look. The `Display` text
+/// says so in plain words; the source chain has the technical details for the log.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BusError {
     /// There is no session bus to connect to, or it refused the connection.
     #[error(
-        "there is no D-Bus session bus, so my-cm cannot tell another my-cm that it started and \
-         cannot read the desktop's light or dark setting"
+        "there is no D-Bus session bus, so Asya Connect cannot tell another Asya Connect that it \
+         started and cannot read the desktop's light or dark setting"
     )]
     Unavailable {
         /// What D-Bus said.
@@ -94,11 +94,11 @@ pub enum BusError {
     },
     /// The session bus did not finish the connection in time.
     #[error(
-        "the D-Bus session bus did not answer within {} ms, so my-cm runs without it",
+        "the D-Bus session bus did not answer within {} ms, so Asya Connect runs without it",
         waited.as_millis()
     )]
     TimedOut {
-        /// How long my-cm waited.
+        /// How long Asya Connect waited.
         waited: Duration,
     },
 }
@@ -158,8 +158,8 @@ impl SessionBus {
     ///
     /// # Errors
     ///
-    /// [`BusError`] when there is no session bus or it does not answer in time; my-cm then runs
-    /// without one.
+    /// [`BusError`] when there is no session bus or it does not answer in time; Asya Connect then
+    /// runs without one.
     pub async fn connect(address: &BusAddress) -> Result<Self, BusError> {
         Self::connect_with_timeout(address, DEFAULT_CONNECT_TIMEOUT).await
     }

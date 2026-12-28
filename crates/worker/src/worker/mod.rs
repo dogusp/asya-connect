@@ -1,8 +1,9 @@
-//! The worker's life, shared by `my-cm-worker` and the test-only `my-cm-test-worker` (each
-//! includes this folder with `#[path]`; it is not part of the library the main process links).
+//! The worker's life, shared by `asya-connect-worker` and the test-only `asya-connect-test-worker`
+//! (each includes this folder with `#[path]`; it is not part of the library the main process
+//! links).
 //!
-//! The flow is written once. `my-cm-worker` runs it with hooks that are all empty, so
-//! the shipped binary contains no misbehaviour at all; `my-cm-test-worker` passes hooks that
+//! The flow is written once. `asya-connect-worker` runs it with hooks that are all empty, so
+//! the shipped binary contains no misbehaviour at all; `asya-connect-test-worker` passes hooks that
 //! misbehave at the named points, so the tests prove how the main process handles each.
 
 pub(crate) mod channel;
@@ -15,9 +16,9 @@ use std::ffi::OsString;
 use std::os::fd::BorrowedFd;
 use std::process::ExitCode;
 
-use my_cm_ipc::{Channel, FatalKind, FatalReport, WorkerEndpoint};
-use my_cm_sandbox::Policy;
-use my_cm_worker::{CHANNEL_FD, Invocation, Role, exit_code};
+use asya_connect_ipc::{Channel, FatalKind, FatalReport, WorkerEndpoint};
+use asya_connect_sandbox::Policy;
+use asya_connect_worker::{CHANNEL_FD, Invocation, Role, exit_code};
 use rustix::process::{DumpableBehavior, Resource, Rlimit};
 
 /// The points where a test worker misbehaves. Every method does nothing by default.
@@ -57,13 +58,13 @@ fn no_core_dumps() -> rustix::io::Result<()> {
 
 /// The worker's `main`: hygiene first, then the role from the command line, then its life.
 pub(crate) fn run(hooks: &impl Hooks) -> ExitCode {
-    // The map writer `my_cm_sandbox::confine` starts from this executable for the namespace
+    // The map writer `asya_connect_sandbox::confine` starts from this executable for the namespace
     // wall: a fresh program that holds nothing of the worker's and must stay dumpable to write
     // its own ID maps, so it comes before everything else.
     if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(my_cm_sandbox::MAP_WRITER_ROLE))
+        == Some(std::ffi::OsStr::new(asya_connect_sandbox::MAP_WRITER_ROLE))
     {
-        return ExitCode::from(my_cm_sandbox::run_map_writer());
+        return ExitCode::from(asya_connect_sandbox::run_map_writer());
     }
     // The role is read before anything is held: it decides whether the process may stay
     // dumpable. Reading the command line holds nothing; a command line that is not the
@@ -71,8 +72,8 @@ pub(crate) fn run(hooks: &impl Hooks) -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let invocation = Invocation::parse(args);
     // The portal helper must stay dumpable for the portal to accept its calls (it holds no
-    // secret, `my_cm_platform::portal`); it only gets no core dumps. Every other role is made
-    // non-dumpable.
+    // secret, `asya_connect_platform::portal`); it only gets no core dumps. Every other role is
+    // made non-dumpable.
     let hygiene = match &invocation {
         Ok(Invocation {
             role: Role::Portal, ..
@@ -92,14 +93,14 @@ pub(crate) fn run(hooks: &impl Hooks) -> ExitCode {
     };
     match invocation.role {
         // The broker's resolver helper: its own hardening, request and answer
-        // (`my_cm_broker::helper`), on the same descriptor.
-        Role::Resolver => my_cm_broker::run_resolver_helper(channel.into_fd()),
+        // (`asya_connect_broker::helper`), on the same descriptor.
+        Role::Resolver => asya_connect_broker::run_resolver_helper(channel.into_fd()),
         // The portal helper: its own handshake, confinement and protocol
-        // (`my_cm_platform::portal`), on the same descriptor.
-        Role::Portal => my_cm_platform::portal::run_portal_helper(channel.into_fd()),
+        // (`asya_connect_platform::portal`), on the same descriptor.
+        Role::Portal => asya_connect_platform::portal::run_portal_helper(channel.into_fd()),
         Role::Session => ExitCode::from(session_worker(hooks, invocation, channel)),
         // The vault-client helper: one request to a Vault or OpenBao server
-        // (`my_cm_ipc::vault`), confined as a session is.
+        // (`asya_connect_ipc::vault`), confined as a session is.
         Role::VaultClient => ExitCode::from(vault_client::run(hooks, invocation, channel)),
     }
 }
@@ -110,7 +111,7 @@ fn session_worker(hooks: &impl Hooks, invocation: Invocation, channel: Channel) 
     let endpoint = match WorkerEndpoint::handshake(channel) {
         Ok(endpoint) => endpoint,
         // The main process went away before the handshake ended (it cancelled the start).
-        Err(my_cm_ipc::Error::Closed) => return exit_code::SUCCESS,
+        Err(asya_connect_ipc::Error::Closed) => return exit_code::SUCCESS,
         // A version mismatch was already answered with this worker's version; anything else
         // cannot be reported on a channel that never came up.
         Err(_) => return exit_code::FATAL,
@@ -127,7 +128,7 @@ fn session_worker(hooks: &impl Hooks, invocation: Invocation, channel: Channel) 
         if invocation.allow_reduced_isolation {
             policy = policy.allow_reduced_isolation();
         }
-        my_cm_sandbox::confine(&policy)
+        asya_connect_sandbox::confine(&policy)
     };
     let report = match confined {
         Ok(report) => report,
