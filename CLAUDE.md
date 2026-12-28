@@ -174,8 +174,9 @@ skeleton.
   `io.github.dogusp.AsyaConnect` and the QML module; `ASYA_CONNECT_` for variables; `ASYC` and
   `asyc` where a format needs four bytes (the vault's magic `ASYCVLT`, the local state's SQLite
   application id); thread names short (`connect-core`), as Linux keeps 15 bytes of them. No
-  migration from the old names: nothing was released. The project folder stays
-  `/work/my-dev/my-cm`, as the owner's other renamed projects keep theirs.
+  migration from the old names: nothing was released. The project folder is
+  `/work/my-dev/asya-connect` (moved from `/work/my-dev/my-cm` on 2026-12-28, as the owner's
+  other renamed projects were).
 - **Rust, Linux only, native** (2026-12-16, the owner).
 - **The direction, approved by the owner** (2026-12-16); chosen for quality and safety, not for
   speed. Each point is measured in M0 and written into ARCHITECTURE with its numbers:
