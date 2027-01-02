@@ -25,9 +25,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, LocalFree, NTSTATUS, RtlNtStatusToDosError,
-    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, LocalFree, NTSTATUS,
+    RtlNtStatusToDosError, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -46,7 +46,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileFullDirectoryInfo, FileIdInfo, FileRemoteProtocolInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
     GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    ReOpenFile, SetFileInformationByHandle, UnlockFileEx,
+    ReOpenFile, SetFileInformationByHandle, SetFileTime, UnlockFileEx,
 };
 use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -210,6 +210,26 @@ pub(crate) fn reopen(file: BorrowedHandle<'_>, access: u32, flags: u32) -> io::R
     }
     // SAFETY: a new handle that nobody else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// What is written through this handle from now on does not change the file's time of change. The
+/// handle needs the right `FILE_WRITE_ATTRIBUTES`.
+pub(crate) fn keep_times(file: BorrowedHandle<'_>) -> io::Result<()> {
+    // All bits set: documented for this, and not a time.
+    let keep = FILETIME {
+        dwLowDateTime: u32::MAX,
+        dwHighDateTime: u32::MAX,
+    };
+    // SAFETY: the handle is open while borrowed; a null pointer says that a time is left alone, and
+    // `keep` is only read.
+    succeeded(unsafe {
+        SetFileTime(
+            file.as_raw_handle(),
+            ptr::null(),
+            ptr::null(),
+            &raw const keep,
+        )
+    })
 }
 
 // Looking.

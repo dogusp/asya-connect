@@ -1,0 +1,5 @@
+aws ssm start-session --target %n --parameters 'portNumber=%p'
+web-01.example.internal
+web-01
+maria
+cluster

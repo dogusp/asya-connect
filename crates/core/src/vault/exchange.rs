@@ -236,7 +236,7 @@ impl Talk<'_> {
 
     /// Hands over a connection to the server.
     fn give_server(&mut self, socket: BrokeredSocket) -> Result<(), Error> {
-        let Handover { handles, relay } = hand_over(socket)?;
+        let Handover { handles, relay, .. } = hand_over(socket)?;
         let id = self.next_id();
         self.client
             .send_stream(id, StreamPurpose::Server, handles)?;
@@ -253,7 +253,7 @@ impl Talk<'_> {
     /// Hands over a connection that may be the browser's.
     fn give_browser(&mut self, accepted: Accepted) -> Result<(), Error> {
         let Accepted { socket, place } = accepted;
-        let Handover { handles, relay } = hand_over(socket)?;
+        let Handover { handles, relay, .. } = hand_over(socket)?;
         let id = self.next_id();
         match relay {
             None => self.client.send_browser_stream(id, handles, place),

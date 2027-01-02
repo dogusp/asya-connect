@@ -712,7 +712,7 @@ impl Supervisor {
         let id = SocketId(self.next_stream);
         self.next_stream = self.next_stream.wrapping_add(1);
         self.endpoint
-            .send_stream(id, handover.handles)
+            .send_stream(id, handover.kind, handover.handles)
             .map_err(|error| match error {
                 // Too many that the worker took already wait to be closed here.
                 Error::Io(busy) if busy.kind() == std::io::ErrorKind::ResourceBusy => {

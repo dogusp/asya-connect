@@ -569,6 +569,12 @@ impl NewFile {
     pub fn signature(&self) -> Result<Signature, FsError> {
         Ok(entry_of(&self.file)?.signature)
     }
+
+    /// The open file itself, for what is written by somebody else: a download, whose handle a
+    /// session's worker gets. It was opened to be written only.
+    pub fn into_file(self) -> File {
+        self.file
+    }
 }
 
 /// "There is none" as an answer.

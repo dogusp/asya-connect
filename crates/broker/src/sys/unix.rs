@@ -33,7 +33,17 @@ pub(crate) fn is_taken(code: i32) -> bool {
     Errno::from_raw_os_error(code) == Errno::ADDRINUSE
 }
 
-/// Whether binding `::1` failed because this computer has no IPv6.
+/// Whether binding failed because this user may not have the port.
+pub(crate) fn is_forbidden(code: i32) -> bool {
+    matches!(Errno::from_raw_os_error(code), Errno::ACCESS | Errno::PERM)
+}
+
+/// Whether binding failed because the address is none of this computer's.
+pub(crate) fn is_not_here(code: i32) -> bool {
+    Errno::from_raw_os_error(code) == Errno::ADDRNOTAVAIL
+}
+
+/// Whether binding `::1` or `::` failed because this computer has no IPv6.
 pub(crate) fn has_no_ipv6(code: i32) -> bool {
     matches!(
         Errno::from_raw_os_error(code),
@@ -116,6 +126,10 @@ mod tests {
     fn binding() {
         assert!(is_taken(Errno::ADDRINUSE.raw_os_error()));
         assert!(!is_taken(Errno::ACCESS.raw_os_error()));
+        assert!(is_forbidden(Errno::ACCESS.raw_os_error()));
+        assert!(!is_forbidden(Errno::ADDRINUSE.raw_os_error()));
+        assert!(is_not_here(Errno::ADDRNOTAVAIL.raw_os_error()));
+        assert!(!is_not_here(Errno::ACCESS.raw_os_error()));
         assert!(has_no_ipv6(Errno::AFNOSUPPORT.raw_os_error()));
         assert!(has_no_ipv6(Errno::ADDRNOTAVAIL.raw_os_error()));
         assert!(!has_no_ipv6(Errno::ADDRINUSE.raw_os_error()));

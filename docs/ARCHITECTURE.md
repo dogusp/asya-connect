@@ -159,6 +159,9 @@ the user configured for that connection.
 A `ProxyCommand` is a child of the main process, run without a shell after approval and not confined:
 it is the user's own program (docs/SSH.md 6.2).
 
+The broker also carries ways (jump hosts, proxy commands, displays), at most 320 relays and ways for a
+session, and runs the approved proxy command.
+
 **The broker** (`crates/broker`, 2026-12-22) connects by Happy Eyeballs v2 (RFC 8305): AAAA and
 A looked up in parallel through the system resolver (`getaddrinfo`, so `/etc/hosts`, nsswitch and
 systemd-resolved apply), on Linux each family in its own short-lived resolver helper process

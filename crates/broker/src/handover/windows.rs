@@ -5,20 +5,21 @@
 use std::io;
 use std::net::TcpStream;
 
-use asya_connect_ipc::StreamHandles;
+use asya_connect_ipc::{StreamHandles, StreamKind};
 
 use super::Handover;
-use crate::raw::{self, Way};
+use crate::raw::{self, Direction, OtherEnd};
 use crate::relay::Relay;
 
 pub(super) fn hand_over(stream: TcpStream) -> io::Result<Handover> {
     // Registering a handle outside a runtime would panic.
     tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-    let (down, workers_down) = raw::pipe(Way::Down)?;
-    let (up, workers_up) = raw::pipe(Way::Up)?;
+    let (down, workers_down) = raw::pipe(Direction::Down, OtherEnd::Worker)?;
+    let (up, workers_up) = raw::pipe(Direction::Up, OtherEnd::Worker)?;
     stream.set_nonblocking(true)?;
     let server = tokio::net::TcpStream::from_std(stream)?;
     Ok(Handover {
+        kind: StreamKind::Server,
         handles: StreamHandles::from_pipes(workers_down, workers_up),
         relay: Some(Relay::between(
             server,
@@ -49,8 +50,8 @@ mod tests {
     /// A worker can do with each pipe only what it is for, and no other process gets one.
     #[test]
     fn a_worker_reads_one_pipe_and_writes_the_other() {
-        let (down, workers_down) = raw::pipe(Way::Down).unwrap();
-        let (up, workers_up) = raw::pipe(Way::Up).unwrap();
+        let (down, workers_down) = raw::pipe(Direction::Down, OtherEnd::Worker).unwrap();
+        let (up, workers_up) = raw::pipe(Direction::Up, OtherEnd::Worker).unwrap();
         for handle in [&down, &workers_down, &up, &workers_up] {
             assert!(!is_inherited(handle));
         }

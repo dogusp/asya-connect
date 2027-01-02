@@ -20,6 +20,10 @@ use crate::raw::{not_inherited, set_option};
 
 pub(crate) use crate::raw::interface_index;
 
+/// Whether another program can listen on `127.0.0.1` while this one listens on the same port of every
+/// address. Not here, with `SO_EXCLUSIVEADDRUSE`.
+pub(crate) const EVERY_ADDRESS_LEAVES_LOOPBACK: bool = false;
+
 /// The error code when there is none to give: `ERROR_GEN_FAILURE`, "a device attached to the
 /// system is not functioning".
 pub(crate) const NO_CODE: i32 = 31;
@@ -45,7 +49,18 @@ pub(crate) fn is_taken(code: i32) -> bool {
     matches!(code, WSAEADDRINUSE | WSAEACCES)
 }
 
-/// Whether binding `::1` failed because this computer has no IPv6.
+/// Whether binding failed because this user may not have the port. Every user may have every port here; the
+/// code that says "no right" elsewhere means that the port is somebody's ([`is_taken`]).
+pub(crate) fn is_forbidden(_code: i32) -> bool {
+    false
+}
+
+/// Whether binding failed because the address is none of this computer's.
+pub(crate) fn is_not_here(code: i32) -> bool {
+    code == WSAEADDRNOTAVAIL
+}
+
+/// Whether binding `::1` or `::` failed because this computer has no IPv6.
 pub(crate) fn has_no_ipv6(code: i32) -> bool {
     matches!(code, WSAEAFNOSUPPORT | WSAEADDRNOTAVAIL)
 }
@@ -172,6 +187,15 @@ mod tests {
         for code in [WSAECONNRESET, WSAEINVAL, WSAEACCES] {
             assert!(!is_out_of_room(code));
         }
+    }
+
+    #[test]
+    fn binding() {
+        assert!(is_taken(WSAEADDRINUSE));
+        assert!(is_taken(WSAEACCES));
+        assert!(!is_forbidden(WSAEACCES));
+        assert!(is_not_here(WSAEADDRNOTAVAIL));
+        assert!(!is_not_here(WSAEADDRINUSE));
     }
 
     #[test]

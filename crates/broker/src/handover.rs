@@ -8,7 +8,7 @@
 
 use std::io;
 
-use asya_connect_ipc::StreamHandles;
+use asya_connect_ipc::{StreamHandles, StreamKind};
 
 use crate::relay::Relay;
 use crate::socket::BrokeredSocket;
@@ -17,15 +17,19 @@ use crate::socket::BrokeredSocket;
 #[cfg_attr(windows, path = "handover/windows.rs")]
 mod system;
 
-/// A connection, ready for one worker.
+/// A connection, ready for one worker: to a server ([`hand_over`]), or to something that this process
+/// carries it to ([`Way`](crate::Way)).
 #[derive(Debug)]
 pub struct Handover {
+    /// What is at the other end, which goes with the handles: the worker checks that they are of this
+    /// kind.
+    pub kind: StreamKind,
     /// What the worker gets: send it with `asya_connect_ipc::AsyncMainEndpoint::send_stream`, or
     /// through `UntakenStreams` to a helper.
     pub handles: StreamHandles,
     /// What must run here for as long as the connection lives, where the worker does not get the
-    /// socket itself. Start it among the session's [`Relays`](crate::Relays) once the handles were
-    /// sent; drop it if they could not be.
+    /// socket itself; never for an end of a way, which the way itself carries. Start it among the
+    /// session's [`Relays`](crate::Relays) once the handles were sent; drop it if they could not be.
     pub relay: Option<Relay>,
 }
 
@@ -43,7 +47,7 @@ pub struct Handover {
 ///
 /// let id = asya_connect_ipc::SocketId(1);
 /// let handover = hand_over(socket)?;
-/// endpoint.send_stream(id, handover.handles)?;
+/// endpoint.send_stream(id, handover.kind, handover.handles)?;
 /// if let Some(relay) = handover.relay {
 ///     // The session's own: they end with it.
 ///     relays.start(relay, move |why| async move {

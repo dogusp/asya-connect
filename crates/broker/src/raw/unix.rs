@@ -1,10 +1,14 @@
-//! Linux and macOS: `getaddrinfo(3)`, which no safe wrapper covers.
+//! Linux and macOS: `getaddrinfo(3)`, which no safe wrapper covers, and starting a program (`process`).
 
 use std::ffi::{CString, c_int};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::error::Family;
+
+#[cfg_attr(target_os = "linux", path = "linux_process.rs")]
+#[cfg_attr(target_os = "macos", path = "macos_process.rs")]
+pub(crate) mod process;
 
 /// Why `getaddrinfo` gave no list: its own code, and `errno`, which means something for
 /// `EAI_SYSTEM` alone.

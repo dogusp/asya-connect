@@ -32,6 +32,7 @@
 //! | Nothing is replaced unasked | `RENAME_NOREPLACE` | `RENAME_EXCL` | the rename refuses |
 //! | Two programs are never at it at once ([`LockFile`]) | `flock` | `flock` | `LockFileEx` |
 //! | A lock is gone when its program is | at once | at once | soon ("depends upon available system resources") |
+//! | A download is marked as one ([`mark_downloaded`]) | nothing looks for a mark | `com.apple.quarantine` | `Zone.Identifier` |
 //!
 //! Administrators are not kept out on any system, and neither are other programs of the same user.
 //!
@@ -78,6 +79,7 @@ mod flush;
 mod folder;
 mod folders;
 mod lock;
+mod mark;
 mod name;
 mod path;
 #[cfg(windows)]
@@ -97,6 +99,7 @@ pub use flush::Synced;
 pub use folder::{Folder, NewFile, Privacy, Replace, Written};
 pub use folders::{Folders, home};
 pub use lock::{LockFile, Mode};
+pub use mark::{Marked, mark_downloaded};
 pub use name::{FileName, NameProblem, RawName};
 pub use path::{Place, check_program, place_of, read_file};
 #[cfg(windows)]

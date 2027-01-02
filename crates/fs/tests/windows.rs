@@ -17,7 +17,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use asya_connect_fs::{
-    EntryKind, FileName, Folder, FsError, Others, Privacy, Replace, Synced, check_program, home,
+    EntryKind, FileName, Folder, FsError, Marked, Others, Privacy, Replace, Synced, check_program,
+    home, mark_downloaded,
 };
 use common::{MAX, name, names, private, text};
 
@@ -261,4 +262,58 @@ fn a_folder_in_the_users_profile_is_private() {
 fn programs_of_windows_can_be_started() {
     let system = std::env::var_os("SystemRoot").unwrap();
     check_program(&Path::new(&system).join("System32").join("cmd.exe")).unwrap();
+}
+
+/// What Explorer and Office read beside a file.
+fn mark_of(path: &Path) -> Option<String> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    fs::read_to_string(stream).ok()
+}
+
+const MARK: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+
+#[test]
+fn a_new_file_is_marked_while_it_is_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let file = folder.create_file(&name("new.part")).unwrap().into_file();
+    assert_eq!(mark_downloaded(&file).unwrap(), Marked::Yes);
+    assert_eq!(
+        mark_of(&root.path().join("new.part")).as_deref(),
+        Some(MARK)
+    );
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    drop(file);
+    // It goes with the file.
+    folder
+        .rename_new(&name("new.part"), &folder, &name("new.exe"))
+        .unwrap();
+    assert_eq!(mark_of(&root.path().join("new.exe")).as_deref(), Some(MARK));
+}
+
+#[test]
+fn a_mark_that_warns_as_much_stays_and_any_other_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    fs::write(&path, b"text").unwrap();
+    let changed = fs::metadata(&path).unwrap().modified().unwrap();
+    let mark = || {
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        mark_downloaded(&file).unwrap()
+    };
+    assert_eq!(mark(), Marked::Yes);
+    assert_eq!(mark_of(&path).as_deref(), Some(MARK));
+    assert_eq!(fs::read(&path).unwrap(), b"text");
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), changed);
+    let stream = root.path().join("file:Zone.Identifier");
+    let browser_s = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.org/file\r\n";
+    for (there, after) in [
+        (browser_s, browser_s),
+        ("[ZoneTransfer]\r\nZoneId=0\r\n", MARK),
+    ] {
+        fs::write(&stream, there).unwrap();
+        assert_eq!(mark(), Marked::Yes);
+        assert_eq!(mark_of(&path).as_deref(), Some(after));
+    }
 }

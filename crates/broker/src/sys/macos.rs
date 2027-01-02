@@ -14,9 +14,15 @@ mod unix;
 
 pub(crate) use raw::interface_index;
 pub(crate) use unix::{
-    INVALID, NO_CODE, failure, has_no_ipv6, is_out_of_room, is_taken, only_ipv6, prepare_listener,
-    silent_peer_end,
+    INVALID, NO_CODE, failure, has_no_ipv6, is_forbidden, is_not_here, is_out_of_room, is_taken,
+    only_ipv6, prepare_listener, silent_peer_end,
 };
+
+/// Whether another program can listen on `127.0.0.1` while this one listens on the same port of every
+/// address. Here it can, as `SO_REUSEADDR` compares addresses to the letter on BSD, and the more exact
+/// address gets the connections. The same holds for each other address of this computer, which is not
+/// guarded against: programs of this computer are set to the loopback ones.
+pub(crate) const EVERY_ADDRESS_LEAVES_LOOPBACK: bool = true;
 
 /// Sets how a connection notices a peer that went silent: keep-alive while it is idle (rustix sets
 /// the idle time with `TCP_KEEPALIVE`, this system's name for it), and a limit for data nobody

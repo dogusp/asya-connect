@@ -9,6 +9,7 @@ use crate::error::Family;
 use crate::folder::check::{Asked, Grant, Make, check};
 use crate::folder::listing::entries_in;
 use crate::helper::{decode_answer, encode_answer};
+use crate::program::{Tokens, words};
 
 /// What a resolver helper's answer to a request for `family` decodes to: `None` if it is refused,
 /// `Some(None)` for "no address" or a failure, `Some(Some(addresses))` for addresses.
@@ -76,4 +77,28 @@ pub fn check_folder_request(request: &FolderRequest) {
 /// or `None` if it is damaged.
 pub fn read_folder_listing(bytes: &[u8]) -> Option<usize> {
     entries_in(bytes, false).ok().map(|entries| entries.len())
+}
+
+/// Reads a proxy command with these values: whatever they are, they change no word but the one they stand
+/// in, and make no option of it.
+pub fn check_proxy_command(command: &str, tokens: &Tokens<'_>) {
+    let Ok(read) = words(command, tokens) else {
+        return;
+    };
+    let harmless = Tokens {
+        host: "x",
+        typed: "x",
+        port: 1,
+        user: "x",
+        alias: tokens.alias.map(|_| "x"),
+    };
+    let written = words(command, &harmless).unwrap_or_default();
+    assert_eq!(read.len(), written.len());
+    assert_eq!(read.first(), written.first());
+    let pieces = command.split([' ', '\t']).filter(|piece| !piece.is_empty());
+    assert!(read.len() <= pieces.count());
+    for (word, written) in read.iter().zip(&written) {
+        assert_eq!(word.starts_with('-'), written.starts_with('-'));
+        assert!(!word.contains(|c: char| c.is_control() && c != '\t'));
+    }
 }

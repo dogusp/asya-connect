@@ -24,6 +24,9 @@ futures-util = { workspace = true, features = ["alloc"] }
 asya-connect-ipc = { path = "../ipc" }
 # The rules for the names a worker asks for in its session's folders (`FileName::portable`).
 asya-connect-fs = { path = "../fs" }
+# What a proxy command writes to its standard error is made plain with the same rules as all text that
+# a server may have written (`text::plain`).
+asya-connect-terminal-wire = { path = "../terminal-wire" }
 thiserror.workspace = true
 # Non-blocking connects on the reactor, timers, the blocking pool for starting helpers, the
 # semaphore that bounds how many lookups run at once, and the relay's copying (`io-util`).
@@ -33,12 +36,14 @@ tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # `getaddrinfo(3)`, the system resolver, called once per address family (Linux: in the resolver
-# helper), which rustix does not wrap; on macOS also `if_nametoindex` and one socket option.
+# helper), which rustix does not wrap; on macOS also `if_nametoindex`, one socket option and
+# `posix_spawn`, and on Linux `close_range`, for starting a proxy command.
 libc.workspace = true
 # Socket options (keep-alive, TCP_USER_TIMEOUT, IPV6_V6ONLY) and errno classification; on Linux also
 # the interface-name lookup of IPv6 zone ids, the helper's socket pair and its hardening
-# (no_new_privs, non-dumpable, resource limits), without unsafe code of our own.
-rustix = { workspace = true, features = ["std", "net", "process", "thread"] }
+# (no_new_privs, non-dumpable, resource limits), without unsafe code of our own; and for a proxy
+# command whether its file may be run (`fs`), and the end of its process group.
+rustix = { workspace = true, features = ["std", "fs", "net", "process", "thread"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Starts the resolver helper: clone3 with a pidfd, a cleared environment, only the given
@@ -50,7 +55,8 @@ asya-connect-sandbox = { path = "../sandbox" }
 getrandom = { workspace = true, features = ["std"] }
 # Winsock's options and `GetAddrInfoExW`, interface names, and pipes only this user can open; and for
 # a session's folders `NtCreateFile` and `NtSetInformationFile`, the only calls that take a name
-# relative to an open folder, and `NtQueryObject` (rights and number of handles).
+# relative to an open folder, and `NtQueryObject` (rights and number of handles); and the job and the
+# list of handles that a proxy command is started with.
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -63,8 +69,8 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
-    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }
@@ -79,19 +85,28 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time", "macros", "test-util", "io-util", "signal"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# A folder that Windows takes for a cloud's, for a test of what OneDrive keeps.
-windows-sys = { workspace = true, features = ["Win32_Storage_CloudFilters", "Win32_System_Memory"] }
+# A folder that Windows takes for a cloud's, for a test of what OneDrive keeps; and Windows' own
+# reading of a command line (`Win32_UI_Shell`).
+windows-sys = { workspace = true, features = [
+    "Win32_Storage_CloudFilters",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["std", "net", "fs", "pipe"] }
 
-# Both re-execute their own binary (Linux: as the resolver helper; `handover`, on every system, as a
-# session worker), which the libtest harness cannot do, so they have their own `main` (as
-# crates/ipc's `child_process`).
+# All re-execute their own binary (Linux: as the resolver helper; on every system `handover` as a
+# session worker and `program` as a proxy command), which the libtest harness cannot do, so they have
+# their own `main` (as crates/ipc's `child_process`).
 [[test]]
 name = "connect"
 harness = false
 
 [[test]]
 name = "handover"
+harness = false
+
+[[test]]
+name = "program"
 harness = false

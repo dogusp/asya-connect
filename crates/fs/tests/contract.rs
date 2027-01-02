@@ -12,8 +12,8 @@ mod common;
 use std::ops::ControlFlow;
 
 use asya_connect_fs::{
-    EntryKind, FileName, Folder, FsError, Mode, Privacy, Replace, Rights, Synced, VolumeKind,
-    place_of, read_file,
+    EntryKind, FileName, Folder, FsError, Marked, Mode, Privacy, Replace, Rights, Synced,
+    VolumeKind, mark_downloaded, place_of, read_file,
 };
 use common::{MAX, name, names, private, text};
 
@@ -437,4 +437,18 @@ fn a_version_is_that_of_the_contents() {
         !first.signature.same_contents(&second.signature),
         "another file"
     );
+}
+
+/// Whatever the system and the disk make of it, the file is the same one and takes its content after.
+#[test]
+fn a_file_that_was_marked_is_written_as_any_other() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let mut file = folder.create_file(&name("new")).unwrap().into_file();
+    let marked = mark_downloaded(&file).unwrap();
+    assert_eq!(marked == Marked::NotOffered, cfg!(target_os = "linux"));
+    std::io::Write::write_all(&mut file, b"content").unwrap();
+    drop(file);
+    assert_eq!(text(&folder, &name("new")).unwrap(), "content");
+    assert_eq!(names(&folder), ["new"]);
 }

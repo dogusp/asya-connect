@@ -3,7 +3,7 @@
 //! or from a share's server, which is as untrusted as any.
 
 /// What browsers write for a file from the internet.
-pub(crate) const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+pub(super) const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
 /// Whether a mark says of itself that the file is from the internet (zone 3) or from a place that is
 /// not to be trusted (zone 4), so that Windows warns about it at least as loudly as with [`MARK`].
@@ -11,7 +11,7 @@ pub(crate) const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 /// Read as Windows does (`GetPrivateProfileString`): the first `ZoneId` in the first `[ZoneTransfer]`,
 /// in any case, with blanks around it. Everything else is no such mark: another zone, a number that is
 /// no zone of Windows', text in another encoding. That one is replaced.
-pub(crate) fn warns(mark: &[u8]) -> bool {
+pub(super) fn warns(mark: &[u8]) -> bool {
     let mut lines = mark
         .split(|byte| matches!(byte, b'\r' | b'\n'))
         .map(<[u8]>::trim_ascii);

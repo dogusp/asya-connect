@@ -130,7 +130,7 @@ async fn session() -> Result<Session, Box<dyn std::error::Error>> {
 
     let (server, _) = listener.accept().await?;
     let handover = hand_over(connection.into_socket())?;
-    main.send_stream(ID, handover.handles)?;
+    main.send_stream(ID, handover.kind, handover.handles)?;
     let (say, ends) = mpsc::channel(1);
     if let Some(relay) = handover.relay {
         tokio::spawn(relay.run(move |why| async move {
@@ -248,7 +248,10 @@ fn child(args: &[String]) -> TestResult {
     worker.ready(system::REPORT)?;
     block_on(async {
         let mut worker = worker.into_async()?;
-        let MainCommand::Stream { id: ID, mut stream } = worker.recv().await? else {
+        let MainCommand::Stream {
+            id: ID, mut stream, ..
+        } = worker.recv().await?
+        else {
             return Err("expected the connection".into());
         };
         let talk = async {

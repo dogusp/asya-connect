@@ -1,0 +1,5 @@
+ssh -W [%h]:%p %r@jump.example.internal %k %%
+2001:db8::7
+web-01
+maria
+cluster

@@ -621,16 +621,17 @@ impl Way {
   `|`, `>`, `$(`, `&&` or `~` at the start of a word does not work here, and the editor says so when it is typed: "Asya Connect runs this without a shell. Put a script around it."
 - **The tokens** are those of OpenSSH's `expand_proxy_command` [ossh-connect]: `%h` the host, `%n` the host as given, `%p`, `%r` the user, `%k` the host-key alias or else `%n` (its manual leaves that one out), `%%`. Any other is refused, `%u` too, as there.
   For a saved connection `%n` is the same as `%h`: its `host`. **Never the connection's own name**: that is not in the digest of its powers, so whoever may write a shared source could rename it to an option and change an approved command. In quick connect through `~/.ssh/config` it is what the user typed.
-- **A value that begins with `-` is refused**, wherever in its word it stands, as the program could read it as an option (CVE-2023-51385 was of this kind). The user, the host and the alias are checked when they are read, too; this does not rely on it.
+- **A value that begins with `-` is refused**, wherever in its word it stands, as the program could read it as an option (CVE-2023-51385 was of this kind). The user, the host and the alias are checked when they are read, too; this does not rely on it. A value that is empty or holds a control character is refused too, and on Windows one that begins with `/`. The program's own name may have no token but `%%`.
 - **Which program**: the first word is made into a full path before anything starts, and that path is what is started. A word with a divider must be a full path; any other is looked for in the folders of `PATH` that are full paths, **never in the current folder** and never, on Windows, beside our program.
   On Windows the name that was found is looked at again as the disk has it: without the dots and spaces at its end, which Windows ignores, it must end in `.exe` or `.com`. **Never `.bat` or `.cmd`**, whose arguments `cmd.exe` reads a second time (CVE-2024-24576, and CVE-2024-43402 for `x.bat. `). A word without an ending gets `.exe`. It starts in the home folder.
-- Its environment is the main process's without `ASYA_CONNECT_*`, the activation tokens and `LD_PRELOAD`-like variables of our package (AppImage, Flatpak: the host's values are put back). In a Flatpak it runs inside the sandbox of the package, where most such programs do not exist: the error says so.
+- Its environment is the main process's without `ASYA_CONNECT_*`, the activation tokens and `LD_PRELOAD`-like variables of our package. None has to be put back, as our packages set none that the user had; the AppImage's own (`APPIMAGE`, `APPDIR`, `ARGV0`, `OWD`) are left out. In a Flatpak it runs inside the sandbox of the package, where most such programs do not exist: the error says so.
 - Standard input and output go through `Way::to`; standard error line by line into the log, 200 lines of 500 bytes, made plain.
-- It ends when the connection does: its input is closed, after 2 s its group is ended (Linux and macOS: own process group, `SIGTERM`, then `SIGKILL` after 2 s; Windows: a job with kill-on-close, which also holds when we die).
+- It ends when the connection does: its input is closed, after 2 s its group is ended (Linux and macOS: own process group, `SIGTERM`, then `SIGKILL` after 2 s; Windows: a job with kill-on-close, which also holds when we die). On Windows nothing can be asked to end, so the job is ended after the first 2 s. A program that leaves its process group (`setsid`) is not ended.
 - `jump` and `proxy_command` exclude each other (source-format). A hop may have one: only the first of a way, as all others are reached through a channel.
 
 ```rust
 // crates/broker/src/program.rs, program/{unix,windows}.rs
+// As written it has `check` for the editor, and `run_proxy` may be called only for the very command the user approved: the broker does not ask.
 pub struct Tokens<'a> { pub host: &'a str, pub typed: &'a str, pub port: u16, pub user: &'a str, pub alias: Option<&'a str> }
 pub struct ProxyCommand { program: PathBuf, arguments: Vec<OsString> }
 impl ProxyCommand { pub fn new(command: &str, tokens: &Tokens<'_>) -> Result<Self, ProxyCommandError>; }      // finds the program, too
@@ -1180,7 +1181,7 @@ pub fn listen(on: ListenOn, port: u16, limits: Limits) -> Result<Listeners, List
 pub fn free_port_after(on: ListenOn, port: u16) -> Option<u16>;
 ```
 
-Windows: `SO_EXCLUSIVEADDRUSE`, as the sign-in's listener has. Ports under 1024 need rights on Linux; macOS gives them on all addresses only. The error says it. `listen_host` with a name: resolved it could mean anything, so the editor only takes addresses and `localhost`; `0.0.0.0` is every IPv4 address and `::` every address, as in docs/source-format.md.
+Windows: `SO_EXCLUSIVEADDRUSE`, as the sign-in's listener has. Ports under 1024 need rights on Linux; macOS gives them on all addresses only. The error says it. On macOS a tunnel on every address also listens on the loopback addresses, as another program could otherwise take them (to be measured); for a port under 1024 these are left out, as they take rights. `listen_host` with a name: resolved it could mean anything, so the editor only takes addresses and `localhost`; `0.0.0.0` is every IPv4 address and `::` every address, as in docs/source-format.md.
 
 Each connection: `Accepted` → `hand_over` → `TunnelConnection`, and the worker opens `direct-tcpip` (RFC 4254 section 7.2). The target is a name that the **server** resolves. If the server refuses, the program's connection is closed, and the row says why, at most once a second. Half closes are passed on both ways.
 

@@ -1,0 +1,4 @@
+sh -c 'nc %h %p | tee log' "a\"b" c\ d
+web-01.example.internal
+web-01
+maria

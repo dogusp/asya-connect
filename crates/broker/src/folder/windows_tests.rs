@@ -2,7 +2,7 @@
 //! handle is a test of `crates/sandbox`.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::symlink_file;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -24,6 +24,9 @@ use super::*;
 use crate::captured::Captured;
 use crate::folder::check::tests::{REFUSED, path, request};
 use crate::folder::{FolderReply, SessionFolders};
+
+/// What `asya_connect_fs` writes beside a file.
+const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
 /// A folder shared with a session, next to one that is not.
 struct Shared {
@@ -447,27 +450,7 @@ fn set_reparse_point_of(file: &File, buffer: &[u8]) {
 }
 
 fn try_reparse_point_of(file: &File, buffer: &[u8]) -> io::Result<()> {
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-    let mut returned = 0;
-    // SAFETY: the file is open; `buffer` is read only, as long as is said; nothing is written back.
-    let result = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            FSCTL_SET_REPARSE_POINT,
-            buffer.as_ptr().cast(),
-            u32::try_from(buffer.len()).unwrap(),
-            std::ptr::null_mut(),
-            0,
-            &raw mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    files::set_reparse_point(file.as_handle(), buffer)
 }
 
 #[test]

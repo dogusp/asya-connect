@@ -20,8 +20,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtSetInformationFile, RtlSetThreadPlaceholderCompatibilityMode,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-    OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_INVALID_DEVICE_REQUEST,
+    DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
+    NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_INVALID_DEVICE_REQUEST,
     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
     STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
@@ -30,11 +30,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TYPE_DISK, FileAttributeTagInfo, FileFullDirectoryInfo,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-    GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, ReOpenFile, SetFileTime,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE, ReOpenFile,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::{FSCTL_DELETE_REPARSE_POINT, FSCTL_GET_REPARSE_POINT};
-use windows_sys::Win32::System::SystemServices::FILE_NAMED_STREAMS;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::WindowsProgramming::{
     FILE_CREATED, PUBLIC_OBJECT_BASIC_INFORMATION,
 };
@@ -282,44 +282,25 @@ pub(crate) fn remove_reparse_point(file: BorrowedHandle<'_>) -> io::Result<()> {
     })
 }
 
-/// What is written through this handle from now on does not change the file's time of change. The
-/// handle needs the right `FILE_WRITE_ATTRIBUTES`.
-pub(crate) fn keep_times(file: BorrowedHandle<'_>) -> io::Result<()> {
-    // All bits set: documented for this, and not a time.
-    let keep = FILETIME {
-        dwLowDateTime: u32::MAX,
-        dwHighDateTime: u32::MAX,
-    };
-    // SAFETY: the handle is open while borrowed; a null pointer says that a time is left alone, and
-    // `keep` is only read.
+/// Makes a reparse point of an open file, as a worker can that may write it.
+#[cfg(test)]
+pub(crate) fn set_reparse_point(file: BorrowedHandle<'_>, data: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(data.len()).map_err(io::Error::other)?;
+    let mut returned = 0;
+    // SAFETY: the handle is open while borrowed and synchronous; `data` is only read, as long as is
+    // said, and nothing is written back.
     succeeded(unsafe {
-        SetFileTime(
+        DeviceIoControl(
             file.as_raw_handle(),
-            ptr::null(),
-            ptr::null(),
-            &raw const keep,
+            windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT,
+            data.as_ptr().cast(),
+            length,
+            ptr::null_mut(),
+            0,
+            &raw mut returned,
+            ptr::null_mut(),
         )
     })
-}
-
-/// Whether files on this disk can have streams beside their contents.
-pub(crate) fn has_streams(file: BorrowedHandle<'_>) -> io::Result<bool> {
-    let mut flags = 0;
-    // SAFETY: the handle is open while borrowed; every result not wanted is a null pointer of length
-    // 0, as the call allows.
-    succeeded(unsafe {
-        GetVolumeInformationByHandleW(
-            file.as_raw_handle(),
-            ptr::null_mut(),
-            0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &raw mut flags,
-            ptr::null_mut(),
-            0,
-        )
-    })?;
-    Ok(flags & FILE_NAMED_STREAMS != 0)
 }
 
 /// What the system says of a handle and of what it opens.
@@ -349,6 +330,27 @@ pub(crate) fn object(handle: BorrowedHandle<'_>) -> Result<Object, NtStatus> {
         rights: info.GrantedAccess,
         handles: info.HandleCount,
     })
+}
+
+/// Another handle of this process to the same opening of a file, with these rights alone and not
+/// inherited. They must be among those it was opened with.
+pub(crate) fn duplicate(handle: BorrowedHandle<'_>, rights: u32) -> io::Result<OwnedHandle> {
+    let mut copy: HANDLE = ptr::null_mut();
+    // SAFETY: the handle is open while borrowed, both processes are this one, and `copy` is the place
+    // for the new handle.
+    succeeded(unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle.as_raw_handle(),
+            GetCurrentProcess(),
+            &raw mut copy,
+            rights,
+            0,
+            0,
+        )
+    })?;
+    // SAFETY: a new handle that nobody else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
 }
 
 /// The next part of a folder's listing into `buffer`; `false` at the end. The handle remembers where it

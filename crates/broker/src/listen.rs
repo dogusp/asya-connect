@@ -1,15 +1,26 @@
-//! Listening on this computer's loopback address, for a browser to come back to: the redirect URI
-//! of an OIDC sign-in (`http://localhost:<port>/oidc/callback`, RFC 8252 section 7.3). The
-//! vault-client helper serves it, but neither listens nor accepts: the listener stays in the main
-//! process, and each connection it accepts is handed over like any other (docs/PORT.md 6.1, D8).
+//! Listening on this computer, always in this process: a session's worker neither listens nor accepts, on
+//! any system, and each connection is handed over like any other (docs/PORT.md 6.1, D8).
+//!
+//! Two things need it:
+//!
+//! - **A sign-in in the browser** ([`listen_loopback`]): the redirect URI of OIDC
+//!   (`http://localhost:<port>/oidc/callback`, RFC 8252 section 7.3), which the vault-client helper serves.
+//! - **A session's tunnels** ([`listen`]), on the addresses that the user gave them (docs/SSH.md 10.2).
+//!
+//! The same holds for both:
 //!
 //! - For `localhost` both loopback addresses are bound, `127.0.0.1` and `::1`: a browser may
 //!   resolve `localhost` to either (RFC 6761 section 6.3), and an address left unbound could be
-//!   taken by another program on this computer, which would then receive the sign-in's code.
-//!   `::1` is left out only when this computer has no IPv6 loopback at all; when another program
-//!   already holds it, opening fails ([`ListenError::InUse`]).
+//!   taken by another program on this computer, which would then receive the sign-in's code, or what was
+//!   meant for the tunnel. `::1` is left out only when this computer has no IPv6 loopback at all; when
+//!   another program already holds it, opening fails ([`ListenError::InUse`]). In the same way every
+//!   address is `0.0.0.0` and `::`, each with a socket of its own; and on macOS the loopback ones besides,
+//!   as another program could take these from under it ([`sys::EVERY_ADDRESS_LEAVES_LOOPBACK`]).
 //! - For `127.0.0.1`, only that address.
-//! - Nobody else can listen on the same port meanwhile, and no child process inherits a listener.
+//! - **No other name is listened on.** Resolved it could come to mean any address, the one that faces the
+//!   network among them ([`ListenOn::parse`]).
+//! - Nobody else can listen on the same address and port meanwhile, and no child process inherits a
+//!   listener.
 //! - Any program on this computer can connect, not only the browser, and a web page can make the
 //!   browser itself connect as often as it likes. So what connects is as untrusted as a server, and only
 //!   so many connections live at once ([`Limits`]). One more waits in the system's queue until one of
@@ -18,7 +29,7 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -38,7 +49,10 @@ const BACKLOG: u32 = 16;
 /// say the same again at once.
 const PAUSE: Duration = Duration::from_millis(100);
 
-/// The host a redirect URI names.
+/// How many ports [`free_port_after`] tries.
+const TRIES: u16 = 20;
+
+/// The loopback addresses that a redirect URI or a tunnel names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackHost {
     /// `localhost`: `127.0.0.1`, and `::1` where this computer has it.
@@ -47,13 +61,74 @@ pub enum LoopbackHost {
     Ipv4,
 }
 
+/// Which addresses of this computer are listened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenOn {
+    /// Only programs of this computer can connect.
+    Loopback(LoopbackHost),
+    /// This address alone, which is one of this computer's.
+    Address(IpAddr),
+    /// Every IPv4 address (`0.0.0.0`): whoever reaches this computer can connect.
+    AllIpv4,
+    /// Every address (`::`), and the IPv4 ones alone where this computer has no IPv6.
+    All,
+}
+
+impl ListenOn {
+    /// What a tunnel's `listen_host` means: an address, `0.0.0.0`, `::` or `localhost`, in any case.
+    /// `None` for any other name, which could come to mean every address there is.
+    pub fn parse(host: &str) -> Option<Self> {
+        if host.eq_ignore_ascii_case("localhost") {
+            return Some(Self::Loopback(LoopbackHost::Localhost));
+        }
+        host.parse().ok().map(Self::from)
+    }
+
+    /// What is bound, the IPv4 address first.
+    fn addresses(self) -> Vec<IpAddr> {
+        let (v4, v6) = (IpAddr::V4, IpAddr::V6);
+        let mut addresses = match self {
+            Self::Loopback(LoopbackHost::Ipv4) => return vec![v4(Ipv4Addr::LOCALHOST)],
+            Self::Loopback(LoopbackHost::Localhost) => {
+                return vec![v4(Ipv4Addr::LOCALHOST), v6(Ipv6Addr::LOCALHOST)];
+            }
+            // Written as an address it means the same.
+            Self::Address(address) if address.is_unspecified() => {
+                return Self::from(address).addresses();
+            }
+            Self::Address(address) => return vec![address],
+            Self::AllIpv4 => vec![v4(Ipv4Addr::UNSPECIFIED)],
+            Self::All => vec![v4(Ipv4Addr::UNSPECIFIED), v6(Ipv6Addr::UNSPECIFIED)],
+        };
+        if sys::EVERY_ADDRESS_LEAVES_LOOPBACK {
+            addresses.push(v4(Ipv4Addr::LOCALHOST));
+            if self == Self::All {
+                addresses.push(v6(Ipv6Addr::LOCALHOST));
+            }
+        }
+        addresses
+    }
+}
+
+impl From<IpAddr> for ListenOn {
+    fn from(address: IpAddr) -> Self {
+        match address {
+            IpAddr::V4(every) if every.is_unspecified() => Self::AllIpv4,
+            IpAddr::V6(every) if every.is_unspecified() => Self::All,
+            address => Self::Address(address),
+        }
+    }
+}
+
 /// Why the listeners could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ListenError {
-    /// The port is 0: a redirect URI names a fixed port, which the server must allow.
-    #[error("the sign-in's port must be from 1 to 65535")]
+    /// The port is 0: a redirect URI names a fixed port, which the server must allow, and a tunnel one
+    /// that programs are set to.
+    #[error("the port must be from 1 to 65535")]
     NoPort,
-    /// Another program already listens there, and would receive the browser's return.
+    /// Another program already listens there, and would receive what connects. On Windows also a port
+    /// that the system set aside, which it tells in no other way.
     #[error(
         "another program on this computer already uses {address}; close it, or use another port"
     )]
@@ -61,8 +136,21 @@ pub enum ListenError {
         /// The address.
         address: SocketAddr,
     },
+    /// The user may not listen there: a port under 1024 on Linux, and on macOS such a port on one
+    /// address, as macOS gives it only on all of them.
+    #[error("this computer lets only an administrator listen on {address}")]
+    NoRight {
+        /// The address.
+        address: SocketAddr,
+    },
+    /// This computer does not have the address, at least not now.
+    #[error("this computer has no address {}", .address.ip())]
+    NotHere {
+        /// The address.
+        address: SocketAddr,
+    },
     /// The system refused for another reason.
-    #[error("{address} could not be opened for the sign-in (error {errno})")]
+    #[error("{address} could not be opened (error {errno})")]
     Failed {
         /// The address.
         address: SocketAddr,
@@ -97,8 +185,11 @@ pub struct Accepted {
     pub place: Place,
 }
 
-/// The listeners of one sign-in: `127.0.0.1` first, then `::1` if it was opened.
-pub struct LoopbackListeners {
+/// The listeners of a sign-in, which are always on the loopback addresses.
+pub type LoopbackListeners = Listeners;
+
+/// The listeners of one sign-in or one tunnel, one for each address: the IPv4 one first.
+pub struct Listeners {
     listeners: Vec<(SocketAddr, TcpListener)>,
     places: Arc<Semaphore>,
     /// How many more connections are accepted, if that is limited.
@@ -107,7 +198,7 @@ pub struct LoopbackListeners {
     turn: usize,
 }
 
-impl LoopbackListeners {
+impl Listeners {
     /// The next connection; `None` once as many as were allowed in all have been given. The listeners
     /// stay open then, and until they are dropped: a port given up during a sign-in could be taken by
     /// another program. While [`Limits::at_once`] of them live this waits.
@@ -166,73 +257,113 @@ impl LoopbackListeners {
         self.listeners.len()
     }
 
-    /// Never true: there is always the IPv4 one.
+    /// Never true: there is always one.
     pub fn is_empty(&self) -> bool {
         self.listeners.is_empty()
     }
 }
 
-impl fmt::Debug for LoopbackListeners {
+impl fmt::Debug for Listeners {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.addresses()).finish()
     }
 }
 
-/// Opens the listeners for a redirect URI on `host` and `port`. They give as many connections as
-/// `limits` allows.
+/// Opens the listeners for a redirect URI on `host` and `port` ([`listen`]).
 ///
 /// # Errors
 ///
-/// [`ListenError::NoPort`] for port 0; [`ListenError::InUse`] when another program listens on
-/// one of the addresses; [`ListenError::Failed`] otherwise.
+/// As [`listen`].
 ///
 /// # Panics
 ///
-/// Outside a Tokio runtime with I/O enabled, as every Tokio socket.
+/// As [`listen`].
 pub fn listen_loopback(
     host: LoopbackHost,
     port: u16,
     limits: Limits,
 ) -> Result<LoopbackListeners, ListenError> {
-    if port == 0 {
-        return Err(ListenError::NoPort);
-    }
-    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut listeners = vec![(v4, listen(v4)?)];
-    if host == LoopbackHost::Localhost {
-        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-        match listen(v6) {
-            Ok(listener) => listeners.push((v6, listener)),
-            Err(ListenError::Failed { errno, .. }) if sys::has_no_ipv6(errno) => {
-                tracing::debug!(port, "no IPv6 loopback: listening on 127.0.0.1 only");
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(LoopbackListeners {
-        listeners,
+    listen(ListenOn::Loopback(host), port, limits)
+}
+
+/// Opens the listeners on `port` of these addresses: all of them, or none. They give as many
+/// connections as `limits` allows.
+///
+/// # Errors
+///
+/// [`ListenError::NoPort`] for port 0; [`ListenError::InUse`] when another program listens on
+/// one of the addresses; [`ListenError::NoRight`], [`ListenError::NotHere`], and [`ListenError::Failed`]
+/// otherwise.
+///
+/// # Panics
+///
+/// Outside a Tokio runtime with I/O enabled, as every Tokio socket.
+pub fn listen(on: ListenOn, port: u16, limits: Limits) -> Result<Listeners, ListenError> {
+    Ok(Listeners {
+        listeners: open_all(on, port)?,
         places: Arc::new(Semaphore::new(limits.at_once)),
         left: limits.in_all,
         turn: 0,
     })
 }
 
-/// One listening socket on `address`.
-fn listen(address: SocketAddr) -> Result<TcpListener, ListenError> {
+/// The next port after `port` that is free on all of these addresses, for an offer to use it instead. At
+/// most 20 are tried. Another program can take it before it is used.
+///
+/// # Panics
+///
+/// As [`listen`].
+pub fn free_port_after(on: ListenOn, port: u16) -> Option<u16> {
+    (1..=TRIES)
+        .map_while(|step| port.checked_add(step))
+        .find(|port| open_all(on, *port).is_ok())
+}
+
+fn open_all(on: ListenOn, port: u16) -> Result<Vec<(SocketAddr, TcpListener)>, ListenError> {
+    if port == 0 {
+        return Err(ListenError::NoPort);
+    }
+    let mut listeners = Vec::new();
+    for address in on.addresses() {
+        let address = SocketAddr::from((address, port));
+        match open(address) {
+            Ok(listener) => listeners.push((address, listener)),
+            // Never the first one. A loopback address beside `0.0.0.0` that takes rights is one that no
+            // other program could take either.
+            Err(errno)
+                if !listeners.is_empty()
+                    && (address.is_ipv6() && sys::has_no_ipv6(errno)
+                        || address.ip().is_loopback() && sys::is_forbidden(errno)) =>
+            {
+                tracing::debug!(port, errno, "one of several addresses is not listened on");
+            }
+            Err(errno) => return Err(refused(address, errno)),
+        }
+    }
+    Ok(listeners)
+}
+
+/// One listening socket on `address`, or the system's error number.
+fn open(address: SocketAddr) -> Result<TcpListener, i32> {
     let open = || {
         let socket = new_socket(Family::of(&address))?;
         sys::prepare_listener(&socket)?;
         socket.bind(address)?;
         socket.listen(BACKLOG)
     };
-    open().map_err(|error: io::Error| {
-        let errno = error.raw_os_error().unwrap_or(sys::NO_CODE);
-        if sys::is_taken(errno) {
-            ListenError::InUse { address }
-        } else {
-            ListenError::Failed { address, errno }
-        }
-    })
+    open().map_err(|error: io::Error| error.raw_os_error().unwrap_or(sys::NO_CODE))
+}
+
+fn refused(address: SocketAddr, errno: i32) -> ListenError {
+    if sys::is_taken(errno) {
+        ListenError::InUse { address }
+    } else if sys::is_forbidden(errno) {
+        ListenError::NoRight { address }
+    } else if sys::is_not_here(errno) {
+        ListenError::NotHere { address }
+    } else {
+        ListenError::Failed { address, errno }
+    }
 }
 
 #[cfg(test)]

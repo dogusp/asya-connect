@@ -25,11 +25,11 @@
 //!   was there and is opened to be written. So there is no moment without the mark, whatever becomes of
 //!   the session, and a file that a worker opened to write and left alone has it too: what it wrote, and
 //!   when, is its own business. The mark stays when the file is renamed. One that was there and warns as
-//!   much is left as it is, with what it says of where the file came from ([`warns`]).
-//!   **A disk without streams** (FAT,
-//!   exFAT, many network shares) cannot keep it: the file is then used as any other, without the mark,
-//!   which is logged. On a disk that can keep it, a file that could not be marked is not handed over, as
-//!   a worker could bring that about (by filling the disk).
+//!   much is left as it is, with what it says of where the file came from. `asya_connect_fs` does it
+//!   ([`mark_downloaded`]), as for the downloads of SFTP. **A disk without streams** (FAT, exFAT, many
+//!   network shares) cannot keep it: the file is then used as any other, without the mark, which is
+//!   logged. On a disk that can keep it, a file that could not be marked is not handed over, as a worker
+//!   could bring that about (by filling the disk).
 //! - **The right to write is the right to make a reparse point** of the file (`FSCTL_SET_REPARSE_POINT`).
 //!   So nothing here opens a file a second time without `FILE_OPEN_REPARSE_POINT` after a worker had it
 //!   to write, but for a cloud's; and one that became a name for another place in its hands is an
@@ -38,7 +38,7 @@
 //! - **A file that was made and could not be handed over is removed again**, whatever went wrong.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
 use std::path::Path;
@@ -46,52 +46,41 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
+use asya_connect_fs::{FsError, Marked, mark_downloaded};
 use asya_connect_ipc::{EntryInfo, EntryKind, FolderEntry, FolderProblem};
 use tokio::sync::{mpsc::unbounded_channel, oneshot};
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE_IF,
+    FILE_OPEN_REPARSE_POINT,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL,
-    ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DELETE_PENDING,
-    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_DELETED, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_FILE_LOCK_CONFLICT, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_PRIVILEGE_NOT_HELD, STATUS_QUOTA_EXCEEDED, STATUS_REPARSE_POINT_ENCOUNTERED,
-    STATUS_SHARING_VIOLATION, STATUS_STOPPED_ON_SYMLINK, STATUS_USER_MAPPED_FILE,
+    ERROR_NOT_ENOUGH_QUOTA, ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE,
+    STATUS_DELETE_PENDING, STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_DELETED,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_LOCK_CONFLICT, STATUS_IO_REPARSE_TAG_NOT_HANDLED,
+    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_PRIVILEGE_NOT_HELD, STATUS_QUOTA_EXCEEDED,
+    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION, STATUS_STOPPED_ON_SYMLINK,
+    STATUS_USER_MAPPED_FILE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SECURITY_IDENTIFICATION, SYNCHRONIZE,
+    DELETE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+    FILE_TRAVERSE, SECURITY_IDENTIFICATION,
 };
 
 use super::check::{Entry, Grant, How, Make, Name, Place};
 use super::clerk::{Clerk, Disk, Opened, serve};
 use super::listing::{Became, DIRECTORY, REPARSE_POINT, became, entries_in, info_of, kind_of};
-use super::mark::{MARK, warns};
 use super::{FolderError, Line, SharedFolder};
+use crate::handed::{LOOK, READ, WRITE, what_it_became, worker_still_has_it};
 use crate::raw::files::{self, Facts, NtStatus};
 
-/// What a worker may do with every file it gets.
-const READ: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-/// And with one it may write.
-const WRITE: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
 /// What the folders on the way are opened for. These handles stay here.
 const PASS: u32 = FILE_TRAVERSE | LOOK;
-/// What it takes to ask what something is.
-const LOOK: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 /// How much of a listing is asked for at a time, in units of 8 bytes: 64 KiB, the most SMB gives.
 const LISTING: usize = 8 * 1024;
-
-/// Where the mark of a downloaded file is, relative to the file.
-const STREAM: &str = ":Zone.Identifier";
-/// The most that is read of one that is there. Two addresses of 2,083 characters, the longest that
-/// Windows itself takes, fit many times over.
-const MAX_MARK: u64 = 16 * 1024;
 
 /// Starts the session's thread, which opens the folders.
 pub(super) async fn open(
@@ -574,36 +563,6 @@ fn rename_new(file: &OwnedHandle, into: &OwnedHandle, to: &Entry) -> Result<(), 
     files::rename(file.as_handle(), into.as_handle(), to.name.as_str(), false).map_err(problem)
 }
 
-/// Whether anybody but this process has the same opening of a file: the system counts the handles of
-/// all processes, so a worker that says nothing, or something false, is counted right. To be measured
-/// (`windows-folder`, W7): that the count is right for a handle that was copied into a worker, and when
-/// that worker was killed.
-fn worker_still_has_it(kept: BorrowedHandle<'_>) -> bool {
-    // What cannot be told counts as open.
-    files::object(kept).map_or(true, |object| object.handles > 1)
-}
-
-/// Looks at a file that was an ordinary one when the worker got it to write, and makes it that again if
-/// it is a name for another place by now. By a handle of its own, as another call on the worker's
-/// opening can wait for
-/// one of the worker's. `None` if it is still what it was. To be measured (`windows-folder`, W7): which
-/// tags a worker can set through its handle at all.
-fn what_it_became(file: BorrowedHandle<'_>) -> io::Result<Option<Became>> {
-    let itself = files::reopen(file, LOOK)?;
-    let Some(facts) = files::facts(itself.as_handle())? else {
-        return Ok(None);
-    };
-    if facts.attributes & REPARSE_POINT == 0 {
-        return Ok(None);
-    }
-    let became = became(facts.tag);
-    if became == Became::Removed {
-        let itself = files::reopen(file, LOOK | FILE_WRITE_ATTRIBUTES)?;
-        files::remove_reparse_point(itself.as_handle())?;
-    }
-    Ok(Some(became))
-}
-
 /// Whether a file that cannot be opened again is one that was removed. Asked of `ntdll`, as Win32 says
 /// "access denied" for that too (`RtlNtStatusToDosError`).
 fn is_removed(file: BorrowedHandle<'_>) -> bool {
@@ -624,65 +583,36 @@ fn take_back(file: BorrowedHandle<'_>) {
 }
 
 /// Marks a file as downloaded, if its disk can keep that and it is not marked so yet. An error when the
-/// disk says that it can, and
-/// the mark is not there.
+/// disk says that it can, and the mark is not there.
 fn mark(file: BorrowedHandle<'_>) -> Result<(), FolderProblem> {
-    let has_streams = files::has_streams(file);
-    if matches!(has_streams, Ok(false)) {
-        tracing::debug!("a file is not marked as downloaded: its disk cannot keep the mark");
-        return Ok(());
-    }
-    if has_mark_that_warns(file) {
-        return Ok(());
-    }
-    match (write_mark(file), has_streams) {
-        (Ok(()), _) => Ok(()),
-        // Without the name, as everywhere.
-        (Err(error), Ok(_)) => {
-            tracing::warn!(?error, "a file could not be marked as downloaded");
-            Err(error)
-        }
-        // A share that does not say is asked by trying, and this is its answer.
-        (Err(error), Err(_)) => {
-            tracing::debug!(?error, "a file is not marked as downloaded");
+    // A handle of this process, closed again before the worker's is made.
+    let file = File::from(file.try_clone_to_owned().map_err(|error| of_io(&error))?);
+    // Without the name, as everywhere.
+    match mark_downloaded(&file) {
+        Ok(Marked::Yes) => Ok(()),
+        Ok(Marked::NotKept | Marked::NotOffered) => {
+            tracing::debug!("a file is not marked as downloaded: its disk cannot keep the mark");
             Ok(())
         }
+        Err(error) => {
+            let problem = of_fs(&error);
+            tracing::warn!(error = ?problem, "a file could not be marked as downloaded");
+            Err(problem)
+        }
     }
 }
 
-/// Whether the file has a mark already that is to stay. One that cannot be read is replaced.
-fn has_mark_that_warns(file: BorrowedHandle<'_>) -> bool {
-    let options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
-    let access = FILE_READ_DATA | SYNCHRONIZE;
-    let Ok((stream, _)) = files::open_at(file, STREAM, access, FILE_OPEN, options) else {
-        return false;
-    };
-    let mut mark = Vec::new();
-    let read = File::from(stream).take(MAX_MARK).read_to_end(&mut mark);
-    read.is_ok() && warns(&mark)
-}
-
-/// Writes the stream `Zone.Identifier` of an open file. Relative to the file itself, so it goes to this
-/// one whatever has its name by now, and to the file itself if it stands for something else by now. To
-/// be measured (`windows-folder`, W7): that NTFS and a share take a stream's name relative to a file's
-/// handle.
-fn write_mark(file: BorrowedHandle<'_>) -> Result<(), FolderProblem> {
-    let (stream, _) = files::open_at(
-        file,
-        STREAM,
-        FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-        FILE_OVERWRITE_IF,
-        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
-    )
-    .map_err(problem)?;
-    // So that a file which is only opened keeps its time. A disk that does not do this still gets the
-    // mark.
-    if let Err(error) = files::keep_times(stream.as_handle()) {
-        tracing::debug!(%error, "a file's time changes with its mark");
+/// An error of `asya_connect_fs`, which marks the files.
+fn of_fs(error: &FsError) -> FolderProblem {
+    match error {
+        FsError::NotFound => FolderProblem::NotFound,
+        FsError::Denied(_) => FolderProblem::Denied,
+        FsError::ReadOnly(_) => FolderProblem::ReadOnly,
+        FsError::InUse(_) => FolderProblem::InUse,
+        FsError::Link => FolderProblem::NotAllowed,
+        FsError::Io(error) | FsError::Unreachable(error) => of_io(error),
+        _ => FolderProblem::Other,
     }
-    File::from(stream)
-        .write_all(MARK)
-        .map_err(|error| of_io(&error))
 }
 
 /// An error of `ntdll`, in the words for a worker.
@@ -712,12 +642,15 @@ fn problem(status: NtStatus) -> FolderProblem {
     }
 }
 
-/// The same for an error of Win32, which only opens the shared folder and asks about what is open.
+/// The same for an error of Win32, which opens the shared folder, asks about what is open, and is what
+/// `asya_connect_fs` speaks.
 fn of_io(error: &io::Error) -> FolderProblem {
     match error.raw_os_error().map(i32::cast_unsigned) {
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => FolderProblem::NotFound,
         Some(ERROR_ACCESS_DENIED) => FolderProblem::Denied,
-        Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => FolderProblem::Full,
+        Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL | ERROR_NOT_ENOUGH_QUOTA) => {
+            FolderProblem::Full
+        }
         _ => FolderProblem::Other,
     }
 }

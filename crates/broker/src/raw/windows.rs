@@ -1,4 +1,5 @@
-//! Windows: socket options, interface names, `GetAddrInfoExW`, and the pipes of a relay.
+//! Windows: socket options, interface names, `GetAddrInfoExW`, the pipes of a relay and of a program, and
+//! starting one (`process`).
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
@@ -49,6 +50,8 @@ use crate::error::Family;
 
 #[path = "windows_files.rs"]
 pub(crate) mod files;
+#[path = "windows_process.rs"]
+pub(crate) mod process;
 
 /// What a pipe of a relay holds, in bytes.
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
@@ -411,24 +414,41 @@ impl Drop for Descriptor {
     }
 }
 
-/// Which way a pipe goes, seen from the server.
+/// Which way a pipe goes, seen from this process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Way {
-    /// From the server to the worker. This process's end could read too, which the worker's end
-    /// has no right to write for: the read only ever says that the worker's end is gone.
+pub(crate) enum Direction {
+    /// To the other process. This process's end could read too, which the other end has no right to
+    /// write for: the read only ever says that the other end is gone.
     Down,
-    /// From the worker to the server.
+    /// From the other process.
     Up,
+}
+
+/// Who has the other end of a pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OtherEnd {
+    /// A worker, whose runtime reads and writes without waiting.
+    Worker,
+    /// A program of the user's, as its standard input, output or error: an ordinary program waits for
+    /// each read and write, which goes wrong on a handle that was opened for the other kind.
+    Program,
 }
 
 /// A pipe with both its ends, this process's first. Its name is random, only this user may open
 /// it, only one instance of it can be, and its one other end is opened here, before anybody else
 /// could. Neither end is inherited, and nobody can take on this process's identity through it.
-pub(crate) fn pipe(way: Way) -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let (ours, workers) = match way {
-        Way::Down => (PIPE_ACCESS_DUPLEX, GENERIC_READ),
+pub(crate) fn pipe(
+    direction: Direction,
+    other_end: OtherEnd,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (ours, others) = match direction {
+        Direction::Down => (PIPE_ACCESS_DUPLEX, GENERIC_READ),
         // The runtime asks a pipe's end about itself, which takes the right to read attributes.
-        Way::Up => (PIPE_ACCESS_INBOUND, GENERIC_WRITE | FILE_READ_ATTRIBUTES),
+        Direction::Up => (PIPE_ACCESS_INBOUND, GENERIC_WRITE | FILE_READ_ATTRIBUTES),
+    };
+    let overlapped = match other_end {
+        OtherEnd::Worker => FILE_FLAG_OVERLAPPED,
+        OtherEnd::Program => 0,
     };
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(io::Error::from)?;
@@ -457,19 +477,19 @@ pub(crate) fn pipe(way: Way) -> io::Result<(OwnedHandle, OwnedHandle)> {
         )
     })?;
     // SAFETY: as above.
-    let worker = own(unsafe {
+    let other = own(unsafe {
         CreateFileW(
             name.as_ptr(),
-            workers,
+            others,
             0,
             &attributes,
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            overlapped | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             null_mut(),
         )
     })?;
     connected(&main)?;
-    Ok((main, worker))
+    Ok((main, other))
 }
 
 /// Says to the system that the other end, which is open already, is the one waited for.

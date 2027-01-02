@@ -274,7 +274,7 @@ files, as Chromium's broker does, and hands over handles; a handle's rights are 
   files of that folder, which the user shared with it anyway.
 - At most 64 open files per session and 32 requests waiting. Open files are not counted by what the worker says: the main process keeps
   a copy of each handle and asks Windows how many handles there are (`NtQueryObject`). **[measure: W7]**
-- **Every file is marked before the worker has it** (`Zone.Identifier` = 3): one it makes, and one that was there and is opened to be
+- **Every file is marked before the worker has it** (`Zone.Identifier` = 3, by `asya_connect_fs::mark_downloaded`, which downloads use too): one it makes, and one that was there and is opened to be
   written. So a file that was opened for writing and then left alone has the mark too; it keeps its time. On a disk that can keep the
   mark, a file that couldn't be marked is refused, and a new one is removed again, as it is after any other error before the worker has it. A mark
   that is there and warns as much (zone 3 or 4) stays, with the addresses it names. A disk without streams (FAT, exFAT, many shares)

@@ -1,0 +1,4 @@
+nc %h %p | tee log
+web-01.example.internal
+web-01
+maria

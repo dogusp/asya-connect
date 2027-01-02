@@ -278,3 +278,10 @@ path = "fuzz_targets/sftp_session.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "proxy_command"
+path = "fuzz_targets/proxy_command.rs"
+test = false
+doc = false
+bench = false

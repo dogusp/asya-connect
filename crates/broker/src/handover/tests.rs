@@ -35,6 +35,7 @@ async fn handed_over() -> (ServerStream, TcpStream, Told) {
     let (socket, server) = connected().await;
     let handover = hand_over(socket).unwrap();
     assert_eq!(handover.relay.is_some(), cfg!(windows));
+    assert_eq!(handover.kind, StreamKind::Server);
     let worker = handover.handles.into_stream().unwrap();
     let told = Told::default();
     if let Some(relay) = handover.relay {

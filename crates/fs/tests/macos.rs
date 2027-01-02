@@ -14,7 +14,8 @@ use std::path::Path;
 use std::process::Command;
 
 use asya_connect_fs::{
-    Folder, FsError, Privacy, Replace, Unsafe, UnsafeWhy, VolumeKind, check_program,
+    Folder, FsError, Marked, Privacy, Replace, Unsafe, UnsafeWhy, VolumeKind, check_program,
+    mark_downloaded,
 };
 use common::{name, private};
 
@@ -218,4 +219,47 @@ fn the_disk_is_in_this_computer() {
     let volume = folder.volume().unwrap();
     assert_eq!(volume.kind, VolumeKind::Local);
     assert!(volume.read_only, "the system's own disk is sealed");
+}
+
+/// What the system says of a file's mark.
+fn mark_of(path: &Path) -> String {
+    let output = Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_download_is_marked_while_it_is_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let file = folder.create_file(&name("new.part")).unwrap().into_file();
+    assert_eq!(mark_downloaded(&file).unwrap(), Marked::Yes);
+    drop(file);
+    let mark = mark_of(&root.path().join("new.part"));
+    assert!(mark.starts_with("0081;"), "{mark}");
+    assert!(mark.ends_with(";Asya Connect;"), "{mark}");
+}
+
+#[test]
+fn a_mark_that_asks_stays_and_an_approved_one_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    std::fs::write(&path, b"text").unwrap();
+    for (there, stays) in [
+        ("0081;5f0a1b2c;Browser;made up", true),
+        ("00c1;5f0a1b2c;Browser;made up", false),
+    ] {
+        let status = Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", there])
+            .arg(&path)
+            .status();
+        assert!(status.unwrap().success());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(mark_downloaded(&file).unwrap(), Marked::Yes);
+        assert_eq!(mark_of(&path) == there, stays);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"text");
 }

@@ -5,13 +5,14 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::{AsFd, BorrowedFd};
 
-use asya_connect_ipc::StreamHandles;
+use asya_connect_ipc::{StreamHandles, StreamKind};
 
 use super::Handover;
 use crate::socket::BrokeredSocket;
 
 pub(super) fn hand_over(stream: TcpStream) -> io::Result<Handover> {
     Ok(Handover {
+        kind: StreamKind::Server,
         handles: StreamHandles::from_socket(stream.into()),
         relay: None,
     })

@@ -39,9 +39,10 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::sys;
+use crate::way::Way;
 
 /// How much is copied at once.
-const BLOCK_BYTES: usize = 64 * 1024;
+pub(crate) const BLOCK_BYTES: usize = 64 * 1024;
 
 /// How long a connection that broke while writing may go on being silent until it is given up. What
 /// the server sent before is there already, and so is the error that a read gets after it.
@@ -55,20 +56,22 @@ const GONE_WORKER: Duration = Duration::from_secs(10);
 /// peer may leave data unanswered ([`KeepAlive::user_timeout`](crate::KeepAlive::user_timeout)).
 const GONE_SERVER: Duration = Duration::from_secs(120);
 
-/// The most connections one session may have at once where each needs a relay.
+/// The most connections one session may have at once that this process carries: those of a server that
+/// need a relay (Windows), and the ways (every system).
 ///
 /// Only a browser behind a tunnel opens many at once, and Chromium opens at most 256 to all servers
-/// together. Each costs up to 256 KiB when both its ends are slow (a block and a pipe each way), so a
-/// session that was taken over can make this process keep 64 MiB, and its server no more sockets than
-/// these.
-pub const MAX_RELAYS: usize = 256;
+/// together. So there is room for these, for 32 of programs with windows (X11) or 32 ways through a
+/// jump host, for the server itself, and some to spare (docs/SSH.md 10.1). Each costs up to 256 KiB when
+/// both its ends are slow (a block and a pipe each way), so a session that was taken over can make this
+/// process keep 80 MiB, and its server no more sockets than these.
+pub const MAX_RELAYS: usize = 320;
 
 /// A session has [`MAX_RELAYS`] connections already. The new one is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the session has {} connections open already", MAX_RELAYS)]
 pub struct TooManyRelays;
 
-/// The relays of one session, or of one helper. Dropping it ends them all at once.
+/// The relays and ways of one session, or the relays of one helper. Dropping it ends them all at once.
 #[derive(Debug, Default)]
 pub struct Relays {
     running: JoinSet<()>,
@@ -118,6 +121,19 @@ impl Relays {
             // Dropping the relay closes everything it has.
             let _ = tokio::time::timeout(limit, relay.run(ended)).await;
         })
+    }
+
+    /// Starts to carry a way ([`Way::run`]), which counts as a relay does.
+    ///
+    /// # Errors
+    ///
+    /// [`TooManyRelays`]; both ends are closed then.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    pub fn start_way(&mut self, way: Way) -> Result<(), TooManyRelays> {
+        self.spawn(way.run())
     }
 
     fn spawn(

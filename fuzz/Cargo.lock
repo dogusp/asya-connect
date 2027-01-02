@@ -117,6 +117,7 @@ dependencies = [
  "asya-connect-fs",
  "asya-connect-ipc",
  "asya-connect-sandbox",
+ "asya-connect-terminal-wire",
  "futures-util",
  "getrandom 0.4.4",
  "libc",

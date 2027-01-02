@@ -12,9 +12,13 @@ use crate::config::KeepAlive;
 mod unix;
 
 pub(crate) use unix::{
-    INVALID, NO_CODE, failure, has_no_ipv6, is_out_of_room, is_taken, only_ipv6, prepare_listener,
-    silent_peer_end,
+    INVALID, NO_CODE, failure, has_no_ipv6, is_forbidden, is_not_here, is_out_of_room, is_taken,
+    only_ipv6, prepare_listener, silent_peer_end,
 };
+
+/// Whether another program can listen on `127.0.0.1` while this one listens on the same port of every
+/// address. Not here, whatever options both set (`ip(7)`, `socket(7)`).
+pub(crate) const EVERY_ADDRESS_LEAVES_LOOPBACK: bool = false;
 
 /// Sets how a connection notices a peer that went silent: keep-alive while it is idle,
 /// `TCP_USER_TIMEOUT` (RFC 5482) for data nobody acknowledges.

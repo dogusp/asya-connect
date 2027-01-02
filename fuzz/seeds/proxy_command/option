@@ -1,0 +1,4 @@
+proxy %h
+-oProxyCommand=x
+web-01
+maria
