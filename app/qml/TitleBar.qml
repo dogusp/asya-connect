@@ -3,9 +3,16 @@ import AsyaConnect
 
 // Our title bar (DESIGN.md, principle 4): the tab strip is the title bar. Drag its empty part
 // to move the window, double-click it to maximise or restore; our window buttons on the right.
-// Tabs, quick connect, the lock and the menu arrive with their features (M2, M3).
+// The lock says how the vault is, and locks or opens it. Tabs and quick connect arrive with their feature
+// (M3).
 Item {
     id: bar
+
+    // A dialog is over the window: only the window's own buttons work.
+    property bool covered: false
+
+    signal vaultAsked()
+    signal settingsAsked()
 
     implicitHeight: Theme.titleBarHeight
 
@@ -35,6 +42,7 @@ Item {
         anchors { left: parent.left; leftMargin: Theme.space8; verticalCenter: strip.verticalCenter }
         iconPath: Icons.pane
         text: "Connection pane"
+        enabled: !bar.covered
         // A toggle whose state is the core's: the press only asks, Shell decides.
         checkable: true
         checked: Shell.paneVisible
@@ -45,6 +53,42 @@ Item {
         id: windowButtons
         anchors { right: parent.right; rightMargin: Theme.space6; verticalCenter: strip.verticalCenter }
         spacing: Theme.space8
+
+        IconButton {
+            objectName: "vaultButton"
+            visible: Vault.state !== "reading"
+            enabled: !bar.covered
+            iconPath: Vault.state === "open" ? Icons.unlock : Icons.lock
+            text: Vault.state === "open" ? "Lock the vault" : Security.vaultStatus(Vault.state, false)
+            onClicked: Vault.state === "open" ? Vault.lock() : bar.vaultAsked()
+        }
+        IconButton {
+            id: menuButton
+            objectName: "menuButton"
+            enabled: !bar.covered
+            iconPath: Icons.menu
+            text: "Menu"
+            onClicked: menu.popup(menuButton, menuButton.width - menu.width, menuButton.height + Theme.space4)
+
+            Menu {
+                id: menu
+                objectName: "windowMenu"
+                MenuItem {
+                    objectName: "settingsItem"
+                    text: "Settings…"
+                    shortcut: Shell.system === "macos" ? "⌘," : "Ctrl+,"
+                    // Once the menu has given the focus back.
+                    onTriggered: Qt.callLater(bar.settingsAsked)
+                }
+                MenuItem {
+                    objectName: "lockItem"
+                    text: "Lock the vault"
+                    shortcut: Shell.shortcutText + "L"
+                    enabled: Vault.state === "open"
+                    onTriggered: Vault.lock()
+                }
+            }
+        }
 
         IconButton {
             objectName: "minimizeButton"

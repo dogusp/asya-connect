@@ -6,7 +6,7 @@ use asya_connect_fs::{FsError, read_file};
 use asya_connect_platform::values::{ChooserKind, ParentWindow};
 
 use super::exports::was_done;
-use super::{Keeper, Request};
+use super::{Keeper, Request, key};
 use crate::desktop::FileDialogs;
 use crate::view::vault::credentials::Facts;
 use crate::view::vault::{About, Action, Problem};
@@ -21,16 +21,6 @@ const PASTED: &str = "Pasted";
 fn some(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
-}
-
-/// Whether there is a private key in `text`, by its first line, in one of the forms that Asya Connect reads.
-/// What is in it is looked at when it is used.
-fn is_private_key(text: &[u8]) -> bool {
-    text.trim_ascii_start().starts_with(b"PuTTY-User-Key-File-")
-        || text
-            .split(|byte| *byte == b'\n')
-            .map(<[u8]>::trim_ascii)
-            .any(|line| line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----"))
 }
 
 /// What the user typed for one credential.
@@ -293,12 +283,11 @@ impl Keeper {
         if !self.is_open() {
             return Err(Problem::of(&OwnVaultError::Locked));
         }
-        if !is_private_key(key.expose_secret()) {
-            return Err(Problem::not_a_private_key());
-        }
+        let facts = key::look(key.expose_secret())?;
         self.while_open(|shown| {
             shown.key = Some(key);
             shown.view.new_key = Some(named);
+            shown.view.new_key_text = facts.text;
         });
         Ok(())
     }
@@ -307,6 +296,7 @@ impl Keeper {
         self.alter(|shown| {
             shown.key = None;
             shown.view.new_key = None;
+            shown.view.new_key_text = String::new();
         });
     }
 
@@ -328,28 +318,6 @@ mod tests {
 
     const KEY: &str =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nmade up\n-----END OPENSSH PRIVATE KEY-----\n";
-
-    #[test]
-    fn a_private_key_is_told_from_what_people_choose_by_mistake() {
-        for key in [
-            KEY,
-            "Bag Attributes\r\n-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nmade up\r\n",
-            "-----BEGIN RSA PRIVATE KEY-----\nmade up",
-            "PuTTY-User-Key-File-3: ssh-ed25519\n",
-        ] {
-            assert!(is_private_key(key.as_bytes()), "{key}");
-        }
-        for other in [
-            "",
-            "ssh-ed25519 AAAAmadeup operator@example.com\n",
-            "-----BEGIN CERTIFICATE-----\nmade up\n",
-            "---- BEGIN SSH2 PUBLIC KEY ----\n",
-            "-----BEGIN PUBLIC KEY-----\n",
-            "the words PRIVATE KEY----- in a letter\n",
-        ] {
-            assert!(!is_private_key(other.as_bytes()), "{other}");
-        }
-    }
 
     #[test]
     fn what_was_typed_becomes_the_secret_of_its_kind() {

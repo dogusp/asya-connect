@@ -25,6 +25,16 @@ pub(super) fn security_keys_need() -> Option<&'static str> {
     need_by(Path::new(FLATPAK_INFO))
 }
 
+/// Yama's switch: 0 lets every program of the user's attach to every other. Where there is no Yama nothing
+/// is said, as nothing could be set.
+pub(super) fn programs_look_into_each_other() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").is_ok_and(|scope| is_open(&scope))
+}
+
+fn is_open(scope: &str) -> bool {
+    scope.trim() == "0"
+}
+
 fn need_by(info: &Path) -> Option<&'static str> {
     match std::fs::read(info) {
         Ok(info) => (!has_all_devices(&String::from_utf8_lossy(&info))).then_some(ALLOW_DEVICES),
@@ -55,6 +65,14 @@ fn has_all_devices(info: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_switch_at_zero_is_open() {
+        assert!(is_open("0\n"));
+        for closed in ["1\n", "2\n", "3\n", "", "00"] {
+            assert!(!is_open(closed), "{closed}");
+        }
+    }
 
     #[test]
     fn the_command_names_this_application() {

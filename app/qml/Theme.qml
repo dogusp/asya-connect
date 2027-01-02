@@ -14,29 +14,32 @@ QtObject {
     id: theme
 
     readonly property bool dark: Shell.dark
+    // The system asks for more contrast (board `window-contrast`): other colours, a thicker focus
+    // ring and edges that show.
+    readonly property bool more: Shell.highContrast
 
-    // ---- Colour (DESIGN.md, "Colour"): dark, light ---------------------------------------
-    readonly property color win: dark ? "#14171c" : "#e1e4ea"
-    readonly property color pane: dark ? "#1a1e24" : "#e9ecf0"
-    readonly property color raised: dark ? "#232830" : "#e9ecf0"
-    readonly property color term: dark ? "#0d0f12" : "#f8f9fb"
-    readonly property color tfg: dark ? "#d7dce4" : "#232831"
-    readonly property color border: dark ? "#2c323b" : "#c5ccd6"
-    readonly property color bstrong: dark ? "#4a5361" : "#a3adba"
-    readonly property color text: dark ? "#e6e9ef" : "#232831"
-    readonly property color soft: dark ? "#c9cfd8" : "#3a414c"
-    readonly property color muted: dark ? "#9aa3b2" : "#565d6a"
-    readonly property color faint: dark ? "#6b7381" : "#7d8592"
-    readonly property color accent: dark ? "#62a9ef" : "#005db9"
-    readonly property color on: dark ? "#0d0f12" : "#ffffff"
-    readonly property color sel: dark ? "#203f5f" : "#bfd2e6"
-    readonly property color seli: dark ? "#262e3a" : "#d6dce4"
-    readonly property color pos: dark ? "#36c888" : "#146c43"
-    readonly property color warn: dark ? "#feca6e" : "#84550b"
-    readonly property color neg: dark ? "#f15e5f" : "#a11620"
+    // ---- Colour (DESIGN.md, "Colour"): more contrast, dark, light ------------------------
+    readonly property color win: more ? (dark ? "#000000" : "#ffffff") : dark ? "#14171c" : "#e1e4ea"
+    readonly property color pane: more ? (dark ? "#000000" : "#ffffff") : dark ? "#1a1e24" : "#e9ecf0"
+    readonly property color raised: more ? (dark ? "#000000" : "#ffffff") : dark ? "#232830" : "#e9ecf0"
+    readonly property color term: more ? (dark ? "#000000" : "#ffffff") : dark ? "#0d0f12" : "#f8f9fb"
+    readonly property color tfg: more ? (dark ? "#ffffff" : "#000000") : dark ? "#d7dce4" : "#232831"
+    readonly property color border: more ? (dark ? "#9aa3b2" : "#565d6a") : dark ? "#2c323b" : "#c5ccd6"
+    readonly property color bstrong: more ? (dark ? "#9aa3b2" : "#565d6a") : dark ? "#4a5361" : "#a3adba"
+    readonly property color text: more ? (dark ? "#ffffff" : "#000000") : dark ? "#e6e9ef" : "#232831"
+    readonly property color soft: more ? (dark ? "#ffffff" : "#232831") : dark ? "#c9cfd8" : "#3a414c"
+    readonly property color muted: more ? (dark ? "#c9cfd8" : "#3a414c") : dark ? "#9aa3b2" : "#565d6a"
+    readonly property color faint: more ? (dark ? "#9aa3b2" : "#565d6a") : dark ? "#6b7381" : "#7d8592"
+    readonly property color accent: more ? (dark ? "#62a9ef" : "#004a94") : dark ? "#62a9ef" : "#005db9"
+    readonly property color on: more ? (dark ? "#000000" : "#ffffff") : dark ? "#0d0f12" : "#ffffff"
+    readonly property color sel: more ? (dark ? "#203f5f" : "#bfd2e6") : dark ? "#203f5f" : "#bfd2e6"
+    readonly property color seli: more ? (dark ? "#203f5f" : "#bfd2e6") : dark ? "#262e3a" : "#d6dce4"
+    readonly property color pos: more ? (dark ? "#36c888" : "#0b5232") : dark ? "#36c888" : "#146c43"
+    readonly property color warn: more ? (dark ? "#feca6e" : "#663f00") : dark ? "#feca6e" : "#84550b"
+    readonly property color neg: more ? (dark ? "#ff8080" : "#a11620") : dark ? "#f15e5f" : "#a11620"
     readonly property color hl: dark ? "#5c4a14" : "#f3dfa6"
-    readonly property color tint: dark ? Qt.rgba(20 / 255, 23 / 255, 28 / 255, 0.45) : Qt.rgba(225 / 255, 228 / 255, 234 / 255, 0.45)
-    readonly property color scrim: dark ? Qt.rgba(0 / 255, 0 / 255, 0 / 255, 0.40) : Qt.rgba(35 / 255, 40 / 255, 49 / 255, 0.20)
+    readonly property color tint: more ? (Qt.rgba(0 / 255, 0 / 255, 0 / 255, 0)) : dark ? Qt.rgba(20 / 255, 23 / 255, 28 / 255, 0.45) : Qt.rgba(225 / 255, 228 / 255, 234 / 255, 0.45)
+    readonly property color scrim: more ? (Qt.rgba(0 / 255, 0 / 255, 0 / 255, 0.60)) : dark ? Qt.rgba(0 / 255, 0 / 255, 0 / 255, 0.40) : Qt.rgba(35 / 255, 40 / 255, 49 / 255, 0.20)
 
     // ---- Type (DESIGN.md, "Type"): weight, pixel size / line height -----------------------
     readonly property string fontSans: "Ubuntu Sans"
@@ -126,6 +129,43 @@ QtObject {
     readonly property int keyCapPadding: 6
     // Scroll bar
     readonly property int scrollBar: 6
+    // More contrast
+    readonly property int focusRingMore: 3
+    readonly property int inputEdgeMore: 2
+    // Dialog widths
+    readonly property int dialogNarrow: 440
+    readonly property int dialogWidth: 500
+    readonly property int dialogWide: 560
+    readonly property int dialogList: 860
+    readonly property int dialogMargin: 16
+    // Dialog icon
+    readonly property int roundIcon: 44
+    // Form field
+    readonly property int fieldHeight: 32
+    // Small button
+    readonly property int smallButtonHeight: 28
+    // Switch
+    readonly property int switchWidth: 34
+    readonly property int switchHeight: 20
+    readonly property int switchKnob: 14
+    // Check box
+    readonly property int checkBox: 16
+    readonly property int checkBoxRadius: 4
+    // Card
+    readonly property int cardRadius: 8
+    // Waiting mark
+    readonly property int spinner: 14
+    readonly property int spinnerTurn: 900
+    // Strength
+    readonly property int strengthWidth: 160
+    readonly property int strengthHeight: 4
+    // Settings
+    readonly property int settingsWidth: 1060
+    readonly property int settingsHeight: 700
+    readonly property int settingsHeader: 56
+    readonly property int settingsList: 220
+    readonly property int settingsRow: 54
+    readonly property int credentialList: 290
 
     // ---- Not a DESIGN token -----------------------------------------------------------------
     // Listed with its reason in the token test (tests/theme_tokens.rs).

@@ -11,6 +11,8 @@ T.MenuItem {
 
     property string shortcut
     property bool destructive: false
+    // The one of a list that is chosen.
+    property bool ticked: false
 
     implicitWidth: Theme.space12 + label.implicitWidth + Theme.space32 + keys.implicitWidth + Theme.space12
     implicitHeight: Theme.menuItemHeight
@@ -19,6 +21,8 @@ T.MenuItem {
     Accessible.role: Accessible.MenuItem
     Accessible.name: text
     Accessible.description: shortcut
+    Accessible.checkable: ticked
+    Accessible.checked: ticked
 
     contentItem: Item {
         Label {
@@ -41,8 +45,17 @@ T.MenuItem {
         }
     }
 
+    Icon {
+        visible: item.ticked
+        anchors { right: parent.right; rightMargin: Theme.space12; verticalCenter: parent.verticalCenter }
+        path: Icons.check
+        color: item.highlighted ? Theme.text : Theme.accent
+    }
+
     background: Rectangle {
         radius: Theme.controlRadius
         color: item.highlighted && item.enabled ? Theme.sel : Theme.transparent
+        border.width: Theme.more && item.highlighted ? Theme.outline : 0
+        border.color: Theme.accent
     }
 }

@@ -63,6 +63,14 @@ FocusScope {
             visible: Tree.messageUndo
             text: "Ctrl Z"
         }
+        TextButton {
+            objectName: "offerButton"
+            anchors.verticalCenter: parent.verticalCenter
+            visible: Tree.messageOffer !== ""
+            Accessible.ignored: !bar.visible || !visible
+            text: Tree.messageOffer
+            onClicked: Tree.takeOffer()
+        }
         IconButton {
             objectName: "dismissButton"
             anchors.verticalCenter: parent.verticalCenter

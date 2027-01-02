@@ -12,6 +12,7 @@
 //! silently make an earlier delete final; only a plain notice (an address copied) ends an Undo
 //! still offered, as it did.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// How long a message stays (DESIGN principle 8: "for 8 seconds").
@@ -72,7 +73,22 @@ pub struct Message {
     pub kind: Kind,
     /// The names of what Undo also brings back, taken over from the message before.
     pub carried: Vec<String>,
+    /// Something else that it offers to do.
+    pub offer: Option<Offer>,
 }
+
+/// A button of a message that is not Undo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    /// What the button says.
+    pub label: String,
+    /// The word by which who showed the message knows what to do.
+    pub word: String,
+}
+
+/// The longest text, in characters, that is read in [`MESSAGE_TIME`] by somebody who looks at something
+/// else when it comes. A longer one that is told ([`Messages::tell`]) stays until it is closed.
+const READ_IN_PASSING: usize = 100;
 
 impl Message {
     /// A message that is not about deleted items.
@@ -87,6 +103,23 @@ impl Message {
         Self::about(Kind::VaultLoss, text, Vec::new(), true)
     }
 
+    /// Says `text`, with a button `label` beside it.
+    #[must_use]
+    pub fn offering(text: String, label: &str, word: &str) -> Self {
+        Self {
+            offer: Some(Offer {
+                label: label.to_owned(),
+                word: word.to_owned(),
+            }),
+            ..Self::plain(text, false)
+        }
+    }
+
+    /// Whether it stays until it is closed.
+    fn stays(&self) -> bool {
+        self.failure || self.offer.is_some()
+    }
+
     fn about(kind: Kind, own: String, undo: Vec<Ticket>, failure: bool) -> Self {
         Self {
             text: own.clone(),
@@ -95,6 +128,7 @@ impl Message {
             failure,
             kind,
             carried: Vec::new(),
+            offer: None,
         }
     }
 
@@ -175,6 +209,12 @@ pub struct Messages {
     held: bool,
     /// A loss of the vault that was replaced before the user closed it.
     owed: Option<String>,
+    /// Whether the one that is shown was told and is long, so that it stays.
+    long: bool,
+    /// What is told once the one that is shown is gone.
+    waiting: VecDeque<Message>,
+    /// See [`Messages::begun`].
+    begun: Option<Countdown>,
 }
 
 impl Messages {
@@ -190,12 +230,48 @@ impl Messages {
         self.shown.as_ref()
     }
 
+    /// Shows `message` once nothing else is shown: for what the user has to read and what comes several at a
+    /// time, as the notices of the vault do. The most there can wait are far more than anybody reads.
+    pub fn tell(&mut self, message: Message) -> Effects {
+        const WAITING: usize = 32;
+        if self.shown.is_none() {
+            let long = message.own.chars().count() > READ_IN_PASSING;
+            let mut effects = self.show(message);
+            if long {
+                self.long = true;
+                effects.countdown = self.stop();
+            }
+            return effects;
+        }
+        if self.waiting.len() < WAITING && !self.waiting.contains(&message) {
+            self.waiting.push_back(message);
+        }
+        Effects::default()
+    }
+
+    /// The button of the message that is no Undo: the message goes. Returns its word.
+    pub fn take_offer(&mut self) -> (Option<String>, Effects) {
+        let word = self
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.offer.as_ref())
+            .map(|offer| offer.word.clone());
+        match word {
+            Some(word) => (Some(word), self.dismiss()),
+            None => (None, Effects::default()),
+        }
+    }
+
     /// Shows `message` in place of any other. A failure takes over the Undo of the message it
     /// replaces; a plain notice makes it final.
     pub fn show(&mut self, mut message: Message) -> Effects {
         let carry = message.failure || message.kind != Kind::Other;
         let mut finish = Vec::new();
         let old = self.shown.take();
+        if let Some(old) = old.as_ref().filter(|old| self.long && old.undo.is_empty()) {
+            // Nobody closed it, so nobody may have read it.
+            self.waiting.push_front(old.clone());
+        }
         if message.kind == Kind::VaultLoss {
             // The newer one stands for both.
             self.owed = None;
@@ -216,11 +292,12 @@ impl Messages {
                 finish = old.undo;
             }
         }
-        let failure = message.failure;
+        let stays = message.stays();
+        self.long = false;
         self.shown = Some(message);
         Effects {
             finish,
-            countdown: if failure { self.stop() } else { self.restart() },
+            countdown: if stays { self.stop() } else { self.restart() },
         }
     }
 
@@ -278,7 +355,7 @@ impl Messages {
     /// The Undo of `ticket` has ended, done or not: the message no longer offers it nor names its item,
     /// and goes when it was about nothing else. An Undo is tried again by itself, so this can come while
     /// the message that it failed is still there.
-    pub fn undo_ended(&mut self, ticket: Ticket) {
+    pub fn undo_ended(&mut self, ticket: Ticket) -> Effects {
         if let Some(shown) = self.shown.as_mut()
             && shown.take_out(ticket)
             && shown.undo.is_empty()
@@ -286,13 +363,14 @@ impl Messages {
         {
             self.shown = None;
             self.stop();
-            self.settle();
+            return self.settle();
         }
+        Effects::default()
     }
 
     /// Some sources are not in the list any more: what was deleted there is final by now, and no Undo of it
     /// is offered. `there` says of a source whether it is.
-    pub fn sources_changed(&mut self, there: impl Fn(usize) -> bool) {
+    pub fn sources_changed(&mut self, there: impl Fn(usize) -> bool) -> Effects {
         let gone: Vec<Ticket> = self
             .shown
             .iter()
@@ -300,9 +378,15 @@ impl Messages {
             .filter(|ticket| !there(ticket.source))
             .copied()
             .collect();
+        let mut effects = Effects::default();
         for ticket in gone {
-            self.undo_ended(ticket);
+            // What was told and comes next may begin its time here. The last one is the one that is shown.
+            let after = self.undo_ended(ticket);
+            if after.countdown.is_some() {
+                effects = after;
+            }
         }
+        effects
     }
 
     /// The disk stopped answering while an item was being deleted: `text` says that nobody knows
@@ -322,10 +406,10 @@ impl Messages {
             return Effects::default();
         }
         self.held = held;
-        let lasting = self.shown.as_ref().is_some_and(|m| !m.failure);
+        let passing = !self.long && self.shown.as_ref().is_some_and(|m| !m.stays());
         Effects {
             finish: Vec::new(),
-            countdown: if held || !lasting {
+            countdown: if held || !passing {
                 self.stop()
             } else {
                 self.restart()
@@ -340,10 +424,9 @@ impl Messages {
             return Effects::default();
         }
         let finish = self.shown.take().map(|m| m.undo).unwrap_or_default();
-        self.settle();
         Effects {
             finish,
-            countdown: None,
+            ..self.settle()
         }
     }
 
@@ -351,10 +434,9 @@ impl Messages {
     pub fn dismiss(&mut self) -> Effects {
         self.stop();
         let finish = self.shown.take().map(|m| m.undo).unwrap_or_default();
-        self.settle();
         Effects {
             finish,
-            countdown: None,
+            ..self.settle()
         }
     }
 
@@ -366,16 +448,23 @@ impl Messages {
             .is_some_and(|m| m.kind == Kind::VaultLoss)
     }
 
-    /// Nothing is shown any more: a loss that was replaced comes back.
-    fn settle(&mut self) {
+    /// Nothing is shown any more: a loss that was replaced comes back, and then what waits to be told.
+    fn settle(&mut self) -> Effects {
+        self.long = false;
         if let Some(text) = self.owed.take() {
             self.stop();
             self.shown = Some(Message::vault_loss(text));
+            return Effects::default();
+        }
+        match self.waiting.pop_front() {
+            Some(next) => self.tell(next),
+            None => Effects::default(),
         }
     }
 
     /// Undo (its button, or Ctrl+Z in the list): returns what to undo, newest first (a folder
     /// deleted after an item in it comes back before the item); the message goes.
+    /// The time of what comes next is told by [`begun`](Self::begun).
     pub fn take_undo(&mut self) -> Vec<Ticket> {
         if self.shown.as_ref().is_none_or(|m| m.undo.is_empty()) {
             return Vec::new();
@@ -390,8 +479,13 @@ impl Messages {
             }
         }
         undo.reverse();
-        self.settle();
+        self.begun = self.settle().countdown;
         undo
+    }
+
+    /// The countdown of a message that came after an Undo, once.
+    pub fn begun(&mut self) -> Option<Countdown> {
+        self.begun.take()
     }
 
     /// The countdown for the message shown, from the full time, unless it is held.
@@ -454,6 +548,62 @@ mod tests {
         let shown = messages.shown().unwrap();
         assert_eq!(shown.carried, ["web-02"]);
         assert_eq!(messages.take_undo(), [ticket(2), ticket(1)]);
+    }
+
+    /// The notices of the vault come several at a time, and each is read.
+    #[test]
+    fn what_is_told_comes_one_after_the_other() {
+        let mut messages = Messages::new();
+        let plain = |text: &str| Message::plain(text.to_owned(), false);
+        let first = messages.tell(plain("One.")).countdown.unwrap();
+        assert_eq!(messages.tell(plain("Two.")), Effects::default());
+        // The same twice is read once.
+        assert_eq!(messages.tell(plain("Two.")), Effects::default());
+        let long = "A long one. ".repeat(20);
+        assert_eq!(messages.tell(plain(&long)), Effects::default());
+        assert_eq!(messages.shown().unwrap().text, "One.");
+
+        let second = messages.expired(first.generation).countdown.unwrap();
+        assert_eq!(messages.shown().unwrap().text, "Two.");
+        // The long one stays, also after the pointer was over it.
+        assert_eq!(messages.expired(second.generation).countdown, None);
+        assert_eq!(messages.shown().unwrap().text, long);
+        assert_eq!(messages.hold(true), Effects::default());
+        assert_eq!(messages.hold(false).countdown, None);
+        // What took its place does not make it unread.
+        let other = messages.show(plain("Copied.")).countdown.unwrap();
+        messages.expired(other.generation);
+        assert_eq!(messages.shown().unwrap().text, long);
+        assert_eq!(messages.dismiss(), Effects::default());
+        assert!(messages.shown().is_none());
+    }
+
+    #[test]
+    fn what_waits_comes_after_an_undo_too() {
+        let mut messages = Messages::new();
+        messages.deleted("web-02", ticket(1));
+        messages.tell(Message::plain("Next.".to_owned(), false));
+        assert_eq!(messages.take_undo(), [ticket(1)]);
+        assert_eq!(messages.shown().unwrap().text, "Next.");
+        let begun = messages.begun().unwrap();
+        assert_eq!(messages.begun(), None);
+        messages.expired(begun.generation);
+        assert!(messages.shown().is_none());
+    }
+
+    #[test]
+    fn an_offer_stays_until_it_is_taken_or_closed() {
+        let mut messages = Messages::new();
+        assert_eq!(messages.take_offer(), (None, Effects::default()));
+        let offer = || Message::offering("Not needed.".to_owned(), "Switch it off", "off");
+        assert_eq!(messages.show(offer()), Effects::default());
+        assert_eq!(messages.hold(true), Effects::default());
+        assert_eq!(messages.hold(false).countdown, None);
+        assert_eq!(messages.take_offer().0.as_deref(), Some("off"));
+        assert!(messages.shown().is_none());
+        messages.show(offer());
+        messages.dismiss();
+        assert_eq!(messages.take_offer().0, None);
     }
 
     /// Whatever comes in its place, it is there again until the user closes it.

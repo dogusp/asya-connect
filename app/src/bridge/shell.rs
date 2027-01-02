@@ -12,7 +12,7 @@ use asya_connect_platform::values::ParentWindow;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
 
-use crate::bridge::qtglue;
+use crate::bridge::{qtglue, security};
 use crate::desktop::{self, FileDialogs, Following, Notifications, Services};
 use crate::system;
 use crate::view::appearance::Theme;
@@ -55,8 +55,6 @@ pub mod qobject {
         #[qproperty(bool, high_contrast, READ, NOTIFY)]
         #[qproperty(bool, dialog_open, READ, NOTIFY)]
         #[qproperty(QString, notification_problem, READ, NOTIFY)]
-        #[qproperty(QString, session_lock_problem, READ, NOTIFY)]
-        #[qproperty(QString, sleep_problem, READ, NOTIFY)]
         #[qproperty(QString, system, READ, CONSTANT)]
         #[qproperty(bool, system_frame, READ, CONSTANT)]
         #[qproperty(bool, buttons_at_left, READ, CONSTANT)]
@@ -239,11 +237,13 @@ impl desktop::Window for ShellWindow {
     }
 
     fn session_lock_heard(&self, heard: LockHeard) -> bool {
-        self.queue(move |shell| shell.set_session_lock_heard(heard))
+        security::session_lock_heard(heard);
+        true
     }
 
     fn sleep_heard(&self, heard: LockHeard) -> bool {
-        self.queue(move |shell| shell.set_sleep_heard(heard))
+        security::sleep_heard(heard);
+        true
     }
 
     fn dialog_open(&self, open: bool) -> bool {
@@ -311,8 +311,6 @@ pub struct ShellRust {
     high_contrast: bool,
     dialog_open: bool,
     notification_problem: QString,
-    session_lock_problem: QString,
-    sleep_problem: QString,
     system: QString,
     system_frame: bool,
     buttons_at_left: bool,
@@ -346,8 +344,6 @@ impl Default for ShellRust {
             high_contrast: look.desktop.contrast == Contrast::High,
             dialog_open: false,
             notification_problem: QString::default(),
-            session_lock_problem: QString::default(),
-            sleep_problem: QString::default(),
             system: QString::from(here.name),
             system_frame: here.system_frame,
             buttons_at_left: here.buttons_at_left,
@@ -438,24 +434,6 @@ impl qobject::Shell {
             self.as_mut().high_contrast_changed();
         }
         self.set_desktop_theme(look.theme());
-    }
-
-    /// How well the lock of the screen is heard; what is missing of it the settings say.
-    pub fn set_session_lock_heard(mut self: Pin<&mut Self>, heard: LockHeard) {
-        let problem = QString::from(desktop::lock_words(heard));
-        if self.as_ref().rust().session_lock_problem != problem {
-            self.as_mut().rust_mut().session_lock_problem = problem;
-            self.session_lock_problem_changed();
-        }
-    }
-
-    /// The same of the computer going to sleep.
-    pub fn set_sleep_heard(mut self: Pin<&mut Self>, heard: LockHeard) {
-        let problem = QString::from(desktop::sleep_words(heard));
-        if self.as_ref().rust().sleep_problem != problem {
-            self.as_mut().rust_mut().sleep_problem = problem;
-            self.sleep_problem_changed();
-        }
     }
 
     /// The user clicked a notification of ours: the window comes to the front and shows what it was

@@ -17,6 +17,7 @@
 
 mod credentials;
 mod exports;
+mod key;
 mod loss;
 mod talk;
 
@@ -452,6 +453,11 @@ impl Keeper {
             self.0.locks.fetch_add(1, Ordering::SeqCst);
             vault.lock();
         }
+    }
+
+    /// Looks at the vault's file again, in the background: the user may have mended what was wrong with it.
+    pub fn look_again(&self) {
+        self.0.runtime.spawn(self.clone().look());
     }
 
     /// Saves what could not be saved before.

@@ -84,6 +84,7 @@ pub mod qobject {
         #[qproperty(QString, removed_credential, READ, NOTIFY)]
         #[qproperty(QString, removed_text, READ, NOTIFY)]
         #[qproperty(QString, new_key, READ, NOTIFY)]
+        #[qproperty(QString, new_key_text, READ, NOTIFY)]
         #[qproperty(QString, shown_name, READ, NOTIFY)]
         #[qproperty(QString, shown_notes, READ, NOTIFY)]
         #[qproperty(QString, shown_key_file, READ, NOTIFY)]
@@ -153,6 +154,10 @@ pub mod qobject {
         /// Locks it.
         #[qinvokable]
         fn lock(self: &Vault);
+
+        /// Looks at the vault's file again, after trouble with it.
+        #[qinvokable]
+        fn look_again(self: &Vault);
 
         /// Saves what could not be saved ("save").
         #[qinvokable]
@@ -489,6 +494,7 @@ pub struct VaultRust {
     removed_credential: QString,
     removed_text: QString,
     new_key: QString,
+    new_key_text: QString,
     shown_name: QString,
     shown_notes: QString,
     shown_key_file: QString,
@@ -594,6 +600,7 @@ impl VaultRust {
                 QString::from(removed_text(name).as_str())
             }),
             new_key: fact(view.new_key.as_ref()),
+            new_key_text: QString::from(view.new_key_text.as_str()),
             shown_name: fact(facts.map(|facts| &facts.name)),
             shown_notes: fact(facts.map(|facts| &facts.notes)),
             shown_key_file: fact(facts.map(|facts| &facts.key_file)),
@@ -701,6 +708,7 @@ impl qobject::Vault {
             older_opens, older_opens_changed;
             removed_text, removed_text_changed;
             removed_credential, removed_credential_changed;
+            new_key_text, new_key_text_changed;
             new_key, new_key_changed;
             shown_notes, shown_notes_changed;
             shown_key_file, shown_key_file_changed;
@@ -989,6 +997,10 @@ impl qobject::Vault {
 
     fn retry_keyring(&self) -> Request {
         self.request(Action::RetryKeyring, Keeper::retry_keyring)
+    }
+
+    fn look_again(&self) {
+        self.with_keeper(Keeper::look_again);
     }
 
     fn cancel_key(&self) {

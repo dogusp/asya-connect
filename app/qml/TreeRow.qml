@@ -124,6 +124,8 @@ TreeRowItem {
             color: row.selected ? (row.listFocused ? Theme.sel : Theme.seli)
                  : hover.hovered && !row.isPlaceholder ? Theme.seli
                  : Theme.transparent
+            border.width: Theme.more && row.selected ? Theme.outline : 0
+            border.color: Theme.accent
         }
         // The context menu's row, while the menu is open.
         Rectangle {

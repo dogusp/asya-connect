@@ -93,6 +93,35 @@ Dialogs dim the window with both layers, `tint` under `scrim`, and carry the sha
 `0 18px 48px rgba(0,0,0,.35)`. The terminal's 16 ANSI colours are a separate, user-selectable
 scheme, in "The terminal's colour schemes" below.
 
+### Colour with more contrast
+
+For people whose system asks for more contrast (`window-contrast.png`). What is not named here stays as it is. Text is
+7:1 or more on every surface; on a selected row, where only `text` and `soft` are used, 4.5:1 or more; edges are 3:1 or more. The focus ring and
+the edges of inputs are thicker ("Size and shape").
+
+| Token | Dark | Light |
+| --- | --- | --- |
+| `win` | `#000000` | `#ffffff` |
+| `pane` | `#000000` | `#ffffff` |
+| `raised` | `#000000` | `#ffffff` |
+| `term` | `#000000` | `#ffffff` |
+| `tfg` | `#ffffff` | `#000000` |
+| `border` | `#9aa3b2` | `#565d6a` |
+| `bstrong` | `#9aa3b2` | `#565d6a` |
+| `text` | `#ffffff` | `#000000` |
+| `soft` | `#ffffff` | `#232831` |
+| `muted` | `#c9cfd8` | `#3a414c` |
+| `faint` | `#9aa3b2` | `#565d6a` |
+| `accent` | `#62a9ef` | `#004a94` |
+| `on` | `#000000` | `#ffffff` |
+| `sel` | `#203f5f` | `#bfd2e6` |
+| `seli` | `#203f5f` | `#bfd2e6` |
+| `pos` | `#36c888` | `#0b5232` |
+| `warn` | `#feca6e` | `#663f00` |
+| `neg` | `#ff8080` | `#a11620` |
+| `tint` | `rgba(0,0,0,0)` | `rgba(0,0,0,0)` |
+| `scrim` | `rgba(0,0,0,0.60)` | `rgba(0,0,0,0.60)` |
+
 ### Type
 
 Ubuntu Sans for the interface and Ubuntu Sans Mono for terminals, addresses, fingerprints and
@@ -142,6 +171,17 @@ Nothing is smaller than 11 px.
 | Message | at least 48 px high, at most 3 lines of text, radius 8 px, 16 px above the status bar |
 | Key cap | 18 px high, radius 4 px, padding 6 px |
 | Scroll bar | 6 px wide |
+| More contrast | focus ring 3 px, input edge 2 px |
+| Dialog widths | 440, 500, 560 or 860 px, 16 px from the window's edge |
+| Dialog icon | circle 44 px |
+| Form field | 32 px high |
+| Small button | 28 px high |
+| Switch | 34×20 px, knob 14 px |
+| Check box | 16 px, radius 4 px |
+| Card | radius 8 px |
+| Waiting mark | 14 px, a turn in 900 ms |
+| Strength | 160×4 px |
+| Settings | 1060×700 px, header 56 px, page list 220 px, row 54 px, credentials 290 px |
 
 The pane's resize handle tells a screen reader its width as text ("264 pixels wide"), not as a
 value: a value interface needs our own C++ accessible, which comes with the tree's (section 5 of
@@ -239,7 +279,7 @@ screens drawn on 2026-12-22 have their light pairs beside them (`editor-terminal
 ## The connection pane (decided 2026-12-22)
 
 What `main.png`, `context-menu.png`, `deleted.png` and `empty-main.png` leave open, decided by
-the rules above. The sizes of the last eight rows of "Size and shape" were measured on those
+the rules above. The sizes of the rows from "Selection" to "Scroll bar" of "Size and shape" were measured on those
 screens.
 
 - **Sources are the tree's first level.** Each source is a section heading that screen readers

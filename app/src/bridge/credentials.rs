@@ -8,7 +8,7 @@ use asya_connect_core::CredentialInfo;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
 
-use crate::bridge::rows::list_model;
+use crate::bridge::rows::{list_model, to_i32};
 use crate::bridge::vault;
 use crate::view::vault::credentials::{CredentialRow, kind};
 
@@ -47,7 +47,13 @@ pub mod qobject {
         #[base = QAbstractListModel]
         #[qml_element]
         #[qml_singleton]
+        #[qproperty(i32, total, READ, NOTIFY)]
         type Credentials = super::CredentialsRust;
+
+        /// Leaves only the rows that the search for `text` finds; all of them when it is empty. `total` counts
+        /// those that are left out too.
+        #[qinvokable]
+        fn set_filter(self: Pin<&mut Credentials>, text: &QString);
     }
 
     unsafe extern "RustQt" {
@@ -130,6 +136,10 @@ pub struct CredentialsRust {
     rows: Vec<CredentialRow>,
     /// What they were made of.
     list: Arc<Vec<CredentialInfo>>,
+    /// How many there are.
+    total: i32,
+    /// What the user searches.
+    filter: String,
 }
 
 /// The roles of a row (`Qt::UserRole` is 256), with the names QML reads them by.
@@ -172,8 +182,28 @@ impl qobject::Credentials {
         if Arc::ptr_eq(&self.rust().list, &list) {
             return;
         }
-        let rows: Vec<_> = list.iter().map(CredentialRow::of).collect();
+        let total = to_i32(list.len());
         self.as_mut().rust_mut().get_mut().list = list;
+        self.as_mut().show_found();
+        if self.rust().total != total {
+            self.as_mut().rust_mut().get_mut().total = total;
+            self.total_changed();
+        }
+    }
+
+    fn set_filter(mut self: Pin<&mut Self>, text: &QString) {
+        self.as_mut().rust_mut().get_mut().filter = String::from(text);
+        self.show_found();
+    }
+
+    fn show_found(self: Pin<&mut Self>) {
+        let all = self.rust();
+        let rows: Vec<_> = all
+            .list
+            .iter()
+            .map(CredentialRow::of)
+            .filter(|row| row.is_found_by(&all.filter))
+            .collect();
         self.show_rows(&rows);
     }
 }

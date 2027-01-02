@@ -2,7 +2,7 @@ import QtQuick
 import AsyaConnect
 
 // Everything inside the main window: the frame, the title bar, the connection pane, the session
-// area, the in-window message and the status bar (main.png, empty-main.png, deleted.png). The
+// area, the dialogs with the in-window message, and the status bar (main.png, empty-main.png, deleted.png). The
 // Tab order follows the reading order: title bar, pane (filter, tree), the pane's width handle,
 // the message while it is shown, the status bar.
 Item {
@@ -28,6 +28,9 @@ Item {
             id: titleBar
             objectName: "titleBar"
             anchors { left: parent.left; right: parent.right; top: parent.top }
+            covered: dialogs.modal
+            onVaultAsked: dialogs.lookAgain()
+            onSettingsAsked: dialogs.openSettings("")
         }
 
         ConnectionPane {
@@ -65,18 +68,35 @@ Item {
             onToMaximum: Shell.paneToMaximum()
         }
 
-        MessageBar {
-            id: message
-            objectName: "message"
-            anchors { horizontalCenter: content.horizontalCenter; bottom: statusBar.top; bottomMargin: Theme.messageMargin }
-            width: Math.min(implicitWidth, content.width - 2 * Theme.space16)
+        // Over the window, and with the message, which stays above whatever is open.
+        Dialogs {
+            id: dialogs
+            objectName: "dialogs"
+            anchors.fill: parent
+            z: 1
+            barHeight: titleBar.height
+            messageBottom: statusBar.height + Theme.messageMargin
+            messageCenter: content.x + content.width / 2
+            messageRoom: content.width
         }
 
         StatusBar {
             id: statusBar
             objectName: "statusBar"
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            onVaultAsked: dialogs.lookAgain()
         }
+    }
+
+    // While nothing is over the window: a dialog has the keyboard for itself. Locking goes always.
+    Shortcut {
+        sequence: Shell.shortcutPrefix + "L"
+        onActivated: Vault.lock()
+    }
+    Shortcut {
+        sequence: "Ctrl+,"
+        enabled: !dialogs.modal
+        onActivated: dialogs.openSettings("")
     }
 
     // The border goes over everything, so the regions' edges never cover it.

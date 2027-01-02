@@ -49,6 +49,15 @@ impl CredentialRow {
             user: info.user.clone().unwrap_or_default(),
         }
     }
+
+    /// Whether the search for `text` finds it: in its name, its user name or its kind, in any case.
+    #[must_use]
+    pub fn is_found_by(&self, text: &str) -> bool {
+        let text = text.trim().to_lowercase();
+        [self.name.as_str(), self.user.as_str(), kind(self.kind).1]
+            .iter()
+            .any(|one| one.to_lowercase().contains(&text))
+    }
 }
 
 /// What the editor shows of a credential beside its row. The secret itself never leaves the vault for it.
@@ -254,11 +263,15 @@ fn row(number: usize, item: &ImportItem, take: &Take) -> ImportRow {
         differs,
         take,
         new_name: plain(new_name),
-        problem: item
-            .problem
-            .as_ref()
-            .map(|problem| sentence(&problem.to_string()))
-            .unwrap_or_default(),
+        problem: item.problem.as_ref().map(no_import).unwrap_or_default(),
+    }
+}
+
+/// Why one of the file cannot be taken over, as short as a column of the list is.
+fn no_import(problem: &EntryError) -> String {
+    match problem {
+        EntryError::InvalidName => "Its name has signs that can't be used.".to_owned(),
+        other => sentence(&other.to_string()),
     }
 }
 
@@ -397,6 +410,12 @@ impl Problem {
         )
     }
 
+    /// The passphrase that was typed for a private key is another one's.
+    #[must_use]
+    pub fn wrong_passphrase() -> Self {
+        Self::new("wrongPassphrase", "This passphrase doesn't open the key.")
+    }
+
     /// The one that was chosen is another kind than any the vault has.
     #[must_use]
     pub fn no_such_kind() -> Self {
@@ -487,6 +506,20 @@ mod tests {
     };
 
     #[test]
+    fn a_search_finds_names_users_and_kinds() {
+        let row = CredentialRow {
+            id: "1".to_owned(),
+            name: "Team-Deploy".to_owned(),
+            kind: SecretKind::SshKey,
+            user: "operator".to_owned(),
+        };
+        for text in ["", "  ", "deploy", "TEAM", " oper ", "ssh"] {
+            assert!(row.is_found_by(text), "{text:?}");
+        }
+        assert!(!row.is_found_by("token"));
+    }
+
+    #[test]
     fn nothing_is_replaced_unless_the_user_says_so() {
         let mut importing = Importing::new(vec![
             item("new", Taken::No, None),
@@ -531,7 +564,7 @@ mod tests {
         assert_eq!(rows[0].new_name, "other (2)");
         assert_eq!(rows[0].problem, "");
         assert_eq!(rows[1].name, "bad\\u{202e}");
-        assert!(rows[1].problem.starts_with("A credential name is"));
+        assert_eq!(rows[1].problem, "Its name has signs that can't be used.");
         assert_eq!(
             differs(true, true, true),
             "Yours has another user name, secret and notes."

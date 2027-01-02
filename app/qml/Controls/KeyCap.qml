@@ -5,13 +5,15 @@ import AsyaConnect
 // the control it belongs to, which names the shortcut itself.
 Rectangle {
     property alias text: label.text
+    property color ink: Theme.muted
+    property color edge: Theme.bstrong
 
     implicitWidth: label.implicitWidth + 2 * Theme.keyCapPadding
     implicitHeight: Theme.keyCapHeight
     radius: Theme.keyCapRadius
     color: Theme.transparent
     border.width: Theme.inputEdge
-    border.color: Theme.bstrong
+    border.color: edge
     Accessible.ignored: true
 
     Label {
@@ -19,6 +21,6 @@ Rectangle {
         Accessible.ignored: true
         anchors.centerIn: parent
         style: Theme.key
-        color: Theme.muted
+        color: parent.ink
     }
 }

@@ -36,6 +36,15 @@ pub fn security_keys_need() -> Option<&'static str> {
     *NEED.get_or_init(sys::security_keys_need)
 }
 
+/// Whether the programs of this user can read each other's memory, although the system could stop that with a
+/// setting. Asya Connect keeps others out of its own all the same (`crate::process`). As it was when this was
+/// first asked.
+#[must_use]
+pub fn programs_look_into_each_other() -> bool {
+    static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OPEN.get_or_init(sys::programs_look_into_each_other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

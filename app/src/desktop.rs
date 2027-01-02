@@ -58,46 +58,6 @@ pub use termination::Termination;
 /// with the default theme (on Linux the portal may be being started by the bus).
 pub const APPEARANCE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// What the settings say while nothing tells Asya Connect that the screen was locked.
-pub const LOCK_NOT_HEARD: &str = "This computer does not tell Asya Connect when its screen is \
-                                  locked, so the vault does not lock with it. It still locks after \
-                                  its own time without use.";
-
-/// What the settings say while it is not known yet whether it will be told.
-pub const LOCK_IF_REPORTED: &str = "The vault locks with the screen only if this desktop reports \
-                                    it, and it has not reported a lock yet. In any case the vault \
-                                    locks after its own time without use.";
-
-/// What the settings say while nothing tells Asya Connect that the computer goes to sleep.
-pub const SLEEP_NOT_HEARD: &str = "This computer does not tell Asya Connect when it goes to sleep, so \
-                                   the vault may stay open meanwhile. It still locks after its own \
-                                   time without use.";
-
-/// What the settings say while it may not be told.
-pub const SLEEP_IF_REPORTED: &str = "This computer may not tell Asya Connect when it goes to sleep; the \
-                                     vault then stays open meanwhile. It still locks after its own \
-                                     time without use.";
-
-/// What the settings say about how well the lock of the screen is heard; nothing when it is.
-#[must_use]
-pub fn lock_words(heard: LockHeard) -> &'static str {
-    match heard {
-        LockHeard::Heard => "",
-        LockHeard::IfReported => LOCK_IF_REPORTED,
-        LockHeard::NotHeard => LOCK_NOT_HEARD,
-    }
-}
-
-/// The same of the computer going to sleep.
-#[must_use]
-pub fn sleep_words(heard: LockHeard) -> &'static str {
-    match heard {
-        LockHeard::Heard => "",
-        LockHeard::IfReported => SLEEP_IF_REPORTED,
-        LockHeard::NotHeard => SLEEP_NOT_HEARD,
-    }
-}
-
 /// Whether a link that Asya Connect is started for comes only once its event loop runs, and not on the
 /// command line.
 pub const LINKS_COME_LATER: bool = sys::LINKS_COME_LATER;
@@ -281,9 +241,11 @@ pub trait Window: Send + Sync + 'static {
     /// The screen was locked, and the vault with it ([`LockVault`]): what shows something of the vault
     /// goes. May come more than once.
     fn session_locked(&self) -> bool;
-    /// How well the lock of the screen is heard from now on ([`lock_words`]).
+    /// How well the lock of the screen is heard from now on
+    /// ([`lock_line`](crate::view::security::lock_line)).
     fn session_lock_heard(&self, heard: LockHeard) -> bool;
-    /// How well it is heard from now on that the computer goes to sleep ([`sleep_words`]).
+    /// How well it is heard from now on that the computer goes to sleep
+    /// ([`sleep_line`](crate::view::security::sleep_line)).
     fn sleep_heard(&self, heard: LockHeard) -> bool;
     /// Whether a file dialog is open, which the window then says.
     fn dialog_open(&self, open: bool) -> bool;
@@ -766,17 +728,6 @@ mod tests {
         } = respond(&Request::Open(links.clone()));
         assert!(raise);
         assert_eq!(shown, links);
-    }
-
-    /// The settings stay quiet only when the lock is known to be heard.
-    #[test]
-    fn each_answer_about_the_lock_has_its_own_words() {
-        assert_eq!(lock_words(LockHeard::Heard), "");
-        assert_eq!(lock_words(LockHeard::IfReported), LOCK_IF_REPORTED);
-        assert_eq!(lock_words(LockHeard::NotHeard), LOCK_NOT_HEARD);
-        assert_eq!(sleep_words(LockHeard::Heard), "");
-        assert_eq!(sleep_words(LockHeard::IfReported), SLEEP_IF_REPORTED);
-        assert_eq!(sleep_words(LockHeard::NotHeard), SLEEP_NOT_HEARD);
     }
 
     #[test]

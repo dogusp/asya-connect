@@ -407,7 +407,7 @@ fn of_security_key(error: &SecurityKeyError) -> Problem {
 }
 
 /// An error's words as a sentence: with a capital and a full stop.
-fn sentence(words: &str) -> String {
+pub(crate) fn sentence(words: &str) -> String {
     let mut letters = words.chars();
     let Some(first) = letters.next() else {
         return String::new();
@@ -694,6 +694,8 @@ pub struct VaultView {
     pub removed: Option<String>,
     /// Where the private key is from that waits to be saved: its file's name, or that it was pasted.
     pub new_key: Option<String>,
+    /// Its kind and its fingerprint; empty while they are not known.
+    pub new_key_text: String,
     /// The file that was chosen for an export.
     pub export_to: Option<PathBuf>,
     /// The file that was chosen for an import.
@@ -713,6 +715,7 @@ impl VaultView {
         self.facts = None;
         self.removed = None;
         self.new_key = None;
+        self.new_key_text = String::new();
         self.export_to = None;
         self.import_from = None;
         self.import = None;
@@ -875,7 +878,7 @@ pub fn failure_notices(error: &OwnVaultError) -> Vec<String> {
 }
 
 /// The credential store did not take what the vault asked for.
-fn keyring_notice(error: &OwnVaultError) -> String {
+pub(crate) fn keyring_notice(error: &OwnVaultError) -> String {
     match error {
         OwnVaultError::Keyring(error @ SecretStoreError::OldRemains { .. }) => {
             sentence(&error.to_string())

@@ -27,6 +27,10 @@ const NOT_YET_IN_DESIGN: &[(&str, &str)] = &[
         "transparent",
         "no paint at all; the absence of a colour, not a colour of the palette",
     ),
+    (
+        "more",
+        "whether the system asks for more contrast, from the core (Shell.highContrast); not a token",
+    ),
 ];
 
 /// The QML property for each row of DESIGN's "Size and shape" table, in the order the row's
@@ -90,6 +94,36 @@ const SIZE_ROWS: &[(&str, &[&str])] = &[
         &["keyCapHeight", "keyCapRadius", "keyCapPadding"],
     ),
     ("Scroll bar", &["scrollBar"]),
+    ("More contrast", &["focusRingMore", "inputEdgeMore"]),
+    (
+        "Dialog widths",
+        &[
+            "dialogNarrow",
+            "dialogWidth",
+            "dialogWide",
+            "dialogList",
+            "dialogMargin",
+        ],
+    ),
+    ("Dialog icon", &["roundIcon"]),
+    ("Form field", &["fieldHeight"]),
+    ("Small button", &["smallButtonHeight"]),
+    ("Switch", &["switchWidth", "switchHeight", "switchKnob"]),
+    ("Check box", &["checkBox", "checkBoxRadius"]),
+    ("Card", &["cardRadius"]),
+    ("Waiting mark", &["spinner", "spinnerTurn"]),
+    ("Strength", &["strengthWidth", "strengthHeight"]),
+    (
+        "Settings",
+        &[
+            "settingsWidth",
+            "settingsHeight",
+            "settingsHeader",
+            "settingsList",
+            "settingsRow",
+            "credentialList",
+        ],
+    ),
 ];
 
 /// An RGBA colour, alpha in thousandths.
@@ -231,8 +265,31 @@ fn theme_colour(text: &str) -> Rgba {
     )
 }
 
-/// `dark ? <a> : <b>` split into the dark and light values.
+/// `more ? (<a>) : <b>` split into the value with more contrast, if there is one, and the usual one.
+fn more_usual(value: &str) -> (Option<&str>, &str) {
+    let Some(rest) = value.strip_prefix("more ? (") else {
+        return (None, value);
+    };
+    let (more, usual) = rest
+        .split_once(") : dark ? ")
+        .unwrap_or_else(|| panic!("{value:?} is not `more ? (…) : dark ? …`"));
+    let usual_from = value.len() - usual.len() - "dark ? ".len();
+    (Some(more), &value[usual_from..])
+}
+
+/// The value with more contrast in dark and in light: one for each, or the same for both.
+fn more_dark_light(more: &str) -> (Rgba, Rgba) {
+    if more.starts_with("dark ? ") {
+        let (dark, light) = dark_light(more);
+        (theme_colour(dark), theme_colour(light))
+    } else {
+        (theme_colour(more), theme_colour(more))
+    }
+}
+
+/// `dark ? <a> : <b>` split into the dark and light values. With more contrast before it, the usual ones.
 fn dark_light(value: &str) -> (&str, &str) {
+    let (_, value) = more_usual(value);
     let rest = value
         .strip_prefix("dark ? ")
         .unwrap_or_else(|| panic!("{value:?} is not `dark ? … : …`"));
@@ -306,6 +363,54 @@ fn every_design_colour_is_in_the_theme_with_its_values() {
             design_colour(&row[2]),
             "{token} in light"
         );
+    }
+}
+
+#[test]
+fn every_colour_with_more_contrast_is_the_designs() {
+    let theme = theme_properties();
+    let rows = table_after("### Colour with more contrast");
+    let in_design: Vec<&str> = rows.iter().map(|row| row[0].trim_matches('`')).collect();
+    for (name, value) in &theme {
+        let (more, _) = more_usual(value);
+        assert_eq!(more.is_some(), in_design.contains(&name.as_str()), "{name}");
+    }
+    for row in &rows {
+        let token = row[0].trim_matches('`');
+        let (more, _) = more_usual(&theme[token]);
+        let (dark, light) = more_dark_light(more.expect("looked at above"));
+        assert_eq!(dark, design_colour(&row[1]), "{token} in dark");
+        assert_eq!(light, design_colour(&row[2]), "{token} in light");
+    }
+}
+
+/// What the design promises who needs it: WCAG's 7:1 for text (1.4.6), 4.5:1 on a selected row, 3:1 for edges.
+#[test]
+fn more_contrast_keeps_its_promise() {
+    let theme = theme_properties();
+    let colour = |token: &str| {
+        let (more, _) = more_usual(&theme[token]);
+        let (dark, light) = more_dark_light(more.expect("it has more contrast"));
+        [dark, light]
+    };
+    let surfaces = ["win", "pane", "raised", "term"];
+    let texts = ["text", "soft", "muted", "accent", "pos", "warn", "neg"];
+    for (at, mode) in ["dark", "light"].into_iter().enumerate() {
+        let on = |token: &str, surface: &str| contrast(colour(token)[at], colour(surface)[at]);
+        for surface in surfaces {
+            for token in texts {
+                let ratio = on(token, surface);
+                assert!(ratio >= 7.0, "{token} on {surface}, {mode}: {ratio:.2}:1");
+            }
+            for token in ["border", "bstrong", "faint"] {
+                let ratio = on(token, surface);
+                assert!(ratio >= 3.0, "{token} on {surface}, {mode}: {ratio:.2}:1");
+            }
+        }
+        for token in ["text", "soft"] {
+            let ratio = on(token, "sel");
+            assert!(ratio >= 4.5, "{token} on sel, {mode}: {ratio:.2}:1");
+        }
     }
 }
 

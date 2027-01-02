@@ -242,15 +242,31 @@ pub extern "C" fn asya_connect_test_left_behind() -> c_int {
     c_int::try_from(asya_connect::bridge::typed_left_behind()).unwrap_or(c_int::MAX)
 }
 
-/// `TestVault.keep`: gives `Vault` a keeper without a place for a vault.
+/// `TestVault.keep`: gives `Vault` a keeper. The first time it is one without a place for a vault; each time
+/// after that, one with an empty folder of its own, where a real vault can be made.
 #[unsafe(no_mangle)]
 pub extern "C" fn asya_connect_test_keep_vault() -> bool {
     let Some(runtime) = runtime() else {
         return false;
     };
+    static KEPT: Mutex<(bool, Vec<tempfile::TempDir>)> = Mutex::new((false, Vec::new()));
+    let Ok(mut kept) = KEPT.lock() else {
+        return false;
+    };
+    let folder = if std::mem::replace(&mut kept.0, true) {
+        let Ok(dir) = tempfile::tempdir() else {
+            return false;
+        };
+        let folder = dir.path().to_owned();
+        // For as long as the process runs: a keeper before may still write into its own.
+        kept.1.push(dir);
+        Some(folder)
+    } else {
+        None
+    };
     let options = Options {
         context: None,
-        folder: None,
+        folder,
         policy: LockPolicy::default(),
         on_loss: Box::new(|_| {}),
     };

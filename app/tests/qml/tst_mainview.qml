@@ -66,7 +66,7 @@ Item {
 
         function test_tab_goes_through_the_title_bar_then_the_pane_and_wraps() {
             const view = createTemporaryObject(viewComponent, root)
-            const order = ["paneToggle", "minimizeButton", "maximizeButton", "closeButton",
+            const order = ["paneToggle", "menuButton", "minimizeButton", "maximizeButton", "closeButton",
                            "filter", "tree", "paneHandle", "paneToggle"]
             named(view, order[0]).forceActiveFocus(Qt.TabFocusReason)
             for (let i = 1; i < order.length; ++i) {

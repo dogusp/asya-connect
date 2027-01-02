@@ -171,6 +171,7 @@ dependencies = [
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
+ "getrandom 0.4.4",
  "libc",
  "proptest",
  "rustix",

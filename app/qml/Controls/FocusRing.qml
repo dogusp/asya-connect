@@ -7,7 +7,7 @@ Rectangle {
     anchors.fill: parent
     radius: Theme.controlRadius
     color: Theme.transparent
-    border.width: Theme.focusRing
+    border.width: Theme.more ? Theme.focusRingMore : Theme.focusRing
     border.color: Theme.accent
     Accessible.ignored: true
 }

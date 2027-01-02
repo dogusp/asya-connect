@@ -1,10 +1,12 @@
 //! The QObjects QML sees (the `cxx-qt-bridge` skill), one module each.
 
 pub mod credentials;
+pub(crate) mod field;
 pub mod imports;
 pub(crate) mod native;
 pub(crate) mod qtglue;
 pub(crate) mod rows;
+pub mod security;
 pub mod shell;
 pub mod tree;
 pub(crate) mod typed;

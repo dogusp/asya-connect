@@ -11,6 +11,7 @@ pub mod cli;
 mod console;
 pub mod desktop;
 pub mod library;
+pub mod password;
 pub mod process;
 mod raw;
 pub mod settings;
@@ -285,6 +286,9 @@ fn start_vault(
         .as_ref()
         .map(settings::file)
         .map(settings::Troubles::new);
+    let vault_file = folders
+        .as_ref()
+        .map(|folders| folders.data.join(vault::VAULT_FILE));
     let keeper = Keeper::start(
         vault::Options {
             context,
@@ -299,6 +303,14 @@ fn start_vault(
         runtime,
     );
     bridge::vault::set_keeper(keeper.clone());
+    bridge::security::start(
+        preferences.clone(),
+        vault_file,
+        // The local state is not opened by the program yet: until it is, nothing offers to allow weaker
+        // isolation, and no session starts without every wall.
+        None,
+        runtime,
+    );
     bridge::native::on_use({
         let keeper = keeper.clone();
         Arc::new(move || keeper.used())

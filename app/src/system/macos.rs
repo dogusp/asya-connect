@@ -15,3 +15,8 @@ pub(super) const TRAITS: Traits = Traits {
 pub(super) fn security_keys_need() -> Option<&'static str> {
     None
 }
+
+/// The system has no setting for it that the user would be told to change.
+pub(super) fn programs_look_into_each_other() -> bool {
+    false
+}

@@ -74,6 +74,7 @@ pub mod qobject {
         #[qproperty(bool, message_shown, READ, NOTIFY)]
         #[qproperty(QString, message_text, READ, NOTIFY)]
         #[qproperty(bool, message_undo, READ, NOTIFY)]
+        #[qproperty(QString, message_offer, READ, NOTIFY)]
         #[qproperty(bool, message_failure, READ, NOTIFY)]
         type Tree = super::TreeRust;
 
@@ -160,6 +161,23 @@ pub mod qobject {
         /// The message's Undo button.
         #[qinvokable]
         fn undo(self: Pin<&mut Tree>);
+
+        /// The message's other button, which says `messageOffer`: `offer_taken` comes with its word.
+        #[qinvokable]
+        fn take_offer(self: Pin<&mut Tree>);
+
+        /// The user took what a message offered; `word` is what who showed it gave with it.
+        #[qsignal]
+        fn offer_taken(self: Pin<&mut Tree>, word: QString);
+
+        /// The message that offered `word` is gone, and nobody took it.
+        #[qsignal]
+        fn offer_dropped(self: Pin<&mut Tree>, word: QString);
+
+        /// Shows `text`, which the core has the words of, once nothing else is shown. With a `label` it comes
+        /// at once, has a button that says it, and stays; `word` is what `offerTaken` comes with.
+        #[qinvokable]
+        fn tell_user(self: Pin<&mut Tree>, text: &QString, label: &QString, word: &QString);
 
         /// The message's close button.
         #[qinvokable]
@@ -308,6 +326,9 @@ pub struct TreeRust {
     message_shown: bool,
     message_text: QString,
     message_undo: bool,
+    message_offer: QString,
+    /// The word of the offer that is shown, until it is taken.
+    offer_word: Option<String>,
     message_failure: bool,
 }
 
@@ -333,6 +354,8 @@ impl Default for TreeRust {
             message_shown: false,
             message_text: QString::default(),
             message_undo: false,
+            message_offer: QString::default(),
+            offer_word: None,
             message_failure: false,
         }
     }
@@ -361,7 +384,8 @@ impl qobject::Tree {
     fn sources_changed(mut self: Pin<&mut Self>) {
         let tree = self.as_mut().rust_mut().get_mut();
         let (state, messages) = (&tree.state, &mut tree.messages);
-        messages.sources_changed(|source| state.source(source).is_some());
+        let effects = messages.sources_changed(|source| state.source(source).is_some());
+        self.as_mut().carry_out(effects);
         self.sync();
     }
 
@@ -417,19 +441,11 @@ impl qobject::Tree {
                     self.sync();
                 }
                 Outcome::Restored { ticket, path } => {
-                    self.as_mut()
-                        .rust_mut()
-                        .get_mut()
-                        .messages
-                        .undo_ended(ticket);
+                    self.as_mut().undo_ended(ticket);
                     self.change(|state| state.select_item(source, path));
                 }
                 Outcome::UndoOver { ticket, message } => {
-                    self.as_mut()
-                        .rust_mut()
-                        .get_mut()
-                        .messages
-                        .undo_ended(ticket);
+                    self.as_mut().undo_ended(ticket);
                     self.show_message(Message::plain(message, true));
                 }
                 Outcome::Duplicated { path } | Outcome::Renamed { path } => {
@@ -524,6 +540,17 @@ impl qobject::Tree {
         let message_text = QString::from(message.as_ref().map_or("", |m| m.text.as_str()));
         let message_undo = message.as_ref().is_some_and(|m| !m.undo.is_empty());
         let message_failure = message.as_ref().is_some_and(|m| m.failure);
+        let message_offer = message
+            .as_ref()
+            .and_then(|m| m.offer.as_ref())
+            .map_or_else(QString::default, |offer| {
+                QString::from(offer.label.as_str())
+            });
+
+        let offer_word = message
+            .as_ref()
+            .and_then(|m| m.offer.as_ref())
+            .map(|offer| offer.word.clone());
 
         macro_rules! update {
             ($field:ident, $value:expr, $notify:ident) => {
@@ -549,9 +576,19 @@ impl qobject::Tree {
         );
         update!(can_move, actions.move_to, can_move_changed);
         update!(can_delete, actions.delete, can_delete_changed);
-        update!(message_shown, message_shown, message_shown_changed);
         update!(message_text, message_text, message_text_changed);
         update!(message_undo, message_undo, message_undo_changed);
+        update!(message_offer, message_offer, message_offer_changed);
+        update!(message_shown, message_shown, message_shown_changed);
+        let before = std::mem::replace(
+            &mut self.as_mut().rust_mut().get_mut().offer_word,
+            offer_word.clone(),
+        );
+        if before != offer_word
+            && let Some(word) = before
+        {
+            self.as_mut().offer_dropped(QString::from(word.as_str()));
+        }
         update!(message_failure, message_failure, message_failure_changed);
     }
 
@@ -559,6 +596,46 @@ impl qobject::Tree {
         let effects = self.as_mut().rust_mut().get_mut().messages.show(message);
         self.as_mut().carry_out(effects);
         self.sync();
+    }
+
+    /// Shows `message` once nothing else is shown.
+    pub fn tell(mut self: Pin<&mut Self>, message: Message) {
+        let effects = self.as_mut().rust_mut().get_mut().messages.tell(message);
+        self.as_mut().carry_out(effects);
+        self.sync();
+    }
+
+    fn tell_user(self: Pin<&mut Self>, text: &QString, label: &QString, word: &QString) {
+        let (text, label) = (String::from(text), String::from(label));
+        if text.is_empty() {
+            return;
+        }
+        if label.is_empty() {
+            self.tell(Message::plain(text, false));
+        } else {
+            // An offer is about what was done last, and takes the place of one about something before it.
+            self.show_message(Message::offering(text, &label, &String::from(word)));
+        }
+    }
+
+    fn take_offer(mut self: Pin<&mut Self>) {
+        let (word, effects) = self.as_mut().rust_mut().get_mut().messages.take_offer();
+        self.as_mut().rust_mut().get_mut().offer_word = None;
+        self.as_mut().carry_out(effects);
+        self.as_mut().sync();
+        if let Some(word) = word {
+            self.offer_taken(QString::from(word.as_str()));
+        }
+    }
+
+    fn undo_ended(mut self: Pin<&mut Self>, ticket: crate::view::message::Ticket) {
+        let effects = self
+            .as_mut()
+            .rust_mut()
+            .get_mut()
+            .messages
+            .undo_ended(ticket);
+        self.carry_out(effects);
     }
 
     /// Does what a change of the message asks: make an Undo final, start a countdown.
@@ -797,7 +874,13 @@ impl qobject::Tree {
     }
 
     fn undo(mut self: Pin<&mut Self>) {
-        let tickets = self.as_mut().rust_mut().get_mut().messages.take_undo();
+        let messages = &mut self.as_mut().rust_mut().get_mut().messages;
+        let tickets = messages.take_undo();
+        let begun = messages.begun();
+        self.as_mut().carry_out(Effects {
+            countdown: begun,
+            ..Effects::default()
+        });
         for ticket in tickets {
             self.send(ticket.source, Request::Undo(ticket.number));
         }

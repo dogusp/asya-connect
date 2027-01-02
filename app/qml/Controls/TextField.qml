@@ -12,6 +12,10 @@ T.TextField {
     property string iconPath
     // The field's name, for screen readers (the placeholder is not a name).
     property string name
+    // What is under the field in its form: the hint, or what is wrong with it.
+    property string about
+    property bool invalid: false
+    property bool mono: false
 
     implicitWidth: Theme.paneWidth
     implicitHeight: Theme.controlHeight
@@ -19,10 +23,10 @@ T.TextField {
     rightPadding: Theme.controlPadding
     verticalAlignment: TextInput.AlignVCenter
 
-    font.family: Theme.ui.family
+    font.family: mono ? Theme.mono.family : Theme.ui.family
     font.weight: Theme.ui.weight
     font.pixelSize: Theme.ui.size
-    color: Theme.text
+    color: enabled ? Theme.text : Theme.faint
     placeholderTextColor: Theme.muted
     selectionColor: Theme.sel
     selectedTextColor: Theme.text
@@ -30,13 +34,13 @@ T.TextField {
 
     Accessible.role: Accessible.EditableText
     Accessible.name: name
-    Accessible.description: placeholderText
+    Accessible.description: about !== "" ? about : placeholderText
 
     background: Rectangle {
         radius: Theme.controlRadius
         color: Theme.pane
-        border.width: field.activeFocus ? 0 : Theme.inputEdge
-        border.color: Theme.faint
+        border.width: field.activeFocus ? 0 : Theme.more ? Theme.inputEdgeMore : Theme.inputEdge
+        border.color: field.invalid ? Theme.neg : field.enabled ? Theme.faint : Theme.border
     }
 
     // The placeholder, while nothing is typed (the template draws none).

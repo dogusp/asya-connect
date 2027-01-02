@@ -35,6 +35,52 @@ const QML_FILES: &[&str] = &[
     "qml/Controls/TextButton.qml",
     "qml/Controls/KeyCap.qml",
     "qml/Controls/ScrollBar.qml",
+    "qml/Controls/Button.qml",
+    "qml/Controls/Card.qml",
+    "qml/Controls/CheckBox.qml",
+    "qml/Controls/Choice.qml",
+    "qml/Controls/CommandCard.qml",
+    "qml/Controls/Dialog.qml",
+    "qml/Controls/FormField.qml",
+    "qml/Controls/Note.qml",
+    "qml/Controls/Pressable.qml",
+    "qml/Controls/SecretField.qml",
+    "qml/Controls/Segmented.qml",
+    "qml/Controls/Spinner.qml",
+    "qml/Controls/StateLine.qml",
+    "qml/Controls/StrengthBar.qml",
+    "qml/Controls/Switch.qml",
+    "qml/Controls/TextArea.qml",
+    "qml/Dialogs.qml",
+    "qml/Settings/CredentialsPage.qml",
+    "qml/Settings/IsolationCard.qml",
+    "qml/Settings/SecurityPage.qml",
+    "qml/Settings/SettingsPage.qml",
+    "qml/Settings/SettingsRow.qml",
+    "qml/Settings/SettingsWindow.qml",
+    "qml/Vault/AddKey.qml",
+    "qml/Vault/AllowWeaker.qml",
+    "qml/Vault/ChangePassword.qml",
+    "qml/Vault/CreateVault.qml",
+    "qml/Vault/DeleteCopies.qml",
+    "qml/Vault/EditCredential.qml",
+    "qml/Vault/ExportCredentials.qml",
+    "qml/Vault/ImportFile.qml",
+    "qml/Vault/ImportList.qml",
+    "qml/Vault/KeySteps.qml",
+    "qml/Vault/NameQuestion.qml",
+    "qml/Vault/NewPassword.qml",
+    "qml/Vault/OlderCopies.qml",
+    "qml/Vault/PasswordQuestion.qml",
+    "qml/Vault/RenameCredential.qml",
+    "qml/Vault/RenameKey.qml",
+    "qml/Vault/ResetPassword.qml",
+    "qml/Vault/StillOpen.qml",
+    "qml/Vault/UnlockVault.qml",
+    "qml/Vault/VaultChanged.qml",
+    "qml/Vault/VaultDialog.qml",
+    "qml/Vault/VaultNotSaved.qml",
+    "qml/Vault/VaultTrouble.qml",
 ];
 
 /// QML singletons.
@@ -181,7 +227,9 @@ fn main() {
         .qt_module("Quick")
         .files([
             "src/bridge/credentials.rs",
+            "src/bridge/field.rs",
             "src/bridge/imports.rs",
+            "src/bridge/security.rs",
             "src/bridge/shell.rs",
             "src/bridge/tree.rs",
             "src/bridge/vault.rs",
@@ -199,7 +247,7 @@ fn main() {
     for file in system.cpp_files {
         builder = builder.cpp_file(file);
     }
-    for header in ["cpp/platform.h", "cpp/systemlook.h"] {
+    for header in ["cpp/platform.h", "cpp/systemlook.h", "cpp/field.h"] {
         println!("cargo::rerun-if-changed={header}");
     }
     // SAFETY: cxx-qt marks this unsafe because the cc::Build is its own state; only an include
