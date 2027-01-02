@@ -45,7 +45,7 @@ pub use agent::{AgentProblem, UsersAgent};
 pub use asya_connect_model::{NotReady, Permission};
 pub use error::{CredentialError, Note, ToKeep};
 pub use file::{CertificateProblem, FileProblem};
-pub use forward::{AgentRequest, ForwardedAgent};
+pub use forward::{AgentRequest, ForwardedAgent, Shown, ShownKey};
 pub use key::{KeyProblem, MAX_FILE_BYTES};
 pub use label::{KeyFrom, KeyLabel};
 pub use offer::{AgentKeys, Offer};

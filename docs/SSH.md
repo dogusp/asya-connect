@@ -526,16 +526,17 @@ trait Touch { window, show(Step), ask_pin(PinPrompt), pin_answer(Duration) -> Pi
 ```
 
 **A signature needs a `ProvenSession`**, which only the check of `Binding` makes; `sign` takes the parts and builds the bytes itself, and looks at every signature before it gives it on. An agent's keys are listed only after that, as it is bound first.
-A locked key is unlocked (`unlock`) once the server takes it. This crate writes nothing: what the user wants kept comes back as `ToKeep`, and is put into the vault only after `SignedIn`. Dropping `sign` cancels a security key.
+A locked key is offered locked and unlocked (`unlock`) once the server takes it, with the passphrase stored with it or for its file, or the one the user types. One exception: an encrypted PKCS#8 key says nowhere which key it is. Without a `.pub` beside it, or a public key in its vault entry, there is nothing to offer, so `resolve` opens it first. If what stood beside it is another key's, it is not used. A key that can't be opened (cancelled, three wrong passphrases, damaged) doesn't end the sign-in when it is one of `~/.ssh/config`: it is noted and the next one is tried, as in OpenSSH. Only one key is opened at a time in the whole program, as each may take 1 GiB; who stops waiting leaves the queue.
+ This crate writes nothing: what the user wants kept comes back as `ToKeep`, and is put into the vault only after `SignedIn`. Dropping `sign` cancels a security key.
 
 - **RSA**: before the first RSA key the main process sends `AskRsaHash`. `Sha512`: `rsa-sha2-512`. `Sha256`: `rsa-sha2-256`. `Unknown`: 512 first, then 256. `Sha1Only`: no RSA key is offered, and if that leaves none, the words of 11 say so. Never `ssh-rsa`.
   russh tells the best one only. OpenSSH 7.4 names an incomplete list (`SSH_BUG_SIGTYPE74`) **[measure: S4]**: what it makes of it is looked at, and `Sha1Only` from a server that calls itself `OpenSSH_7.4` is taken for `Unknown`.
   RSA below 2,048 bits signs nothing.
-- **Key files** (`key.rs`): read by the main process with `fs::read_file`, at most 64 KiB, regular file only, only after approval (a power). Formats: OpenSSH's; PKCS#1, PKCS#8 (plain and
+- **Key files** (`key.rs`): read by the main process with `fs::read_file`, at most 64 KiB, regular file only, only after approval (a power). The 64 KiB hold for keys and certificates from a vault too. Formats: OpenSSH's; PKCS#1, PKCS#8 (plain and
   encrypted), SEC1, as cloud providers hand them out; PuTTY's `.ppk` 2 and 3. Refused with words: a key encrypted the old way (`Proc-Type: 4,ENCRYPTED`, MD5), DSA, a `.pub` file. bcrypt and Argon2 run on a blocking thread, with their cost bounded: bcrypt 1,024 rounds, Argon2 1 GiB and 16 GiB of memory times passes (PuTTY's own files take more than 16 passes), PBKDF2 10 million rounds, scrypt 1 GiB.
   RSA above 8,192 bits and EC keys without their public half are refused.
   OpenSSH refuses a file others can read; we go on and write it into the log: the connection would not become safer by failing, and Windows' lists say yes to administrators.
-  A certificate beside it (`<key>-cert.pub`) is used if it is for this key and valid.
+  A certificate beside it (`<key>-cert.pub`) is used if it is for this key and valid; for a key that doesn't say which one it is, that is compared once it is open.
 - **Agent** (`agent.rs`): `platform::agent::connect`; `session-bind@openssh.com` first (an agent that does not know it answers FAILURE, which is fine [ossh-agent]) **[measure: S5]**; then the list. Certificates first, then keys, in the agent's order; the one that worked last time
   for this host comes first. That is remembered as a fingerprint in local state: most servers count six tries, and people with many keys fail for no visible reason. For kinds other than RSA russh doesn't tell what the server takes (2.1), so they are offered and cost a try.
 - **Security keys** (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) [ossh-u2f]: through an agent they work as any key. From a key file, or an OpenSSH key in the vault, the private part is the key handle, and `crates/fido` signs:
@@ -550,6 +551,7 @@ pub fn sign(request: &SshSign<'_>, window: Window, ask: &mut dyn Conversation, c
   The blob is `string algorithm, string signature, byte flags, uint32 counter`; `message` is the bytes of 5.3, and the key signs over their SHA-256. They are given whole because `webauthn.dll` makes the hash itself, of what it calls `clientDataJSON`; whether it takes
   any bytes there is **[measure: S6]**. `verify_user` is the flag 0x04 in the key. Screen H1.
   With several security keys plugged in, the user touches one to choose it and again to sign. A key that only speaks U2F can't sign.
+  Only applications that begin with `ssh:` are signed for; a key file that names another, such as a website's or our vault's, is refused.
 
 ### 5.4 A certificate from HashiCorp Vault
 
@@ -1243,12 +1245,13 @@ pub fn purpose(data: &[u8], key: &PublicKey) -> Purpose;
 
 | | The question says |
 | --- | --- |
-| `SignIn`, and the session id is one that a `Bind` with a valid signature named on this channel, or the signed bytes name the host key | "to sign in as **root** on a server with the key `SHA256:…`", and its name if our known hosts have that key |
-| `SignIn` otherwise | "to sign in as **root** somewhere" |
+| `SignIn`, and the signed bytes name the host key (`publickey-hostbound-v00`) | "to sign in as **root** on the server with the key `SHA256:…`", and its name if our known hosts have that key |
+| `SignIn`, and one host key signed this session id in a `Bind` on this channel | "to sign in as **root** on a server that showed the key `SHA256:…` (not proven)". Never a name, also when our known hosts have that key |
+| `SignIn` otherwise, also when different keys signed the same session id | "to sign in as **root** somewhere" |
 | `File` | "to sign a file (**git**)" |
 | `Unknown` | "to sign something Asya Connect doesn't know" |
 
-User and namespace are shown as text from the server's side. That a session id belongs to the server the user thinks of is not proven by it (5.3), so it never says "on web-01".
+User and namespace are shown as text from the server's side. A `Bind` doesn't prove whose session an id is: whoever holds a host key can sign any id with it, so a server can sign the one of its own connection to another server (5.3). Only the signed bytes name a server for certain, as the signature is good at no other. So `AgentRequest::server()` comes from them alone, and what a `Bind` showed is a type of its own (`ShownKey`) that is only text.
 
 Only the user's own agent is forwarded; keys of our vault are not in it (the guide says how to have them there).
 

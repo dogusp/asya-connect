@@ -20,8 +20,51 @@ const MAX_SESSIONS: usize = 16;
 /// One channel from a server to the user's agent.
 pub struct ForwardedAgent {
     agent: Connection,
-    /// The sessions beyond this one that were named with a valid signature, and whose they are.
+    /// The sessions beyond this one that the server named, each with a host key that did sign it. That is no
+    /// proof of whose session it is ([`ShownKey`]).
     sessions: Vec<(Vec<u8>, PublicKey)>,
+}
+
+/// A host key that signed the session which a sign-in is for. **It does not prove which server that is.**
+///
+/// Whoever holds a host key can sign any session's identifier with it. So a server can sign the one of its own
+/// connection to another server, and the user's signature then signs in there. This is for the words "a server
+/// that showed the key …, not proven" alone: it is text, no [`PublicKey`], so that no known host is looked up
+/// with it and no name shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownKey {
+    kind: &'static str,
+    fingerprint: String,
+}
+
+impl ShownKey {
+    fn new(key: &PublicKey) -> Self {
+        Self {
+            kind: key.key_type(),
+            fingerprint: key.fingerprint().to_string(),
+        }
+    }
+
+    /// Its kind, such as `ED25519`.
+    pub fn kind(&self) -> &str {
+        self.kind
+    }
+
+    /// Its fingerprint, as `ssh-keygen` writes it.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+/// What the server showed for the session that a sign-in is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// Nothing, or it does not matter: the signed bytes name the server themselves.
+    Nothing,
+    /// This key. Not proven.
+    Key(ShownKey),
+    /// Different keys for one session. At most one of them can be its server's.
+    DifferentKeys,
 }
 
 /// A signature a server wants from the agent, to be asked about.
@@ -31,7 +74,7 @@ pub struct AgentRequest {
     data: Vec<u8>,
     flags: u32,
     purpose: Purpose,
-    server: Option<PublicKey>,
+    shown: Shown,
 }
 
 impl AgentRequest {
@@ -45,10 +88,19 @@ impl AgentRequest {
         &self.purpose
     }
 
-    /// For [`Purpose::SignIn`]: the key of the server that is signed in to, where that is proven. It is
-    /// named in the signed bytes, or it signed the session that they are for.
+    /// For [`Purpose::SignIn`]: the key of the server that is signed in to, where the signed bytes name it
+    /// (`publickey-hostbound-v00@openssh.com`). The signature is good at no other.
     pub fn server(&self) -> Option<&PublicKey> {
-        self.server.as_ref()
+        match &self.purpose {
+            Purpose::SignIn { host_key, .. } => host_key.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// For [`Purpose::SignIn`] without a [`server`](Self::server): what was shown for that session, and proves
+    /// nothing.
+    pub fn shown(&self) -> &Shown {
+        &self.shown
     }
 }
 
@@ -94,11 +146,11 @@ impl ForwardedAgent {
             .collect())
     }
 
-    /// The next hop's session, which the server names. It is passed on to the agent only when that hop's
-    /// host key did sign it.
+    /// The next hop's session, as the server names it. It is passed on to the agent only when the host key
+    /// that is named with it did sign it; the agent makes of it what it does without us.
     ///
     /// # Errors
-    /// As [`ForwardedAgent::list`]; [`AgentProblem::Refused`] when it is not proven.
+    /// As [`ForwardedAgent::list`]; [`AgentProblem::Refused`] when the signature does not hold.
     pub async fn bind(
         &mut self,
         binding: &Binding,
@@ -117,7 +169,7 @@ impl ForwardedAgent {
         {
             return Err(AgentProblem::Refused);
         }
-        // Proven, whatever the agent makes of it.
+        // Kept for the words of the question, whatever the agent makes of it.
         self.sessions.push((binding.session_id.to_vec(), host_key));
         if self.agent.bind(binding, is_forwarding).await? {
             Ok(())
@@ -142,17 +194,13 @@ impl ForwardedAgent {
             .public_key()
             .clone();
         let purpose = purpose(data, &public);
-        let server = match &purpose {
+        let shown = match &purpose {
             Purpose::SignIn {
-                host_key: Some(named),
+                session_id,
+                host_key: None,
                 ..
-            } => Some(named.clone()),
-            Purpose::SignIn { session_id, .. } => self
-                .sessions
-                .iter()
-                .find(|(id, _)| id == session_id)
-                .map(|(_, host_key)| host_key.clone()),
-            _ => None,
+            } => self.shown_for(session_id),
+            _ => Shown::Nothing,
         };
         Ok(AgentRequest {
             key: key.to_vec(),
@@ -160,8 +208,21 @@ impl ForwardedAgent {
             data: data.to_vec(),
             flags,
             purpose,
-            server,
+            shown,
         })
+    }
+
+    fn shown_for(&self, session_id: &[u8]) -> Shown {
+        let mut keys = self
+            .sessions
+            .iter()
+            .filter(|(id, _)| id == session_id)
+            .map(|(_, host_key)| host_key);
+        match keys.next() {
+            None => Shown::Nothing,
+            Some(first) if keys.all(|other| other == first) => Shown::Key(ShownKey::new(first)),
+            Some(_) => Shown::DifferentKeys,
+        }
     }
 
     /// Has the agent sign, after the user said yes to this very request.

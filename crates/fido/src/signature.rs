@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use crate::error::FidoError;
 use crate::request::{self, Application, is_credential_id};
 
+/// What every application of an SSH key begins with (`ssh-keygen -O application`). Others are names of
+/// websites and programs, the vault's among them: a signature for one of those would sign in there.
+pub const SSH_APPLICATION: &str = "ssh:";
 /// The longest text that is signed. A request to sign in has the certificate in it.
 const MAX_MESSAGE: usize = 64 * 1024;
 /// An Ed25519 signature.
@@ -31,7 +34,8 @@ pub enum SkAlgorithm {
 /// What to sign, and with which key.
 #[derive(Clone, Copy)]
 pub struct SshSign<'a> {
-    /// The application the key was made for, `ssh:` or what begins so.
+    /// The application the key was made for, `ssh:` or what begins so ([`SSH_APPLICATION`]). Any other is
+    /// refused.
     pub application: &'a str,
     /// The key's name for it, from the private key file.
     pub key_handle: &'a [u8],
@@ -70,6 +74,9 @@ impl SshSign<'_> {
     /// Refuses what no key could take, before one is asked.
     pub(crate) fn check(&self) -> Result<(), FidoError> {
         request::check(&self.application(), &[])?;
+        if !self.application.starts_with(SSH_APPLICATION) {
+            return Err(FidoError::InvalidRequest("the application of an SSH key"));
+        }
         if !is_credential_id(self.key_handle) {
             return Err(FidoError::InvalidRequest("the length of the key handle"));
         }
@@ -130,7 +137,29 @@ mod tests {
     #[test]
     fn requests_are_checked() {
         REQUEST.check().unwrap();
+        let named = SshSign {
+            application: "ssh:work",
+            ..REQUEST
+        };
+        named.check().unwrap();
         for bad in [
+            // The vault's own, a website's, and what only looks like SSH's.
+            SshSign {
+                application: "io.github.dogusp.AsyaConnect",
+                ..REQUEST
+            },
+            SshSign {
+                application: "https://example.org",
+                ..REQUEST
+            },
+            SshSign {
+                application: "example.org/ssh:",
+                ..REQUEST
+            },
+            SshSign {
+                application: "SSH:",
+                ..REQUEST
+            },
             SshSign {
                 application: "",
                 ..REQUEST

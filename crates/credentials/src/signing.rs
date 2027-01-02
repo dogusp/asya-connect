@@ -18,6 +18,7 @@ use pkcs8::der::asn1::UintRef;
 use signature::Signer;
 use ssh_key::Signature;
 use ssh_key::private::KeypairData;
+use tokio::sync::Semaphore;
 use tokio::task::{JoinError, spawn_blocking};
 
 use crate::agent::{AgentKey, AgentProblem};
@@ -105,9 +106,15 @@ impl Drop for EndWithMe {
     }
 }
 
-/// A private key in this program's memory. It is wiped when the last [`SigningKey`] of it is dropped.
+/// One key is opened at a time in the whole program: each may take 1 GiB and some seconds.
+static OPENING: Semaphore = Semaphore::const_new(1);
+
+/// A private key in this program's memory, dropped with the last [`SigningKey`] of it. What is wiped then is
+/// said at [`OpenKey`].
 pub(crate) struct HeldKey {
     state: Mutex<State>,
+    /// The passphrase that is stored with the key, until it was tried.
+    stored: Mutex<Option<Arc<SecretBytes>>>,
     /// The file, as a credential with its passphrase would name it.
     pub(crate) files: Vec<KeyPath>,
 }
@@ -125,8 +132,27 @@ impl HeldKey {
         };
         Self {
             state: Mutex::new(state),
+            stored: Mutex::new(None),
             files,
         }
+    }
+
+    /// With the passphrase that is stored with it. Not needed for a key that is open, and dropped.
+    pub(crate) fn with_passphrase(mut self, passphrase: Option<SecretBytes>) -> Self {
+        if self.is_locked() {
+            self.stored = Mutex::new(passphrase.map(Arc::new));
+        }
+        self
+    }
+
+    /// The passphrase that is stored with it and was not tried yet.
+    pub(crate) fn stored(&self) -> Option<Arc<SecretBytes>> {
+        let stored = self.stored.lock().unwrap_or_else(PoisonError::into_inner);
+        stored.clone()
+    }
+
+    pub(crate) fn forget_stored(&self) {
+        *self.stored.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// The public key, where it is known.
@@ -155,19 +181,29 @@ impl HeldKey {
         }
     }
 
-    /// Opens it with a passphrase, on a thread of its own. `None` when the program is ending.
+    /// Opens it with a passphrase, on a thread of its own, after those that wait already. Who stops waiting
+    /// leaves the queue; an opening that began goes on to its end, and the next one waits for that. `None` when
+    /// the program is ending.
     pub(crate) async fn unlock(
         &self,
         passphrase: &Arc<SecretBytes>,
     ) -> Option<Result<(), KeyProblem>> {
+        if !self.is_locked() {
+            return Some(Ok(()));
+        }
+        let turn = OPENING.acquire().await.ok()?;
+        // Another connection may have opened it meanwhile.
         let Some(key) = self.locked() else {
             return Some(Ok(()));
         };
         let passphrase = Arc::clone(passphrase);
-        // Put into its place there: moved, it would leave a copy behind.
-        let opened = spawn_blocking(move || key.open(passphrase.expose_secret()).map(Arc::new))
-            .await
-            .ok()?;
+        let opened = spawn_blocking(move || {
+            let opened = key.open(passphrase.expose_secret());
+            drop(turn);
+            opened
+        })
+        .await
+        .ok()?;
         Some(opened.map(|key| {
             *self.state.lock().unwrap_or_else(PoisonError::into_inner) = State::Open(key);
         }))

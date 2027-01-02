@@ -27,9 +27,7 @@ pub enum FileProblem {
 /// A key file that was read.
 pub(crate) struct KeyFile {
     pub(crate) key: ReadKey,
-    /// What `<file>.pub` says, for a key that doesn't say itself which one it is.
-    pub(crate) public_beside: Option<PublicKey>,
-    /// `<file>-cert.pub`, when it is there.
+    /// `<file>-cert.pub`, when it is there. For a key that nobody knows yet it may still be another one's.
     pub(crate) certificate: Option<Result<UserCertificate, CertificateProblem>>,
     /// Others can read it.
     pub(crate) is_open_to_others: bool,
@@ -69,27 +67,18 @@ fn beside(path: &Path, ending: &str) -> PathBuf {
 
 /// Reads a private key and what is beside it. Blocks as long as the disk does.
 pub(crate) fn load(path: &Path, now: SystemTime) -> Result<KeyFile, FileProblem> {
-    let key = key::read(&read(path)?)?;
-    let public = match &key {
-        ReadKey::Open(key) => Some(key.public.clone()),
-        ReadKey::Locked(key) => key.public.clone(),
-    };
-    let public_beside = match public {
-        Some(_) => None,
-        None => public_line(&beside(path, ".pub")),
-    };
+    let key = key::read(&read(path)?)?.or_beside(|| public_line(&beside(path, ".pub")));
     let certificate = match load_certificate(&beside(path, "-cert.pub"), now) {
         Err(FileProblem::Key(KeyProblem::NotThere)) => None,
-        Ok(Ok(certificate)) => Some(match public.as_ref().or(public_beside.as_ref()) {
-            Some(key) if key == certificate.key() => Ok(certificate),
-            _ => Err(CertificateProblem::AnotherKey),
+        Ok(Ok(certificate)) => Some(match key.public() {
+            Some(public) if public != certificate.key() => Err(CertificateProblem::AnotherKey),
+            _ => Ok(certificate),
         }),
         Ok(Err(problem)) => Some(Err(problem)),
         Err(_) => Some(Err(CertificateProblem::Unreadable)),
     };
     Ok(KeyFile {
         key,
-        public_beside,
         certificate,
         is_open_to_others: is_open_to_others(path),
     })
@@ -113,13 +102,14 @@ pub(crate) fn load_certificate(
     Ok(certificate(&read(path)?, now))
 }
 
-/// A certificate in OpenSSH's one line.
+/// A certificate in OpenSSH's one line, from a file or from a vault: both are bounded.
 pub(crate) fn certificate(
     line: &[u8],
     now: SystemTime,
 ) -> Result<UserCertificate, CertificateProblem> {
-    let certificate = std::str::from_utf8(line)
-        .ok()
+    let certificate = Some(line)
+        .filter(|line| u64::try_from(line.len()).is_ok_and(|length| length <= MAX_FILE_BYTES))
+        .and_then(|line| std::str::from_utf8(line).ok())
         .and_then(|line| line.split_ascii_whitespace().nth(1))
         .and_then(|encoded| Base64::decode_vec(encoded).ok())
         .and_then(|blob| UserCertificate::from_wire(&blob).ok())
@@ -148,7 +138,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::key::tests::{certified, encrypted_pkcs8};
+    use crate::key::tests::{certified, ed25519, encrypted_pkcs8};
     use crate::key::vectors::vector;
 
     const CERTIFICATE: &str = include_str!("key/vectors/id_ed25519-cert-with-p256-ca.pub");
@@ -215,17 +205,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key");
         fs::write(&path, encrypted_pkcs8()).unwrap();
-        assert!(load(&path, valid()).unwrap().public_beside.is_none());
+        assert!(load(&path, valid()).unwrap().key.public().is_none());
         let line = include_str!("key/vectors/id_ed25519.pub");
         fs::write(dir.path().join("key.pub"), line).unwrap();
         let public = PublicKey::from_openssh(line).unwrap();
-        assert_eq!(
-            load(&path, valid()).unwrap().public_beside,
-            Some(public.clone())
-        );
+        assert_eq!(load(&path, valid()).unwrap().key.public(), Some(&public));
         assert_eq!(load_public(&dir.path().join("key")), Some(public.clone()));
         assert_eq!(load_public(&dir.path().join("key.pub")), Some(public));
         assert_eq!(load_public(&dir.path().join("none")), None);
+    }
+
+    #[test]
+    fn a_certificate_waits_for_a_key_that_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        fs::write(&path, encrypted_pkcs8()).unwrap();
+        fs::write(dir.path().join("key-cert.pub"), CERTIFICATE).unwrap();
+        // It may be this key's, and nobody knows before the key is open.
+        assert!(matches!(
+            load(&path, valid()).unwrap().certificate,
+            Some(Ok(_))
+        ));
+        // With a name beside it that is known at once.
+        for (line, fits) in [
+            (include_str!("key/vectors/id_ed25519.pub").to_owned(), true),
+            (ed25519().public.to_openssh().unwrap(), false),
+        ] {
+            fs::write(dir.path().join("key.pub"), line).unwrap();
+            let found = load(&path, valid()).unwrap().certificate.unwrap();
+            assert_eq!(found.is_ok(), fits);
+        }
+    }
+
+    #[test]
+    fn a_certificates_line_is_bounded() {
+        let long = format!("{} {}", CERTIFICATE.trim_end(), "c".repeat(64 * 1024));
+        assert!(certificate(CERTIFICATE.as_bytes(), valid()).is_ok());
+        assert_eq!(
+            certificate(long.as_bytes(), valid()).err(),
+            Some(CertificateProblem::Unreadable)
+        );
     }
 
     #[cfg(unix)]

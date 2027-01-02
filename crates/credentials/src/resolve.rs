@@ -12,6 +12,7 @@ use std::time::SystemTime;
 use asya_connect_hashivault::{
     CertificateCheckError, Extensions, KvSecret, SignRequest, UserCertificate,
 };
+use asya_connect_hostkeys::PublicKey;
 use asya_connect_model::{
     CredentialKind, CredentialName, FieldName, KeyPath, NotReady, SentCredential, UsedCredential,
     UserName, VaultCertificate,
@@ -67,6 +68,7 @@ enum FetchedSecret {
     Key {
         private: SecretBytes,
         passphrase: Option<SecretBytes>,
+        public: Option<String>,
         certificate: Option<String>,
     },
     Passphrase(SecretBytes),
@@ -143,18 +145,30 @@ impl Credentials {
                             FetchedSecret::Key {
                                 private,
                                 passphrase,
+                                public,
                                 certificate,
-                            } => Resolved::Keys(
-                                self.stored_key(
-                                    name,
-                                    private,
-                                    passphrase,
-                                    certificate,
-                                    ask,
-                                    &mut beside,
+                            } => {
+                                let read = blocking(move || -> Result<ReadKey, KeyProblem> {
+                                    let key = key::read(private.expose_secret())?;
+                                    Ok(key.or_beside(|| {
+                                        PublicKey::from_openssh(public.as_deref()?).ok()
+                                    }))
+                                });
+                                let from = KeyFrom::Credential(name.clone());
+                                let label = KeyLabel { from, public: None };
+                                let key = read
+                                    .await?
+                                    .map_err(|problem| CredentialError::key(&label, problem))?;
+                                let held =
+                                    HeldKey::new(key, Vec::new()).with_passphrase(passphrase);
+                                let certificate = certificate.map(|line| {
+                                    file::certificate(line.as_bytes(), SystemTime::now())
+                                });
+                                Resolved::Keys(
+                                    self.keys(label, held, certificate, ask, &mut beside)
+                                        .await?,
                                 )
-                                .await?,
-                            ),
+                            }
                             FetchedSecret::Passphrase(_) => {
                                 let kind = CredentialKind::KeyPassphrase;
                                 return Err(NotReady::WrongKind(kind).into());
@@ -205,8 +219,11 @@ impl Credentials {
     }
 
     /// Opens a key that the server takes and that is still locked ([`SigningKey::is_locked`]): with the
-    /// passphrase that is stored for its file, or the one the user types. Gives what to write into the log
-    /// and what to keep.
+    /// passphrase that is stored with it or for its file, or the one the user types. Gives what to write into
+    /// the log and what to keep.
+    ///
+    /// When this key can't be opened the next one can still be tried, as OpenSSH does, save after
+    /// [`CredentialError::Interrupted`].
     ///
     /// # Errors
     /// [`CredentialError`].
@@ -292,30 +309,21 @@ impl Credentials {
         }
     }
 
-    /// A key that is a credential itself.
-    async fn stored_key(
+    /// The keys to offer of a private one. It stays locked until the server takes it. Only one that says
+    /// nowhere which key it is has to be opened first, as there is nothing to offer else.
+    async fn keys(
         &self,
-        name: &CredentialName,
-        private: SecretBytes,
-        passphrase: Option<SecretBytes>,
-        certificate: Option<String>,
+        mut label: KeyLabel,
+        held: HeldKey,
+        certificate: Option<Result<UserCertificate, CertificateProblem>>,
         ask: &dyn AskUser,
         beside: &mut Beside,
     ) -> Result<Vec<SigningKey>, CredentialError> {
-        let mut label = KeyLabel {
-            from: KeyFrom::Credential(name.clone()),
-            public: None,
-        };
-        let read = blocking(move || key::read(private.expose_secret())).await?;
-        let read = read.map_err(|problem| CredentialError::key(&label, problem))?;
-        let held = Arc::new(HeldKey::new(read, Vec::new()));
+        let held = Arc::new(held);
         label.public = held.public();
-        if let Some(passphrase) = passphrase {
-            self.try_stored(&held, &label, passphrase, beside).await?;
+        if label.public.is_none() {
+            self.open_held(&held, &label, ask, beside).await?;
         }
-        self.open_held(&held, &label, ask, beside).await?;
-        let certificate =
-            certificate.map(|line| file::certificate(line.as_bytes(), SystemTime::now()));
         keys_of(label, &held, certificate, beside)
     }
 
@@ -328,7 +336,7 @@ impl Credentials {
         // Without one, only a path below it is refused.
         let home = self.parts.home.as_deref().unwrap_or(Path::new(""));
         let at = path.to_open(home).map_err(CredentialError::Path)?;
-        let mut label = KeyLabel {
+        let label = KeyLabel {
             from: KeyFrom::file(path),
             public: None,
         };
@@ -341,14 +349,14 @@ impl Credentials {
         if loaded.is_open_to_others {
             beside.notes.push(Note::OpenToOthers(at));
         }
-        let held = Arc::new(HeldKey::new(loaded.key, vec![path.clone()]));
-        label.public = held.public().or(loaded.public_beside);
-        self.open_held(&held, &label, ask, beside).await?;
-        keys_of(label, &held, loaded.certificate, beside)
+        let held = HeldKey::new(loaded.key, vec![path.clone()]);
+        self.keys(label, held, loaded.certificate, ask, beside)
+            .await
     }
 
     /// The files of `~/.ssh/config`. Their keys stay locked until the server takes one, as the agent may
-    /// have it open. Only a key that says nowhere which one it is has to be opened first.
+    /// have it open. Only a key that says nowhere which one it is has to be opened first, and when that fails
+    /// the others go on, as with OpenSSH.
     async fn files(
         &self,
         paths: Vec<PathBuf>,
@@ -426,21 +434,34 @@ impl Credentials {
                 beside.notes.push(Note::OpenToOthers(path.clone()));
             }
             let held = Arc::new(HeldKey::new(loaded.key, self.names_of(&path)));
-            label.public = held.public().or(loaded.public_beside);
-            let public = match label.public.clone() {
-                Some(public) => public,
-                None => {
-                    self.open_held(&held, &label, ask, beside).await?;
-                    held.public()
-                        .ok_or_else(|| CredentialError::key(&label, KeyProblem::Damaged))?
+            label.public = held.public();
+            if label.public.is_none() {
+                match self.open_held(&held, &label, ask, beside).await {
+                    Ok(()) => label.public = held.public(),
+                    Err(CredentialError::Interrupted) => return Err(CredentialError::Interrupted),
+                    Err(error) => {
+                        beside.notes.push(Note::NotOpened(label, Box::new(error)));
+                        continue;
+                    }
                 }
+            }
+            let Some(public) = label.public.clone() else {
+                beside
+                    .notes
+                    .push(Note::KeyFile(path, KeyProblem::Damaged.into()));
+                continue;
             };
-            label.public = Some(public.clone());
             match loaded.certificate {
-                Some(Ok(certificate)) => files.certificates.push(FileCertificate {
-                    path: path.clone(),
-                    certificate,
-                }),
+                Some(Ok(certificate)) if *certificate.key() == public => {
+                    files.certificates.push(FileCertificate {
+                        path: path.clone(),
+                        certificate,
+                    });
+                }
+                Some(Ok(_)) => beside.notes.push(Note::Certificate(
+                    label.clone(),
+                    CertificateProblem::AnotherKey,
+                )),
                 Some(Err(problem)) => {
                     beside.notes.push(Note::Certificate(label.clone(), problem));
                 }
@@ -477,7 +498,7 @@ impl Credentials {
             .collect()
     }
 
-    /// Opens a key with the passphrase that is stored for its file, or the one the user types.
+    /// Opens a key with the passphrase that is stored with it or for its file, or the one the user types.
     async fn open_held(
         &self,
         held: &HeldKey,
@@ -488,8 +509,18 @@ impl Credentials {
         if !held.is_locked() {
             return Ok(());
         }
+        if let Some(passphrase) = held.stored() {
+            let tried = try_stored(held, label, &passphrase, beside).await;
+            held.forget_stored();
+            tried?;
+            if !held.is_locked() {
+                return Ok(());
+            }
+        }
         match self.stored_passphrase(&held.files, ask).await {
-            Ok(Some(passphrase)) => self.try_stored(held, label, passphrase, beside).await?,
+            Ok(Some(passphrase)) => {
+                try_stored(held, label, &Arc::new(passphrase), beside).await?;
+            }
             Ok(None) => {}
             // The user can type it.
             Err(error) => beside
@@ -518,21 +549,6 @@ impl Credentials {
             return Ok(());
         }
         Err(CredentialError::TooManyTries(Box::new(label.clone())))
-    }
-
-    async fn try_stored(
-        &self,
-        held: &HeldKey,
-        label: &KeyLabel,
-        passphrase: SecretBytes,
-        beside: &mut Beside,
-    ) -> Result<(), CredentialError> {
-        if !open_with(held, label, &Arc::new(passphrase)).await? {
-            beside
-                .notes
-                .push(Note::StoredPassphraseWrong(label.clone()));
-        }
-        Ok(())
     }
 
     /// The passphrase that is stored for a key file, by the first of its names that has one.
@@ -591,7 +607,7 @@ impl Credentials {
             from: KeyFrom::Certificate(certificate.role.clone()),
             public: None,
         };
-        let held = Arc::new(HeldKey::new(ReadKey::Open(Arc::new(key)), Vec::new()));
+        let held = Arc::new(HeldKey::new(ReadKey::Open(key), Vec::new()));
         SigningKey::new(label, public, Some(signed), Source::Held(held))
             .ok_or(CertificateCheckError::Unreadable.into())
     }
@@ -641,6 +657,20 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| CredentialError::Interrupted)
 }
 
+async fn try_stored(
+    held: &HeldKey,
+    label: &KeyLabel,
+    passphrase: &Arc<SecretBytes>,
+    beside: &mut Beside,
+) -> Result<(), CredentialError> {
+    if !open_with(held, label, passphrase).await? {
+        beside
+            .notes
+            .push(Note::StoredPassphraseWrong(label.clone()));
+    }
+    Ok(())
+}
+
 /// Whether the passphrase opened the key.
 async fn open_with(
     held: &HeldKey,
@@ -658,7 +688,7 @@ async fn open_with(
     }
 }
 
-/// An open key, with its certificate first if it has one that fits.
+/// A key that is known, with its certificate first if it has one that fits.
 fn keys_of(
     mut label: KeyLabel,
     held: &Arc<HeldKey>,
@@ -717,13 +747,14 @@ fn of_own(secret: Secret) -> Result<Fetched, CredentialError> {
             user,
             private_key,
             passphrase,
+            public_key,
             certificate,
-            ..
         } => (
             user,
             FetchedSecret::Key {
                 private: private_key,
                 passphrase,
+                public: public_key,
                 certificate,
             },
         ),
@@ -759,6 +790,7 @@ fn of_kv(secret: &KvSecret, place: &KvPlace) -> Result<Fetched, CredentialError>
                 Some(name) => Some(SecretBytes::copy_from(field(name)?.as_bytes())),
                 None => None,
             },
+            public: None,
             certificate: None,
         },
         CredentialKind::KeyPassphrase => FetchedSecret::Passphrase(value),

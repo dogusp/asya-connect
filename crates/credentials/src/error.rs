@@ -82,6 +82,8 @@ pub enum Note {
     OpenToOthers(PathBuf),
     /// A key file of `~/.ssh/config` is not used. That one of OpenSSH's own names is not there is usual.
     KeyFile(PathBuf, FileProblem),
+    /// A key of `~/.ssh/config` that says nowhere which one it is was not opened, and the others go on.
+    NotOpened(KeyLabel, Box<CredentialError>),
     /// A certificate is not used: the one beside this key, or in this credential.
     Certificate(KeyLabel, CertificateProblem),
     /// A certificate file of `~/.ssh/config` is not used. `None`: no key for it was found.

@@ -2011,6 +2011,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `hmac`, `sha1` | 0.13, 0.11 | MIT/Apache-2.0 | hostkeys, ssh-config, import | hashed known-hosts names (HMAC-SHA1) and ssh's `%C`, both fixed by OpenSSH; mRemoteNG's PBKDF2-HMAC-SHA1 |
   | `base64ct` | 1 | MIT/Apache-2.0 | hostkeys, hashivault, import | constant-time Base64 of keys and fingerprints, and of the encrypted passwords other managers keep |
   | `signature` | 3 | MIT/Apache-2.0 | hostkeys, credentials; state (tests only) | the verification traits `ssh-key` uses |
+| `bcrypt-pbkdf`, `ed25519-dalek` | 0.11, 3 | Apache-2.0/MIT, BSD-3-Clause | credentials | never called: turns on their wiping, which `ssh-key` leaves off |
   | `hyper`, `http`, `http-body-util`, `bytes` | 1.13, 1.6, 0.1, 1.12 | MIT (`http`, `bytes`: MIT/Apache-2.0) | hashivault; worker (tests only) | HTTP/1.1 over the broker's socket through hyper's connection API; the OIDC callback's one request (4.5); the vault-client tests' fake Vault |
   | `hyper-util` | 0.1 | MIT | hashivault; worker (tests only) | only `TokioIo` and `TokioTimer`, the adapters between tokio and hyper |
   | `rustls`, `tokio-rustls` | 0.23, 0.26 | Apache-2.0/ISC/MIT, MIT/Apache-2.0 | hashivault; worker (tests only) | TLS 1.3 and 1.2, verified, never optional (4.5) |
@@ -2153,6 +2154,11 @@ nothing in `crates/` depends on the interface toolkit).
   used up (8 MiB since Linux 5.16), and all memory at hibernation is written out. Windows: locked
   while mapped, as far as the limit allows; otherwise it can reach the page file. macOS encrypts its
   swap. An encrypted disk or swap is the cure.
+- **Private keys and their passphrases leave traces in memory.** They are kept in memory that is wiped when it is
+  dropped. Not wiped: copies of an Ed25519 seed or of a NIST curve's private number that stay on the stack when the
+  libraries take and give keys by value; the key that PBKDF2 or scrypt derives from the passphrase of a PKCS#8 file, and
+  scrypt's working memory; bcrypt's output for an OpenSSH file; and a number of a damaged RSA file that is followed by
+  one out of bounds. They are overwritten when that memory is used again, and can reach the swap until then.
 - **Windows' Credential Manager keeps nothing from the user's other programs**: each can read every
   generic credential without a question. It protects from other users and from whoever has only the
   disk.

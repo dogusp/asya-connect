@@ -44,7 +44,8 @@ pub(super) fn rsa(der: &[u8]) -> Result<KeypairData, KeyProblem> {
         number(key.public_exponent.as_bytes())?,
         number(key.modulus.as_bytes())?,
     );
-    // Wiped when it is dropped. Only a number of a damaged file that is followed by one out of bounds is not.
+    // On the heap, and wiped when it is dropped. Only a number of a damaged file that is followed by one out
+    // of bounds is not.
     let private = RsaPrivateKey::new(
         number(key.private_exponent.as_bytes())?,
         number(key.coefficient.as_bytes())?,
@@ -101,7 +102,8 @@ fn ecdsa(
     Ok(KeypairData::Ecdsa(pair))
 }
 
-/// A private number in the length its curve has: some leave zeros at its front out.
+/// A private number in the length its curve has: some leave zeros at its front out. What is made of `whole` is
+/// given by value, which can leave a copy on the stack ([`super::OpenKey`]).
 pub(super) fn scalar<const SIZE: usize>(bytes: &[u8]) -> Result<EcdsaPrivateKey<SIZE>, KeyProblem> {
     let mut whole = Zeroizing::new([0; SIZE]);
     let start = SIZE.checked_sub(bytes.len()).ok_or(KeyProblem::Damaged)?;
@@ -169,7 +171,8 @@ pub(super) fn check_encrypted(der: &[u8]) -> Result<(), KeyProblem> {
     }
 }
 
-/// Opens an encrypted key. What is decrypted stays in memory of ours.
+/// Opens an encrypted key. What is decrypted stays in memory of ours. `pkcs5` leaves the key it derives from
+/// the passphrase on the stack.
 pub(super) fn decrypt(der: &[u8], passphrase: &[u8]) -> Result<KeypairData, KeyProblem> {
     check_encrypted(der)?;
     let key = EncryptedPrivateKeyInfoRef::try_from(der).map_err(|_| KeyProblem::Damaged)?;
@@ -177,7 +180,11 @@ pub(super) fn decrypt(der: &[u8], passphrase: &[u8]) -> Result<KeypairData, KeyP
     let plain = key
         .encryption_algorithm
         .decrypt_in_place(passphrase, &mut buffer)
-        .map_err(|_| KeyProblem::WrongPassphrase)?;
+        .map_err(|error| match error {
+            pkcs8::pkcs5::Error::DecryptFailed => KeyProblem::WrongPassphrase,
+            // Its parameters contradict each other.
+            _ => KeyProblem::Damaged,
+        })?;
     // The padding of a wrong passphrase is right once in 256 times, and what comes out then is no key.
     if PrivateKeyInfoRef::try_from(plain).is_err() {
         return Err(KeyProblem::WrongPassphrase);

@@ -135,6 +135,22 @@ async fn a_locked_key_signs_once_it_is_open() {
     sign().await.unwrap();
 }
 
+/// One key is opened at a time. Who stops waiting leaves the queue, and the key can still be opened.
+#[tokio::test]
+async fn openings_wait_for_each_other() {
+    let held = HeldKey::new(key::read(encrypted()).unwrap(), Vec::new());
+    let passphrase = Arc::new(SecretBytes::copy_from(PASSPHRASE));
+    let turn = OPENING.acquire().await.unwrap();
+    let waited = tokio::time::timeout(Duration::from_millis(50), held.unlock(&passphrase)).await;
+    assert!(waited.is_err());
+    assert!(held.is_locked());
+    drop(turn);
+    assert_eq!(held.unlock(&passphrase).await, Some(Ok(())));
+    // Open: nobody waits for it again.
+    let _turn = OPENING.acquire().await.unwrap();
+    assert_eq!(held.unlock(&passphrase).await, Some(Ok(())));
+}
+
 /// The public half that was shown and offered is another key's.
 #[tokio::test]
 async fn a_signature_that_does_not_hold_never_leaves() {

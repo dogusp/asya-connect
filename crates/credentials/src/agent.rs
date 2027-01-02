@@ -142,7 +142,7 @@ impl Connection {
         data: &[u8],
         flags: u32,
     ) -> Result<Vec<u8>, AgentProblem> {
-        check_flags(public, flags)?;
+        let flags = flags_for(public, flags)?;
         let mut request = vec![SIGN_REQUEST];
         put(&mut request, key);
         put(&mut request, data);
@@ -158,17 +158,17 @@ impl Connection {
     }
 }
 
-/// RSA without exactly one of the two flags would be SHA-1, or left to the agent. They mean nothing for
-/// other kinds of keys.
-fn check_flags(public: &PublicKey, flags: u32) -> Result<(), AgentProblem> {
+/// The flags that the agent gets. RSA without exactly one of the two would be SHA-1, or left to the agent.
+/// They mean nothing for other kinds of keys: what a server writes there is not passed on.
+fn flags_for(public: &PublicKey, flags: u32) -> Result<u32, AgentProblem> {
     if public.algorithm() != "ssh-rsa" {
-        return Ok(());
+        return Ok(0);
     }
     if public.bits() < 2048 {
         return Err(AgentProblem::Refused);
     }
     match flags {
-        AGENT_SHA256 | AGENT_SHA512 => Ok(()),
+        AGENT_SHA256 | AGENT_SHA512 => Ok(flags),
         _ => Err(AgentProblem::Sha1),
     }
 }

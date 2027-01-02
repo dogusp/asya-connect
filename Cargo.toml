@@ -104,7 +104,7 @@ toml_edit = { version = "0.25.22", default-features = false }
 uuid = { version = "1.29.3", default-features = false }
 
 # SSH trust and configuration (crates/hostkeys, crates/ssh-config), ARCHITECTURE section 4.1:
-# RustCrypto's `ssh-key` (the version russh 0.66.2 uses, pinned exactly like russh) parses and
+# RustCrypto's `ssh-key` (the version russh 0.67.1 uses, pinned exactly like russh) parses and
 # verifies keys and host certificates; HMAC-SHA1 (`hmac`, `sha1`) matches hashed known_hosts
 # names and computes `%C`; `base64ct` is constant-time Base64. `ssh_config` is read by
 # crates/ssh-config's own reader (after OpenSSH 10.6p1's readconf.c), with no parser crate.
@@ -115,6 +115,10 @@ sha1 = { version = "0.11.0", default-features = false }
 # The RSA verifier `ssh-key` itself uses (same version), called directly only for CA keys of
 # 8,193 to 16,384 bits, which OpenSSH accepts and `ssh-key`'s fixed 8,192-bit limit refuses.
 rsa = { version = "=0.10.0", default-features = false }
+# Never called directly: crates/credentials turns on features of these that `ssh-key` leaves off, so each
+# has to be the version that `ssh-key` takes. Wiping of Ed25519 seeds, and of what bcrypt makes of a passphrase.
+bcrypt-pbkdf = { version = "0.11.0", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
 signature = { version = "3.0.0", default-features = false }
 ssh-key = { version = "=0.7.1", default-features = false }
 # Private key files in PEM (crates/credentials), docs/SSH.md section 5.3: PKCS#1, PKCS#8 and SEC 1.

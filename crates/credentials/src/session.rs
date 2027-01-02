@@ -16,11 +16,14 @@ pub(crate) const PUBLICKEY: &str = "publickey";
 /// The length of a session's identifier: a hash, from SHA-1 to SHA-512.
 pub(crate) const SESSION_ID: std::ops::RangeInclusive<usize> = 20..=64;
 
-/// A session whose server proved with the host key that was accepted that the session is its own.
+/// A session whose identifier the accepted host key signed.
 ///
 /// This is the only way to a signature ([`SigningKey::sign`](crate::SigningKey::sign)) and to an agent
 /// ([`UsersAgent`](crate::UsersAgent)), and only [`ProvenSession::check`] makes one. So nothing can be
-/// signed for a session before its server was accepted, nor for one that somebody else named.
+/// signed before a server was accepted, nor for a session that its host key did not sign.
+///
+/// It does not prove that the session is the one our worker is in: the holder of a host key can sign any
+/// identifier (docs/SSH.md section 5.3 says what follows from that).
 #[derive(Clone)]
 pub struct ProvenSession {
     binding: Binding,

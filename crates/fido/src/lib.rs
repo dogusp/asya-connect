@@ -75,7 +75,7 @@ pub use request::{
     PinAnswer, PinProblem, PinPrompt, SALT_LEN, Step, Window,
 };
 pub use secret::{KeySecret, Pin};
-pub use signature::{SkAlgorithm, SkSignature, SshSign};
+pub use signature::{SSH_APPLICATION, SkAlgorithm, SkSignature, SshSign};
 
 /// Makes a credential for `application` on a security key and gets its secret.
 ///

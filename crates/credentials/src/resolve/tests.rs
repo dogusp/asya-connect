@@ -11,8 +11,10 @@ use asya_connect_model::{
 use asya_connect_settings::{CredentialPlace, Settings, VaultServer};
 
 use super::*;
+use crate::key::OpenKey;
 use crate::key::tests::{
-    PASSPHRASE, certified, ed25519, encrypted, encrypted_pkcs8, encrypted_public,
+    PASSPHRASE, certified, contradicting_pkcs8, ed25519, encrypted, encrypted_pkcs8,
+    encrypted_public, unlocked,
 };
 use crate::key::vectors::vector;
 use crate::stores::{BoxFuture, KvAddress, Typed};
@@ -176,6 +178,17 @@ impl AskUser for World {
             *self.signed_in.lock().unwrap() = Some(server());
         }
         Box::pin(async move { self.willing })
+    }
+}
+
+/// Writes a file that nobody else can read, as `ssh-keygen` does: others are a note of their own.
+fn write(path: PathBuf, text: impl AsRef<[u8]>) {
+    fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
 
@@ -379,38 +392,95 @@ async fn hashicorp_vaults_fields_are_what_the_settings_say() {
 
 #[tokio::test]
 async fn a_key_in_the_vault_comes_with_its_certificate_and_passphrase() {
-    let world = World::with_entry(CredentialKind::SshKey, None, || Secret::SshKey {
-        user: None,
-        private_key: SecretBytes::copy_from(encrypted()),
-        passphrase: Some(SecretBytes::copy_from(PASSPHRASE)),
-        public_key: None,
-        certificate: Some("not one".to_owned()),
-    });
-    let found = resolve(&Arc::new(world), &by_name()).await.unwrap();
+    let world = Arc::new(World::with_entry(CredentialKind::SshKey, None, || {
+        Secret::SshKey {
+            user: None,
+            private_key: SecretBytes::copy_from(encrypted()),
+            passphrase: Some(SecretBytes::copy_from(PASSPHRASE)),
+            public_key: None,
+            certificate: Some("not one".to_owned()),
+        }
+    }));
+    let found = resolve(&world, &by_name()).await.unwrap();
     assert!(matches!(
         found.notes[..],
         [Note::Certificate(_, CertificateProblem::Unreadable)]
     ));
     let keys = keys(found);
     assert_eq!(keys.len(), 1);
+    // It opens when the server takes it, with the passphrase it came with: nobody is asked.
+    assert!(keys[0].is_locked());
+    let (notes, keep) = credentials(&world, None)
+        .unlock(&keys[0], &*world)
+        .await
+        .unwrap();
+    assert!(notes.is_empty() && keep.is_empty());
     assert!(!keys[0].is_locked());
+}
+
+/// The passphrase in the entry is an old one: it is tried once, and the user is asked from then on.
+#[tokio::test]
+async fn a_wrong_passphrase_in_the_vault_is_tried_once() {
+    let world = World::with_entry(CredentialKind::SshKey, None, || Secret::SshKey {
+        user: None,
+        private_key: SecretBytes::copy_from(encrypted()),
+        passphrase: Some(SecretBytes::copy_from(b"old")),
+        public_key: None,
+        certificate: None,
+    });
+    let world = Arc::new(world);
+    let found = resolve(&world, &by_name()).await.unwrap();
+    let keys = keys(found);
+    let all = credentials(&world, None);
+    assert!(matches!(
+        all.unlock(&keys[0], &*world).await,
+        Err(CredentialError::Cancelled)
+    ));
+    assert!(keys[0].held().unwrap().stored().is_none());
+    world.types.lock().unwrap().push(PASSPHRASE);
+    let (notes, _) = all.unlock(&keys[0], &*world).await.unwrap();
+    assert!(notes.is_empty());
+    assert!(!keys[0].is_locked());
+}
+
+/// PKCS#8 says nothing about its key. In the vault the public half may be beside it.
+#[tokio::test]
+async fn a_key_in_the_vault_that_says_nothing_is_opened_first() {
+    let found = async |secret: fn() -> Secret| {
+        let world = World::with_entry(CredentialKind::SshKey, None, secret);
+        keys(resolve(&Arc::new(world), &by_name()).await.unwrap()).remove(0)
+    };
+    let opened = found(|| pkcs8_entry(None)).await;
+    assert!(!opened.is_locked());
+    assert_eq!(*opened.public(), pkcs8_public());
+
+    let waits = found(|| pkcs8_entry(Some(pkcs8_public().to_openssh().unwrap()))).await;
+    assert!(waits.is_locked());
+    assert_eq!(*waits.public(), pkcs8_public());
 }
 
 #[tokio::test]
 async fn a_key_file_is_opened_with_three_tries() {
     let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("id"), encrypted()).unwrap();
+    write(home.path().join("id"), encrypted());
     let by_file = SignInBy::KeyFile(KeyPath::new("~/id").unwrap());
     let try_it = async |types: &[&'static [u8]]| {
         let world = Arc::new(World::new().typing(types));
-        resolve_in(&world, Some(home.path()), &by_file, None).await
+        let found = resolve_in(&world, Some(home.path()), &by_file, None).await;
+        let key = keys(found.unwrap()).remove(0);
+        // It is offered first, and nobody types a passphrase for a key that the server doesn't take.
+        assert!(key.is_locked());
+        assert_eq!(world.types.lock().unwrap().len(), types.len());
+        let all = credentials(&world, Some(home.path()));
+        let unlocked = all.unlock(&key, &*world).await;
+        assert_eq!(key.is_locked(), unlocked.is_err());
+        unlocked.map(|(_, keep)| keep)
     };
-    let found = try_it(&[b"no", PASSPHRASE]).await.unwrap();
-    assert_eq!(found.keep.len(), 1);
-    assert_eq!(found.keep[0].name, name("again"));
-    assert_eq!(found.keep[0].key_file, "~/id");
-    assert_eq!(found.keep[0].passphrase.expose_secret(), PASSPHRASE);
-    assert!(!keys(found)[0].is_locked());
+    let keep = try_it(&[b"no", PASSPHRASE]).await.unwrap();
+    assert_eq!(keep.len(), 1);
+    assert_eq!(keep[0].name, name("again"));
+    assert_eq!(keep[0].key_file, "~/id");
+    assert_eq!(keep[0].passphrase.expose_secret(), PASSPHRASE);
 
     assert!(matches!(
         try_it(&[b"1", b"2", b"3", PASSPHRASE]).await,
@@ -425,39 +495,44 @@ async fn a_key_file_is_opened_with_three_tries() {
 #[tokio::test]
 async fn a_stored_passphrase_is_used_and_a_wrong_one_asked_about() {
     let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("id"), encrypted()).unwrap();
+    write(home.path().join("id"), encrypted());
     let by_file = SignInBy::KeyFile(KeyPath::new("~/id").unwrap());
+    let unlock = async |world: World| {
+        let world = Arc::new(world);
+        let found = resolve_in(&world, Some(home.path()), &by_file, None).await;
+        let found = found.unwrap();
+        assert!(found.notes.is_empty() && found.keep.is_empty());
+        assert_eq!(world.fetched(), 0, "the server took nothing yet");
+        let key = keys(found).remove(0);
+        let all = credentials(&world, Some(home.path()));
+        let unlocked = all.unlock(&key, &*world).await.unwrap();
+        assert!(!key.is_locked());
+        unlocked
+    };
     let kind = CredentialKind::KeyPassphrase;
     let right = World::with_entry(kind, Some("~/id"), || Secret::KeyPassphrase {
         user: None,
         key_file: None,
         passphrase: SecretBytes::copy_from(PASSPHRASE),
     });
-    let world = Arc::new(right);
-    let found = resolve_in(&world, Some(home.path()), &by_file, None).await;
-    assert!(found.unwrap().keep.is_empty());
+    let (notes, keep) = unlock(right).await;
+    assert!(notes.is_empty() && keep.is_empty());
 
     let wrong = World::with_entry(kind, Some("~/id"), || Secret::KeyPassphrase {
         user: None,
         key_file: None,
         passphrase: SecretBytes::copy_from(b"old"),
     });
-    let world = Arc::new(wrong.typing(&[PASSPHRASE]));
-    let found = resolve_in(&world, Some(home.path()), &by_file, None)
-        .await
-        .unwrap();
-    assert!(matches!(found.notes[..], [Note::StoredPassphraseWrong(_)]));
+    let (notes, _) = unlock(wrong.typing(&[PASSPHRASE])).await;
+    assert!(matches!(notes[..], [Note::StoredPassphraseWrong(_)]));
 
     // The vault stays locked: the user can still type it.
     let locked = World {
         entries: Mutex::new(OwnEntries::Locked),
         ..World::new()
     };
-    let world = Arc::new(locked.typing(&[PASSPHRASE]));
-    let found = resolve_in(&world, Some(home.path()), &by_file, None)
-        .await
-        .unwrap();
-    assert!(matches!(found.notes[..], [Note::StoredPassphraseUnread(_)]));
+    let (notes, _) = unlock(locked.typing(&[PASSPHRASE])).await;
+    assert!(matches!(notes[..], [Note::StoredPassphraseUnread(_)]));
 }
 
 #[tokio::test]
@@ -476,9 +551,9 @@ async fn a_key_file_that_is_no_use_says_why() {
         }
     };
     assert_eq!(problem().await, KeyProblem::NotThere);
-    fs::write(home.path().join("id"), encrypted_public()).unwrap();
+    write(home.path().join("id"), encrypted_public());
     assert_eq!(problem().await, KeyProblem::IsPublic);
-    fs::write(home.path().join("id"), b"hello").unwrap();
+    write(home.path().join("id"), b"hello");
     assert_eq!(problem().await, KeyProblem::NotAKey);
     // Without a home folder it is not looked for where the program was started.
     assert!(matches!(
@@ -532,9 +607,9 @@ fn as_openssh(files: Vec<PathBuf>) -> SignInBy {
 async fn openssh_files_stay_locked_until_the_server_takes_them() {
     let home = tempfile::tempdir().unwrap();
     let at = |name: &str| home.path().join(name);
-    fs::write(at("locked"), encrypted()).unwrap();
-    fs::write(at("agents.pub"), ed25519().public.to_openssh().unwrap()).unwrap();
-    fs::write(at("bad"), b"hello").unwrap();
+    write(at("locked"), encrypted());
+    write(at("agents.pub"), ed25519().public.to_openssh().unwrap());
+    write(at("bad"), b"hello");
     let files = vec![at("locked"), at("none"), at("agents.pub"), at("bad")];
     let world = Arc::new(World::new().typing(&[PASSPHRASE]));
     let found = resolve_in(&world, Some(home.path()), &as_openssh(files), None)
@@ -564,12 +639,114 @@ async fn openssh_files_stay_locked_until_the_server_takes_them() {
     all.unlock(key, &*world).await.unwrap();
 }
 
+/// The public half of the published key in PKCS#8, which the encrypted ones are too.
+fn pkcs8_public() -> PublicKey {
+    unlocked(vector("pkcs8/ed25519-priv-pkcs8v1.pem")).public
+}
+
+fn pkcs8_entry(public_key: Option<String>) -> Secret {
+    Secret::SshKey {
+        user: None,
+        private_key: SecretBytes::copy_from(encrypted_pkcs8()),
+        passphrase: Some(SecretBytes::copy_from(PASSPHRASE)),
+        public_key,
+        certificate: None,
+    }
+}
+
+/// A certificate for `key` by a new authority, in its one line.
+fn certificate_for(key: &OpenKey) -> String {
+    let public = key.private.public_key().key_data().clone();
+    let mut made = ssh_key::certificate::Builder::new(vec![1; 32], public, 0, u64::MAX).unwrap();
+    made.key_id("deploy").unwrap();
+    made.valid_principal("deploy").unwrap();
+    made.sign(&ed25519().private).unwrap().to_openssh().unwrap()
+}
+
+/// Which key it is shows only once it is open, so its certificate is held against it then.
+#[tokio::test]
+async fn a_certificate_beside_a_key_that_says_nothing_is_compared_once_it_is_open() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("id");
+    write(path.clone(), encrypted_pkcs8());
+    let right = unlocked(vector("pkcs8/ed25519-priv-pkcs8v1.pem"));
+    for (line, fits) in [
+        (certificate_for(&right), true),
+        (certificate_for(&ed25519()), false),
+    ] {
+        write(home.path().join("id-cert.pub"), line);
+        let by_file = SignInBy::KeyFile(KeyPath::new("~/id").unwrap());
+        for sign_in in [by_file, as_openssh(vec![path.clone()])] {
+            let world = Arc::new(World::new().typing(&[PASSPHRASE]));
+            let found = resolve_in(&world, Some(home.path()), &sign_in, None)
+                .await
+                .unwrap();
+            let another = matches!(
+                found.notes[..],
+                [Note::Certificate(_, CertificateProblem::AnotherKey)]
+            );
+            assert_eq!(another, !fits);
+            assert_eq!(found.notes.is_empty(), fits);
+            let keys = match found.with {
+                Resolved::Keys(keys) => keys,
+                Resolved::Agent(keys) => keys.with(Ok(None), SystemTime::now()).unwrap().keys,
+                _ => panic!("it signs in with keys"),
+            };
+            assert_eq!(keys[0].certificate().is_some(), fits);
+            assert!(keys.iter().all(|key| *key.public() == right.public));
+        }
+    }
+}
+
+/// As OpenSSH: a key of the configuration that can't be opened is left out, and the next one is tried.
+#[tokio::test]
+async fn a_file_that_stays_locked_does_not_end_the_others() {
+    let home = tempfile::tempdir().unwrap();
+    let at = |name: &str| home.path().join(name);
+    write(at("first"), encrypted_pkcs8());
+    write(at("second"), vector("ssh-key/id_ed25519"));
+    let files = as_openssh(vec![at("first"), at("second")]);
+    let try_it = async |types: &[&'static [u8]]| {
+        let world = Arc::new(World::new().typing(types));
+        let found = resolve_in(&world, Some(home.path()), &files, None).await;
+        let mut found = found.unwrap();
+        let Resolved::Agent(keys) = found.with else {
+            panic!("the files wait for the session");
+        };
+        let offer = keys.with(Ok(None), SystemTime::now()).unwrap();
+        assert_eq!(offer.keys.len(), 1);
+        assert_eq!(*offer.keys[0].public(), certified().0.public);
+        assert_eq!(found.notes.len(), 1);
+        match found.notes.remove(0) {
+            Note::NotOpened(label, error) => {
+                assert!(matches!(label.from, KeyFrom::File(_)));
+                *error
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(matches!(try_it(&[]).await, CredentialError::Cancelled));
+    assert!(matches!(
+        try_it(&[b"1", b"2", b"3", PASSPHRASE]).await,
+        CredentialError::TooManyTries(_)
+    ));
+    // Right in its form, and its key is of a length that its cipher doesn't have.
+    write(at("first"), contradicting_pkcs8());
+    assert!(matches!(
+        try_it(&[PASSPHRASE]).await,
+        CredentialError::Key {
+            problem: FileProblem::Key(KeyProblem::Damaged),
+            ..
+        }
+    ));
+}
+
 /// Such a file says nothing about its key until it is open.
 #[tokio::test]
 async fn a_key_nobody_knows_is_opened_first() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("pkcs8");
-    fs::write(&path, encrypted_pkcs8()).unwrap();
+    write(path.clone(), encrypted_pkcs8());
     let world = Arc::new(World::new().typing(&[PASSPHRASE]));
     let files = as_openssh(vec![path]);
     let found = resolve_in(&world, None, &files, None).await.unwrap();

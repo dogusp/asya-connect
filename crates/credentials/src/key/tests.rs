@@ -6,7 +6,7 @@ use crate::wire::put;
 
 /// Made-up keys for the tests, new each time.
 pub(crate) fn ed25519() -> OpenKey {
-    fresh().unwrap()
+    Arc::into_inner(fresh().unwrap()).unwrap()
 }
 
 /// The published RSA key of 2,048 bits.
@@ -253,6 +253,67 @@ fn what_opening_costs_is_looked_at_first() {
     assert!(open_ssh(&bytes).is_ok());
     bytes[at..at + 4].copy_from_slice(&1025_u32.to_be_bytes());
     assert_eq!(open_ssh(&bytes).err(), Some(KeyProblem::TooCostly));
+
+    // Without a salt no passphrase is right. The options are 20 bytes of salt and 4 of rounds.
+    bytes[at..at + 4].copy_from_slice(&16_u32.to_be_bytes());
+    let start = at - salt.len();
+    assert_eq!(bytes[start - 4..start], 24_u32.to_be_bytes());
+    bytes[start - 4..start].copy_from_slice(&8_u32.to_be_bytes());
+    bytes.splice(start..at, [0; 4]);
+    assert_eq!(open_ssh(&bytes).err(), Some(KeyProblem::Damaged));
+}
+
+/// A key from a vault is no file and has the same bound.
+#[test]
+fn a_keys_size_is_bounded_wherever_it_is_from() {
+    let mut text = vector("ssh-key/id_ed25519").to_vec();
+    text.resize(64 * 1024, b'\n');
+    assert!(read(&text).is_ok());
+    text.push(b'\n');
+    assert_eq!(problem(&text), KeyProblem::NotAKey);
+}
+
+#[test]
+fn what_is_beside_a_key_is_held_against_it() {
+    let right = unlocked(vector("pkcs8/ed25519-priv-pkcs8v1.pem")).public;
+    let beside = |public: &PublicKey| {
+        let key = read(encrypted_pkcs8()).unwrap();
+        let key = key.or_beside(|| Some(public.clone()));
+        assert_eq!(key.public(), Some(public));
+        match key {
+            ReadKey::Locked(key) => key.open(PASSPHRASE),
+            ReadKey::Open(_) => panic!("it has a passphrase"),
+        }
+    };
+    assert_eq!(beside(&right).unwrap().public, right);
+    assert_eq!(
+        beside(&ed25519().public).err(),
+        Some(KeyProblem::AnotherPublic)
+    );
+    // A key that says itself which one it is isn't asked about.
+    let known = read(encrypted()).unwrap();
+    let known = known.or_beside(|| panic!("it says so itself"));
+    assert_eq!(
+        known.public(),
+        Some(&public(vector("ssh-key/id_ed25519.pub")))
+    );
+}
+
+/// On a security key only what was made for SSH is used: a file could name a website's credential.
+#[test]
+fn a_security_keys_application_is_sshs() {
+    let pair = ed25519().private.key_data().ed25519().unwrap().clone();
+    for (application, fits) in [
+        ("ssh:", true),
+        ("ssh:work", true),
+        ("io.github.dogusp.AsyaConnect", false),
+        ("https://example.org", false),
+    ] {
+        let public = ssh_key::public::SkEd25519::new(pair.public, application);
+        let key = ssh_key::private::SkEd25519::new(public, 1, [7; 64]).unwrap();
+        let read = open(KeypairData::SkEd25519(key));
+        assert_eq!(read.err(), (!fits).then_some(KeyProblem::Unsupported));
+    }
 }
 
 /// `EncryptedPrivateKeyInfo` with these parameters and nothing encrypted, in DER by hand.
@@ -297,6 +358,33 @@ fn scrypt(n: &[u8], r: u8, p: u8) -> Vec<u8> {
     .concat()
 }
 
+/// PBKDF2 with one round of HMAC-SHA-256 that says how long its key is.
+fn pbkdf2_with_length(length: u8) -> Vec<u8> {
+    let prf = b"\x30\x0c\x06\x08\x2a\x86\x48\x86\xf7\x0d\x02\x09\x05\x00";
+    let parameters = [
+        &[4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2, 1, length][..],
+        prf,
+    ]
+    .concat();
+    let size = u8::try_from(parameters.len()).unwrap();
+    [
+        &[0x30, 13 + size][..],
+        b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x05\x0c\x30",
+        &[size],
+        &parameters,
+    ]
+    .concat()
+}
+
+/// A file as it should be, but for the length of its key, in PEM.
+pub(crate) fn contradicting_pkcs8() -> String {
+    use base64ct::{Base64, Encoding};
+
+    let body = Base64::encode_string(&pkcs8_with(&pbkdf2_with_length(16)));
+    let name = "ENCRYPTED PRIVATE KEY";
+    format!("-----BEGIN {name}-----\n{body}\n-----END {name}-----\n")
+}
+
 #[test]
 fn the_costs_of_pkcs8_are_looked_at_first() {
     let check = |n: &[u8], r, p| der::check_encrypted(&pkcs8_with(&scrypt(n, r, p)));
@@ -332,6 +420,16 @@ fn the_costs_of_pkcs8_are_looked_at_first() {
             .concat(),
         )
     };
+    // A length for the key that AES-256 doesn't have is no wrong passphrase.
+    let (_, file) = armour::read(vector("pkcs8/ed25519-encpriv-aes256-scrypt.pem"))
+        .unwrap()
+        .unwrap();
+    assert!(der::decrypt(&file, PASSPHRASE).is_ok());
+    let short = pkcs8_with(&pbkdf2_with_length(16));
+    assert_eq!(
+        der::decrypt(&short, PASSPHRASE).err(),
+        Some(KeyProblem::Damaged)
+    );
     let sha256 = b"\x30\x0c\x06\x08\x2a\x86\x48\x86\xf7\x0d\x02\x09\x05\x00";
     assert_eq!(
         der::check_encrypted(&pbkdf2(0x0100_0000, sha256)),
@@ -377,7 +475,7 @@ proptest! {
             "RSA PRIVATE KEY",
             "EC PRIVATE KEY",
             "PRIVATE KEY",
-            "encrypted() PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
             "PUBLIC KEY",
         ];
         let _ = read(&bytes);
@@ -385,6 +483,18 @@ proptest! {
         let name = names[label];
         let text = format!("-----BEGIN {name}-----\n{encoded}\n-----END {name}-----\n");
         let _ = read(text.as_bytes());
+        // Each of these gets to its reader, and not only to "this is not a private key".
+        match armour::read(text.as_bytes()) {
+            Ok(Some((_, found))) => {
+                prop_assert_ne!(name, "PUBLIC KEY");
+                prop_assert_eq!(&found[..], &bytes[..]);
+            }
+            Ok(None) => prop_assert!(false, "{} is not known", name),
+            Err(problem) => {
+                prop_assert_eq!(name, "PUBLIC KEY");
+                prop_assert_eq!(problem, KeyProblem::IsPublic);
+            }
+        }
         let _ = read(&[&b"PuTTY-User-Key-File-3: "[..], &bytes].concat());
     }
 }

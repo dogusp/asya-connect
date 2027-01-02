@@ -139,6 +139,23 @@ async fn an_rsa_signature_is_never_sha1() {
     }
 }
 
+/// The flags mean something for RSA alone; what a server writes there for other keys stays here.
+#[tokio::test]
+async fn flags_are_for_rsa() {
+    let key = ed25519();
+    let public = key.public.clone();
+    let blob = public.to_wire().unwrap();
+    let way = of_key("ssh-ed25519").next().unwrap();
+    let mut agent = agent(move |request| {
+        assert!(request.ends_with(&[0; 4]), "{request:?}");
+        let signed = in_memory(key.private.key_data(), b"data", way).unwrap();
+        Some(signature_answer(&signed))
+    });
+    for flags in [0, AGENT_SHA256, u32::MAX] {
+        agent.sign(&blob, &public, b"data", flags).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_signature_that_is_not_one_ends_the_connection() {
     let (key, other) = (ed25519(), ed25519());
