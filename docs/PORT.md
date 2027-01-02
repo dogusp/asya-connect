@@ -846,6 +846,8 @@ them** and sends them as the "CA file" the helper already knows (PEM, 1 MiB at m
 
 If notifications do not work, Asya Connect says so once in the settings and goes on without.
 
+Use of the vault is heard by one Qt event filter on all three systems (`Use` in `app/cpp/qtglue.cpp`), and input made by other programs counts. macOS lets a program make it only with the user's leave (Accessibility). Windows needs none for `SendInput` and could tell it apart (`GetCurrentInputMessageSource`), but not a helper from anything else, so it is not asked.
+
 ```rust
 // platform/src/desktop.rs, desktop/{linux,windows,macos}.rs: what PortalClient offers today, without its name
 impl DesktopServices {

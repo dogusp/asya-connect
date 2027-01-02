@@ -64,6 +64,11 @@ pub mod qobject {
         #[qsignal]
         fn finished(self: Pin<&mut Vault>, action: QString, kind: QString, text: QString);
 
+        /// Whether the same was typed into both fields, for "Repeat". It empties neither. Two empty fields
+        /// are the same. Call it again when `textEdited` of either comes.
+        #[qinvokable]
+        unsafe fn same_text(self: &Vault, field: *mut QObject, other: *mut QObject) -> bool;
+
         /// Makes a new vault with the password in `field` ("create").
         #[qinvokable]
         unsafe fn create(self: &Vault, field: *mut QObject);
@@ -351,6 +356,11 @@ impl qobject::Vault {
     }
 
     // QML gives each call below an object that lives, or null, on the Qt thread.
+
+    unsafe fn same_text(&self, field: *mut cxx_qt::QObject, other: *mut cxx_qt::QObject) -> bool {
+        // SAFETY: as said above.
+        unsafe { typed::same(field, other) }
+    }
 
     unsafe fn create(&self, field: *mut cxx_qt::QObject) {
         // SAFETY: as said above.

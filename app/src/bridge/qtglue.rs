@@ -38,8 +38,7 @@ pub(crate) mod ffi {
         /// that is sure to run.
         fn quitting();
 
-        /// A key, a button, the wheel or a finger in one of our windows, and not from a program as far
-        /// as the system tells (`watchUse` in `cpp/platform_*.cpp`).
+        /// A key, a button, the wheel or a finger in one of our windows (`Use` in `cpp/qtglue.cpp`).
         fn user_input();
 
         /// What was typed into a field.
@@ -47,6 +46,9 @@ pub(crate) mod ffi {
 
         /// Takes the field's text, UTF-16.
         fn put(self: &mut Typed, units: &[u16]);
+
+        /// Whether two texts, UTF-16, are the same.
+        fn same_units(one: &[u16], other: &[u16]) -> bool;
     }
 
     unsafe extern "C++" {
@@ -67,6 +69,14 @@ pub(crate) mod ffi {
         ///
         /// `field` is null or a living object.
         unsafe fn take_typed(field: *mut QObject, into: &mut Typed);
+
+        /// Whether the same was typed into both fields, which keep it. False when one is null. On the Qt
+        /// thread.
+        ///
+        /// # Safety
+        ///
+        /// Each is null or a living object.
+        unsafe fn same_typed(field: *const QObject, other: *const QObject) -> bool;
 
         /// Chooses the platform pieces. On Linux: no desktop theme, text-input-v3, an alpha channel
         /// for the rounded window; and it removes the launcher's activation token and startup ID
@@ -145,7 +155,7 @@ pub(crate) mod ffi {
 use super::native::{
     link_opened, look_changed, native_window_made, quitting, user_input, window_message,
 };
-use super::typed::Typed;
+use super::typed::{Typed, same_units};
 
 #[cfg(test)]
 mod tests {

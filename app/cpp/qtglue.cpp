@@ -7,6 +7,7 @@
 
 #include <QtCore/QByteArray>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QEvent>
 #include <QtCore/QEventLoop>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
@@ -19,6 +20,8 @@
 #include <QtGui/QFont>
 #include <QtGui/QFontDatabase>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QInputMethodEvent>
+#include <QtGui/QKeyEvent>
 #include <QtGui/QScreen>
 #include <QtGui/QWindow>
 #include <QtQml/QQmlApplicationEngine>
@@ -27,6 +30,62 @@
 #include <cstdint>
 
 namespace {
+
+// Hears each key, button, turn of the wheel and touch in our windows, which keeps the vault open. Moves of
+// the pointer do not count, nor a key that is held down: a thing on the keyboard, or a table that shakes,
+// is nobody at work.
+//
+// Input that another program made counts too, on every system. Screen keyboards, voice control, switches,
+// remote control and Screen Sharing work that way, and the vault must not lock under who needs them. macOS
+// lets a program do it only with the user's leave; Windows and X11 let every program of the user's, and
+// Windows would tell it apart, but not a helper from anything else. A program that wants the vault to stay
+// open gains little by it: it can as well read the master password as it is typed.
+class Use : public QObject
+{
+public:
+    using QObject::QObject;
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (isUse(*watched, *event))
+            asyaconnect::user_input();
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    static bool isUse(const QObject &watched, const QEvent &event)
+    {
+        switch (event.type()) {
+        // What a key that is a shortcut comes as, and nothing else: it is no KeyPress then.
+        case QEvent::ShortcutOverride:
+            return !static_cast<const QKeyEvent &>(event).isAutoRepeat();
+        // An input method takes the keys and sends text, which Qt passes on as an event of its own. An
+        // empty one only ends a composition.
+        case QEvent::InputMethod: {
+            const auto &text = static_cast<const QInputMethodEvent &>(event);
+            return !text.commitString().isEmpty() || !text.preeditString().isEmpty();
+        }
+        case QEvent::KeyPress:
+            return isOfWindow(watched, event)
+                    && !static_cast<const QKeyEvent &>(event).isAutoRepeat();
+        case QEvent::MouseButtonPress:
+        case QEvent::NonClientAreaMouseButtonPress:
+        case QEvent::Wheel:
+        case QEvent::TouchBegin:
+        case QEvent::TabletPress:
+            return isOfWindow(watched, event);
+        default:
+            return false;
+        }
+    }
+
+    // From the window system, not made in here; and before Qt passes it on to the items in the window, as
+    // once is enough.
+    static bool isOfWindow(const QObject &watched, const QEvent &event)
+    {
+        return event.spontaneous() && watched.isWindowType();
+    }
+};
 
 QString fromRust(rust::Str s)
 {
@@ -86,7 +145,7 @@ void set_identity(rust::Str app_id, rust::Str display_name)
 void watch_application()
 {
     platform::watchApplication();
-    platform::watchUse();
+    qGuiApp->installEventFilter(new Use(qGuiApp));
     // Also when the user signs out of Windows, where Qt emits it as the last thing before the process
     // may be ended.
     QObject::connect(qGuiApp, &QCoreApplication::aboutToQuit, qGuiApp, [] { quitting(); });
@@ -246,6 +305,21 @@ void take_typed(QObject *field, Typed &into)
     auto *place = reinterpret_cast<volatile char16_t *>(text.data()) - before;
     for (qsizetype i = 0; i < size; ++i)
         place[i] = u'\0';
+}
+
+bool same_typed(const QObject *field, const QObject *other)
+{
+    if (!field || !other)
+        return false;
+    // The fields' own buffers, not copies of them: there is nothing to wipe afterwards.
+    const QString one = field->property("text").toString();
+    const QString two = other->property("text").toString();
+    const auto units = [](const QString &text) {
+        return rust::Slice<const std::uint16_t>(
+                reinterpret_cast<const std::uint16_t *>(text.constData()),
+                std::size_t(text.size()));
+    };
+    return same_units(units(one), units(two));
 }
 
 void set_clipboard_text(rust::Str text)

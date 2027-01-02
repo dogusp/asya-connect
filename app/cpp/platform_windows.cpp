@@ -59,51 +59,6 @@ public:
     }
 };
 
-// Whether this message is a key, a button, the wheel or a finger of the user's.
-bool isInput(const MSG &msg)
-{
-    switch (msg.message) {
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-        // Bit 30: the key was down before, so it is held.
-        return (msg.lParam & (LPARAM(1) << 30)) == 0;
-    case WM_LBUTTONDOWN:
-    case WM_RBUTTONDOWN:
-    case WM_MBUTTONDOWN:
-    case WM_XBUTTONDOWN:
-    case WM_NCLBUTTONDOWN:
-    case WM_NCRBUTTONDOWN:
-    case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL:
-    case WM_POINTERDOWN:
-    case WM_NCPOINTERDOWN:
-    case WM_POINTERWHEEL:
-    case WM_POINTERHWHEEL:
-    case WM_TOUCH:
-        return true;
-    default:
-        return false;
-    }
-}
-
-// Passes on that the user did something. Windows says where the message that is being dealt with comes
-// from: `IMO_HARDWARE` is a device, or a program that Windows trusts with other programs' windows, as its
-// screen keyboard. What another program sent (SendInput) or posted does not count. It has to be asked
-// here: Qt deals with its own events later, when Windows does not know any more.
-class Use : public QAbstractNativeEventFilter
-{
-public:
-    bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *) override
-    {
-        if (eventType == "windows_generic_MSG" && isInput(*static_cast<const MSG *>(message))) {
-            INPUT_MESSAGE_SOURCE source = {};
-            if (GetCurrentInputMessageSource(&source) && source.originId == IMO_HARDWARE)
-                user_input();
-        }
-        return false;
-    }
-};
-
 } // namespace
 
 void prepare()
@@ -117,13 +72,6 @@ void watchApplication()
     // It lives as long as the process; the application takes it off its list when it ends.
     static SessionMessages messages;
     QCoreApplication::instance()->installNativeEventFilter(&messages);
-}
-
-void watchUse()
-{
-    // As above.
-    static Use use;
-    QCoreApplication::instance()->installNativeEventFilter(&use);
 }
 
 void watchWindow(QWindow *window)

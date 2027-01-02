@@ -2,14 +2,18 @@
 //! the start, looked at again every few seconds and when the window comes to the front, and given to
 //! whoever follows them. Nothing here runs on Qt's thread, as it waits for the disk.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use asya_connect_core::LockPolicy;
 use asya_connect_fs::Folders;
-use asya_connect_settings::{Loaded, SettingsError, SettingsStore};
+use asya_connect_settings::{Loaded, SETTINGS_FILE, SettingsError, SettingsStore};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
+
+use crate::view::message::isolate;
 
 /// How often a change by an editor or another Asya Connect is looked for.
 pub const LOOK_EVERY: Duration = Duration::from_secs(3);
@@ -143,9 +147,72 @@ pub fn lock_policy(loaded: Option<&Loaded>) -> LockPolicy {
     }
 }
 
-/// What the user is told when the whole file cannot be used.
+/// The settings file in `folders`, as the user is told of it.
 #[must_use]
-pub fn unusable_words(loaded: &Loaded) -> Option<String> {
+pub fn file(folders: &Folders) -> PathBuf {
+    folders.settings.join(SETTINGS_FILE)
+}
+
+/// What is wrong with the settings, told once each time it is something else.
+#[derive(Debug)]
+pub struct Troubles {
+    file: PathBuf,
+    /// Why the whole file is not used, in words.
+    unusable: Option<String>,
+    /// Which settings are not used and why. Not their lines: a line that is added above changes those.
+    problems: BTreeSet<(String, String)>,
+}
+
+impl Troubles {
+    /// Nothing was told of `file` yet.
+    #[must_use]
+    pub fn new(file: PathBuf) -> Self {
+        Self {
+            file,
+            unusable: None,
+            problems: BTreeSet::new(),
+        }
+    }
+
+    /// What to tell the user now that the settings are `loaded`, if anything. Single settings are logged
+    /// too, by name and without what they were set to.
+    pub fn news(&mut self, loaded: &Loaded) -> Option<String> {
+        let unusable = unusable_words(loaded);
+        let is_new = unusable.is_some() && unusable != self.unusable;
+        self.unusable = unusable;
+        if self.unusable.is_some() {
+            // Its single settings are those of the file before; they are looked at when it is mended.
+            return self.unusable.clone().filter(|_| is_new);
+        }
+        let problems: BTreeSet<_> = loaded
+            .problems
+            .iter()
+            .map(|problem| (problem.key.clone(), problem.kind.to_string()))
+            .collect();
+        if problems == self.problems {
+            return None;
+        }
+        self.problems = problems;
+        for problem in loaded.problems.iter() {
+            tracing::warn!("a setting is not used: {problem}");
+        }
+        problem_words(loaded.problems.len(), &self.file)
+    }
+}
+
+/// What the user is told of `count` single settings in `file`.
+fn problem_words(count: usize, file: &Path) -> Option<String> {
+    let what = match count {
+        0 => return None,
+        1 => "1 setting can't be read and isn't used".to_owned(),
+        many => format!("{many} settings can't be read and aren't used"),
+    };
+    let file = isolate(&file.display().to_string());
+    Some(format!("{what}. Look at {file}."))
+}
+
+/// What the user is told when the whole file cannot be used.
+fn unusable_words(loaded: &Loaded) -> Option<String> {
     loaded.unusable.as_ref().map(|why| {
         format!(
             "{why} Until the file is mended, Asya Connect goes on with the settings it knew, or with \
@@ -156,8 +223,6 @@ pub fn unusable_words(loaded: &Loaded) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_settings::SETTINGS_FILE;
-
     use super::*;
 
     const PROMPTLY: Duration = Duration::from_secs(10);
@@ -221,6 +286,39 @@ mod tests {
             assert_eq!(policy.after, after, "{before}");
             assert!(policy.with_session);
         }
+    }
+
+    #[test]
+    fn settings_that_are_not_used_are_told_once_until_they_are_others() {
+        let mut troubles = Troubles::new(PathBuf::from("/settings.toml"));
+        assert_eq!(troubles.news(&read("")), None);
+
+        let one = "[security]\nlock_after = \"made up\"\n";
+        let words = troubles.news(&read(one)).unwrap();
+        assert!(words.starts_with("1 setting can't be read and isn't used."));
+        assert!(words.contains("/settings.toml"), "{words}");
+        assert!(!words.contains("made up"), "{words}");
+        // On another line, and with another wrong value of the same kind.
+        for same in [
+            one.to_owned(),
+            format!("# mine\n{one}").replace("made up", "other"),
+        ] {
+            assert_eq!(troubles.news(&read(&same)), None, "{same}");
+        }
+
+        let two = format!("{one}lock_with_screen = 7\n");
+        let words = troubles.news(&read(&two)).unwrap();
+        assert!(words.starts_with("2 settings can't be read and aren't used."));
+
+        // Nothing of the single ones is known while the whole file is not used.
+        let damaged = read("[security\n");
+        assert!(troubles.news(&damaged).is_some());
+        assert_eq!(troubles.news(&damaged), None);
+        assert_eq!(troubles.news(&read(&two)), None);
+
+        // Mended, and broken again.
+        assert_eq!(troubles.news(&read("")), None);
+        assert!(troubles.news(&read(&two)).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

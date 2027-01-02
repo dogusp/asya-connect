@@ -636,7 +636,11 @@ with test vectors in M2; the decisions:
   waiting for the keyring; it ends a conversation with a security key and an opening under way. Unsaved
   changes are saved first, once; the user is told if that fails, in the window and at every start until
   it was read, never only in the log. Open sessions continue. Use is a key, button, wheel or touch in our
-  windows, not pointer movement or a held key. While the settings cannot be read, the strict default holds.
+  windows, not pointer movement or a held key. Input made by another program counts too, on every system:
+  screen keyboards, voice control, switches and remote control work that way, and the vault must not lock
+  under who needs them. A program that wants to keep the vault open this way could as well read the master
+  password as it is typed. What a screen reader does through the accessibility interface, without a key or
+  a click, does not count yet. While the settings cannot be read, the strict default holds.
 - **One place** (`core/src/vault/own.rs`, 2027-01-02): the main process opens, changes, saves and locks
   the vault only through `OwnVault`, which the application keeps in `app/src/vault.rs` (`Keeper`). Changes come one after the other on a blocking thread. An entry
   whose save failed stays in memory; a change of the password, keyring or security keys whose save

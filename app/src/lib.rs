@@ -221,6 +221,11 @@ fn new_application() -> cxx::UniquePtr<QGuiApplication> {
 fn start_vault(context: Option<PlatformContext>, runtime: &tokio::runtime::Handle) -> Keeper {
     let folders = asya_connect_fs::Folders::of_user();
     let preferences = Preferences::start(folders.clone(), settings::LOOK_EVERY, runtime);
+    // Without a folder there are no settings, and nothing to say of them.
+    let troubles = folders
+        .as_ref()
+        .map(settings::file)
+        .map(settings::Troubles::new);
     let keeper = Keeper::start(
         vault::Options {
             context,
@@ -243,7 +248,7 @@ fn start_vault(context: Option<PlatformContext>, runtime: &tokio::runtime::Handl
         let preferences = preferences.clone();
         Arc::new(move || preferences.look_again())
     });
-    runtime.spawn(follow_settings(preferences, keeper.clone()));
+    runtime.spawn(follow_settings(preferences, keeper.clone(), troubles));
     keeper
 }
 
@@ -256,19 +261,20 @@ fn tell(message: view::message::Message) {
     }
 }
 
-/// Gives the settings on, each time they are different.
-async fn follow_settings(preferences: Preferences, keeper: Keeper) {
+/// Gives the settings on, each time they are different, and tells the user what is wrong with them.
+async fn follow_settings(
+    preferences: Preferences,
+    keeper: Keeper,
+    mut troubles: Option<settings::Troubles>,
+) {
     let mut changes = preferences.changes();
-    let mut told = None;
     loop {
         let loaded = changes.borrow_and_update().clone();
         keeper.set_policy(settings::lock_policy(loaded.as_ref()));
-        let words = loaded.as_ref().and_then(settings::unusable_words);
-        if words != told {
-            if let Some(words) = words.clone() {
-                tell(view::message::Message::plain(words, true));
-            }
-            told = words;
+        if let (Some(troubles), Some(loaded)) = (&mut troubles, &loaded)
+            && let Some(words) = troubles.news(loaded)
+        {
+            tell(view::message::Message::plain(words, true));
         }
         if changes.changed().await.is_err() {
             return;

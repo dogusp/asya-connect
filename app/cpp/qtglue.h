@@ -75,6 +75,10 @@ void install_accessibility();
 // null. On the Qt thread.
 void take_typed(QObject *field, Typed &into);
 
+// Whether the same was typed into both fields, which keep it. False when one of them is null. On the Qt
+// thread.
+bool same_typed(const QObject *field, const QObject *other);
+
 // Puts `text` on the clipboard (the "Copy the address" of the connection menu). On the Qt thread.
 void set_clipboard_text(rust::Str text);
 

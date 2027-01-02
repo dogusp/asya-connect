@@ -168,7 +168,7 @@ impl Problem {
                 "Another Asya Connect of yours has the vault open, perhaps in another session.",
             ),
             F::WrongPassword => Self::new("wrongPassword", "The password is wrong."),
-            F::EmptyPassword => Self::new("wrongPassword", "Type a password."),
+            F::EmptyPassword => Self::new("emptyPassword", "Type a password."),
             F::WrongKeyringKey => Self::new(
                 "keyringLostKey",
                 "The key in this computer's credential store doesn't open the vault. Open the vault \
@@ -602,6 +602,13 @@ mod tests {
             "{}",
             loss.text
         );
+    }
+
+    /// The one thing the vault asks of a new password. It is not a wrong one.
+    #[test]
+    fn an_empty_password_has_a_word_of_its_own() {
+        let problem = Problem::of(&OwnVaultError::Vault(OwnVaultFailure::EmptyPassword));
+        assert_eq!(problem.kind, "emptyPassword");
     }
 
     #[test]

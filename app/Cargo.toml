@@ -41,6 +41,8 @@ asya-connect-sandbox = { path = "../crates/sandbox" }
 # When the vault locks by itself (src/settings.rs).
 asya-connect-settings = { path = "../crates/settings" }
 asya-connect-sources = { path = "../crates/sources" }
+# Compares a password with its repetition (src/bridge/typed.rs).
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
 tracing.workspace = true

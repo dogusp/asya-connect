@@ -9,6 +9,7 @@
 
 use asya_connect_core::SecretString;
 use cxx_qt::QObject;
+use subtle::ConstantTimeEq;
 
 use super::qtglue::ffi;
 
@@ -50,6 +51,22 @@ pub(super) unsafe fn take(field: *mut QObject) -> Option<SecretString> {
     typed.0
 }
 
+/// Called by `same_typed` with the texts where the fields have them. How long it takes says nothing about
+/// where they differ; that they differ in length it may tell, which the dots on the screen do too.
+pub(super) fn same_units(one: &[u16], other: &[u16]) -> bool {
+    one.ct_eq(other).into()
+}
+
+/// Whether the same was typed into both fields, which keep it. `false` when one of them is null.
+///
+/// # Safety
+///
+/// Each is null or a living object of the Qt thread, on which this is called.
+pub(super) unsafe fn same(field: *const QObject, other: *const QObject) -> bool {
+    // SAFETY: the caller's promise above.
+    unsafe { ffi::same_typed(field, other) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +89,18 @@ mod tests {
             // As large as its memory: nothing is left behind when it is boxed.
             assert_eq!(text.len(), text.capacity());
         }
+    }
+
+    #[test]
+    fn two_fields_are_the_same_only_with_every_unit() {
+        let password = units("pässwörd \u{1f511}");
+        assert!(same_units(&password, &units("pässwörd \u{1f511}")));
+        assert!(same_units(&[], &[]));
+        for other in ["", "pässwörd ", "Pässwörd \u{1f511}", "pässwörd \u{1f510}"] {
+            assert!(!same_units(&password, &units(other)), "{other}");
+        }
+        // As the vault takes them: another way to write the same letter is another password.
+        assert!(!same_units(&units("\u{e4}"), &units("a\u{308}")));
     }
 
     #[test]

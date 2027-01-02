@@ -73,6 +73,23 @@ Item {
             compare(next.text, "")
         }
 
+        function test_twoFieldsAreCompared() {
+            const repeat = createTemporaryObject(fieldComponent, root)
+            field.echoMode = TextInput.Password
+            repeat.echoMode = TextInput.Password
+            compare(Vault.sameText(field, repeat), true)
+            field.text = "made up"
+            compare(Vault.sameText(field, repeat), false)
+            repeat.text = "made uq"
+            compare(Vault.sameText(field, repeat), false)
+            repeat.text = "made up"
+            compare(Vault.sameText(field, repeat), true)
+            // Both keep what was typed.
+            compare(field.text, "made up")
+            compare(repeat.text, "made up")
+            compare(Vault.sameText(field, null), false)
+        }
+
         function test_noFieldIsNoHarm() {
             Vault.openWithPassword(null)
             compare(Vault.busy, false)
