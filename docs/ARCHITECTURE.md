@@ -1521,7 +1521,9 @@ nothing in `crates/` depends on the interface toolkit).
 - Rust stable, edition 2024; the minimum supported Rust version is the current stable at each
   release.
 - No network access at run time except to the servers the user connects to and the HashiCorp
-  Vault the user configured. No telemetry, no update checks.
+  Vault the user configured. No telemetry, and no update check by itself. Two
+  requests are made only when the user presses their button (2027-01-02): "Check for a new version" asks GitHub,
+  and Cisco's H.264 decoder is downloaded after the user agreed; both in a confined helper.
 
 ## 10. Threat model
 

@@ -24,7 +24,9 @@ project's open tasks (see "Tracking"): they are the plan. M0 (decisions and meas
   test names, log and error messages, commit messages, design mock-ups, and the app itself: its
   interface is English only, with no translations (as in the owner's other projects, 2026-12-15).
 - **Free and open source, forever**: GPL-3.0-or-later. No paid tier, no paid features, no ads, no
-  telemetry, no server of ours. Never add anything that phones home.
+  telemetry, no server of ours. Never add anything that phones home. Two requests are
+  made only when the user presses their button (the owner, 2027-01-02): "Check for a new version" asks
+  GitHub, and Cisco's H.264 decoder is downloaded after the user agreed. Neither ever happens by itself.
 - **Linux, Windows and macOS** (the owner's decision, 2026-12-30; it replaces "Linux only" of
   2026-12-16). All three are in the first release; none goes out alone. What a system does in its own
   way (sandbox, processes and their messages, credential store, notifications, file chooser, folders,
@@ -323,3 +325,11 @@ project's open tasks (see "Tracking"): they are the plan. M0 (decisions and meas
   connection others use as their jump host: the dependents listed, Copy here the default) and
   `tree-marks` ("no jump host" and "same name" as short words at the row's end, the full sentence
   in the tooltip and the accessible description).
+- **Every other screen of v1.0.0, approved by the owner** (2027-01-02, before the pictures were
+  finished; the owner sees them when they are done and may still change them): the 35 boards of
+  `docs/design/to-draw.md`, with the recommended answer to its ten choices: a Settings page "Sessions";
+  RDP and VNC picture quality kept per user; an `http://` address of HashiCorp Vault refused unless it is
+  this computer; VNC without encryption asked once per server; a security key opens the vault alone
+  and needs its PIN; on a Mac our keys are ⌘, Right ⌘ lets go of the keyboard (changeable on every
+  system), and ⌘C, V, X, A and Z act as Ctrl in a remote screen; folders carry defaults; every source
+  but My connections counts as shared.

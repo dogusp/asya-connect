@@ -1,8 +1,10 @@
 # Screens to draw for 1.0.0
 
 How every screen that is not drawn yet works, so that all of them can be drawn at once and shown to the
-owner (2027-01-02). Nothing here is approved. After the approval the decisions go into `docs/DESIGN.md`
-and this file is deleted.
+owner (2027-01-02). **Approved by the owner on 2027-01-02, before the pictures were finished**: the design,
+the recommendation of each of the ten choices below, and the two uses of the network ("Check for a new
+version", Cisco's H.264 decoder). The owner is shown the pictures when they are done and may still change them.
+Then the decisions go into `docs/DESIGN.md` and this file is deleted.
 
 Contents: [the boards](#the-boards) · [for the owner](#for-the-owner) · [rules for every board](#rules-for-every-board) ·
 [A import](#a-import) · [B permission and credentials](#b-permission-and-credentials-when-connecting) ·
