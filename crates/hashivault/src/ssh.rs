@@ -35,7 +35,7 @@ use crate::address::{ApiPath, MountPath, Name};
 use crate::client::{Client, check_status};
 use crate::error::Error;
 use crate::json;
-use crate::text::{escape, must_escape};
+use crate::text::{escape, is_plain};
 use crate::transport::{Body, Call};
 
 /// The most principals a request may name (OpenSSH's `SSHKEY_CERT_MAX_PRINCIPALS`).
@@ -227,7 +227,7 @@ impl UserCertificate {
     }
 
     /// The key id Vault wrote, with control, line-separator and direction-changing characters
-    /// escaped (shown as plain text only).
+    /// and those that draw nothing escaped (shown as plain text only).
     #[must_use]
     pub fn key_id(&self) -> &str {
         &self.key_id
@@ -339,9 +339,8 @@ struct SignBody<'a> {
 fn principal_ok(principal: &str) -> bool {
     !principal.is_empty()
         && principal.len() <= MAX_PRINCIPAL_LEN
-        && !principal
-            .chars()
-            .any(|c| c == ',' || c.is_whitespace() || must_escape(c))
+        && !principal.chars().any(|c| c == ',' || c.is_whitespace())
+        && is_plain(principal)
 }
 
 fn extension_name_ok(name: &str) -> bool {
@@ -373,9 +372,7 @@ impl SignRequest {
             }
             Extensions::Exactly(extensions) => {
                 let all_ok = extensions.iter().all(|(name, value)| {
-                    extension_name_ok(name)
-                        && value.len() <= MAX_EXTENSION_VALUE
-                        && !value.chars().any(must_escape)
+                    extension_name_ok(name) && value.len() <= MAX_EXTENSION_VALUE && is_plain(value)
                 });
                 if extensions.is_empty() || !all_ok {
                     return Err(CertificateCheckError::BadExtension);
@@ -1071,7 +1068,7 @@ mod tests {
             "echo \\u{1b}[2J\\u{202e}"
         );
         // A principal that is not a plain user name is refused, even from the role's default.
-        for odd in ["al ice", "bob\u{202e}", "a,b"] {
+        for odd in ["al ice", "bob\u{202e}", "bob\u{200b}", "a,b"] {
             let line = sign(&user, &ca, CertType::User, &[odd], (NOW - 30, NOW + 300));
             let result = parse_signed(
                 200,

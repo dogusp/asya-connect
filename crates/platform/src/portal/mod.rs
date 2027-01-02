@@ -161,8 +161,8 @@ pub fn fuzz_helper_answer(bytes: &[u8]) -> Result<(), &'static str> {
         FromHelper::Fatal { report } => {
             let shown =
                 crate::text::escape(&report.detail, asya_connect_ipc::MAX_FATAL_DETAIL_BYTES);
-            if shown.chars().any(char::is_control) {
-                return Err("an escaped fatal detail holds a control character");
+            if !asya_connect_model::is_plain_line(&shown) {
+                return Err("an escaped fatal detail holds a character that hides something");
             }
         }
         FromHelper::Pong { .. } | FromHelper::AppearanceChanged { .. } => {}

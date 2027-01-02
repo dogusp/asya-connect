@@ -222,6 +222,7 @@ name = "asya-connect-hashivault"
 version = "1.0.0-dev"
 dependencies = [
  "asya-connect-hostkeys",
+ "asya-connect-model",
  "base64ct",
  "bytes",
  "der",

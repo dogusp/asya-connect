@@ -1,6 +1,6 @@
 //! Text that comes from another program: checked or escaped before it goes anywhere.
 
-use std::fmt::Write as _;
+use asya_connect_model::{is_plain_line, sanitize_line};
 
 /// Whether `text` is one to `max` bytes of printable ASCII without spaces (0x21 to 0x7E).
 ///
@@ -12,62 +12,62 @@ pub(crate) fn is_printable_ascii(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// Whether a character must not reach a log or the screen as it is: the Unicode general
-/// categories Cc (controls), Cf (format: bidi controls, zero-width characters, tags…), Zl and Zp
-/// (line and paragraph separators). The Cf list is that of Unicode 18.0.0, the
-/// version of the tables in `asya_connect_model`.
-fn must_escape(c: char) -> bool {
-    if c.is_control() {
-        return true;
+/// `text` with every character that hides something written as `\u{…}`, cut to at most `max` bytes (plus
+/// the ellipsis that marks the cut).
+///
+/// Which those are is said in one place, [`is_plain_line`] of `asya-connect-model`: controls, line and
+/// paragraph separators, direction controls, everything that draws nothing, and joiners and variation
+/// selectors where no script and no emoji needs them.
+pub(crate) fn escape(text: &str, max: usize) -> String {
+    // No character becomes shorter than one byte, so what is behind these is cut off in any case.
+    let end = text.char_indices().nth(max.saturating_add(1));
+    let mut shown = escape_all(end.map_or(text, |(end, _)| &text[..end]));
+    if shown.len() <= max {
+        return shown;
     }
-    matches!(
-        u32::from(c),
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
+    let mut cut = shown.floor_char_boundary(max);
+    // An escape is never cut in half.
+    if let Some(start) = shown[..cut].rfind('\\')
+        && shown[start..].starts_with("\\u{")
+        && shown[start..]
+            .find('}')
+            .is_some_and(|length| start + length >= cut)
+    {
+        cut = start;
+    }
+    shown.truncate(cut);
+    // A joiner or a selector may have lost the neighbour it was there for.
+    while !is_plain_line(&shown) {
+        shown.pop();
+    }
+    shown.push('…');
+    shown
 }
 
-/// `text` with every character of [`must_escape`] written as `\u{…}`, cut to at most `max`
-/// bytes (plus the ellipsis that marks the cut).
-pub(crate) fn escape(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        let before = out.len();
-        if must_escape(c) {
-            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-        } else {
-            out.push(c);
+fn escape_all(text: &str) -> String {
+    let mut shown = text.to_owned();
+    // A joiner may have been allowed for a neighbour that is written out now, so look again. Each time at
+    // least one character becomes ASCII.
+    while !is_plain_line(&shown) {
+        let marked = sanitize_line(&shown);
+        let mut out = String::with_capacity(shown.len() + 8);
+        // Character by character: one that is refused became another one.
+        for (c, kept) in shown.chars().zip(marked.chars()) {
+            if c == kept {
+                out.push(c);
+            } else {
+                out.extend(c.escape_unicode());
+            }
         }
-        if out.len() > max {
-            out.truncate(before);
-            out.push('…');
-            break;
-        }
+        shown = out;
     }
-    out
+    shown
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -114,6 +114,41 @@ mod tests {
     }
 
     #[test]
+    fn escape_writes_what_draws_nothing() {
+        for hidden in [
+            '\u{200B}',  // zero width space
+            '\u{AD}',    // soft hyphen
+            '\u{2060}',  // word joiner
+            '\u{FEFF}',  // byte order mark
+            '\u{3164}',  // Hangul filler
+            '\u{2028}',  // line separator
+            '\u{E0041}', // tag
+            '\u{200D}',  // a joiner after a Latin letter
+            '\u{FE0F}',  // and a selector there
+            '\u{E0100}',
+        ] {
+            let code = u32::from(hidden);
+            assert_eq!(
+                escape(&format!("report{hidden}.pdf"), 100),
+                format!("report\\u{{{code:x}}}.pdf")
+            );
+        }
+        // What scripts and emoji need stays.
+        for text in [
+            "👩\u{200D}👧 1\u{FE0F}\u{20E3}",
+            "\u{645}\u{6CC}\u{200C}\u{62E}",
+            "\u{915}\u{94D}\u{200D}\u{937}",
+        ] {
+            assert_eq!(escape(text, 100), text);
+        }
+        // Without the letter that it was allowed for, a non-joiner hides too.
+        assert_eq!(
+            escape("\u{628}\u{200B}\u{200C}\u{628}", 100),
+            "\u{628}\\u{200b}\\u{200c}\u{628}"
+        );
+    }
+
+    #[test]
     fn escape_cuts_at_the_limit_on_a_character_boundary() {
         let long = "ü".repeat(1000);
         let cut = escape(&long, 11);
@@ -122,5 +157,37 @@ mod tests {
         assert_eq!(escape("abc", 3), "abc");
         // An escape is never cut in half.
         assert_eq!(escape("ab\u{1b}", 5), "ab…");
+        assert_eq!(escape("ab\u{1b}c", 8), "ab\\u{1b}…");
+        // A backslash of the text itself is none.
+        assert_eq!(escape("a\\bcd", 3), "a\\b…");
+        // The selector goes with the keycap it was there for.
+        assert_eq!(escape("1\u{FE0F}\u{20E3}", 7), "1\u{FE0F}\u{20E3}");
+        assert_eq!(escape("1\u{FE0F}\u{20E3}", 6), "1…");
+        assert_eq!(escape("abc", 0), "…");
+        assert_eq!(escape("", 0), "");
+    }
+
+    proptest! {
+        #[test]
+        fn what_is_escaped_hides_nothing_and_is_bounded(
+            characters in proptest::collection::vec(
+                prop_oneof![
+                    any::<char>(),
+                    prop::sample::select(vec![
+                        'a', '1', '\\', '\n', '\u{AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{202E}',
+                        '\u{20E3}', '\u{FE0F}', '\u{E0100}', '\u{E0041}', '👩', '\u{94D}', '\u{628}',
+                    ]),
+                ],
+                0..24,
+            ),
+            max in 0usize..64,
+        ) {
+            let text = String::from_iter(characters);
+            let shown = escape(&text, max);
+            prop_assert!(shown.len() <= max + '…'.len_utf8());
+            prop_assert!(is_plain_line(&shown));
+            let whole = escape(&text, usize::MAX);
+            prop_assert!(shown == whole || whole.starts_with(shown.trim_end_matches('…')));
+        }
     }
 }

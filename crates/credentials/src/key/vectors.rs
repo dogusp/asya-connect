@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 
-/// The folders of the packages, by name.
-static PACKAGES: LazyLock<HashMap<&'static str, PathBuf>> = LazyLock::new(|| {
+/// What `cargo metadata` says of this crate, its dependencies and their features.
+pub(crate) static METADATA: LazyLock<serde_json::Value> = LazyLock::new(|| {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
     let run = |command: &mut Command| {
         let output = command.output().unwrap();
@@ -26,8 +26,12 @@ static PACKAGES: LazyLock<HashMap<&'static str, PathBuf>> = LazyLock::new(|| {
         .args(["metadata", "--format-version=1", "--locked"])
         .args(["--filter-platform", host, "--manifest-path"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")));
-    let metadata: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    let packages = metadata["packages"].as_array().unwrap();
+    serde_json::from_slice(&output).unwrap()
+});
+
+/// The folders of the packages, by name.
+static PACKAGES: LazyLock<HashMap<&'static str, PathBuf>> = LazyLock::new(|| {
+    let packages = METADATA["packages"].as_array().unwrap();
     ["pkcs1", "pkcs8", "sec1", "ssh-key"]
         .into_iter()
         .map(|name| {

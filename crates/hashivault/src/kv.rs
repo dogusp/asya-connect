@@ -487,11 +487,37 @@ mod tests {
             parse_read(200, clash.as_bytes()),
             Err(Error::Malformed(_))
         ));
-        let listing = r#"{"data":{"keys":["ok","bad\u202e"]}}"#;
-        assert!(matches!(
-            parse_list(200, listing.as_bytes()),
-            Err(Error::Malformed(_))
-        ));
+        for listing in [
+            r#"{"data":{"keys":["ok","bad\u202e"]}}"#,
+            r#"{"data":{"keys":["ok","ok\u200b"]}}"#,
+        ] {
+            assert!(matches!(
+                parse_list(200, listing.as_bytes()),
+                Err(Error::Malformed(_))
+            ));
+        }
+    }
+
+    /// Whoever may write the secret can put a field beside `password` that looks the same.
+    #[test]
+    fn fields_that_look_alike_are_told_apart() {
+        let body = r#"{"data":{"data":{"password":"right","password\u200b":"1","password\u3164":"2",
+            "pass\u00adword":"3","password\udb40\udc41":"4","password\u200d":"5"},
+            "metadata":{"version":1}}}"#;
+        let secret = parse_read(200, body.as_bytes()).unwrap();
+        let names: Vec<&str> = secret.fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "pass\\u{ad}word",
+                "password",
+                "password\\u{200b}",
+                "password\\u{200d}",
+                "password\\u{3164}",
+                "password\\u{e0041}",
+            ]
+        );
+        assert_eq!(secret.fields["password"].expose_secret(), "right");
     }
 
     #[test]
@@ -592,7 +618,7 @@ mod tests {
             proptest::prop_assert_eq!(secret.fields.len(), fields.len());
             for (name, value) in &fields {
                 let shown = crate::text::escape(name);
-                proptest::prop_assert!(!shown.chars().any(crate::text::must_escape));
+                proptest::prop_assert!(crate::text::is_plain(&shown));
                 proptest::prop_assert!(
                     matches!(&secret.fields[&shown], SecretValue::Text(text) if text.expose_secret() == value)
                 );

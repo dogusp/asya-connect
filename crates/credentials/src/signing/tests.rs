@@ -5,6 +5,7 @@ use crate::agent::Listed;
 use crate::agent::tests::holding;
 use crate::key;
 use crate::key::tests::{PASSPHRASE, certified, ed25519, encrypted, mldsa, p256, rsa};
+use crate::key::vectors::METADATA;
 use crate::label::KeyFrom;
 use crate::session::tests::session;
 use crate::wire::Reader;
@@ -133,6 +134,91 @@ async fn a_locked_key_signs_once_it_is_open() {
     assert_eq!(held.unlock(&right).await, Some(Ok(())));
     assert!(!key.is_locked());
     sign().await.unwrap();
+}
+
+/// A system that gives no random numbers.
+struct NoRandom;
+
+#[derive(Debug, thiserror::Error)]
+#[error("none")]
+struct Nothing;
+
+impl rsa::rand_core::TryRng for NoRandom {
+    type Error = Nothing;
+
+    fn try_next_u32(&mut self) -> Result<u32, Nothing> {
+        Err(Nothing)
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Nothing> {
+        Err(Nothing)
+    }
+    fn try_fill_bytes(&mut self, _bytes: &mut [u8]) -> Result<(), Nothing> {
+        Err(Nothing)
+    }
+}
+
+impl TryCryptoRng for NoRandom {}
+
+/// Never without blinding, and the key is not called damaged for it.
+#[test]
+fn rsa_signs_only_with_random_numbers() {
+    let key = rsa();
+    let KeypairData::Rsa(pair) = key.private.key_data() else {
+        unreachable!("it is an RSA key");
+    };
+    for hash in [HashAlg::Sha512, HashAlg::Sha256] {
+        let error = with_rsa(pair, b"data", Some(hash), &mut NoRandom).unwrap_err();
+        assert!(matches!(error, SignError::Random), "{error:?}");
+        assert_eq!(error.to_string(), "the system gives no random numbers");
+        // Blinding changes nothing in what comes out.
+        let sign = || with_rsa(pair, b"data", Some(hash), &mut SysRng).unwrap();
+        assert_eq!(sign(), sign());
+        let blob = Vec::<u8>::try_from(sign()).unwrap();
+        assert!(verify(&key.public, b"data", &blob, RsaHashes::Sha2).is_ok());
+    }
+    assert!(matches!(
+        with_rsa(pair, b"data", None, &mut SysRng),
+        Err(SignError::Algorithm)
+    ));
+}
+
+/// Wiping and blinding in the libraries hang on features that only our manifest turns on, and that reach
+/// `ssh-key` only while there is one version of each.
+#[test]
+fn the_features_that_wipe_and_blind_are_on() {
+    let lock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+    let lock = std::fs::read_to_string(lock).unwrap();
+    let list = |value: &serde_json::Value| value.as_array().unwrap().clone();
+    let packages = list(&METADATA["packages"]);
+    let id_of = |name: &str| {
+        let package = packages.iter().find(|package| package["name"] == name);
+        package.unwrap()["id"].clone()
+    };
+    let ours = id_of("asya-connect-credentials");
+    let ours = packages.iter().find(|package| package["id"] == ours);
+    let dependencies = list(&ours.unwrap()["dependencies"]);
+    let nodes = list(&METADATA["resolve"]["nodes"]);
+    for (name, feature) in [
+        ("bcrypt-pbkdf", "zeroize"),
+        ("ed25519-dalek", "zeroize"),
+        ("rsa", "getrandom"),
+        ("sha1", "zeroize"),
+        ("sha2", "zeroize"),
+    ] {
+        let line = format!("name = \"{name}\"");
+        let versions = lock.lines().filter(|found| *found == line).count();
+        assert_eq!(versions, 1, "versions of {name} in Cargo.lock");
+        // Our own manifest asks for it, and not only another crate of the workspace.
+        let asked = dependencies
+            .iter()
+            .find(|dependency| dependency["name"] == name && dependency["kind"].is_null())
+            .unwrap_or_else(|| panic!("{name} is no dependency"));
+        assert!(list(&asked["features"]).contains(&feature.into()), "{name}");
+        // And it is there under this name.
+        let id = id_of(name);
+        let node = nodes.iter().find(|node| node["id"] == id).unwrap();
+        assert!(list(&node["features"]).contains(&feature.into()), "{name}");
+    }
 }
 
 /// One key is opened at a time. Who stops waiting leaves the queue, and the key can still be opened.

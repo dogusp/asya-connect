@@ -7,15 +7,12 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::error::Error;
 use crate::oidc::{RedirectUri, check_auth_url};
 use crate::ssh::{Extensions, SignRequest, decode_certificate, parse_ca_key, parse_signed};
-use crate::text::must_escape;
+use crate::text::is_plain;
 
 /// Panics if `text`, which a parser returned to be shown, still holds a character that must be
 /// escaped.
 fn assert_escaped(text: &str) {
-    assert!(
-        !text.chars().any(must_escape),
-        "an unescaped character in server text"
-    );
+    assert!(is_plain(text), "an unescaped character in server text");
 }
 
 /// A word the fuzzer is given in its dictionary. Wherever it sits in an answer (a secret's
@@ -29,7 +26,7 @@ pub const MARKER: &str = "Zq7Kx9WvMarker";
 /// When an error other than Vault's own messages carries [`MARKER`], or when Vault's messages or
 /// a name or value returned to be shown (field names, custom metadata, listings, a
 /// certificate's key id, principals, extensions and options) still hold a control or
-/// direction-changing character: all are bugs.
+/// direction-changing character, or one that draws nothing: all are bugs.
 pub fn parse_answers(status: u16, body: &[u8], key: &asya_connect_hostkeys::PublicKey) {
     let now = Instant::now();
     let check = |error: Error| {

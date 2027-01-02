@@ -36,6 +36,9 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 # `TokioIo`, the adapter between tokio's and hyper's I/O traits, and nothing else.
 hyper-util = { workspace = true, features = ["tokio"] }
+# Which characters hide something in a line of text (`is_plain_line`): the one rule for names that are
+# shown and compared. Types and tables only.
+asya-connect-model = { path = "../model" }
 # Checks a signed SSH certificate's CA signature over the exact bytes received and compares keys.
 asya-connect-hostkeys = { path = "../hostkeys" }
 # TLS 1.3 and 1.2 with the aws-lc-rs provider, rustls's default, preferring the post-quantum

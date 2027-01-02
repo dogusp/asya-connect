@@ -195,12 +195,15 @@ mod tests {
             at(loop_4, true),
             at(loop_4.to_ipv6_mapped(), true),
             at(Ipv6Addr::LOCALHOST, true),
+            // Its own address in the network.
+            at(Ipv4Addr::new(192, 0, 2, 7), true),
         ];
         let any = [
             line(WILD, b"", "", METHOD, b"1"),
             line(LOCAL, b"desk", "", METHOD, b"2"),
             line(INTERNET, &loop_4.octets(), "", METHOD, b"3"),
             line(INTERNET_6, &Ipv6Addr::LOCALHOST.octets(), "", METHOD, b"4"),
+            line(INTERNET, &[192, 0, 2, 7], "", METHOD, b"7"),
         ]
         .concat();
         for server in ports {
@@ -216,6 +219,10 @@ mod tests {
         assert_eq!(found(&file, ports[0], 10), Some(b"6".to_vec()));
         assert_eq!(found(&file, ports[1], 10), Some(b"6".to_vec()));
         assert_eq!(found(&file, ports[2], 10), None);
+        assert_eq!(found(&file, ports[3], 10), None);
+        // `xauth` keeps an entry for the computer's name under its address.
+        let file = line(INTERNET, &[192, 0, 2, 7], "10", METHOD, b"8");
+        assert_eq!(found(&file, ports[3], 10), Some(b"8".to_vec()));
         // A socket's owner was asked, so there it is as in libXau.
         assert_eq!(found(&any, HERE, 10), Some(b"1".to_vec()));
     }

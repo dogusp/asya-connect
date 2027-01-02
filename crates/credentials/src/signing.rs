@@ -13,13 +13,18 @@ use asya_connect_hostkeys::{PublicKey, RsaHashes, verify};
 use asya_connect_model::KeyPath;
 use asya_connect_ssh_wire::RsaBest;
 use asya_connect_vault::SecretBytes;
+use getrandom::SysRng;
 use pkcs8::der::Decode;
 use pkcs8::der::asn1::UintRef;
-use signature::Signer;
-use ssh_key::Signature;
-use ssh_key::private::KeypairData;
+use rsa::pkcs1v15;
+use rsa::rand_core::TryCryptoRng;
+use sha2::{Sha256, Sha512};
+use signature::{RandomizedSigner, SignatureEncoding, Signer};
+use ssh_key::private::{KeypairData, RsaKeypair};
+use ssh_key::{HashAlg, Signature};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, spawn_blocking};
+use zeroize::ZeroizeOnDrop;
 
 use crate::agent::{AgentKey, AgentProblem};
 use crate::algorithm::{self, Algorithm};
@@ -31,6 +36,14 @@ use crate::wire::put;
 /// In the flags of a key that lives on a security key: it signs only for a user it has verified
 /// (`SSH_SK_USER_VERIFICATION_REQD` of OpenSSH's `PROTOCOL.u2f`).
 const VERIFY_USER: u8 = 0x04;
+
+/// What `ssh-key` makes of a key and its passphrase has to wipe itself. That hangs on features that `Cargo.toml`
+/// turns on; without them this does not compile.
+const _: () = {
+    const fn wipes_itself<T: ZeroizeOnDrop>() {}
+    wipes_itself::<ed25519_dalek::SigningKey>();
+    wipes_itself::<Sha512>();
+};
 
 /// Why there is no signature.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +59,9 @@ pub enum SignError {
     /// away.
     #[error("the key made a signature that doesn't hold; it is damaged")]
     DoesNotHold,
+    /// The system gives no random numbers, and an RSA key does not sign without.
+    #[error("the system gives no random numbers")]
+    Random,
     /// The agent.
     #[error(transparent)]
     Agent(#[from] AgentProblem),
@@ -366,11 +382,37 @@ pub(crate) fn in_memory(
     algorithm: &Algorithm,
 ) -> Result<Vec<u8>, SignError> {
     let signature: Signature = match pair {
-        KeypairData::Rsa(pair) => (pair, algorithm.hash).try_sign(data),
-        pair => pair.try_sign(data),
-    }
-    .map_err(|_| SignError::DoesNotHold)?;
+        KeypairData::Rsa(pair) => with_rsa(pair, data, algorithm.hash, &mut SysRng)?,
+        pair => pair.try_sign(data).map_err(|_| SignError::DoesNotHold)?,
+    };
     Vec::try_from(signature).map_err(|_| SignError::DoesNotHold)
+}
+
+/// Signs with RSA (RFC 8332), blinded with numbers of `random`. They do not change the signature.
+fn with_rsa(
+    pair: &RsaKeypair,
+    data: &[u8],
+    hash: Option<HashAlg>,
+    random: &mut impl TryCryptoRng,
+) -> Result<Signature, SignError> {
+    let damaged = |_: ssh_key::Error| SignError::DoesNotHold;
+    let signed = match hash {
+        Some(HashAlg::Sha512) => pkcs1v15::SigningKey::<Sha512>::try_from(pair)
+            .map_err(damaged)?
+            .try_sign_with_rng(random, data),
+        Some(HashAlg::Sha256) => pkcs1v15::SigningKey::<Sha256>::try_from(pair)
+            .map_err(damaged)?
+            .try_sign_with_rng(random, data),
+        _ => return Err(SignError::Algorithm),
+    };
+    let signed = signed.map_err(|error| {
+        let cause = std::error::Error::source(&error);
+        match cause.and_then(|cause| cause.downcast_ref::<rsa::Error>()) {
+            Some(rsa::Error::Rng) => SignError::Random,
+            _ => SignError::DoesNotHold,
+        }
+    })?;
+    Signature::new(ssh_key::Algorithm::Rsa { hash }, signed.to_vec()).map_err(damaged)
 }
 
 /// Has the security key sign, and writes the signature as OpenSSH's `PROTOCOL.u2f` has it.

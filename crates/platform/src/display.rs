@@ -11,10 +11,12 @@
 //! | A port of this computer must belong to | the user, or root | not asked | not asked |
 //!
 //! Where a port's owner is not asked, another user of this computer who listens there first is taken for the X
-//! server. `DISPLAY` names a port on Windows always, and elsewhere as `localhost:N`. What such a listener
-//! can get is kept small: over TCP on this computer only a cookie that the user's file has for exactly
-//! that display is sent, so not one that is for every display. Another computer's X server is whoever
-//! has its address, and gets only what the file has for that address.
+//! server. `DISPLAY` names a port on Windows always, and elsewhere as `localhost:N` or with this computer's
+//! own name, which may lead to its address in the network: a connection whose two ends have the same address
+//! is one within this computer too. What such a listener can get is kept small: over TCP on this computer
+//! only a cookie that the user's file has for exactly that display is sent, so not one that is for every
+//! display. Another computer's X server is whoever has its address, and gets only what the file has for
+//! that address.
 //!
 //! # Untrusted and full access
 //!
@@ -30,6 +32,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -418,9 +421,9 @@ async fn connect_tcp(host: &str, port: u16) -> Result<Link, DisplayError> {
     // Programs wait for each answer before they go on.
     stream.set_nodelay(true).map_err(DisplayError::Io)?;
     let server = stream.peer_addr().map_err(DisplayError::Io)?;
-    let here = server.ip().to_canonical().is_loopback();
+    let ours = stream.local_addr().map_err(DisplayError::Io)?;
+    let here = is_here(server.ip(), ours.ip());
     if here {
-        let ours = stream.local_addr().map_err(DisplayError::Io)?;
         sys::check_listener(server, ours).await?;
     }
     Ok(Link {
@@ -430,6 +433,13 @@ async fn connect_tcp(host: &str, port: u16) -> Result<Link, DisplayError> {
             address: Some(server.ip()),
         },
     })
+}
+
+/// Whether a connection stays within this computer: to a loopback address, or to one of its own addresses, which
+/// the system then gives our end too.
+fn is_here(server: IpAddr, ours: IpAddr) -> bool {
+    let server = server.to_canonical();
+    server.is_loopback() || server == ours.to_canonical()
 }
 
 /// Reads any bytes as `DISPLAY`, as a file of cookies and as what an X server sends, for the fuzz target
@@ -456,11 +466,11 @@ pub async fn fuzz_display(bytes: &[u8]) -> Result<(), &'static str> {
     };
     let there = xauthority::Server {
         here: false,
-        address: Some(std::net::IpAddr::from([192_u8, 0, 2, 1])),
+        address: Some(IpAddr::from([192_u8, 0, 2, 1])),
     };
     let port = xauthority::Server {
         here: true,
-        address: Some(std::net::IpAddr::from([127_u8, 0, 0, 1])),
+        address: Some(IpAddr::from([127_u8, 0, 0, 1])),
     };
     for server in [here, there, port] {
         let cookie = xauthority::cookie(bytes, server, 0, Some(b"desk"));
@@ -484,4 +494,32 @@ pub async fn fuzz_display(bytes: &[u8]) -> Result<(), &'static str> {
         return Err("an authorization outside the limits was read");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_of_this_computer_is_here() -> Result<(), std::net::AddrParseError> {
+        for (server, ours, expected) in [
+            ("127.0.0.1", "127.0.0.1", true),
+            ("127.0.1.1", "127.0.0.1", true),
+            ("::1", "::1", true),
+            ("::ffff:127.0.0.1", "::ffff:127.0.0.1", true),
+            // Its own address in the network, as its name may lead to.
+            ("192.0.2.7", "192.0.2.7", true),
+            ("::ffff:192.0.2.7", "192.0.2.7", true),
+            ("2001:db8::7", "2001:db8::7", true),
+            ("192.0.2.7", "192.0.2.8", false),
+            ("2001:db8::7", "2001:db8::8", false),
+        ] {
+            assert_eq!(
+                is_here(server.parse()?, ours.parse()?),
+                expected,
+                "{server} {ours}"
+            );
+        }
+        Ok(())
+    }
 }

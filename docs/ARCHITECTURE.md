@@ -1430,7 +1430,8 @@ certificate, for the names and dates in it; otherwise the error says what the se
 - **Errors** are typed and never hold a secret or a body. `serde_json`'s own messages can
   quote the value they did not expect, so a response that does not parse says only what was
   being read. Vault's own `errors` messages are kept, at most four of 256 characters, with
-  control, line-separator and direction-changing characters written as escapes. Every other
+  control, line-separator and direction-changing characters, and those that draw nothing (the rule of
+  `asya-connect-model` for names), written as escapes. Every other
   text from the server that is returned to be shown is escaped the same way: KV field names
   and custom metadata, a certificate's key id, extensions and critical options (in each, two
   names that escape alike are refused, never merged, so one cannot hide the other); listed names and principals that hold such a

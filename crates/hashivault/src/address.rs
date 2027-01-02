@@ -413,14 +413,14 @@ impl Namespace {
 }
 
 /// One path segment: a role, a user name, a mount's part, a part of a secret's path. Besides
-/// control characters, the line separators and direction-changing characters are refused, so a
-/// name taken from a listing is safe to show as it is.
+/// control characters, the line separators, direction-changing characters and those that draw nothing
+/// are refused, so a name taken from a listing is safe to show as it is.
 fn check_segment(segment: &str) -> Result<(), AddressError> {
     if segment.is_empty()
         || segment == "."
         || segment == ".."
         || segment.len() > MAX_SEGMENT_LEN
-        || segment.chars().any(crate::text::must_escape)
+        || !crate::text::is_plain(segment)
         || segment.contains('/')
     {
         return Err(AddressError::Segment);
@@ -689,6 +689,8 @@ mod tests {
             "a/\u{7}",
             "a/b\u{202e}c",
             "a\u{2028}b",
+            "a\u{200b}b",
+            "a\u{3164}",
         ] {
             assert_eq!(
                 SecretPath::parse(bad),

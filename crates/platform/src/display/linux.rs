@@ -1,8 +1,8 @@
 //! Linux: the socket of the X server that `DISPLAY` names, under Wayland Xwayland's. In the Flatpak there is one
 //! only where the desktop itself is X11 (`--socket=fallback-x11`).
 //!
-//! `DISPLAY` may also name a port of this computer (`localhost:10`, as `sshd` sets it). The kernel lists whose the
-//! listening sockets are (proc_net_tcp(5)), so nothing is sent to one of another user.
+//! `DISPLAY` may also name a port of this computer (`localhost:10`, as `sshd` sets it, or its own name). The
+//! kernel lists whose the listening sockets are (proc_net_tcp(5)), so nothing is sent to one of another user.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -189,16 +189,13 @@ mod tests {
         rows: &[(&str, &str, &str, u32)],
     ) -> Result<bool, std::net::AddrParseError> {
         let server: SocketAddr = server.parse()?;
-        let ours = if server.is_ipv4() {
-            "127.0.0.1:40000"
-        } else {
-            "[::1]:40000"
-        };
+        // The system gives our end the same address.
+        let ours = SocketAddr::new(server.ip(), 40000);
         let mut table = HEADING.to_owned();
         for (local, other, state, user) in rows {
             table.push_str(&row(local, other, state, *user)?);
         }
-        let rows: Vec<Row> = rows_of(&table, server, ours.parse()?).collect();
+        let rows: Vec<Row> = rows_of(&table, server, ours).collect();
         Ok(is_trusted(&rows, USER))
     }
 
@@ -244,6 +241,23 @@ mod tests {
                 assert_eq!(result, expected, "{server} {local} {user}");
             }
         }
+        // This computer's own address in the network: who listens there or at every address counts.
+        let (own, own_6) = ("192.0.2.7:6010", "[2001:db8::7]:6010");
+        for (user, expected) in [(USER, true), (0, true), (OTHER, false)] {
+            for (server, local, other) in [
+                (own, own, NONE),
+                (own, "0.0.0.0:6010", NONE),
+                (own, "[::]:6010", NONE_6),
+                (own, "[::ffff:192.0.2.7]:6010", NONE_6),
+                (own_6, own_6, NONE_6),
+                (own_6, "[::]:6010", NONE_6),
+            ] {
+                let result = trusted(server, &[(local, other, LISTENS, user)])?;
+                assert_eq!(result, expected, "{server} {local} {user}");
+            }
+        }
+        // The user's own at the loopback address is another one.
+        assert!(!trusted(own, &[(here, NONE, LISTENS, USER)])?);
         // Nobody listens: at another port, at another address, over the other protocol.
         for local in ["127.0.0.1:6011", "127.0.0.2:6010", "[::1]:6010"] {
             assert!(
@@ -280,6 +294,25 @@ mod tests {
         let own_end = ("127.0.0.1:40000", here, "01", OTHER);
         let others = (here, "127.0.0.1:40001", "01", OTHER);
         assert!(trusted(here, &[listener, own_end, others])?);
+        Ok(())
+    }
+
+    /// The address this computer has in its network. Nothing is sent: connecting a UDP socket only chooses.
+    fn own_address() -> Option<IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    }
+
+    /// As with this computer's own name in `DISPLAY`. Without a network it is the loopback address again.
+    #[tokio::test]
+    async fn a_port_at_our_own_address_is_asked_about() -> TestResult {
+        let own = own_address().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let listener = tokio::net::TcpListener::bind((own, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let link = connect_tcp(&own.to_string(), port).await?;
+        assert!(link.server.here);
+        assert_eq!(link.server.address, Some(own));
         Ok(())
     }
 
