@@ -39,7 +39,7 @@ fn symlinked_vault_is_saved_next_to_its_target() {
     fs::remove_file(&paths.main).unwrap();
     let paths = open_paths(&link).unwrap();
     assert!(!matches!(
-        read(&paths, Which::Vault),
+        read(&paths, VaultFile::Vault),
         Ok(Found::Bytes(_) | Found::TooLarge)
     ));
     assert!(matches!(
@@ -52,12 +52,8 @@ fn symlinked_vault_is_saved_next_to_its_target() {
 
 /// Saves `new` over the vault that holds `x`.
 fn create_over(paths: &Paths) {
-    let plan = Save {
-        new: b"new",
-        expected: Some(b"x"),
-        backup: Backup::Previous(b"x"),
-    };
-    save(paths, &plan, &mut none()).unwrap();
+    let plan = saving(b"new", b"x", Backup::Previous(b"x"));
+    save(paths, &plan, &mut none(), &mut None).unwrap();
 }
 
 #[test]
@@ -74,12 +70,8 @@ fn every_file_is_the_users_alone_at_every_step() {
     };
     create(&paths, b"x", &mut check).unwrap();
     for backup in [Backup::Previous(b"x"), Backup::New] {
-        let plan = Save {
-            new: b"x",
-            expected: Some(b"x"),
-            backup,
-        };
-        save(&paths, &plan, &mut check).unwrap();
+        let plan = saving(b"x", b"x", backup);
+        save(&paths, &plan, &mut check, &mut None).unwrap();
     }
     check(IoStep::SyncFolder).unwrap();
     assert_eq!(mode(&paths.main), 0o600);
@@ -98,17 +90,17 @@ fn only_regular_files_are_read_and_links_are_not_followed() {
     // A FIFO in the vault's place: refused at once, never waited on.
     let made = Command::new("mkfifo").arg(&paths.main).status().unwrap();
     assert!(made.success());
-    refused(Which::Vault);
+    refused(VaultFile::Vault);
     fs::remove_file(&paths.main).unwrap();
     // A folder.
     fs::create_dir(&paths.main).unwrap();
-    refused(Which::Vault);
+    refused(VaultFile::Vault);
     fs::remove_dir(&paths.main).unwrap();
     // A link put in place of the backup or the lock file after the folder was opened.
     let elsewhere = dir.path().join("elsewhere");
     fs::write(&elsewhere, b"someone else's file").unwrap();
     symlink(&elsewhere, paths.backup()).unwrap();
-    refused(Which::Backup);
+    refused(VaultFile::Backup);
     symlink(&elsewhere, paths.lock_path()).unwrap();
     assert!(matches!(
         lock(&paths),
@@ -121,7 +113,7 @@ fn only_regular_files_are_read_and_links_are_not_followed() {
     fs::set_permissions(paths.backup(), Permissions::from_mode(0o000)).unwrap();
     // (Root may read everything; a file made by root says so.)
     if fs::metadata(paths.backup()).unwrap().uid() != 0 {
-        match read(&paths, Which::Backup) {
+        match read(&paths, VaultFile::Backup) {
             Err(VaultError::Io { step, source }) => {
                 assert_eq!(step, IoStep::ReadBackup);
                 assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
@@ -147,13 +139,9 @@ fn every_operation_stays_in_the_folder_that_was_checked() {
 
     let _lock = lock(&paths).unwrap();
     create(&paths, b"one", &mut none()).unwrap();
-    let plan = Save {
-        new: b"two",
-        expected: Some(b"one"),
-        backup: Backup::Previous(b"one"),
-    };
-    save(&paths, &plan, &mut none()).unwrap();
-    assert!(matches!(read(&paths, Which::Vault), Ok(Found::Bytes(b)) if b == b"two"));
+    let plan = saving(b"two", b"one", Backup::Previous(b"one"));
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
+    assert!(matches!(read(&paths, VaultFile::Vault), Ok(Found::Bytes(b)) if b == b"two"));
     assert_eq!(fs::read(moved.join("v")).unwrap(), b"two");
     assert_eq!(fs::read(moved.join("v.bak")).unwrap(), b"one");
     assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
@@ -191,6 +179,55 @@ fn the_folder_must_be_private() {
     symlink(&folder, dir.path().join("link")).unwrap();
     let through = Paths::open(&dir.path().join("link").join("v"), Folder::Existing).unwrap();
     assert_eq!(through.main, folder.canonicalize().unwrap().join("v"));
+}
+
+/// What the link stands for may be on a disk that is not there now.
+#[test]
+fn a_vault_behind_a_link_that_leads_nowhere_is_not_just_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    symlink(dir.path().join("unplugged"), dir.path().join("link")).unwrap();
+    let path = dir.path().join("link").join("v");
+    let error = Paths::open(&path, Folder::Existing).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            VaultError::Io {
+                step: IoStep::ResolvePath,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(open_paths(&path).is_err());
+    assert!(!dir.path().join("unplugged").exists());
+}
+
+#[test]
+fn files_others_could_open_are_closed_and_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    create(&paths, b"one", &mut none()).unwrap();
+    assert_eq!(close_to_others(&paths), []);
+    fs::write(paths.backup(), b"old").unwrap();
+    for (bits, others) in [
+        (0o644, ByOthers::Read),
+        (0o604, ByOthers::Read),
+        (0o664, ByOthers::Write),
+        (0o666, ByOthers::Write),
+    ] {
+        fs::set_permissions(paths.backup(), Permissions::from_mode(bits)).unwrap();
+        assert_eq!(
+            close_to_others(&paths),
+            [Exposure {
+                file: VaultFile::Backup,
+                others,
+                closed: true
+            }],
+            "{bits:o}"
+        );
+        assert_eq!(mode(&paths.backup()), 0o600, "{bits:o}");
+        assert_eq!(close_to_others(&paths), []);
+    }
 }
 
 #[test]

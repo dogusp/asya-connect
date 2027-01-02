@@ -629,13 +629,13 @@ fn the_store_trusts_replaces_and_forgets_atomically() {
         other => panic!("{other:?}"),
     }
 
-    assert_eq!(store.replace(&target, &b, now()).unwrap(), 1);
+    assert_eq!(store.replace(&target, &b, now()).unwrap().removed, 1);
     assert!(matches!(
         store.check(&target, &offered_b, now()).unwrap().verdict,
         Verdict::Known(TrustedBy::Key(_))
     ));
-    assert_eq!(store.forget(&target).unwrap(), 1);
-    assert_eq!(store.forget(&target).unwrap(), 0);
+    assert_eq!(store.forget(&target).unwrap().removed, 1);
+    assert_eq!(store.forget(&target).unwrap().removed, 0);
     assert_eq!(fs::read_to_string(store.own_path()).unwrap(), "");
 
     // The user's file is read and never written.
@@ -644,7 +644,7 @@ fn the_store_trusts_replaces_and_forgets_atomically() {
         store.check(&legacy, &offered_a, now()).unwrap().verdict,
         Verdict::Known(TrustedBy::Key(ref entry)) if entry.source == Source::User && entry.line == 2
     ));
-    assert_eq!(store.forget(&legacy).unwrap(), 0);
+    assert_eq!(store.forget(&legacy).unwrap().removed, 0);
     assert_eq!(fs::read_to_string(&user_file).unwrap(), user_text);
 
     // No temporary file is left behind.

@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asya_connect_fs::{
-    Entry, EntryKind, FileId, FileName, Folder, Folders, FsError, LockFile, Privacy, Synced,
-    UnsafeWhy,
+    Entry, EntryKind, FileId, FileName, Folder, Folders, FsError, LockFile, Others, Privacy,
+    Synced, UnsafeWhy,
 };
 
 use crate::error::{Damage, IoStep, StateError};
@@ -65,9 +65,15 @@ fn path_in(folders: &Folders) -> PathBuf {
     folders.state.join(FILE_NAME)
 }
 
-/// What a failed step with one of the files means.
+/// What a failed step with one of the files means. A path, which can hold the user's name, is not part
+/// of it.
 fn failed(step: IoStep) -> impl FnOnce(FsError) -> StateError {
-    move |error| StateError::io(step)(error.into())
+    move |error| {
+        StateError::io(step)(match error {
+            FsError::Unsafe(found) => io::Error::new(io::ErrorKind::PermissionDenied, found.why),
+            error => error.into(),
+        })
+    }
 }
 
 /// Why the folder was not opened.
@@ -188,12 +194,19 @@ impl Place {
     }
 
     /// What is at `name`, not following a link: missing, an ordinary file of the user's with no
-    /// other name that the user can read and write (made the user's alone if it was not), or
-    /// damaged. A file of the user's that the user still cannot read or write (an immutable file, a
+    /// other name that the user can read and write (made the user's alone if others could read it),
+    /// or damaged. One that others could **write** to is damaged, and not only narrowed: taking their
+    /// rights away does not take back what they wrote, an approval for instance. So is a log, an index
+    /// or a journal beside it, whose pages SQLite would put into the database.
+    /// A file of the user's that the user still cannot read or write (an immutable file, a
     /// security module's refusal) is [`StateError::Unreadable`], not damage: moving it aside would
     /// not make the next one readable, and every start would push a real copy out.
     fn inspect(&self, name: &FileName) -> Result<Inspected, StateError> {
-        verdict(self.folder.secure(name))
+        match self.folder.others(name) {
+            Ok(Some(Others::Write)) => Ok(Inspected::Damaged(Damage::OpenToOthers)),
+            Ok(None | Some(Others::Nothing | Others::Read)) => verdict(self.folder.secure(name)),
+            Err(error) => verdict(Err(error)),
+        }
     }
 
     /// Sees, after SQLite has opened the database, that what it opened is what
@@ -561,7 +574,7 @@ enum Inspected {
     Damaged(Damage),
 }
 
-/// What [`Folder::secure`] says about a file of the set.
+/// What [`Folder::others`] or [`Folder::secure`] says about a file of the set.
 fn verdict(secured: Result<bool, FsError>) -> Result<Inspected, StateError> {
     match secured {
         Ok(true) => Ok(Inspected::Mine),

@@ -84,6 +84,39 @@ pub enum VaultError {
     /// it). Nothing was written; reopen the vault to see the other version.
     #[error("the vault file was changed on disk by something else since it was opened")]
     ChangedOnDisk,
+    /// The password, or the key from the desktop keyring, does not open the vault file (why is in
+    /// `error`), and the backup beside it says that it is a **later** version of the same vault. So
+    /// the vault file may be an older copy, put back by a restore or by a program that keeps folders
+    /// in step, which still has an earlier password. Nothing was changed, and the backup is not opened
+    /// by itself: what it says about itself is not proved. Moving the vault file away opens it.
+    #[error(
+        "{error}; the backup beside the vault file says it is newer (save {backup_generation}, the \
+         vault file {vault_generation}), so the vault file may be an older copy with an earlier \
+         password: try that one, or move the vault file to another folder to open the backup"
+    )]
+    OlderThanBackup {
+        /// Why the vault file did not open: [`VaultError::WrongPassword`],
+        /// [`VaultError::WrongKeyringKey`] or [`VaultError::NoKeyringSlot`].
+        error: Box<VaultError>,
+        /// The vault file's generation (save count).
+        vault_generation: u64,
+        /// The generation the backup says it has.
+        backup_generation: u64,
+    },
+    /// The system's answer to replacing the vault file was lost, as when a server goes away: the
+    /// vault file is the version before this save or the new one, whole in both cases, and which one
+    /// could not be seen. The vault keeps its changes, and the next [`crate::Vault::save`] goes on
+    /// from whichever is there; from [`crate::Vault::create`], opening the path shows whether the
+    /// vault was made.
+    #[error(
+        "it could not be seen whether the vault was saved: the disk or its server did not answer; \
+         save again when it does"
+    )]
+    SaveUnknown {
+        /// The operating system's error.
+        #[source]
+        source: io::Error,
+    },
     /// The memory for the key derivation (or for the contents) could not be allocated.
     #[error("not enough memory for the key derivation")]
     OutOfMemory,
@@ -112,8 +145,8 @@ pub enum VaultError {
          another one for the vault", .0.why
     )]
     UnsafeFolder(Unsafe),
-    /// The disk does not keep who may open a file (FAT and exFAT, on Windows and macOS; on macOS
-    /// also a disk set to ignore ownership), so the vault's files could not be kept from others.
+    /// The disk does not keep who may open a file (FAT and exFAT; on macOS also a disk set
+    /// to ignore ownership), so the vault's files could not be kept from others.
     #[error(
         "the vault's disk does not keep who may open a file, as memory sticks do not; choose a \
          folder on another disk"
@@ -298,6 +331,8 @@ pub enum IoStep {
     ListFolder,
     /// Removing a copy of a damaged vault file.
     RemoveDamaged,
+    /// Removing a backup that was moved aside.
+    RemoveKept,
     /// Taking the vault's lock file.
     Lock,
     /// Reading the vault file.
@@ -306,6 +341,8 @@ pub enum IoStep {
     ReadBackup,
     /// Moving a damaged vault file aside.
     MoveDamaged,
+    /// Moving a backup aside that may hold what the vault file does not.
+    MoveBackup,
     /// Removing a temporary file left by an interrupted save.
     RemoveStale,
     /// Creating a temporary file.
@@ -330,10 +367,12 @@ impl fmt::Display for IoStep {
             Self::CheckFolder => "checking the vault's folder",
             Self::ListFolder => "listing the vault's folder",
             Self::RemoveDamaged => "removing a damaged copy of the vault",
+            Self::RemoveKept => "removing a kept backup of the vault",
             Self::Lock => "locking the vault",
             Self::ReadVault => "reading the vault",
             Self::ReadBackup => "reading the vault's backup",
             Self::MoveDamaged => "moving the damaged vault aside",
+            Self::MoveBackup => "moving the vault's backup aside",
             Self::RemoveStale => "removing a leftover temporary file",
             Self::CreateTemp => "creating a temporary file",
             Self::WriteTemp => "writing a temporary file",
@@ -427,6 +466,17 @@ mod tests {
         assert_eq!(io.to_string(), "replacing the vault file failed");
         let source = std::error::Error::source(&io).map(ToString::to_string);
         assert_eq!(source.as_deref(), Some("no storage space"));
+        let older = VaultError::OlderThanBackup {
+            error: Box::new(VaultError::WrongPassword),
+            vault_generation: 3,
+            backup_generation: 9,
+        };
+        assert_eq!(
+            older.to_string(),
+            "the password is wrong; the backup beside the vault file says it is newer (save 9, the \
+             vault file 3), so the vault file may be an older copy with an earlier password: try \
+             that one, or move the vault file to another folder to open the backup"
+        );
         let memory = VaultError::NotEnoughMemory {
             needed: 256 << 20,
             available: 100 << 20,

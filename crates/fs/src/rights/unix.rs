@@ -11,12 +11,11 @@ use rustix::io::retry_on_intr;
 use rustix::process::{Gid, geteuid};
 
 use super::Role;
-use crate::entry::{Entry, Rights};
+use crate::entry::{Entry, Others};
 use crate::error::{FsError, Unsafe, UnsafeWhy};
 use crate::file::{Dir, from_io};
 use crate::name::FileName;
 use crate::trust::{self, Given};
-use crate::volume;
 
 /// The bits that let others write.
 const OTHERS_WRITE: RawMode = 0o022;
@@ -82,7 +81,7 @@ pub(crate) fn tighten(dir: &Dir, path: &Path) -> Result<(), FsError> {
     if stat.st_uid != geteuid().as_raw() {
         return Err(Unsafe::error(path, UnsafeWhy::OtherOwner));
     }
-    if stat.st_mode & OTHERS != 0 && keeps_rights(dir)? {
+    if stat.st_mode & OTHERS != 0 {
         set_mode(dir.fd(), stat.st_mode & 0o700)?;
     }
     trust::clear_list(dir.fd())
@@ -92,8 +91,24 @@ fn set_mode(fd: impl AsFd, mode: RawMode) -> Result<(), FsError> {
     retry_on_intr(|| fchmod(&fd, Mode::from_raw_mode(mode))).map_err(failed)
 }
 
-fn keeps_rights(dir: &Dir) -> Result<bool, FsError> {
-    Ok(volume::volume(dir)?.rights != Rights::NotKept)
+/// What others can do with the file `name`, which was just seen to be one. It is **not opened**.
+pub(crate) fn others(dir: &Dir, name: &FileName, path: &Path) -> Result<Others, FsError> {
+    let stat = dir.stat_at(name)?.ok_or(FsError::NotFound)?;
+    if stat.st_uid != geteuid().as_raw() && stat.st_uid != 0 {
+        return Err(Unsafe::error(path, UnsafeWhy::OtherOwner));
+    }
+    Ok(could(stat.st_mode, trust::list_of_path(path)?))
+}
+
+/// What a file's mode and access list let others do. On Linux the group bits cover its list too.
+fn could(mode: RawMode, list: Given) -> Others {
+    if mode & OTHERS_WRITE != 0 || list.writing {
+        Others::Write
+    } else if mode & OTHERS != 0 || list.anything {
+        Others::Read
+    } else {
+        Others::Nothing
+    }
 }
 
 /// Makes the file `name`, which was just looked at, the user's alone, and sees that the user can read
@@ -116,7 +131,7 @@ pub(crate) fn secure(
     if found.links > 1 {
         return Err(Unsafe::error(path, UnsafeWhy::SecondName));
     }
-    if found_now.st_mode & 0o777 != 0o600 && keeps_rights(dir)? {
+    if found_now.st_mode & 0o777 != 0o600 {
         // Not through a link: what is there was just seen to be a file, in a folder nobody else
         // can change.
         let mode = Mode::from_raw_mode(0o600);
@@ -272,6 +287,25 @@ mod tests {
                 judge(0o700, 1001, ME, ME, NO_LIST, role),
                 Some(UnsafeWhy::OtherOwner)
             );
+        }
+    }
+
+    #[test]
+    fn what_others_could_do_is_the_most_that_mode_or_list_gives() {
+        let list = |anything, writing| Given { anything, writing };
+        for (mode, given, wanted) in [
+            (0o600, NO_LIST, Others::Nothing),
+            (0o400, NO_LIST, Others::Nothing),
+            (0o640, NO_LIST, Others::Read),
+            (0o604, NO_LIST, Others::Read),
+            (0o620, NO_LIST, Others::Write),
+            (0o602, NO_LIST, Others::Write),
+            (0o666, NO_LIST, Others::Write),
+            (0o600, list(true, false), Others::Read),
+            (0o600, list(true, true), Others::Write),
+            (0o644, list(true, true), Others::Write),
+        ] {
+            assert_eq!(could(mode, given), wanted, "{mode:o} {given:?}");
         }
     }
 

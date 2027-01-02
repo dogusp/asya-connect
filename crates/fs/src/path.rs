@@ -1,5 +1,6 @@
 //! Where a path the user chose leads, files read by their path, and programs.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::entry::EntryKind;
@@ -10,14 +11,24 @@ use crate::retry::retry;
 use crate::rights::{self, Role};
 
 /// Where a file is, or will be: a folder without any link in its path, and a name in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Place {
     /// The folder.
     pub folder: PathBuf,
     /// The name in it.
     pub name: FileName,
-    /// The name is a link that leads nowhere. Then `folder` and `name` are the link's own.
+    /// The name, or a folder on the way to it, is a link that leads nowhere: what it stands for may
+    /// be on a disk that is not there now. Then `folder` and `name` are those that were asked for.
     pub dangling: bool,
+}
+
+impl fmt::Debug for Place {
+    /// Without the path, which can hold the user's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Place")
+            .field("dangling", &self.dangling)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Finds where a file named by the user really is, following the links in its path and at its end.
@@ -35,11 +46,7 @@ pub fn place_of(path: &Path) -> Result<Place, FsError> {
         Err(error) => return Err(error),
     }
     // Nothing there: no such name, no such folder, or a link that leads nowhere.
-    let dangling = match path.symlink_metadata().map_err(from_io) {
-        Ok(_) => true,
-        Err(FsError::NotFound) => false,
-        Err(error) => return Err(error),
-    };
+    let dangling = leads_nowhere(&path)?;
     let mut place = split(&path, dangling)?;
     match place.folder.canonicalize().map_err(from_io) {
         Ok(folder) => place.folder = folder,
@@ -47,6 +54,25 @@ pub fn place_of(path: &Path) -> Result<Place, FsError> {
         Err(error) => return Err(error),
     }
     Ok(place)
+}
+
+/// Whether a path that leads to nothing does so because of a link: the first name on the way back up
+/// that is there is one, and what it stands for is not.
+fn leads_nowhere(path: &Path) -> Result<bool, FsError> {
+    for part in path.ancestors() {
+        match part.symlink_metadata().map_err(from_io) {
+            Ok(_) => {
+                return match part.canonicalize().map_err(from_io) {
+                    Ok(_) => Ok(false),
+                    Err(FsError::NotFound) => Ok(true),
+                    Err(error) => Err(error),
+                };
+            }
+            Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn split(path: &Path, dangling: bool) -> Result<Place, FsError> {

@@ -64,13 +64,23 @@ pub enum Journal {
 }
 
 /// A damaged database replaced by a fresh one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Recovery {
     /// What was wrong with it.
     pub damage: Damage,
     /// Where it was moved (its SQLite files beside it, with their suffixes); `None` when it
     /// never held data (an empty file, or an SQLite file with no table) and was removed instead.
     pub moved_to: Option<PathBuf>,
+}
+
+impl fmt::Debug for Recovery {
+    /// Without the path, which can hold the user's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recovery")
+            .field("damage", &self.damage)
+            .field("kept", &self.moved_to.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A store just opened, and the recovery that opening needed, if any.
@@ -376,8 +386,10 @@ fn connect(
     }
 }
 
-/// The settings, the checks and the migrations of a database just opened.
+/// The settings, the checks and the migrations of a database just opened. A newer one is refused
+/// before any of them.
 fn prepare(conn: &mut Connection, network: bool) -> Result<Journal, MigrateError> {
+    schema::refuse_newer(conn, SCHEMA_VERSION)?;
     configure(conn)
         .map_err(|error| match error {
             // Some settings read the file's header (`synchronous` reads the schema).
@@ -395,8 +407,8 @@ impl Store {
     /// The folder must belong to the user, and every folder above it to the user or to the system,
     /// and no one else may change them ([`StateError::UnsafeFolder`]; a folder others can only read
     /// is made private). A database that is damaged (not a regular
-    /// file, another user's, hard linked, not a database, corrupt, or another program's) is moved
-    /// aside to `<name>.damaged-<seconds>` and a fresh one is made: what it held is lost, so
+    /// file, another user's, one others could write to, hard linked, not a database, corrupt, or
+    /// another program's) is moved aside to `<name>.damaged-<seconds>` and a fresh one is made: what it held is lost, so
     /// approvals are asked again, never granted ([`Opened::recovery`]). That happens only when no
     /// other process has the database open; otherwise it is left as it is
     /// ([`StateError::DamagedInUse`]), since moving it would split the state between the two.
@@ -466,7 +478,8 @@ impl Store {
             match &moved_to {
                 Some(copy) => {
                     tracing::warn!(%damage, "local state was damaged: moved aside, started afresh");
-                    tracing::debug!(copy = %copy.display(), "the damaged local state was kept");
+                    // Its name only: the folder's path can hold the user's name.
+                    tracing::debug!(copy = ?copy.file_name(), "the damaged local state was kept");
                 }
                 None => {
                     tracing::warn!(%damage, "local state was damaged and held nothing: started afresh");

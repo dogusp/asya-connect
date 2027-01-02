@@ -1,12 +1,13 @@
 //! [`Folder`]: an open folder, and everything done in it. The same for every system; what differs is
 //! in `file`, `replace`, `flush`, `rights`, `lock` and `volume`.
 
+use std::fmt;
 use std::fs::File;
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{Entry, EntryKind, FileId, Rights, Signature, Volume, VolumeKind};
+use crate::entry::{Entry, EntryKind, FileId, Others, Rights, Signature, Volume, VolumeKind};
 use crate::error::FsError;
 use crate::file::{Dir, Doing, Links, entry_of, from_io};
 use crate::flush::{self, Synced};
@@ -79,11 +80,19 @@ enum Step {
 ///
 /// The calls wait for the disk, or the server behind it, for as long as that takes, and on Windows up
 /// to a second for another program that is in the way: they belong on a thread that may wait.
-#[derive(Debug)]
 pub struct Folder {
     dir: Dir,
     path: PathBuf,
     privacy: Privacy,
+}
+
+impl fmt::Debug for Folder {
+    /// Without its path, which can hold the user's name: this ends up in logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("privacy", &self.privacy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Folder {
@@ -96,7 +105,7 @@ impl Folder {
     ///   others anything, as what is made in it could get that;
     /// - a folder above it belongs to another user, or others can rename what is in it, up to the
     ///   user's home folder, or to the top when it is not in there;
-    /// - on Windows and macOS, its disk does not keep rights ([`FsError::NoRights`]).
+    /// - its disk does not keep rights ([`FsError::NoRights`]).
     ///
     /// On a Windows share the access lists are the server's and are not checked.
     pub fn open(path: &Path, privacy: Privacy) -> Result<Self, FsError> {
@@ -105,6 +114,9 @@ impl Folder {
 
     /// Opens a folder, making it and every missing one above it first. What is made is for the user
     /// alone if `privacy` says so.
+    ///
+    /// Before a private one is made, the nearest folder that is there and everything above it is
+    /// checked as [`Folder::open`] does, so that nothing is left behind where it is refused.
     pub fn create(path: &Path, privacy: Privacy) -> Result<Self, FsError> {
         let path = std::path::absolute(path).map_err(from_io)?;
         make_missing(&path, privacy)?;
@@ -417,6 +429,34 @@ impl Folder {
         }))
     }
 
+    /// What others can do with the ordinary file `name` now; `None` when there is none. It is not
+    /// changed, and on Linux and macOS not opened. Ask before [`Folder::secure`]: a file others could
+    /// write to may hold what they wrote, and taking their rights away does not change that.
+    ///
+    /// Refused are a link and anything but an ordinary file, and ([`FsError::Unsafe`]) a file of
+    /// another user, who can give themselves every right. In a folder opened
+    /// [`Privacy::AsTheFolder`] every call is refused, as [`Folder::secure`] is. On a Windows share
+    /// the answer is [`Others::Nothing`]: the lists there name the server's users and are not read.
+    pub fn others(&self, name: &FileName) -> Result<Option<Others>, FsError> {
+        if self.privacy != Privacy::Private {
+            return Err(FsError::invalid(
+                "who can open a file is only asked in a private folder",
+            ));
+        }
+        match self.look(name)?.map(|found| found.kind) {
+            None => return Ok(None),
+            Some(EntryKind::File) => {}
+            Some(EntryKind::Link) => return Err(FsError::Link),
+            Some(EntryKind::Folder | EntryKind::Other) => return Err(FsError::NotAFile),
+        }
+        let path = self.path.join(name);
+        match retry(Doing::Reading, || rights::others(&self.dir, name, &path)) {
+            Ok(others) => Ok(Some(others)),
+            Err(FsError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Sees that the folder's names are on the disk, after renaming or removing something.
     /// [`Folder::write`] does it by itself.
     pub fn sync(&self) -> Result<Synced, FsError> {
@@ -489,6 +529,13 @@ fn make_missing(path: &Path, privacy: Privacy) -> Result<(), FsError> {
         missing.push(FileName::new(name)?);
         at = above;
     };
+    if privacy == Privacy::Private && !missing.is_empty() {
+        // Made in the folder that is checked, not in what its path leads to afterwards.
+        let real = at.canonicalize().map_err(from_io)?;
+        dir = Dir::open(&real, Links::Refused)?;
+        let home = folders::home().and_then(|home| home.canonicalize().ok());
+        rights::check_above(&dir, &real, home.as_deref())?;
+    }
     while let Some(name) = missing.pop() {
         match retry(Doing::Changing, || dir.make(&name, privacy)) {
             // Another program made it in the meantime; or it is a link that leads nowhere, which

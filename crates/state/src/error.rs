@@ -51,8 +51,8 @@ pub enum Damage {
     OtherOwner,
     /// It had other names too (hard links): a file shared with another path is not ours alone.
     HardLinked,
-    /// It had rights of its own that let other users in (an access list, on macOS): what it says
-    /// may be theirs.
+    /// Other users could write to it or to one of SQLite's files beside it, by its mode or an access
+    /// list: what it says may be theirs.
     OpenToOthers,
     /// It was not an SQLite database.
     NotADatabase,
@@ -71,7 +71,7 @@ impl fmt::Display for Damage {
             Self::NotARegularFile => "it was not a regular file",
             Self::OtherOwner => "it belonged to another user",
             Self::HardLinked => "it had other names (hard links)",
-            Self::OpenToOthers => "it had an access list that let other users in",
+            Self::OpenToOthers => "other users could write to it",
             Self::NotADatabase => "it was not a database",
             Self::Corrupt => "it was corrupt",
             Self::NotOurs => "it was not Asya Connect's local state",
@@ -135,8 +135,8 @@ pub enum StateError {
         .0.why
     )]
     UnsafeFolder(Unsafe),
-    /// The disk does not keep who may open a file (FAT and exFAT, on Windows and macOS; on macOS
-    /// also a disk set to ignore ownership).
+    /// The disk does not keep who may open a file (FAT and exFAT; on macOS also a disk set
+    /// to ignore ownership).
     #[error("the local state's disk does not keep who may open a file, as memory sticks do not")]
     NoPrivateDisk,
     /// A file system step failed.

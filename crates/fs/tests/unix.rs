@@ -16,8 +16,8 @@ use std::path::Path;
 use std::process::Command;
 
 use asya_connect_fs::{
-    EntryKind, FileName, Folder, FsError, Privacy, Replace, Unsafe, UnsafeWhy, check_program,
-    place_of, read_file,
+    EntryKind, FileName, Folder, FsError, Others, Privacy, Replace, Unsafe, UnsafeWhy,
+    check_program, place_of, read_file,
 };
 use common::{MAX, name, names, private, text};
 
@@ -298,6 +298,65 @@ fn securing_makes_a_file_private() {
     }
 }
 
+#[test]
+fn what_others_could_do_with_a_file_is_told_before_it_is_taken_away() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, b"").unwrap();
+    let folder = private(root.path());
+    for (bits, wanted) in [
+        (0o600, Others::Nothing),
+        (0o000, Others::Nothing),
+        (0o644, Others::Read),
+        (0o620, Others::Write),
+        (0o666, Others::Write),
+    ] {
+        set_mode(&file, bits);
+        assert_eq!(folder.others(&name("file")).unwrap(), Some(wanted));
+        assert_eq!(mode(&file), bits, "asking changes nothing");
+        assert!(folder.secure(&name("file")).unwrap());
+        assert_eq!(folder.others(&name("file")).unwrap(), Some(Others::Nothing));
+    }
+    symlink("file", root.path().join("link")).unwrap();
+    assert!(matches!(folder.others(&name("link")), Err(FsError::Link)));
+}
+
+/// Nothing is left behind where a private folder would be refused.
+#[test]
+fn no_folder_is_made_below_one_that_others_can_change() {
+    let root = tempfile::tempdir().unwrap();
+    let above = root.path().join("above");
+    let middle = above.join("middle");
+    fs::create_dir_all(&middle).unwrap();
+    set_mode(&middle, 0o700);
+    for (bits, fine) in [
+        (0o777, false),
+        (0o770, false),
+        (0o1777, true),
+        (0o755, true),
+    ] {
+        // At fault is the folder it would be made in, or one further up.
+        for (open, new) in [
+            (&above, above.join("new/folder")),
+            (&above, middle.join("new/folder")),
+        ] {
+            set_mode(open, bits);
+            for make in [
+                |path: &Path| Folder::create(path, Privacy::Private),
+                |path: &Path| Folder::claim(path),
+            ] {
+                let made = make(&new);
+                assert_eq!(made.is_ok(), fine, "{bits:o}: {made:?}");
+                assert_eq!(new.parent().unwrap().exists(), fine, "{bits:o}");
+                let _ = fs::remove_dir_all(new.parent().unwrap());
+            }
+        }
+    }
+    // In a shared folder that is its owner's business.
+    set_mode(&above, 0o777);
+    Folder::create(&above.join("new"), Privacy::AsTheFolder).unwrap();
+}
+
 /// Closing any descriptor of a file drops the POSIX locks a process has on it. So neither looking at
 /// a file nor securing it may open it, or SQLite's locks would be gone.
 #[test]
@@ -316,6 +375,7 @@ fn securing_a_file_keeps_the_locks_on_it() {
         .unwrap();
     fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
     assert!(folder.look(&name("file")).unwrap().is_some());
+    assert_eq!(folder.others(&name("file")).unwrap(), Some(Others::Read));
     assert!(folder.secure(&name("file")).unwrap());
     // Only another process can see the lock.
     let output = Command::new(std::env::current_exe().unwrap())
@@ -379,6 +439,15 @@ fn a_chosen_link_leads_to_its_target() {
     let place = place_of(&base.join("dangling")).unwrap();
     assert!(place.dangling);
     assert_eq!((place.folder, place.name), (base.clone(), name("dangling")));
+    // What is missing behind a link that leads nowhere is not just missing.
+    for path in ["dangling/hosts", "dangling/more/hosts"] {
+        let place = place_of(&base.join(path)).unwrap();
+        assert!(place.dangling, "{path}");
+        assert_eq!(place.folder, base.join(path).parent().unwrap());
+    }
+    for path in ["none/hosts", "folder/none/hosts"] {
+        assert!(!place_of(&base.join(path)).unwrap().dangling, "{path}");
+    }
     // The folder itself may be chosen by a link too.
     let folder = private(&base.join("folder"));
     assert_eq!(folder.path(), base.join("dotfiles"));

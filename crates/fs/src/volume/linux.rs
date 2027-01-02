@@ -11,11 +11,6 @@ use crate::file::{Dir, from_io};
 /// Errors that mean the disk is out of reach and that only Linux has.
 pub(crate) const ALSO_UNREACHABLE: &[Errno] = &[Errno::REMOTEIO];
 
-/// Whether a private folder is refused on a disk that does not keep rights. Not on Linux: a memory
-/// stick there is mounted for one user, in a folder only they can enter, and Asya Connect has always
-/// opened a vault on one. What is then not promised is in the crate's documentation.
-pub(crate) const PRIVATE_NEEDS_RIGHTS: bool = false;
-
 /// Whether the rights a server or a program shows for its files are checked. The mode a mount shows is what this
 /// computer goes by, for NFS as for SMB and FUSE.
 pub(crate) const RIGHTS_OF_SERVERS_COUNT: bool = true;
@@ -78,6 +73,9 @@ mod tests {
                 "{magic:#x}"
             );
         }
-        assert_eq!(from_magic(0x4D44), (VolumeKind::Local, Rights::NotKept));
+        // FAT and exFAT.
+        for magic in [0x4D44, 0x2011_BAB0] {
+            assert_eq!(from_magic(magic), (VolumeKind::Local, Rights::NotKept));
+        }
     }
 }

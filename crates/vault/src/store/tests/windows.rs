@@ -21,11 +21,7 @@ fn open_to_everybody(path: &Path) {
 
 fn one(paths: &Paths) -> Save<'static> {
     create(paths, b"one", &mut none()).unwrap();
-    Save {
-        new: b"two",
-        expected: Some(b"one"),
-        backup: Backup::Previous(b"one"),
-    }
+    saving(b"two", b"one", Backup::Previous(b"one"))
 }
 
 #[test]
@@ -49,7 +45,7 @@ fn a_save_never_claims_that_it_outlives_a_power_cut() {
     let paths = open_paths(&dir.path().join("v")).unwrap();
     let plan = one(&paths);
     assert_eq!(
-        save(&paths, &plan, &mut none()).unwrap(),
+        save(&paths, &plan, &mut none(), &mut None).unwrap(),
         Saved::Unconfirmed
     );
 }
@@ -83,9 +79,33 @@ fn a_path_longer_than_260_characters_works() {
     let paths = open_paths(&path.join("vault.asyc")).unwrap();
     let plan = one(&paths);
     let _lock = lock(&paths).unwrap();
-    save(&paths, &plan, &mut none()).unwrap();
-    assert!(matches!(read(&paths, Which::Vault), Ok(Found::Bytes(b)) if b == b"two"));
-    assert!(matches!(read(&paths, Which::Backup), Ok(Found::Bytes(b)) if b == b"one"));
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
+    assert!(matches!(read(&paths, VaultFile::Vault), Ok(Found::Bytes(b)) if b == b"two"));
+    assert!(matches!(read(&paths, VaultFile::Backup), Ok(Found::Bytes(b)) if b == b"one"));
+}
+
+#[test]
+fn files_others_could_open_are_closed_and_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    create(&paths, b"one", &mut none()).unwrap();
+    for (right, others) in [("R", ByOthers::Read), ("M", ByOthers::Write)] {
+        let status = Command::new("icacls")
+            .arg(&paths.main)
+            .args(["/grant", &format!("*S-1-1-0:{right}")])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            close_to_others(&paths),
+            [Exposure {
+                file: VaultFile::Vault,
+                others,
+                closed: true
+            }]
+        );
+        assert_eq!(close_to_others(&paths), []);
+    }
 }
 
 /// A backup program reads the vault file and does not let it be replaced: the save fails, says
@@ -100,8 +120,8 @@ fn a_vault_file_another_program_holds_is_not_lost() {
         .share_mode(SHARE_READ)
         .open(&paths.main)
         .unwrap();
-    let failed = save(&paths, &plan, &mut none()).unwrap_err();
-    assert!(!failed.replaced);
+    let failed = save(&paths, &plan, &mut none(), &mut None).unwrap_err();
+    assert_eq!(failed.outcome, Outcome::NotSaved);
     assert!(
         matches!(
             failed.error,
@@ -115,7 +135,7 @@ fn a_vault_file_another_program_holds_is_not_lost() {
     assert!(!paths.temp().exists() && !paths.backup_temp().exists());
     drop(holder);
     assert_eq!(fs::read(&paths.main).unwrap(), b"one");
-    save(&paths, &plan, &mut none()).unwrap();
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
     assert_eq!(fs::read(&paths.main).unwrap(), b"two");
 }
 
@@ -130,7 +150,7 @@ fn a_backup_nobody_may_read_now_is_not_missing() {
         .share_mode(0)
         .open(paths.backup())
         .unwrap();
-    match read(&paths, Which::Backup) {
+    match read(&paths, VaultFile::Backup) {
         Err(VaultError::Io { step, .. }) => assert_eq!(step, IoStep::ReadBackup),
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("read a file another program keeps to itself"),

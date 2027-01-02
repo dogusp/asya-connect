@@ -281,6 +281,25 @@ fn a_newer_database_is_refused_and_left_exactly_as_it_is() {
     }
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(names(root.path()), before_names);
+    // What this build would take for damage is not judged: a statement its SQLite does not know, and a
+    // page it finds corrupt.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE from_the_future (x) OF_A_NEW_KIND'
+             WHERE name = 'from_the_future';",
+        )
+        .unwrap();
+    }
+    let mut odd = fs::read(&path).unwrap();
+    let last = odd.len() - 4096;
+    odd[last..].fill(0xFF);
+    fs::write(&path, &odd).unwrap();
+    let error = Store::open(&path).unwrap_err();
+    assert!(matches!(error, StateError::Newer { .. }), "{error:?}");
+    assert_eq!(fs::read(&path).unwrap(), odd);
+    assert_eq!(names(root.path()), before_names);
     // Asya Connect then runs with a store in memory.
     let fallback = Store::in_memory().unwrap();
     assert_eq!(fallback.journal(), Journal::Memory);

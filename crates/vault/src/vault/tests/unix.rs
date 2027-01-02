@@ -4,6 +4,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::store::ByOthers;
 
 #[test]
 fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
@@ -35,6 +36,33 @@ fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
         for name in ["other.asyc", "other.asyc.lock"] {
             let _ = fs::remove_file(nested.join(name));
         }
+    }
+}
+
+/// A copy made with an ordinary umask lets others read it. What others could write is this vault's all
+/// the same, as the key proves, so it opens; the user is told.
+#[test]
+fn a_vault_file_others_could_open_is_closed_and_told() {
+    for (bits, others) in [(0o644, ByOthers::Read), (0o666, ByOthers::Write)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, vault) = create(dir.path());
+        drop(vault);
+        fs::set_permissions(&path, Permissions::from_mode(bits)).unwrap();
+        // A wrong password says nothing about it, so nothing is changed yet either.
+        assert!(open(&path, "wrong").is_err());
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), bits);
+        let opened = open(&path, PASSWORD).unwrap();
+        let [found] = opened.exposed[..] else {
+            panic!("{:?}", opened.exposed);
+        };
+        assert_eq!(
+            (found.file, found.others, found.closed),
+            (VaultFile::Vault, others, true)
+        );
+        assert_eq!(mode(), 0o600);
+        drop(opened);
+        assert!(open(&path, PASSWORD).unwrap().exposed.is_empty());
     }
 }
 

@@ -88,6 +88,41 @@ fn wider_modes_of_our_own_files_and_folder_are_narrowed() {
     assert_eq!(mode(&path), 0o600);
 }
 
+/// Others could have put an approval into a database they could write to: making it private now would
+/// make theirs ours.
+#[test]
+fn what_others_could_write_to_is_not_believed() {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        for (bits, believed) in [(0o644, true), (0o664, false), (0o666, false)] {
+            let root = folder();
+            let path = root.path().join("state.sqlite");
+            let planted = key();
+            open(&path)
+                .store
+                .approve(planted, &digest(), UNIX_EPOCH)
+                .unwrap();
+            let file = sibling(&path, suffix);
+            if !suffix.is_empty() {
+                fs::write(&file, b"").unwrap();
+            }
+            fs::set_permissions(&file, fs::Permissions::from_mode(bits)).unwrap();
+            let opened = open(&path);
+            let why = format!("{suffix} {bits:o}");
+            assert_eq!(
+                opened.store.is_approved(planted, &digest()).unwrap(),
+                believed,
+                "{why}"
+            );
+            assert_eq!(
+                opened.recovery.map(|recovery| recovery.damage),
+                (!believed).then_some(Damage::OpenToOthers),
+                "{why}"
+            );
+            assert_eq!(mode(&path), 0o600, "{why}");
+        }
+    }
+}
+
 #[test]
 fn a_folder_others_can_write_to_is_refused() {
     let root = folder();

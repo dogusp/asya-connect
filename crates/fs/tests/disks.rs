@@ -69,17 +69,13 @@ fn a_disk_without_rights() {
     assert_eq!(volume.rights, Rights::NotKept);
     assert!(volume.kind.is_local());
     let private = Folder::open(root.path(), Privacy::Private);
-    if cfg!(target_os = "linux") {
-        // The desktop mounts it for its user alone.
-        let private = private.unwrap();
-        let _ = private.write(&name("file"), b"", Replace::New).unwrap();
-        assert!(private.secure(&name("file")).unwrap());
-        let lock = private.lock(&name("lock")).unwrap();
-        assert!(lock.try_exclusive().unwrap());
-    } else {
-        assert!(matches!(private, Err(FsError::NoRights)), "{private:?}");
-        assert!(matches!(Folder::claim(root.path()), Err(FsError::NoRights)));
-    }
+    assert!(matches!(private, Err(FsError::NoRights)), "{private:?}");
+    assert!(matches!(Folder::claim(root.path()), Err(FsError::NoRights)));
+    // Nor is one made there first.
+    let new = root.path().join("new");
+    let made = Folder::create(&new, Privacy::Private);
+    assert!(matches!(made, Err(FsError::NoRights)), "{made:?}");
+    assert!(!new.exists());
 }
 
 #[test]

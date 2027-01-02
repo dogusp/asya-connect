@@ -3,6 +3,7 @@
 //! them again (`CHECK` constraints), so nothing out of bounds is stored either way.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -230,8 +231,15 @@ pub enum Bell {
 
 /// A folder chosen for downloads: a full path without NUL of at most [`MAX_FOLDER_BYTES`] (on
 /// Windows counted as UTF-8, and only one that is valid Unicode).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct DownloadPath(PathBuf);
+
+impl fmt::Debug for DownloadPath {
+    /// Without the path, which can hold the user's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DownloadPath(..)")
+    }
+}
 
 impl DownloadPath {
     /// A path, checked.

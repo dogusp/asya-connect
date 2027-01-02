@@ -11,18 +11,20 @@
 //! tests' hooks fail a step (a full disk, a failing device) or copy the folder before it (a crash
 //! at that point), so every intermediate state of a save is opened and checked.
 
+use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use asya_connect_fs::{
-    EntryKind, FileName, Folder as OpenFolder, FsError, LockFile, NameProblem, Privacy, Synced,
-    place_of,
+    EntryKind, FileName, Folder as OpenFolder, FsError, LockFile, NameProblem, Others, Privacy,
+    Synced, place_of,
 };
 
 use crate::error::{IoStep, VaultError};
-use crate::format::MAX_FILE_BYTES;
+use crate::format::{self, Header, MAX_FILE_BYTES, VaultId};
+use crate::kdf::Policy;
 
 /// Called before every step that changes the disk; an error stops the save at that step.
 pub(crate) type Hook<'a> = &'a mut dyn FnMut(IoStep) -> io::Result<()>;
@@ -61,7 +63,6 @@ impl Saved {
 }
 
 /// The vault's folder, open, and the names of the vault file and its siblings in it.
-#[derive(Debug)]
 pub(crate) struct Paths {
     dir: OpenFolder,
     /// The vault file's path (for messages only; nothing is opened by it).
@@ -73,14 +74,23 @@ pub(crate) struct Paths {
     lock_name: FileName,
 }
 
+impl fmt::Debug for Paths {
+    /// Without the path, which can hold the user's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Paths").finish_non_exhaustive()
+    }
+}
+
 /// One of the vault's files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Which {
+pub enum VaultFile {
+    /// The vault file itself.
     Vault,
+    /// Its backup, `<vault>.bak`.
     Backup,
 }
 
-impl Which {
+impl VaultFile {
     const fn step(self) -> IoStep {
         match self {
             Self::Vault => IoStep::ReadVault,
@@ -89,11 +99,19 @@ impl Which {
     }
 }
 
+/// The system's error, for a [`VaultError`]'s source. A path is not part of it.
+fn source_of(error: FsError) -> io::Error {
+    match error {
+        FsError::Unsafe(found) => io::Error::new(io::ErrorKind::PermissionDenied, found.why),
+        error => error.into(),
+    }
+}
+
 /// What a failed step with one of the vault's files means.
 fn failed(step: IoStep) -> impl FnOnce(FsError) -> VaultError {
     move |error| match error {
         FsError::Link | FsError::NotAFile => VaultError::NotAFile(step),
-        error => VaultError::io(step)(error.into()),
+        error => VaultError::io(step)(source_of(error)),
     }
 }
 
@@ -102,7 +120,7 @@ fn not_opened(step: IoStep) -> impl FnOnce(FsError) -> VaultError {
     move |error| match error {
         FsError::Unsafe(found) => VaultError::UnsafeFolder(found),
         FsError::NoRights => VaultError::NoPrivateDisk,
-        error => VaultError::io(step)(error.into()),
+        error => VaultError::io(step)(source_of(error)),
     }
 }
 
@@ -112,7 +130,8 @@ impl Paths {
     ///
     /// Links in the path and a link at `path` itself are followed once, here, so the vault is saved
     /// next to the file the link points to and the link stays a link. A link to nothing is kept as
-    /// it is: opening refuses it, creating does not replace it.
+    /// it is: opening refuses it, creating does not replace it. So is one on the way to the folder:
+    /// what it stands for may be on a disk that is not there now, so it is not *not found*.
     ///
     /// The folder is opened [`Privacy::Private`]: refused if another user could change what is in
     /// it or put another folder in its place ([`VaultError::UnsafeFolder`]), or where the disk
@@ -128,6 +147,12 @@ impl Paths {
         let place = place_of(path).map_err(not_opened(IoStep::ResolvePath))?;
         let dir = match folder {
             Folder::Existing => match OpenFolder::open(&place.folder, Privacy::Private) {
+                Err(FsError::NotFound) if place.dangling => {
+                    return Err(VaultError::io(IoStep::ResolvePath)(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "a link on the way to the vault leads nowhere",
+                    )));
+                }
                 Err(FsError::NotFound) => return Err(VaultError::NotFound),
                 opened => opened.map_err(not_opened(IoStep::CheckFolder))?,
             },
@@ -150,27 +175,50 @@ impl Paths {
         })
     }
 
-    const fn name(&self, which: Which) -> &FileName {
+    const fn name(&self, which: VaultFile) -> &FileName {
         match which {
-            Which::Vault => &self.main_name,
-            Which::Backup => &self.backup_name,
+            VaultFile::Vault => &self.main_name,
+            VaultFile::Backup => &self.backup_name,
         }
     }
 
-    /// The `attempt`-th name for a damaged vault file moved aside at `seconds`:
-    /// `<vault>.damaged-<seconds>`, then `<vault>.damaged-<seconds>-<attempt>`.
-    fn damaged(&self, seconds: u64, attempt: u32) -> Result<FileName, NameProblem> {
+    /// The `attempt`-th name for a file moved aside at `seconds`: `<vault>.damaged-<seconds>`, then
+    /// `<vault>.damaged-<seconds>-<attempt>`.
+    fn aside(&self, aside: Aside, seconds: u64, attempt: u32) -> Result<FileName, NameProblem> {
+        let infix = aside.infix();
         let suffix = if attempt == 0 {
-            format!("{DAMAGED_INFIX}{seconds}")
+            format!("{infix}{seconds}")
         } else {
-            format!("{DAMAGED_INFIX}{seconds}-{attempt}")
+            format!("{infix}{seconds}-{attempt}")
         };
         self.main_name.with("", &suffix)
     }
 }
 
-/// What follows the vault's name in the name of a damaged vault file moved aside.
-const DAMAGED_INFIX: &str = ".damaged-";
+/// What is moved aside, and so what follows the vault's name in its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Aside {
+    /// A damaged vault file, after a recovery.
+    Damaged,
+    /// A backup that may hold what the vault file does not.
+    Kept,
+}
+
+impl Aside {
+    const fn infix(self) -> &'static str {
+        match self {
+            Self::Damaged => ".damaged-",
+            Self::Kept => ".kept-",
+        }
+    }
+
+    const fn removal(self) -> IoStep {
+        match self {
+            Self::Damaged => IoStep::RemoveDamaged,
+            Self::Kept => IoStep::RemoveKept,
+        }
+    }
+}
 
 /// The vault's lock: `<vault>.lock`, locked exclusively while the vault is open, so a second
 /// Asya Connect cannot open (and later overwrite) the same vault. Released when dropped.
@@ -218,7 +266,7 @@ pub(crate) enum Found {
 
 /// Reads a whole file of the vault of at most [`MAX_FILE_BYTES`]: only an ordinary file (else
 /// [`VaultError::NotAFile`]), never through a link and never waiting for one.
-pub(crate) fn read(paths: &Paths, which: Which) -> Result<Found, VaultError> {
+pub(crate) fn read(paths: &Paths, which: VaultFile) -> Result<Found, VaultError> {
     match paths.dir.read(paths.name(which), MAX_FILE_BYTES as u64) {
         Ok(Some((bytes, _))) => Ok(Found::Bytes(bytes)),
         Ok(None) => Ok(Found::Missing),
@@ -228,38 +276,40 @@ pub(crate) fn read(paths: &Paths, which: Which) -> Result<Found, VaultError> {
 }
 
 /// Whether anything (a file, a link, anything else) has the name of this file.
-fn exists(paths: &Paths, which: Which) -> Result<bool, VaultError> {
+fn exists(paths: &Paths, which: VaultFile) -> Result<bool, VaultError> {
     let found = paths.dir.look(paths.name(which));
     Ok(found.map_err(failed(which.step()))?.is_some())
 }
 
 /// Whether a backup file exists.
 pub(crate) fn backup_exists(paths: &Paths) -> Result<bool, VaultError> {
-    exists(paths, Which::Backup)
+    exists(paths, VaultFile::Backup)
 }
 
 /// Whether a vault file or a backup exists.
 pub(crate) fn vault_exists(paths: &Paths) -> Result<bool, VaultError> {
-    Ok(exists(paths, Which::Vault)? || exists(paths, Which::Backup)?)
+    Ok(exists(paths, VaultFile::Vault)? || exists(paths, VaultFile::Backup)?)
 }
 
-/// Removes the temporary files an interrupted save left behind. Called with the lock held, after
-/// the vault opened: no save is running.
+/// Removes the temporary files an interrupted save left behind, each if it can. Called with the lock
+/// held, after the vault opened: no save is running.
 pub(crate) fn remove_stale(paths: &Paths) -> Result<(), VaultError> {
-    for name in [&paths.temp_name, &paths.backup_temp_name] {
+    let remove = |name| {
         paths
             .dir
             .remove_file(name)
-            .map_err(failed(IoStep::RemoveStale))?;
-    }
-    Ok(())
+            .map(drop)
+            .map_err(failed(IoStep::RemoveStale))
+    };
+    let first = remove(&paths.temp_name);
+    first.and(remove(&paths.backup_temp_name))
 }
 
-/// The names of the copies of damaged vault files moved aside by earlier saves
-/// (`<vault>.damaged-*`, ordinary files only), sorted.
-fn damaged_names(paths: &Paths) -> Result<Vec<FileName>, VaultError> {
+/// The names of the files moved aside earlier (`<vault>.damaged-*` or `<vault>.kept-*`, ordinary
+/// files only), sorted.
+fn names_aside(paths: &Paths, aside: Aside) -> Result<Vec<FileName>, VaultError> {
     let mut prefix = paths.main_name.as_os_str().to_owned();
-    prefix.push(DAMAGED_INFIX);
+    prefix.push(aside.infix());
     let mut named = Vec::new();
     paths
         .dir
@@ -268,7 +318,11 @@ fn damaged_names(paths: &Paths) -> Result<Vec<FileName>, VaultError> {
             let ours = name
                 .as_encoded_bytes()
                 .strip_prefix(prefix.as_encoded_bytes())
-                .is_some_and(|rest| !rest.is_empty());
+                // What follows is the time and a count. The files beside a copy that was opened as
+                // a vault of its own (its lock, its backup) go on from there, and are not copies.
+                .is_some_and(|rest| {
+                    !rest.is_empty() && rest.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'-'))
+                });
             // A name this system cannot use is none of ours.
             if ours && let Ok(name) = FileName::new(&name) {
                 named.push(name);
@@ -287,20 +341,20 @@ fn damaged_names(paths: &Paths) -> Result<Vec<FileName>, VaultError> {
     Ok(names)
 }
 
-/// The copies of damaged vault files, as paths, sorted.
-pub(crate) fn damaged_copies(paths: &Paths) -> Result<Vec<PathBuf>, VaultError> {
-    Ok(damaged_names(paths)?
+/// The files moved aside, as paths, sorted.
+pub(crate) fn copies_aside(paths: &Paths, aside: Aside) -> Result<Vec<PathBuf>, VaultError> {
+    Ok(names_aside(paths, aside)?
         .into_iter()
         .map(|name| paths.dir.path().join(name))
         .collect())
 }
 
-/// Removes one of [`damaged_copies`]. Returns whether `path` was one (nothing else is removed).
-pub(crate) fn remove_damaged(paths: &Paths, path: &Path) -> Result<bool, VaultError> {
+/// Removes one of [`copies_aside`]. Returns whether `path` was one (nothing else is removed).
+pub(crate) fn remove_aside(paths: &Paths, aside: Aside, path: &Path) -> Result<bool, VaultError> {
     if path.parent() != Some(paths.dir.path()) {
         return Ok(false);
     }
-    let names = damaged_names(paths)?;
+    let names = names_aside(paths, aside)?;
     let Some(name) = names
         .iter()
         .find(|copy| path.file_name() == Some(copy.as_os_str()))
@@ -310,22 +364,22 @@ pub(crate) fn remove_damaged(paths: &Paths, path: &Path) -> Result<bool, VaultEr
     paths
         .dir
         .remove_file(name)
-        .map_err(failed(IoStep::RemoveDamaged))?;
+        .map_err(failed(aside.removal()))?;
     flush(paths).map_err(failed(IoStep::SyncFolder))?;
     Ok(true)
 }
 
-/// Moves the damaged vault file aside, to a name no file has; an earlier damaged copy (from the
-/// same second, say) is never replaced.
-fn move_damaged(paths: &Paths) -> Result<(), FsError> {
+/// Moves one of the vault's files aside, to a name no file has, and returns that name; an earlier copy
+/// (from the same second, say) is never replaced.
+fn move_aside(paths: &Paths, file: VaultFile, aside: Aside) -> Result<FileName, FsError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
     for attempt in 0..1000 {
-        let target = paths.damaged(seconds, attempt)?;
-        match paths.dir.rename_new(&paths.main_name, &paths.dir, &target) {
+        let target = paths.aside(aside, seconds, attempt)?;
+        match paths.dir.rename_new(paths.name(file), &paths.dir, &target) {
             Err(FsError::AlreadyExists) => {}
-            result => return result,
+            result => return result.map(|()| target),
         }
     }
     Err(FsError::AlreadyExists)
@@ -384,24 +438,125 @@ fn rename_backup(paths: &Paths, hook: Hook<'_>) -> Result<(), VaultError> {
     })
 }
 
-fn rename_vault(paths: &Paths, hook: Hook<'_>) -> Result<(), VaultError> {
-    step(hook, IoStep::RenameVault, || {
-        paths.dir.replace(&paths.temp_name, &paths.main_name)
-    })
+/// What became of the vault file when a save failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// It is the version it was.
+    NotSaved,
+    /// It is the new version; what failed came after (the folder's flush, the backup).
+    Saved,
+    /// The answer was lost, as when a server goes away: it is the version it was or the new one,
+    /// or still turns into the new one.
+    Unknown,
 }
 
-/// Writes the first version of a new vault. Refuses when a vault or a backup is already there.
+/// A save that failed.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) error: VaultError,
+    pub(crate) outcome: Outcome,
+}
+
+impl Failed {
+    fn not_saved(error: VaultError) -> Self {
+        Self {
+            error,
+            outcome: Outcome::NotSaved,
+        }
+    }
+}
+
+/// What an error from renaming the new version into place means, by what the vault file is now.
+fn after_rename(
+    error: &FsError,
+    now: Option<&Found>,
+    new: &[u8],
+    is_before: impl FnOnce(&Found) -> bool,
+) -> Outcome {
+    // What was asked of a server may still be done when it is back, whatever is there now.
+    let lost = matches!(error, FsError::Unreachable(_) | FsError::TwoNames(_));
+    match now {
+        Some(Found::Bytes(bytes)) if bytes == new => Outcome::Saved,
+        Some(found) if !lost && is_before(found) => Outcome::NotSaved,
+        _ => Outcome::Unknown,
+    }
+}
+
+/// Renames the new version, complete in its temporary file, into the vault file's place. An error is
+/// not believed: what is there afterwards says whether it was done. `taken` is the error when
+/// something has the name that should have been free.
+fn put_in_place(
+    paths: &Paths,
+    new: &[u8],
+    is_before: impl FnOnce(&Found) -> bool,
+    taken: VaultError,
+    rename: impl FnOnce() -> Result<(), FsError>,
+    hook: Hook<'_>,
+) -> Result<(), Failed> {
+    let renamed = hook(IoStep::RenameVault)
+        .map_err(FsError::Io)
+        .and_then(|()| rename());
+    let Err(error) = renamed else {
+        return Ok(());
+    };
+    let now = read(paths, VaultFile::Vault).ok();
+    let outcome = after_rename(&error, now.as_ref(), new, is_before);
+    match (outcome, error) {
+        (Outcome::Saved, _) => {
+            // A rename by hard link may have left the old name too.
+            let _ = paths.dir.remove_file(&paths.temp_name);
+            Ok(())
+        }
+        (_, FsError::AlreadyExists) => Err(Failed::not_saved(taken)),
+        (Outcome::NotSaved, error) => Err(Failed::not_saved(failed(IoStep::RenameVault)(error))),
+        (Outcome::Unknown, error) => Err(Failed {
+            error: VaultError::SaveUnknown {
+                source: source_of(error),
+            },
+            outcome,
+        }),
+    }
+}
+
+/// Removes the temporary files of a save that failed; best effort, the next open or save removes
+/// them anyway. When the outcome is unknown they stay: one may be all there is of the new version.
+fn clean_up(paths: &Paths, failed: &Failed) {
+    if failed.outcome != Outcome::Unknown {
+        let _ = paths.dir.remove_file(&paths.temp_name);
+        let _ = paths.dir.remove_file(&paths.backup_temp_name);
+    }
+}
+
+/// Writes the first version of a new vault. Refuses when a vault or a backup is already there, also
+/// when it came while this was writing.
+///
+/// Once the file has its name the vault is made: a folder that cannot be flushed is
+/// [`Saved::Unconfirmed`], not a vault that was not created.
 pub(crate) fn create(paths: &Paths, bytes: &[u8], hook: Hook<'_>) -> Result<Saved, VaultError> {
     if vault_exists(paths)? {
         return Err(VaultError::AlreadyExists);
     }
     let result = write_new(paths, &paths.temp_name, bytes, hook)
-        .and_then(|()| rename_vault(paths, hook))
-        .and_then(|()| sync_folder(paths, hook));
-    if result.is_err() {
-        let _ = paths.dir.remove_file(&paths.temp_name);
+        .map_err(Failed::not_saved)
+        .and_then(|()| {
+            put_in_place(
+                paths,
+                bytes,
+                |found| matches!(found, Found::Missing),
+                VaultError::AlreadyExists,
+                || {
+                    paths
+                        .dir
+                        .rename_new(&paths.temp_name, &paths.dir, &paths.main_name)
+                },
+                hook,
+            )
+        });
+    if let Err(failed) = result {
+        clean_up(paths, &failed);
+        return Err(failed.error);
     }
-    result
+    Ok(sync_folder(paths, hook).unwrap_or(Saved::Unconfirmed))
 }
 
 /// What happens to the backup in a save.
@@ -416,72 +571,323 @@ pub(crate) enum Backup<'a> {
     New,
 }
 
+/// What the vault file must still be for a save to touch it.
+pub(crate) enum Before<'a> {
+    /// This version.
+    Version(&'a [u8]),
+    /// The vault was recovered from its backup: what was found damaged when it was opened, which is
+    /// moved aside and never overwritten, or by now nothing.
+    Damaged(&'a Found),
+}
+
+/// The version of a vault that is open, to judge its backup by.
+#[derive(Clone, Copy)]
+pub(crate) struct Mine<'a> {
+    pub(crate) vault_id: VaultId,
+    pub(crate) generation: u64,
+    pub(crate) policy: Policy,
+    /// The bytes it was read from or last written as.
+    pub(crate) bytes: &'a [u8],
+}
+
 /// One save.
 pub(crate) struct Save<'a> {
     pub(crate) new: &'a [u8],
-    /// The bytes the vault file must still hold, or `None` when the vault was recovered from its
-    /// backup (the vault file is damaged or missing and is moved aside, never overwritten).
-    pub(crate) expected: Option<&'a [u8]>,
+    pub(crate) before: Before<'a>,
+    /// The version of an earlier save whose outcome is unknown: the vault file may be that too.
+    pub(crate) pending: Option<&'a [u8]>,
+    pub(crate) mine: Mine<'a>,
     pub(crate) backup: Backup<'a>,
 }
 
-/// A save that failed.
-#[derive(Debug)]
-pub(crate) struct Failed {
-    pub(crate) error: VaultError,
-    /// The vault file had already been replaced by the new version when the failure came (in
-    /// the folder flush after it, or while the backup was retired): the new version is the one
-    /// on disk, though perhaps not yet durable.
-    pub(crate) replaced: bool,
+/// What a save found in the vault file's place, all of which it expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Now {
+    /// A version of this vault, to be replaced.
+    Ours,
+    /// The damaged file that was there when the vault was opened.
+    Damaged,
+    /// Nothing, after a recovery.
+    Missing,
+}
+
+impl Save<'_> {
+    /// `None`: something else wrote or removed the vault file.
+    fn expected(&self, found: &Found) -> Option<Now> {
+        if let Found::Bytes(bytes) = found
+            && self.pending == Some(bytes.as_slice())
+        {
+            return Some(Now::Ours);
+        }
+        match (&self.before, found) {
+            (Before::Version(version), Found::Bytes(bytes)) if bytes == version => Some(Now::Ours),
+            (Before::Damaged(_), Found::Missing) => Some(Now::Missing),
+            (Before::Damaged(Found::Bytes(damaged)), Found::Bytes(bytes)) if bytes == damaged => {
+                Some(Now::Damaged)
+            }
+            (Before::Damaged(Found::TooLarge), Found::TooLarge) => Some(Now::Damaged),
+            _ => None,
+        }
+    }
+
+    fn look(&self, paths: &Paths) -> Result<Now, VaultError> {
+        self.expected(&read(paths, VaultFile::Vault)?)
+            .ok_or(VaultError::ChangedOnDisk)
+    }
 }
 
 /// Saves atomically. At every point (crash or failure) the vault file is either the previous
 /// version or the new one, complete, and a crash leaves at most temporary files behind.
-pub(crate) fn save(paths: &Paths, plan: &Save<'_>, hook: Hook<'_>) -> Result<Saved, Failed> {
-    let mut replaced = false;
-    let result = save_steps(paths, plan, hook, &mut replaced);
-    result.map_err(|error| {
-        // Best effort: the next open or save removes them anyway.
-        let _ = paths.dir.remove_file(&paths.temp_name);
-        let _ = paths.dir.remove_file(&paths.backup_temp_name);
-        Failed { error, replaced }
-    })
+///
+/// A backup that is not simply an older version of this vault is moved aside before its name is used
+/// ([`standing`]); `kept` is set then, whether or not the save succeeds.
+pub(crate) fn save(
+    paths: &Paths,
+    plan: &Save<'_>,
+    hook: Hook<'_>,
+    kept: &mut Option<KeptBackup>,
+) -> Result<Saved, Failed> {
+    let result = save_steps(paths, plan, hook, kept);
+    if let Err(failed) = &result {
+        clean_up(paths, failed);
+    }
+    result
 }
 
 fn save_steps(
     paths: &Paths,
     plan: &Save<'_>,
     hook: Hook<'_>,
-    replaced: &mut bool,
-) -> Result<Saved, VaultError> {
-    match plan.expected {
-        Some(expected) => match read(paths, Which::Vault)? {
-            Found::Bytes(bytes) if bytes == expected => {}
-            _ => return Err(VaultError::ChangedOnDisk),
-        },
-        None => {
-            if exists(paths, Which::Vault)? {
-                step(hook, IoStep::MoveDamaged, || move_damaged(paths))?;
-                sync_folder(paths, hook)?;
+    kept: &mut Option<KeptBackup>,
+) -> Result<Saved, Failed> {
+    let now = write_versions(paths, plan, hook, kept).map_err(Failed::not_saved)?;
+    put_in_place(
+        paths,
+        plan.new,
+        |found| plan.expected(found).is_some(),
+        VaultError::ChangedOnDisk,
+        || match now {
+            Now::Ours => paths.dir.replace(&paths.temp_name, &paths.main_name),
+            // Nothing was there a moment ago, and what came since is not overwritten.
+            Now::Missing | Now::Damaged => {
+                paths
+                    .dir
+                    .rename_new(&paths.temp_name, &paths.dir, &paths.main_name)
             }
-        }
-    }
+        },
+        hook,
+    )?;
+    settle(paths, plan, hook, kept).map_err(|error| Failed {
+        error,
+        outcome: Outcome::Saved,
+    })
+}
 
-    write_new(paths, &paths.temp_name, plan.new, hook)?;
-    if let Backup::Previous(previous) = plan.backup {
-        write_new(paths, &paths.backup_temp_name, previous, hook)?;
-        rename_backup(paths, hook)?;
+/// Everything before the vault file is replaced. Returns what is in its place, looked at last of
+/// all, so that the time in which another program's version could be overwritten is a moment and
+/// not the time that writing takes.
+fn write_versions(
+    paths: &Paths,
+    plan: &Save<'_>,
+    hook: Hook<'_>,
+    kept: &mut Option<KeptBackup>,
+) -> Result<Now, VaultError> {
+    if plan.look(paths)? == Now::Damaged {
+        step(hook, IoStep::MoveDamaged, || {
+            move_aside(paths, VaultFile::Vault, Aside::Damaged)
+        })?;
         sync_folder(paths, hook)?;
     }
-    rename_vault(paths, hook)?;
-    *replaced = true;
+    write_new(paths, &paths.temp_name, plan.new, hook)?;
+    if let Backup::Previous(previous) = plan.backup {
+        replace_backup(paths, previous, &plan.mine, hook, kept)?;
+    }
+    plan.look(paths)
+}
+
+/// Everything after it.
+fn settle(
+    paths: &Paths,
+    plan: &Save<'_>,
+    hook: Hook<'_>,
+    kept: &mut Option<KeptBackup>,
+) -> Result<Saved, VaultError> {
     let mut saved = sync_folder(paths, hook)?;
     if let Backup::New = plan.backup {
-        write_new(paths, &paths.backup_temp_name, plan.new, hook)?;
-        rename_backup(paths, hook)?;
-        saved = saved.and(sync_folder(paths, hook)?);
+        saved = saved.and(replace_backup(paths, plan.new, &plan.mine, hook, kept)?);
     }
     Ok(saved)
+}
+
+/// Makes the backup these bytes, moving the present one aside first if it must not be lost.
+fn replace_backup(
+    paths: &Paths,
+    bytes: &[u8],
+    mine: &Mine<'_>,
+    hook: Hook<'_>,
+    kept: &mut Option<KeptBackup>,
+) -> Result<Saved, VaultError> {
+    write_new(paths, &paths.backup_temp_name, bytes, hook)?;
+    if let Standing::Keep(reason) = standing(paths, mine)? {
+        keep_backup(paths, reason, hook, kept)?;
+    }
+    rename_backup(paths, hook)?;
+    sync_folder(paths, hook)
+}
+
+/// What the backup is to the version of the vault that is open.
+pub(crate) enum Standing {
+    /// There is none.
+    Missing,
+    /// It is that very version.
+    Same,
+    /// It says it is an earlier version of this vault.
+    Older(Box<Header>),
+    /// It is damaged, or no file at all: nothing is lost with it.
+    Damaged,
+    /// It may hold what the vault file does not, so it is never overwritten.
+    Keep(KeptReason),
+}
+
+/// Judges the backup. Its header was not authenticated, as that takes the key: anybody who can write
+/// the file can write any generation. So what it says decides only whether the file is **kept**; it is
+/// never a reason to open it, or to trust it more than the vault file.
+pub(crate) fn standing(paths: &Paths, mine: &Mine<'_>) -> Result<Standing, VaultError> {
+    let found = paths.dir.look(&paths.backup_name);
+    match found
+        .map_err(failed(IoStep::ReadBackup))?
+        .map(|entry| entry.kind)
+    {
+        None => return Ok(Standing::Missing),
+        Some(EntryKind::File) => {}
+        // A link is replaced itself, and a folder is in the way, which the rename says.
+        Some(_) => return Ok(Standing::Damaged),
+    }
+    Ok(match read(paths, VaultFile::Backup) {
+        Ok(Found::Bytes(bytes)) => judge(&bytes, mine),
+        Ok(Found::Missing) => Standing::Missing,
+        Ok(Found::TooLarge) | Err(_) => Standing::Keep(KeptReason::Unreadable),
+    })
+}
+
+fn judge(bytes: &[u8], mine: &Mine<'_>) -> Standing {
+    if bytes == mine.bytes {
+        return Standing::Same;
+    }
+    match format::parse(bytes, mine.policy).map(|parsed| parsed.header) {
+        Ok(header) if header.vault_id != mine.vault_id => Standing::Keep(KeptReason::OtherVault),
+        Ok(header) if header.generation < mine.generation => Standing::Older(Box::new(header)),
+        // The same generation with other contents: two programs went on from one version.
+        Ok(_) => Standing::Keep(KeptReason::Newer),
+        Err(VaultError::UnsupportedVersion { .. }) => Standing::Keep(KeptReason::NewerFormat),
+        Err(VaultError::Damaged { .. }) => Standing::Damaged,
+        Err(_) => Standing::Keep(KeptReason::Unreadable),
+    }
+}
+
+/// Moves the backup to a name of its own, `<vault>.kept-<seconds>`, where nothing overwrites it.
+pub(crate) fn keep_backup(
+    paths: &Paths,
+    reason: KeptReason,
+    hook: Hook<'_>,
+    kept: &mut Option<KeptBackup>,
+) -> Result<(), VaultError> {
+    let name = step(hook, IoStep::MoveBackup, || {
+        move_aside(paths, VaultFile::Backup, Aside::Kept)
+    })?;
+    *kept = Some(KeptBackup {
+        path: paths.dir.path().join(name),
+        reason,
+    });
+    sync_folder(paths, hook).map(drop)
+}
+
+/// Why a backup was moved aside instead of being overwritten ([`KeptBackup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeptReason {
+    /// It says it is a version of this vault as new as the vault file, or newer, and not the same:
+    /// the vault file was probably put back from an older copy, by a restore or a program that keeps
+    /// folders in step.
+    Newer,
+    /// It is another vault.
+    OtherVault,
+    /// A newer Asya Connect wrote it, in a format this one does not read.
+    NewerFormat,
+    /// It could not be read, is too large, or has key derivation parameters that are not accepted.
+    Unreadable,
+}
+
+/// A backup that was moved aside, as it may hold what the vault file does not
+/// ([`crate::Opened::kept_backup`], [`crate::Vault::kept_backup`]).
+///
+/// The interface tells the user, and where the file is: opened as a vault of its own, with the
+/// password it had then, it shows what is in it. Nothing in it was checked with the key, so it says
+/// what it is, and proves nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeptBackup {
+    /// The file.
+    pub path: PathBuf,
+    /// Why it was not overwritten.
+    pub reason: KeptReason,
+}
+
+impl fmt::Debug for KeptBackup {
+    /// Without the path, which can hold the user's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeptBackup")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What other users of this computer could do with one of the vault's files when it was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum ByOthers {
+    /// Read it, and so try passwords on a copy of it.
+    Read,
+    /// Write to it too. What it says is still this vault's, which the key proves; but it may have
+    /// been put back to an earlier version.
+    Write,
+    /// It belongs to another user, who can do everything with it.
+    Own,
+}
+
+/// A file of the vault that was not the user's alone ([`crate::Opened::exposed`]): a restore or a copy
+/// can leave it so. The interface says so, as a copy may have been taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Exposure {
+    /// Which file.
+    pub file: VaultFile,
+    /// What others could do with it.
+    pub others: ByOthers,
+    /// Whether it is the user's alone now. If not, the next save makes it so, as it writes new files.
+    pub closed: bool,
+}
+
+/// Sees who else could open the vault's files, and takes that away from them.
+pub(crate) fn close_to_others(paths: &Paths) -> Vec<Exposure> {
+    let close = |file: VaultFile| {
+        let name = paths.name(file);
+        let others = match paths.dir.others(name) {
+            Ok(Some(Others::Read)) => ByOthers::Read,
+            Ok(Some(Others::Write)) => ByOthers::Write,
+            Err(FsError::Unsafe(_)) => ByOthers::Own,
+            // Nothing, or an error that reading the file has said or will say.
+            Ok(None | Some(Others::Nothing)) | Err(_) => return None,
+        };
+        Some(Exposure {
+            file,
+            others,
+            closed: others != ByOthers::Own && paths.dir.secure(name).is_ok(),
+        })
+    };
+    [VaultFile::Vault, VaultFile::Backup]
+        .into_iter()
+        .filter_map(close)
+        .collect()
 }
 
 #[cfg(test)]

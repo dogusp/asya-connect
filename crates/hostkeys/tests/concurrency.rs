@@ -45,7 +45,7 @@ fn write_all(own: PathBuf, process: usize) {
                     let mut busy = 0;
                     loop {
                         match store.trust(&target, &key, SystemTime::now()) {
-                            Ok(()) => break,
+                            Ok(_) => break,
                             Err(KnownHostsError::Busy) if busy < BUSY_RETRIES => busy += 1,
                             Err(error) => panic!("{name}: {error} after {busy} Busy retries"),
                         }

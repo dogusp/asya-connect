@@ -552,7 +552,13 @@ with test vectors in M2; the decisions:
 - **Contents**: CBOR (RFC 8949, deterministic encoding), versioned, with each credential's kind
   (password, SSH key with passphrase, certificate, API token), its name, notes and timestamps.
 - **Writes**: whole file, atomic (temporary file, `fsync`, `rename`), previous version kept as
-  `.bak`. Vaults are small (thousands of entries at most); whole-file encryption keeps the format
+  `.bak`. The vault file is compared with the version that was opened at the start and again right
+  before the rename. An error from the rename is not believed: the file is read, and only when that
+  does not tell is the outcome reported as unknown; the next save then goes on from either version. A
+  backup that is not simply an older version of this vault (a restore or a sync tool put an older
+  vault file back, it is another vault, a newer Asya Connect wrote it, it cannot be read) is moved
+  aside as `vault.asyc.kept-<seconds>` and the user is told (2027-01-02). Files of the vault that
+  others could open are made the user's alone at opening, and the user is told. Vaults are small (thousands of entries at most); whole-file encryption keeps the format
   simple to specify and to audit.
 - **Crates**: RustCrypto `argon2`, `chacha20poly1305`, `blake2` (with `zeroize`), `zeroize`,
   `secrecy`. The contents' CBOR is one fixed structure, written and read by our own code in its
@@ -792,9 +798,12 @@ event loop starts), never on the interface thread.
   empty database, or the file is not ours. Migrations are appended, never edited, each in one immediate
   transaction with its version number, and never drop data; each version keeps a frozen fixture
   that every later version must open with its data (`tests/migrations.rs`). A database of a
-  newer version is refused and not written at all, and Asya Connect runs with a store in memory.
+  newer version is refused and not written at all, and Asya Connect runs with a store in memory. Both
+  numbers are read before anything else is asked of the file, so what this build would take for
+  damage in a newer one is never judged.
 - **Damage**: a database that is not a regular file (nor its `-wal`, `-shm` or `-journal`),
-  belongs to another user, can be opened by others and cannot be made private, has other names (hard links), is not a database, fails SQLite's
+  belongs to another user, could be written to by others (one they could
+  only read is made private; taking their rights away would not take back an approval they wrote), has other names (hard links), is not a database, fails SQLite's
   `quick_check`, holds a value over the length limit, is another program's or has a schema
   other than its version's, is moved aside with its SQLite files to
   `state.sqlite.damaged-<seconds>[-<n>]` (within one second `n` above every copy of that second
@@ -857,8 +866,14 @@ Asya Connect writes its own file in OpenSSH's format with names in clear (`HashK
 upstream and Fedora default: the source file already names the host), atomically, mode 0600,
 never touching the user's `~/.ssh/known_hosts`, which is read; an unreadable file of ours fails
 closed. Our own file is neither read nor written where somebody else could change it, or on a disk
-that keeps no rights, as a planted key would be trusted; the message names the folder and the way
-out. On Windows the system's files are in `%ProgramData%\ssh` and are read only if nobody but the
+that keeps no rights, as a planted key would be trusted; the message says the
+way out, and the interface shows the folder. The file itself is refused too when others can write to
+it. A link to nothing anywhere on the way to it is an error, never "no keys saved". A host that no
+readable line names is not new while our own file has damaged lines: the connection stops and the
+lines are shown, and only typing the host's name saves a key. A revocation under the bare host name
+stops a connection to any port, whatever is saved with the port (OpenSSH looks there only when nothing
+is). Forget and Replace take only the host meant out of a line that names several. Every change says
+whether the disk confirmed it. On Windows the system's files are in `%ProgramData%\ssh` and are read only if nobody but the
 user and the administrators can change that folder, since any user may make it first; otherwise they
 are reported as unread. Writers hold a lock across read, change and rename (a first-come, first-served turn
 among the threads of the process, then a blocking lock on a gate file and a lock file beside
@@ -1867,6 +1882,25 @@ nothing in `crates/` depends on the interface toolkit).
 - The dialogs helper runs other makers' shell extensions as the user, as every file dialog does. They
   see the chosen paths and the opened link.
 - On macOS any program can send the notice of a locked screen, and a later macOS may stop sending it.
+- **The vault's keys and secrets in memory are not locked** (`mlock`, `VirtualLock`), on any system.
+  Argon2's 256 MiB is over the default limit, secrets sit in heap pages shared with other data, locks
+  are by page and do not nest, the interface toolkit holds its own copy of a password it shows, and
+  hibernation writes everything. A partial lock would promise more than it keeps. Secrets are few,
+  short-lived and wiped; an encrypted disk or swap is the cure.
+- **Another program of the user can plant approvals**: local state is an ordinary file of the user's,
+  so such a program can write an approval into it, and no key of ours could prevent that, as the
+  program could read the key too. Only other users are kept out.
+- **An emptied or deleted known hosts file is not noticed**: every host is then new again, and a
+  changed key looks like a first one. Only a program of the user, or the user, can do that; a marker
+  elsewhere could be removed by the same program. Lines that are damaged are noticed.
+- **An older vault put back is noticed only while the vault is open, or when a newer backup was left
+  beside it.** The backup's header proves nothing before it is unlocked, so it is used only to keep
+  the file.
+- **On Windows, and on some network disks, no save is known to outlive a power cut** in the seconds
+  after it. The version before it can come back whole: the old password opens the vault again, or a
+  forgotten host key is trusted again. The interface says so after such a change.
+- **Two programs that save one vault in the same moment**: the vault file is compared right before it
+  is replaced, but no system replaces a file only if it has certain contents.
 - With `kernel.yama.ptrace_scope` 0 (Yama off or set to classic ptrace), any program of the user
   can attach to an Asya Connect process between `execve` and its own `PR_SET_DUMPABLE` 0, the main
   process included; a worker that is already traced refuses to confine itself, but a

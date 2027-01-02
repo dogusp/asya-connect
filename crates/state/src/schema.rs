@@ -168,6 +168,20 @@ fn found(conn: &Connection) -> Result<Found, MigrateError> {
     })
 }
 
+/// Refuses a database that a newer Asya Connect wrote, before anything else is asked of it: a newer
+/// one may keep what this build's SQLite or checks take for damage, and damage is moved aside. Both
+/// numbers are in the file's header, so its schema is not read.
+pub(crate) fn refuse_newer(conn: &Connection, newest: u32) -> Result<(), MigrateError> {
+    let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    match u32::try_from(version) {
+        Ok(version) if application_id == APPLICATION_ID && version > newest => {
+            Err(MigrateError::Newer(version))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Checks the database's pages (`PRAGMA quick_check`: every page, record and the free list,
 /// without checking indexes against their tables, in O(N) for this small file).
 pub(crate) fn quick_check(conn: &Connection) -> Result<(), MigrateError> {
@@ -327,6 +341,27 @@ mod tests {
             Err(MigrateError::Newer(3))
         ));
         assert_eq!(version(&conn), 3);
+    }
+
+    #[test]
+    fn a_newer_database_is_known_by_its_header_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (application_id, version, newer) in [
+            (APPLICATION_ID, 3, true),
+            (APPLICATION_ID, 2, false),
+            (APPLICATION_ID, 0, false),
+            (APPLICATION_ID, -1, false),
+            // Another program counts its own versions.
+            (42, 3, false),
+            (0, 3, false),
+        ] {
+            conn.execute_batch(&format!(
+                "PRAGMA application_id = {application_id}; PRAGMA user_version = {version};"
+            ))
+            .unwrap();
+            let refused = matches!(refuse_newer(&conn, 2), Err(MigrateError::Newer(3)));
+            assert_eq!(refused, newer, "{application_id} {version}");
+        }
     }
 
     #[test]

@@ -105,6 +105,11 @@ impl<'a> Entry<'a> {
         String::from_utf8_lossy(self.hosts).into_owned()
     }
 
+    /// The same field, byte for byte.
+    pub(crate) fn hosts_field(&self) -> &'a [u8] {
+        self.hosts
+    }
+
     /// The comment after the key, as written (possibly empty).
     #[must_use]
     pub fn comment(&self) -> String {

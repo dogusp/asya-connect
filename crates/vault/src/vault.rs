@@ -16,7 +16,10 @@ use crate::error::{BackupOutcome, Damage, EntryError, VaultError};
 use crate::format::{self, Header, KeyringSlot, MAX_FILE_BYTES, PasswordSlot, VaultId};
 use crate::kdf::{self, KdfParams, Policy};
 use crate::secret::{Key32, KeyringKey};
-use crate::store::{self, Backup, Folder, Found, Hook, Lock, Paths, Save, Saved, Which};
+use crate::store::{
+    self, Aside, Backup, Before, Exposure, Folder, Found, Hook, KeptBackup, Lock, Mine, Outcome,
+    Paths, Save, Saved, Standing, VaultFile,
+};
 
 /// The most a vault's header, tag and checksum can add to its contents (both slots present):
 /// the contents may be at most [`MAX_FILE_BYTES`] minus this.
@@ -40,8 +43,12 @@ pub struct Vault {
     entries_len: usize,
     /// The file's bytes as this vault was opened or last saved (ciphertext, not secret).
     on_disk: Vec<u8>,
-    /// Opened from the backup because the vault file is damaged or missing.
-    recovered: bool,
+    /// Opened from the backup because the vault file is damaged or missing: what was in its place.
+    recovered: Option<Found>,
+    /// The version of a save whose outcome is unknown; the vault file may be it.
+    pending: Option<Written>,
+    /// The backup moved aside last ([`Vault::kept_backup`]).
+    kept_backup: Option<KeptBackup>,
     /// The next save replaces the backup with the new version too: a way to open the vault was
     /// removed or replaced, and the previous version still has it.
     retire_backup: bool,
@@ -54,13 +61,22 @@ pub struct Vault {
     keyring_key: Option<KeyringKey>,
     /// What the Secret Service must be told since the vault file got a new keyring slot (or
     /// lost it), until [`Vault::keyring_updated`].
-    keyring_written: Option<Written>,
+    keyring_written: Option<KeyringChange>,
 }
 
 /// A keyring change on disk that the Secret Service has not been told of yet.
-enum Written {
+enum KeyringChange {
     Store(KeyringKey),
     Delete,
+}
+
+/// A version that a save wrote, or may have written.
+struct Written {
+    generation: u64,
+    bytes: Vec<u8>,
+    keyring: Option<KeyringSlot>,
+    /// The key of `keyring`, when the vault file before it had another slot or none.
+    keyring_key: Option<KeyringKey>,
 }
 
 /// What [`Vault::rekey`] does with the keyring slot.
@@ -86,9 +102,9 @@ pub enum KeyringUpdate<'a> {
     Delete,
 }
 
-/// A vault just opened, and whether it had to be recovered from its backup.
+/// A vault just opened, and what the user has to know about its files.
 #[derive(Debug)]
-#[must_use = "a recovery must be shown to the user"]
+#[must_use = "a recovery or a kept backup must be shown to the user"]
 pub struct Opened {
     /// The unlocked vault.
     pub vault: Vault,
@@ -98,10 +114,23 @@ pub struct Opened {
     /// to delete such copies ([`Vault::damaged_copies`]) once the user has seen that the
     /// recovered vault holds what they need.
     pub recovery: Option<Recovery>,
-    /// `Some` when an interrupted change of the vault's keys (a crash after the vault file was
+    /// `Some` when a backup was moved aside because it may hold what the vault file does not: it says
+    /// it is newer, or it is another vault's, a newer Asya Connect's, or not readable. Tell the user,
+    /// above all about [`crate::KeptReason::Newer`]: the vault that was just opened is then probably
+    /// an older copy. A save can find such a backup too ([`Vault::kept_backup`]).
+    pub kept_backup: Option<KeptBackup>,
+    /// The vault's files that other users of this computer could open until now: a copy may have been
+    /// taken, so a password others may guess is worth changing.
+    pub exposed: Vec<Exposure>,
+    /// `Some` when temporary files of an interrupted save could not be removed. The vault is usable;
+    /// the next save tries again.
+    pub cleanup_error: Option<VaultError>,
+    /// `Some` when the backup could not be put in order: moving one aside that is to be kept failed,
+    /// or an interrupted change of the vault's keys (a crash after the vault file was
     /// replaced, before the backup was) left a backup that an old password or keyring key still
-    /// opens, and replacing it while opening failed with this error. The vault is usable and
-    /// stays dirty; the next [`Vault::save`] tries again. Show it like a failed save.
+    /// opens, and replacing it while opening failed with this error. The vault is usable; the next
+    /// [`Vault::save`] tries again, and after a key change the vault stays dirty for it. Show it like a
+    /// failed save.
     pub retire_error: Option<VaultError>,
 }
 
@@ -217,6 +246,43 @@ pub(crate) fn unlock_bytes(
     })
 }
 
+/// The error for a vault file that `error` kept from opening: when the backup says it is a later
+/// version of the same vault, that too. The backup's word is not proved, so it only adds to the
+/// message.
+fn or_older_than_backup(
+    error: VaultError,
+    paths: &Paths,
+    bytes: &[u8],
+    policy: Policy,
+) -> VaultError {
+    if !matches!(
+        error,
+        VaultError::WrongPassword | VaultError::WrongKeyringKey | VaultError::NoKeyringSlot
+    ) {
+        return error;
+    }
+    let header = |bytes: &[u8]| {
+        format::parse(bytes, policy)
+            .ok()
+            .map(|parsed| parsed.header)
+    };
+    let Ok(Found::Bytes(backup)) = store::read(paths, VaultFile::Backup) else {
+        return error;
+    };
+    match (header(bytes), header(&backup)) {
+        (Some(vault), Some(backup))
+            if backup.vault_id == vault.vault_id && backup.generation > vault.generation =>
+        {
+            VaultError::OlderThanBackup {
+                error: Box::new(error),
+                vault_generation: vault.generation,
+                backup_generation: backup.generation,
+            }
+        }
+        _ => error,
+    }
+}
+
 impl Vault {
     /// Creates a new, empty vault at `path`, protected by `password`, and writes it.
     ///
@@ -228,7 +294,8 @@ impl Vault {
     ///
     /// # Errors
     /// [`VaultError::AlreadyExists`] when a vault or its backup is already there (it is never
-    /// overwritten), [`VaultError::EmptyPassword`], [`VaultError::UnsafeFolder`],
+    /// overwritten), [`VaultError::SaveUnknown`] when the disk stopped answering as the file got its
+    /// name, [`VaultError::EmptyPassword`], [`VaultError::UnsafeFolder`],
     /// [`VaultError::NoPrivateDisk`], [`VaultError::NotAFile`],
     /// [`VaultError::InUse`], [`VaultError::NotEnoughMemory`], [`VaultError::OutOfMemory`],
     /// [`VaultError::Random`], [`VaultError::Io`].
@@ -283,7 +350,9 @@ impl Vault {
             contents,
             entries_len: 0,
             on_disk: bytes,
-            recovered: false,
+            recovered: None,
+            pending: None,
+            kept_backup: None,
             retire_backup: false,
             dirty: false,
             saved,
@@ -301,11 +370,14 @@ impl Vault {
     ///
     /// Opening also finishes what an interrupted save left: its temporary files are removed, and
     /// a backup that a replaced password or keyring key still opens is replaced
-    /// ([`Opened::retire_error`]).
+    /// ([`Opened::retire_error`]). A backup that may hold what the vault file does not is moved aside
+    /// ([`Opened::kept_backup`]), and files others could open become the user's alone
+    /// ([`Opened::exposed`]).
     ///
     /// # Errors
     /// [`VaultError::NotFound`] (no vault file and no backup, or no folder; nothing is created
-    /// then), [`VaultError::WrongPassword`],
+    /// then), [`VaultError::WrongPassword`], [`VaultError::OlderThanBackup`] (the password is wrong for
+    /// the vault file, and its backup says it is newer),
     /// [`VaultError::EmptyPassword`], [`VaultError::Damaged`] (with what became of the backup),
     /// [`VaultError::UnsupportedVersion`] (the file is left untouched and the backup is not
     /// tried), [`VaultError::KdfParamsRejected`], [`VaultError::UnsafeFolder`],
@@ -339,44 +411,34 @@ impl Vault {
             return Err(VaultError::NotFound);
         }
         let lock = store::lock(&paths)?;
-        let damage = match store::read(&paths, Which::Vault)? {
+        let (found, damage) = match store::read(&paths, VaultFile::Vault)? {
             Found::Bytes(bytes) => match unlock_bytes(&bytes, unlock, policy) {
                 Ok(unlocked) => {
-                    store::remove_stale(&paths)?;
-                    let mut vault =
-                        Self::from_unlocked(paths, lock, policy, unlocked, bytes, false);
-                    let retire_error = vault.finish_retiring().err();
-                    return Ok(Opened {
-                        vault,
-                        recovery: None,
-                        retire_error,
-                    });
+                    let vault = Self::from_unlocked(paths, lock, policy, unlocked, bytes, None);
+                    return Ok(vault.opened(None));
                 }
-                Err(VaultError::Damaged { damage, .. }) => damage,
-                Err(other) => return Err(other),
+                Err(VaultError::Damaged { damage, .. }) => (Found::Bytes(bytes), damage),
+                Err(error) => return Err(or_older_than_backup(error, &paths, &bytes, policy)),
             },
             Found::Missing => {
                 if !store::backup_exists(&paths)? {
                     return Err(VaultError::NotFound);
                 }
-                Damage::Missing
+                (Found::Missing, Damage::Missing)
             }
-            Found::TooLarge => Damage::TooLarge,
+            Found::TooLarge => (Found::TooLarge, Damage::TooLarge),
         };
 
-        let backup = match store::read(&paths, Which::Backup) {
+        let backup = match store::read(&paths, VaultFile::Backup) {
             Ok(Found::Bytes(bytes)) => match unlock_bytes(&bytes, unlock, policy) {
                 Ok(unlocked) => {
-                    store::remove_stale(&paths)?;
                     let backup_generation = unlocked.header.generation;
-                    return Ok(Opened {
-                        vault: Self::from_unlocked(paths, lock, policy, unlocked, bytes, true),
-                        recovery: Some(Recovery {
-                            damage,
-                            backup_generation,
-                        }),
-                        retire_error: None,
-                    });
+                    let vault =
+                        Self::from_unlocked(paths, lock, policy, unlocked, bytes, Some(found));
+                    return Ok(vault.opened(Some(Recovery {
+                        damage,
+                        backup_generation,
+                    })));
                 }
                 Err(error) => BackupOutcome::Failed(Box::new(error)),
             },
@@ -389,29 +451,61 @@ impl Vault {
         Err(VaultError::Damaged { damage, backup })
     }
 
-    /// After a clean open: when the backup still has a way to open the vault that the vault
-    /// file no longer has (a crash came after a password change, a key rotation or a keyring
-    /// slot's removal or replacement had replaced the vault file, before it replaced the
-    /// backup), or the backup cannot be read as this vault's (unless a newer Asya Connect wrote
-    /// it), retires it now by saving.
+    /// Puts the files of a vault that just opened in order. None of it keeps the vault from opening:
+    /// what fails is told.
+    fn opened(mut self, recovery: Option<Recovery>) -> Opened {
+        let exposed = store::close_to_others(&self.paths);
+        let cleanup_error = store::remove_stale(&self.paths).err();
+        // After a recovery the backup is the version that was opened.
+        let retire_error = match recovery {
+            Some(_) => None,
+            None => self.settle_backup().err(),
+        };
+        Opened {
+            kept_backup: self.kept_backup.clone(),
+            vault: self,
+            recovery,
+            exposed,
+            cleanup_error,
+            retire_error,
+        }
+    }
+
+    /// The version on disk, to judge the backup by.
+    fn mine(&self) -> Mine<'_> {
+        Mine {
+            vault_id: self.header.vault_id,
+            generation: self.header.generation,
+            policy: self.policy,
+            bytes: &self.on_disk,
+        }
+    }
+
+    /// After a clean open: a backup that may hold what the vault file does not is moved aside, without
+    /// a save. One that still has a way to open the vault that the vault file no longer has (a crash
+    /// came after a password change, a key rotation or a keyring slot's removal or replacement had
+    /// replaced the vault file, before it replaced the backup) is retired now by saving, and so is a
+    /// damaged one.
     ///
     /// A keyring slot that the vault file has and the backup lacks is no reason: adding one
     /// keeps the previous version as the backup.
-    fn finish_retiring(&mut self) -> Result<(), VaultError> {
-        let stale = match store::read(&self.paths, Which::Backup) {
-            Ok(Found::Missing) => false,
-            Ok(Found::Bytes(bytes)) => match format::parse(&bytes, self.policy) {
-                Ok(parsed) => {
-                    let (old, now) = (&parsed.header, &self.header);
-                    old.vault_id != now.vault_id
-                        || old.password != now.password
-                        || (old.keyring.is_some() && old.keyring != now.keyring)
-                }
-                // A newer Asya Connect's file is never overwritten by this one.
-                Err(VaultError::UnsupportedVersion { .. }) => false,
-                Err(_) => true,
-            },
-            Ok(Found::TooLarge) | Err(_) => true,
+    fn settle_backup(&mut self) -> Result<(), VaultError> {
+        let standing = store::standing(&self.paths, &self.mine())?;
+        let stale = match standing {
+            Standing::Missing | Standing::Same => false,
+            Standing::Older(old) => {
+                old.password != self.header.password
+                    || (old.keyring.is_some() && old.keyring != self.header.keyring)
+            }
+            Standing::Damaged => true,
+            Standing::Keep(reason) => {
+                return store::keep_backup(
+                    &self.paths,
+                    reason,
+                    &mut |_| Ok(()),
+                    &mut self.kept_backup,
+                );
+            }
         };
         if !stale {
             return Ok(());
@@ -427,7 +521,7 @@ impl Vault {
         policy: Policy,
         unlocked: Unlocked,
         on_disk: Vec<u8>,
-        recovered: bool,
+        recovered: Option<Found>,
     ) -> Self {
         Self {
             paths,
@@ -439,10 +533,12 @@ impl Vault {
             contents: unlocked.contents,
             entries_len: unlocked.entries_len,
             on_disk,
-            recovered,
             retire_backup: false,
             // A recovered vault is dirty, so the next save repairs the vault file.
-            dirty: recovered,
+            dirty: recovered.is_some(),
+            recovered,
+            pending: None,
+            kept_backup: None,
             saved: Saved::Confirmed,
             keyring_key: None,
             keyring_written: None,
@@ -982,7 +1078,9 @@ impl Vault {
     /// It is set when the vault file on disk gets the change, which is after a successful
     /// [`Vault::save`] and also after a failed one that had already replaced the vault file (a
     /// failure flushing the folder or replacing the backup): so a new keyring key is never lost
-    /// while the vault file needs it. It stays set, through later saves, until
+    /// while the vault file needs it. When it could not be seen whether the vault file was replaced
+    /// ([`VaultError::SaveUnknown`]), the next save finds out, and the key is handed over then. It
+    /// stays set, through later saves, until
     /// [`Vault::keyring_updated`] says the Secret Service holds the change. A key stored after a
     /// failed save, or after one that is [`Saved::Unconfirmed`], may not be durable on disk yet;
     /// if the system then crashes, the vault file can come back as the version before it, which
@@ -993,8 +1091,8 @@ impl Vault {
     #[must_use]
     pub fn keyring_update(&self) -> Option<KeyringUpdate<'_>> {
         self.keyring_written.as_ref().map(|written| match written {
-            Written::Store(key) => KeyringUpdate::Store(key),
-            Written::Delete => KeyringUpdate::Delete,
+            KeyringChange::Store(key) => KeyringUpdate::Store(key),
+            KeyringChange::Delete => KeyringUpdate::Delete,
         })
     }
 
@@ -1013,8 +1111,13 @@ impl Vault {
     ///
     /// On an error the vault file on disk is a complete version, the previous one or (when the
     /// failure came after it was replaced: flushing the folder, retiring the backup) the new
-    /// one, and this vault keeps its changes, so the save can be tried again. A new keyring key
+    /// one, and this vault keeps its changes, so the save can be tried again. An error from replacing
+    /// the vault file is not believed: the file is read, and if it is the new version the save goes on.
+    /// Only when that cannot be seen is it [`VaultError::SaveUnknown`]. A new keyring key
     /// is handed over as soon as the vault file has it ([`Vault::keyring_update`]).
+    ///
+    /// A backup that may hold what the vault file does not is moved aside, never overwritten
+    /// ([`Vault::kept_backup`]): look at it after each save, failed ones too.
     ///
     /// Returns whether the save is known to outlive a power cut in the seconds after it; when
     /// nothing changed, what [`Vault::saved`] says. After a change of the password or of automatic
@@ -1023,7 +1126,8 @@ impl Vault {
     ///
     /// # Errors
     /// [`VaultError::ChangedOnDisk`] when something else wrote the vault file since it was
-    /// opened (nothing is written), [`VaultError::TooLarge`], [`VaultError::Random`],
+    /// opened (it is not touched; a moment remains between the last look and the rename),
+    /// [`VaultError::SaveUnknown`], [`VaultError::TooLarge`], [`VaultError::Random`],
     /// [`VaultError::NotAFile`] (a folder in the backup's place), [`VaultError::Io`] (a full
     /// disk is `Io` at [`crate::IoStep::WriteTemp`] or [`crate::IoStep::SyncTemp`]).
     pub fn save(&mut self) -> Result<Saved, VaultError> {
@@ -1034,41 +1138,62 @@ impl Vault {
         if !self.dirty {
             return Ok(self.saved);
         }
+        self.find_pending()?;
         let mut header = self.header.clone();
-        header.generation = header.generation.saturating_add(1);
+        // Above a version that may still appear too, so that no two versions have one number.
+        header.generation = self
+            .pending
+            .as_ref()
+            .map_or(header.generation, |pending| pending.generation)
+            .saturating_add(1);
         let mut plaintext = contents::encode(&self.contents)?;
         let bytes = format::encode(&header, &crypto::random()?, &self.vault_key, &mut plaintext)?;
         drop(plaintext);
-        let backup = if self.retire_backup {
-            Backup::New
-        } else if self.recovered {
-            Backup::Keep
-        } else {
-            Backup::Previous(&self.on_disk)
-        };
         let plan = Save {
             new: &bytes,
-            expected: (!self.recovered).then_some(self.on_disk.as_slice()),
-            backup,
+            before: match &self.recovered {
+                None => Before::Version(&self.on_disk),
+                Some(found) => Before::Damaged(found),
+            },
+            pending: self
+                .pending
+                .as_ref()
+                .map(|pending| pending.bytes.as_slice()),
+            mine: self.mine(),
+            backup: if self.retire_backup {
+                Backup::New
+            } else if self.recovered.is_some() {
+                Backup::Keep
+            } else {
+                Backup::Previous(&self.on_disk)
+            },
         };
-        let result = store::save(&self.paths, &plan, hook);
-        let replaced = match &result {
-            Ok(_) => true,
-            Err(failed) => failed.replaced,
+        let mut kept = None;
+        let result = store::save(&self.paths, &plan, hook, &mut kept);
+        if kept.is_some() {
+            self.kept_backup = kept;
+        }
+        let outcome = match &result {
+            Ok(_) => Outcome::Saved,
+            Err(failed) => failed.outcome,
         };
-        if replaced {
-            // The new version is the vault file now; later saves compare against it.
-            if header.keyring != self.disk_keyring {
-                // A changed slot that is present was made by this vault, which kept its key.
-                self.keyring_written = match header.keyring {
-                    Some(_) => self.keyring_key.take().map(Written::Store),
-                    None => Some(Written::Delete),
-                };
-                self.disk_keyring.clone_from(&header.keyring);
+        if outcome != Outcome::NotSaved {
+            let written = Written {
+                generation: header.generation,
+                bytes,
+                // A copy: this vault keeps its own until the slot is seen on disk.
+                keyring_key: self
+                    .keyring_key
+                    .as_ref()
+                    .filter(|_| header.keyring != self.disk_keyring)
+                    .and_then(|key| KeyringKey::from_bytes(key.expose_secret()).ok()),
+                keyring: header.keyring,
+            };
+            if outcome == Outcome::Saved {
+                self.is_on_disk(written);
+            } else {
+                self.pending = Some(written);
             }
-            self.header = header;
-            self.on_disk = bytes;
-            self.recovered = false;
         }
         match result {
             Ok(saved) => {
@@ -1083,6 +1208,68 @@ impl Vault {
         }
     }
 
+    /// Looks whether the version of a save whose outcome was unknown is the vault file now. If it is
+    /// not, it may still become so, and the next save takes it for ours then.
+    fn find_pending(&mut self) -> Result<(), VaultError> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        if let Found::Bytes(bytes) = store::read(&self.paths, VaultFile::Vault)?
+            && bytes == pending.bytes
+            && let Some(pending) = self.pending.take()
+        {
+            self.is_on_disk(pending);
+        }
+        Ok(())
+    }
+
+    /// Takes a version that a save wrote for the vault file: later saves compare against it, and the
+    /// Secret Service must be told when its keyring slot is another one. The keys may have been
+    /// changed again since it was written; those changes stay, for the next save.
+    fn is_on_disk(&mut self, written: Written) {
+        if written.keyring != self.disk_keyring {
+            // A changed slot that is present was made by this vault, which kept its key.
+            self.keyring_written = match &written.keyring {
+                Some(_) => written.keyring_key.map(KeyringChange::Store),
+                None => Some(KeyringChange::Delete),
+            };
+            self.disk_keyring = written.keyring;
+        }
+        if self.header.keyring == self.disk_keyring {
+            self.keyring_key = None;
+        }
+        self.header.generation = written.generation;
+        self.on_disk = written.bytes;
+        self.recovered = None;
+        self.pending = None;
+    }
+
+    /// The backup that was moved aside last since this vault was opened, while opening or by a save,
+    /// because it may hold what the vault file does not. The interface tells the user once.
+    #[must_use]
+    pub const fn kept_backup(&self) -> Option<&KeptBackup> {
+        self.kept_backup.as_ref()
+    }
+
+    /// The backups that were ever moved aside (`<vault>.kept-*`), sorted by name. Each still opens with
+    /// the password (or keyring key) it had then: the interface offers to delete them with
+    /// [`Vault::remove_kept_copy`] once the user has seen what is in them.
+    ///
+    /// # Errors
+    /// [`VaultError::Io`] when the folder cannot be listed.
+    pub fn kept_copies(&self) -> Result<Vec<PathBuf>, VaultError> {
+        store::copies_aside(&self.paths, Aside::Kept)
+    }
+
+    /// Deletes one of [`Vault::kept_copies`]. Returns whether `path` was one of them; any other path is
+    /// left alone.
+    ///
+    /// # Errors
+    /// [`VaultError::Io`].
+    pub fn remove_kept_copy(&self, path: &Path) -> Result<bool, VaultError> {
+        store::remove_aside(&self.paths, Aside::Kept, path)
+    }
+
     /// The copies of damaged vault files that saves after a recovery moved aside
     /// (`<vault>.damaged-*`), sorted by name. Each still opens with the password (or keyring
     /// key) it had then, and holds the contents of then: the interface offers to delete them
@@ -1091,7 +1278,7 @@ impl Vault {
     /// # Errors
     /// [`VaultError::Io`] when the folder cannot be listed.
     pub fn damaged_copies(&self) -> Result<Vec<PathBuf>, VaultError> {
-        store::damaged_copies(&self.paths)
+        store::copies_aside(&self.paths, Aside::Damaged)
     }
 
     /// Deletes one of [`Vault::damaged_copies`]. Returns whether `path` was one of them; any
@@ -1100,7 +1287,7 @@ impl Vault {
     /// # Errors
     /// [`VaultError::Io`].
     pub fn remove_damaged_copy(&self, path: &Path) -> Result<bool, VaultError> {
-        store::remove_damaged(&self.paths, path)
+        store::remove_aside(&self.paths, Aside::Damaged, path)
     }
 
     /// Locks the vault: wipes the vault key and every decrypted secret and releases the lock
@@ -1116,10 +1303,10 @@ impl Vault {
 }
 
 impl fmt::Debug for Vault {
-    /// The path, identity, generation and entry count: no key, no secret, no entry name.
+    /// The identity, generation and entry count: no key, no secret, no entry name, and no path, which
+    /// can hold the user's name.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Vault")
-            .field("path", &self.paths.main)
             .field("vault_id", &self.header.vault_id)
             .field("generation", &self.header.generation)
             .field("entries", &self.contents.entries.len())

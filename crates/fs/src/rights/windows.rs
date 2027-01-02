@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::{Role, Say, say};
-use crate::entry::{Entry, EntryKind, Rights};
+use crate::entry::{Entry, EntryKind, Others, Rights};
 use crate::error::{FsError, Unsafe, UnsafeWhy};
 use crate::file::{Dir, from_io, open_to_look};
 use crate::name::FileName;
@@ -150,6 +150,29 @@ pub(crate) fn tighten(dir: &Dir, path: &Path) -> Result<(), FsError> {
     match say(dir)? {
         Say::Checked => make_private(dir.handle(), EntryKind::Folder, path),
         Say::Nothing => Ok(()),
+    }
+}
+
+/// What others can do with the file `name`, which was just seen to be one.
+pub(crate) fn others(dir: &Dir, name: &FileName, path: &Path) -> Result<Others, FsError> {
+    if say(dir)? == Say::Nothing {
+        // The server's users are not this computer's.
+        return Ok(Others::Nothing);
+    }
+    could(
+        &security_of(dir.entry(name, 0)?.as_handle())?,
+        &Sid::me()?,
+        path,
+    )
+}
+
+/// What a file's owner and access list let others do. Without a list, everybody does everything.
+fn could(security: &Security, me: &Sid, path: &Path) -> Result<Others, FsError> {
+    match judge(security, me, Role::Private)? {
+        Some(UnsafeWhy::OtherOwner) => Err(Unsafe::error(path, UnsafeWhy::OtherOwner)),
+        Some(_) => Ok(Others::Write),
+        None if is_private(security, me)? => Ok(Others::Nothing),
+        None => Ok(Others::Read),
     }
 }
 
@@ -486,6 +509,36 @@ mod tests {
             };
             assert_eq!(judged(&none, role), Some(UnsafeWhy::NoAccessList));
         }
+    }
+
+    #[test]
+    fn what_others_could_do_with_a_file() {
+        let asked = |security: &Security| could(security, &me(), Path::new("file"));
+        let mine = entry(0, 0, ALL, &me());
+        for (theirs, wanted) in [
+            (None, Others::Nothing),
+            (Some(entry(1, 0, ALL, &users())), Others::Nothing),
+            (Some(entry(0, 0, READ, &users())), Others::Read),
+            (Some(entry(0, 0, MODIFY, &users())), Others::Write),
+            // To append is to change; `WRITE_DAC` is every right.
+            (
+                Some(entry(0, 0, FILE_ADD_SUBDIRECTORY, &users())),
+                Others::Write,
+            ),
+            (Some(entry(0, 0, WRITE_DAC, &users())), Others::Write),
+        ] {
+            let list: Vec<_> = std::iter::once(mine.clone()).chain(theirs).collect();
+            assert_eq!(asked(&security(&me(), &list)).unwrap(), wanted);
+            assert!(matches!(
+                asked(&security(&users(), &list)),
+                Err(FsError::Unsafe(_))
+            ));
+        }
+        let none = Security {
+            list: None,
+            ..security(&me(), &[])
+        };
+        assert_eq!(asked(&none).unwrap(), Others::Write);
     }
 
     #[test]

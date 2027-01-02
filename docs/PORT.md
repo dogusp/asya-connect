@@ -730,6 +730,10 @@ to which every name is relative, `write` by a temporary file and a rename, `rena
 - **A write is never reported as failed once the rename has happened.** `Written` says apart whether the folder was flushed:
   `Done`, `NotOffered` (always on Windows) or `Failed`.
 - **A process opens a lock file once** (`HeldHere`): on NFS, closing a second descriptor drops the first one's lock.
+- **`Folder::others`** says what other users could do with a file before `secure` takes it away: a file they could write to may hold what they wrote.
+- **`place_of`** says `dangling` for a link to nothing anywhere on the way, not only at the end.
+- **A private folder is made only after the nearest existing folder above it was checked.**
+- **No `Debug` form holds a path**, as it can hold the user's name.
 - **The calls block**, so they run on the blocking pool.
 - **macOS:** disks that keep no rights are refused for private folders, as on Windows; the groups `wheel` and `admin` are trusted for
   programs and for the folders above ours.
@@ -740,7 +744,7 @@ The crates keep what is theirs: the vault its save steps and hooks, state its da
 
 - **Windows, private:** made with `CreateDirectoryW`/`CreateFileW` and the access list `D:P(A;OICI;FA;;;<user SID>)(A;OICI;FA;;;SY)`: protected, nothing from above, the files take it from the folder. Checked through an open handle with
   `GetSecurityInfo`: owner is the user, Administrators, SYSTEM or `TrustedInstaller` (it owns `C:\`); nobody else has a right to write. In the folders above ours others may add files, as `C:\` allows, but not rename or delete. "Write" is the mask of OpenSSH for Windows [w32-perm]. A list that is missing means
-  everybody, and is refused. FAT and exFAT have no lists (`FILE_PERSISTENT_ACLS` missing in `GetVolumeInformationByHandleW`): the vault and the state refuse such a disk, a source may be there.
+  everybody, and is refused. FAT and exFAT have no lists (`FILE_PERSISTENT_ACLS` missing in `GetVolumeInformationByHandleW`): the vault, the state and the known hosts refuse such a disk, on Linux and macOS too; a source may be there.
 - **Windows, opening:** `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` and, for sources, `NtCreateFile` relative to the folder as in 3.3; symbolic links and junctions are refused, while files of OneDrive and deduplicated ones, which are reparse points too, can be read. The access lists of a network share name the server's users and are not checked. Files are opened with all three kinds of sharing, or nobody
   could replace them meanwhile.
 - **Windows, replacing:** temporary file, `FlushFileBuffers`, then `SetFileInformationByHandle(FileRenameInfoEx)` with `REPLACE_IF_EXISTS | POSIX_SEMANTICS`, which replaces a file that others have open. Where the disk does not know it (FAT, some

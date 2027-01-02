@@ -17,7 +17,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use asya_connect_fs::{
-    EntryKind, FileName, Folder, FsError, Privacy, Replace, Synced, check_program, home,
+    EntryKind, FileName, Folder, FsError, Others, Privacy, Replace, Synced, check_program, home,
 };
 use common::{MAX, name, names, private, text};
 
@@ -231,6 +231,26 @@ fn device_names_are_ordinary_files_here() {
 }
 
 /// The user's own profile, and everything above it, is as Windows makes it.
+#[test]
+fn what_others_could_do_with_a_file_is_told_before_it_is_taken_away() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = private(root.path());
+    for (right, wanted) in [("R", Others::Read), ("M", Others::Write)] {
+        let _ = folder.write(&name("file"), b"", Replace::Existing).unwrap();
+        assert_eq!(folder.others(&name("file")).unwrap(), Some(Others::Nothing));
+        // `S-1-1-0` is everybody, whose name depends on the language.
+        let status = Command::new("icacls")
+            .arg(root.path().join("file"))
+            .args(["/grant", &format!("*S-1-1-0:{right}")])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(folder.others(&name("file")).unwrap(), Some(wanted));
+        assert!(folder.secure(&name("file")).unwrap());
+        assert_eq!(folder.others(&name("file")).unwrap(), Some(Others::Nothing));
+    }
+}
+
 #[test]
 fn a_folder_in_the_users_profile_is_private() {
     let profile = tempfile::tempdir_in(home().unwrap()).unwrap();

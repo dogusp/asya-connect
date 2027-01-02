@@ -10,7 +10,7 @@
 //!   certificate's CA signature over the exact bytes received.
 //! - [`KnownHosts::snapshot`] reads the files (each at most [`MAX_FILE_SIZE`] bytes, lines at
 //!   most [`MAX_LINE_LENGTH`]); [`Snapshot::check`] gives a [`Verdict`]: known, unknown (ask),
-//!   changed (stop, with the saved keys), revoked (stop). The rules are OpenSSH 10.6p1's:
+//!   changed (stop, with the saved keys), revoked (stop), our own file damaged (stop). The rules are OpenSSH 10.6p1's:
 //!   plain and hashed names, `*` and `?` wildcards, `!` negation, `[host]:port`,
 //!   `@cert-authority` (only for certificates), `@revoked` (always wins). A host certificate is
 //!   checked for its CA, validity window, principals, critical options and CA signature
@@ -29,7 +29,7 @@
 //! - [`PublicKey::fingerprint`] prints like `ssh-keygen -l`: `SHA256:` and unpadded Base64.
 //!
 //! Asya Connect's own file is used only where nobody else can change it
-//! ([`KnownHostsError::UnsafeFolder`]). Everything is the same on Linux, Windows and macOS, files
+//! ([`KnownHostsError::UnsafeFolder`], [`KnownHostsError::UnsafeFile`]). Everything is the same on Linux, Windows and macOS, files
 //! being `asya-connect-fs`; only the system's known hosts are in another place and believed on
 //! other terms, one file per system in `system`.
 //!
@@ -78,6 +78,6 @@ pub use known_hosts::{
 };
 pub use krl::MAX_REVOKED_KEYS_FILE;
 pub use store::{
-    CertificateOutcome, Check, EntryRef, KnownHosts, RevokedKey, SavedKey, SkippedLine, Snapshot,
-    Source, Target, TrustedBy, UnreadFile, Verdict,
+    CertificateOutcome, Check, EntryRef, KnownHosts, RevokedKey, Saved, SavedKey, SkippedLine,
+    Snapshot, Source, Target, TrustedBy, UnreadFile, Verdict, Written,
 };

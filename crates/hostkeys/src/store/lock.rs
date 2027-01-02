@@ -47,6 +47,8 @@ use std::time::{Duration, Instant};
 
 use asya_connect_fs::{FileName, Folder, FsError, LockFile};
 
+use crate::error::source_of;
+
 /// How long a writer waits for the others, threads and processes together, before giving up
 /// with [`Failure::Busy`].
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -219,7 +221,7 @@ fn open(folder: &Folder, name: &FileName) -> Result<LockFile, Failure> {
         // Another part of this process is at it. Only the holder of the turn is, so this does not
         // happen with one queue; whoever it is will let it go.
         FsError::HeldHere => Failure::Busy,
-        error => Failure::Io(error.into()),
+        error => Failure::Io(source_of(error)),
     })
 }
 
@@ -283,7 +285,7 @@ fn wait_for_files(waiting: Waiting, abandoned: &AtomicBool) -> Option<Outcome> {
         Err(error) => {
             drop(lock);
             drop(turn);
-            Some(Outcome::Failed(error.into()))
+            Some(Outcome::Failed(source_of(error)))
         }
     }
 }

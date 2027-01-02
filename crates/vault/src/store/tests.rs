@@ -14,6 +14,26 @@ fn none() -> impl FnMut(IoStep) -> io::Result<()> {
     |_| Ok(())
 }
 
+/// A save of `new` over `old`. None of these bytes are a vault's.
+fn saving<'a>(new: &'a [u8], old: &'a [u8], backup: Backup<'a>) -> Save<'a> {
+    Save {
+        new,
+        before: Before::Version(old),
+        pending: None,
+        mine: mine(old),
+        backup,
+    }
+}
+
+fn mine(bytes: &[u8]) -> Mine<'_> {
+    Mine {
+        vault_id: VaultId([0; 16]),
+        generation: 5,
+        policy: Policy::TestVectors,
+        bytes,
+    }
+}
+
 fn open_paths(path: &Path) -> Result<Paths, VaultError> {
     Paths::open(path, Folder::Create)
 }
@@ -120,27 +140,19 @@ fn save_keeps_the_previous_version_and_notices_changes() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("v")).unwrap();
     create(&paths, b"one", &mut none()).unwrap();
-    let plan = Save {
-        new: b"two",
-        expected: Some(b"one"),
-        backup: Backup::Previous(b"one"),
-    };
-    save(&paths, &plan, &mut none()).unwrap();
+    let plan = saving(b"two", b"one", Backup::Previous(b"one"));
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
     assert_eq!(fs::read(&paths.main).unwrap(), b"two");
     assert_eq!(fs::read(paths.backup()).unwrap(), b"one");
 
     // Something else wrote the file: nothing is written.
     fs::write(&paths.main, b"other").unwrap();
-    let plan = Save {
-        new: b"three",
-        expected: Some(b"two"),
-        backup: Backup::Previous(b"two"),
-    };
+    let plan = saving(b"three", b"two", Backup::Previous(b"two"));
     assert!(matches!(
-        save(&paths, &plan, &mut none()),
+        save(&paths, &plan, &mut none(), &mut None),
         Err(Failed {
             error: VaultError::ChangedOnDisk,
-            replaced: false
+            outcome: Outcome::NotSaved
         })
     ));
     assert_eq!(fs::read(&paths.main).unwrap(), b"other");
@@ -148,10 +160,10 @@ fn save_keeps_the_previous_version_and_notices_changes() {
     // Removed: also a change.
     fs::remove_file(&paths.main).unwrap();
     assert!(matches!(
-        save(&paths, &plan, &mut none()),
+        save(&paths, &plan, &mut none(), &mut None),
         Err(Failed {
             error: VaultError::ChangedOnDisk,
-            replaced: false
+            outcome: Outcome::NotSaved
         })
     ));
 }
@@ -162,12 +174,12 @@ fn save_after_recovery_moves_the_damaged_file_aside() {
     let paths = open_paths(&dir.path().join("v")).unwrap();
     fs::write(&paths.main, b"damaged").unwrap();
     fs::write(paths.backup(), b"good").unwrap();
+    let found = Found::Bytes(b"damaged".to_vec());
     let plan = Save {
-        new: b"repaired",
-        expected: None,
-        backup: Backup::Keep,
+        before: Before::Damaged(&found),
+        ..saving(b"repaired", b"good", Backup::Keep)
     };
-    save(&paths, &plan, &mut none()).unwrap();
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
     assert_eq!(fs::read(&paths.main).unwrap(), b"repaired");
     assert_eq!(fs::read(paths.backup()).unwrap(), b"good");
     let aside: Vec<_> = fs::read_dir(dir.path())
@@ -184,12 +196,8 @@ fn save_with_a_new_backup_leaves_no_previous_version() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("v")).unwrap();
     create(&paths, b"old", &mut none()).unwrap();
-    let plan = Save {
-        new: b"new",
-        expected: Some(b"old"),
-        backup: Backup::New,
-    };
-    save(&paths, &plan, &mut none()).unwrap();
+    let plan = saving(b"new", b"old", Backup::New);
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
     assert_eq!(fs::read(&paths.main).unwrap(), b"new");
     assert_eq!(fs::read(paths.backup()).unwrap(), b"new");
 }
@@ -201,12 +209,8 @@ fn leftover_temporary_files_do_not_block_a_save() {
     create(&paths, b"one", &mut none()).unwrap();
     fs::write(paths.temp(), b"stale").unwrap();
     fs::write(paths.backup_temp(), b"stale").unwrap();
-    let plan = Save {
-        new: b"two",
-        expected: Some(b"one"),
-        backup: Backup::Previous(b"one"),
-    };
-    save(&paths, &plan, &mut none()).unwrap();
+    let plan = saving(b"two", b"one", Backup::Previous(b"one"));
+    save(&paths, &plan, &mut none(), &mut None).unwrap();
     assert_eq!(fs::read(&paths.main).unwrap(), b"two");
     assert!(!paths.temp().exists());
     assert!(!paths.backup_temp().exists());
@@ -219,9 +223,9 @@ fn damaged_files_never_replace_each_other() {
     // Three damaged versions moved aside within the same second keep three names.
     for content in [b"one", b"two", b"six"] {
         fs::write(&paths.main, content).unwrap();
-        move_damaged(&paths).unwrap();
+        move_aside(&paths, VaultFile::Vault, Aside::Damaged).unwrap();
     }
-    let copies = damaged_copies(&paths).unwrap();
+    let copies = copies_aside(&paths, Aside::Damaged).unwrap();
     assert_eq!(copies.len(), 3, "{copies:?}");
     let mut contents: Vec<Vec<u8>> = copies.iter().map(|c| fs::read(c).unwrap()).collect();
     contents.sort();
@@ -233,21 +237,24 @@ fn damaged_files_never_replace_each_other() {
     fs::write(dir.path().join("v.damaged-"), b"x").unwrap();
     fs::write(dir.path().join("w.damaged-1"), b"x").unwrap();
     fs::create_dir(dir.path().join("v.damaged-dir")).unwrap();
-    assert_eq!(damaged_copies(&paths).unwrap(), copies);
-    assert!(!remove_damaged(&paths, &dir.path().join("w.damaged-1")).unwrap());
+    assert_eq!(copies_aside(&paths, Aside::Damaged).unwrap(), copies);
+    assert!(!remove_aside(&paths, Aside::Damaged, &dir.path().join("w.damaged-1")).unwrap());
     assert!(dir.path().join("w.damaged-1").exists());
-    assert!(remove_damaged(&paths, &copies[0]).unwrap());
-    assert_eq!(damaged_copies(&paths).unwrap().len(), 2);
+    assert!(remove_aside(&paths, Aside::Damaged, &copies[0]).unwrap());
+    assert_eq!(copies_aside(&paths, Aside::Damaged).unwrap().len(), 2);
 }
 
 #[test]
 fn read_stops_past_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("big")).unwrap();
-    assert!(matches!(read(&paths, Which::Vault), Ok(Found::Missing)));
+    assert!(matches!(read(&paths, VaultFile::Vault), Ok(Found::Missing)));
     let file = File::create(&paths.main).unwrap();
     file.set_len(MAX_FILE_BYTES as u64 + 10).unwrap();
-    assert!(matches!(read(&paths, Which::Vault), Ok(Found::TooLarge)));
+    assert!(matches!(
+        read(&paths, VaultFile::Vault),
+        Ok(Found::TooLarge)
+    ));
 }
 
 #[test]
@@ -255,8 +262,8 @@ fn a_folder_in_a_files_place_is_named_and_kept() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("v")).unwrap();
     for (path, which) in [
-        (paths.main.clone(), Which::Vault),
-        (paths.backup(), Which::Backup),
+        (paths.main.clone(), VaultFile::Vault),
+        (paths.backup(), VaultFile::Backup),
     ] {
         fs::create_dir(&path).unwrap();
         match read(&paths, which) {
@@ -307,17 +314,197 @@ fn a_save_is_only_as_sure_as_its_least_sure_step() {
 fn a_failing_step_gives_the_systems_error_and_its_own_name() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("v")).unwrap();
-    let error = create(&paths, b"one", &mut |step| {
-        if step == IoStep::SyncFolder {
+    let error = create(&paths, b"one", &mut failing_at(IoStep::SyncTemp)).unwrap_err();
+    assert!(
+        matches!(&error, VaultError::Io { step: IoStep::SyncTemp, source }
+            if source.kind() == io::ErrorKind::StorageFull),
+        "{error:?}"
+    );
+}
+
+fn failing_at(wanted: IoStep) -> impl FnMut(IoStep) -> io::Result<()> {
+    move |step| {
+        if step == wanted {
             Err(io::ErrorKind::StorageFull.into())
         } else {
             Ok(())
         }
-    })
-    .unwrap_err();
-    assert!(
-        matches!(&error, VaultError::Io { step: IoStep::SyncFolder, source }
-            if source.kind() == io::ErrorKind::StorageFull),
-        "{error:?}"
-    );
+    }
+}
+
+/// The file has its name then: an error would say that no vault was made.
+#[test]
+fn a_new_vault_whose_folder_cannot_be_flushed_was_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    let saved = create(&paths, b"one", &mut failing_at(IoStep::SyncFolder)).unwrap();
+    assert_eq!(saved, Saved::Unconfirmed);
+    assert_eq!(fs::read(&paths.main).unwrap(), b"one");
+}
+
+/// A vault that appears while another one is being made is not overwritten.
+#[test]
+fn a_vault_that_came_while_one_was_made_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    let main = paths.main.clone();
+    let result = create(&paths, b"new", &mut |step| {
+        if step == IoStep::RenameVault {
+            fs::write(&main, b"theirs").unwrap();
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(VaultError::AlreadyExists)));
+    assert_eq!(fs::read(&paths.main).unwrap(), b"theirs");
+    assert!(!paths.temp().exists());
+}
+
+/// A rename that was done, and whose answer said it was not.
+#[test]
+fn an_error_from_the_rename_is_not_believed() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    let (temp, main) = (paths.temp(), paths.main.clone());
+    let mut done_all_the_same = |step: IoStep| {
+        if step == IoStep::RenameVault {
+            fs::rename(&temp, &main).unwrap();
+            return Err(io::Error::other("the answer was lost"));
+        }
+        Ok(())
+    };
+    create(&paths, b"one", &mut done_all_the_same).unwrap();
+    assert_eq!(fs::read(&paths.main).unwrap(), b"one");
+    let plan = saving(b"two", b"one", Backup::New);
+    save(&paths, &plan, &mut done_all_the_same, &mut None).unwrap();
+    assert_eq!(fs::read(&paths.main).unwrap(), b"two");
+    // It went on to what comes after the rename.
+    assert_eq!(fs::read(paths.backup()).unwrap(), b"two");
+}
+
+#[test]
+fn what_an_error_from_the_rename_means_is_seen_in_the_file() {
+    let old = Found::Bytes(b"old".to_vec());
+    let new = Found::Bytes(b"new".to_vec());
+    let other = Found::Bytes(b"other".to_vec());
+    let plain = || FsError::Io(io::Error::other("x"));
+    let unreachable = || FsError::Unreachable(io::Error::other("x"));
+    let two_names = || FsError::TwoNames(io::Error::other("x"));
+    for (error, now, wanted) in [
+        (plain(), Some(&old), Outcome::NotSaved),
+        (plain(), Some(&new), Outcome::Saved),
+        (plain(), Some(&other), Outcome::Unknown),
+        (plain(), None, Outcome::Unknown),
+        // The server may still do it.
+        (unreachable(), Some(&old), Outcome::Unknown),
+        (unreachable(), Some(&new), Outcome::Saved),
+        (unreachable(), None, Outcome::Unknown),
+        (two_names(), Some(&old), Outcome::Unknown),
+        (two_names(), Some(&new), Outcome::Saved),
+    ] {
+        let is_before = |found: &Found| matches!(found, Found::Bytes(bytes) if bytes == b"old");
+        assert_eq!(
+            after_rename(&error, now, b"new", is_before),
+            wanted,
+            "{error:?}"
+        );
+    }
+}
+
+/// Another program wrote the vault file while this one was writing its temporary files.
+#[test]
+fn a_version_that_came_during_the_save_is_not_overwritten() {
+    let found = Found::Bytes(b"damaged".to_vec());
+    for recovered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = open_paths(&dir.path().join("v")).unwrap();
+        let plan = if recovered {
+            fs::write(&paths.main, b"damaged").unwrap();
+            fs::write(paths.backup(), b"old").unwrap();
+            Save {
+                before: Before::Damaged(&found),
+                ..saving(b"new", b"old", Backup::Keep)
+            }
+        } else {
+            create(&paths, b"old", &mut none()).unwrap();
+            saving(b"new", b"old", Backup::Previous(b"old"))
+        };
+        let main = paths.main.clone();
+        let failed = save(
+            &paths,
+            &plan,
+            &mut |step| {
+                if step == IoStep::SyncTemp {
+                    fs::write(&main, b"theirs").unwrap();
+                }
+                Ok(())
+            },
+            &mut None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(failed.error, VaultError::ChangedOnDisk),
+            "{failed:?}"
+        );
+        assert_eq!(failed.outcome, Outcome::NotSaved);
+        assert_eq!(fs::read(&paths.main).unwrap(), b"theirs");
+        assert!(!paths.temp().exists() && !paths.backup_temp().exists());
+    }
+}
+
+/// After a recovery only the file that was found damaged is moved aside.
+#[test]
+fn a_file_put_back_after_a_recovery_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    fs::write(paths.backup(), b"good").unwrap();
+    for (found, now, fine) in [
+        (Found::Missing, None, true),
+        (Found::Missing, Some("restored"), false),
+        (Found::Bytes(b"damaged".to_vec()), Some("damaged"), true),
+        (Found::Bytes(b"damaged".to_vec()), None, true),
+        (Found::Bytes(b"damaged".to_vec()), Some("restored"), false),
+        (Found::TooLarge, Some("restored"), false),
+    ] {
+        let _ = fs::remove_file(&paths.main);
+        if let Some(now) = now {
+            fs::write(&paths.main, now).unwrap();
+        }
+        let plan = Save {
+            before: Before::Damaged(&found),
+            ..saving(b"repaired", b"good", Backup::Keep)
+        };
+        let result = save(&paths, &plan, &mut none(), &mut None);
+        if fine {
+            result.unwrap();
+            assert_eq!(fs::read(&paths.main).unwrap(), b"repaired");
+        } else {
+            assert!(matches!(
+                result,
+                Err(Failed {
+                    error: VaultError::ChangedOnDisk,
+                    outcome: Outcome::NotSaved
+                })
+            ));
+            assert_eq!(fs::read(&paths.main).unwrap(), b"restored");
+        }
+    }
+}
+
+/// A backup that cannot be judged is not in the way of a save, and is not lost by it.
+#[test]
+fn a_backup_too_large_to_read_is_moved_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = open_paths(&dir.path().join("v")).unwrap();
+    create(&paths, b"one", &mut none()).unwrap();
+    File::create(paths.backup())
+        .unwrap()
+        .set_len(MAX_FILE_BYTES as u64 + 1)
+        .unwrap();
+    let mut kept = None;
+    let plan = saving(b"two", b"one", Backup::Previous(b"one"));
+    save(&paths, &plan, &mut none(), &mut kept).unwrap();
+    let kept = kept.unwrap();
+    assert_eq!(kept.reason, KeptReason::Unreadable);
+    assert_eq!(copies_aside(&paths, Aside::Kept).unwrap(), [kept.path]);
+    assert_eq!(fs::read(paths.backup()).unwrap(), b"one");
 }

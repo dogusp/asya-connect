@@ -1,11 +1,13 @@
 //! Typed errors. None of them carries a key, a host name from a file, or server text beyond
 //! algorithm names, and those pass through [`algorithm_name`] first, so they are safe to log
-//! and to show.
+//! and to show. A path, which can hold the user's name, is in the value and in neither the message nor
+//! the [`Debug`](std::fmt::Debug) form: the interface shows it beside the message.
 
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use asya_connect_fs::Unsafe;
+use asya_connect_fs::{FsError, Unsafe};
 
 /// A key or certificate could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -66,12 +68,20 @@ pub enum KeyError {
     BadCertificateSignature,
 }
 
+/// The system's error, for a [`KnownHostsError`]'s source. A path is not part of it.
+pub(crate) fn source_of(error: FsError) -> io::Error {
+    match error {
+        FsError::Unsafe(found) => io::Error::new(io::ErrorKind::PermissionDenied, found.why),
+        error => error.into(),
+    }
+}
+
 /// A known_hosts file could not be read or written.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum KnownHostsError {
     /// Reading a file failed (a missing file is not an error: it has no entries).
-    #[error("could not read {}", path.display())]
+    #[error("could not read a known hosts file")]
     Read {
         /// The file.
         path: PathBuf,
@@ -80,7 +90,7 @@ pub enum KnownHostsError {
         source: io::Error,
     },
     /// A file is larger than [`crate::MAX_FILE_SIZE`].
-    #[error("{} is larger than {max} bytes", path.display())]
+    #[error("a known hosts file is larger than {max} bytes")]
     FileTooLarge {
         /// The file.
         path: PathBuf,
@@ -88,7 +98,7 @@ pub enum KnownHostsError {
         max: u64,
     },
     /// Writing Asya Connect's own file failed; the previous file is unchanged.
-    #[error("could not save {}", path.display())]
+    #[error("could not save the known hosts")]
     Write {
         /// The file.
         path: PathBuf,
@@ -99,31 +109,56 @@ pub enum KnownHostsError {
     /// The folder of Asya Connect's own file, or one above it, belongs to another user or can be
     /// changed by others: they could put a file with keys of theirs in its place, and a false
     /// server would be known. The file is neither read nor written then, and nothing is decided.
-    /// (OpenSSH's server ignores such files, `StrictModes`; its client does not look.) The message
-    /// names the folder and both ways out.
+    /// (OpenSSH's server ignores such files, `StrictModes`; its client does not look.) Which folder it
+    /// is, is in the value; the message names both ways out.
     #[error(
-        "the known hosts are not used, as somebody else could change them: {0}; let only yourself \
-         change that folder, or keep the file in another one"
+        "the known hosts are not used, as somebody else could change them: their folder, or one \
+         above it, {}; let only yourself change that folder, or keep the file in another one",
+        .0.why
     )]
     UnsafeFolder(Unsafe),
-    /// The disk of Asya Connect's own file does not keep who may open a file (FAT and exFAT, on
-    /// Windows and macOS; on macOS also a disk set to ignore ownership), so everybody could change
-    /// it. It is neither read nor written.
+    /// Asya Connect's own file belongs to another user or can be changed by others: a key in it may be
+    /// theirs, and one that changed may have been taken out. It is neither read nor written, and
+    /// nothing is decided. One that others can only read is used: known hosts are no secret.
     #[error(
-        "the known hosts in {} are not used: that disk does not keep who may change a file; keep \
-         them on another disk", path.display()
+        "the known hosts are not used, as somebody else could have changed them: the file {}; look \
+         through it, then let only yourself change it",
+        .0.why
+    )]
+    UnsafeFile(Unsafe),
+    /// The disk of Asya Connect's own file does not keep who may open a file (FAT and exFAT; on macOS
+    /// also a disk set to ignore ownership), so everybody could change it. It is neither read nor
+    /// written.
+    #[error(
+        "the known hosts are not used: their disk does not keep who may change a file; keep them \
+         on another disk"
     )]
     NoPrivateDisk {
         /// The file.
         path: PathBuf,
     },
-    /// The new version of Asya Connect's own file is in its place and is what is read from now on,
-    /// but the disk failed to confirm it: a power cut may bring the version before it back.
-    #[error("{} was saved, but the disk failed to confirm it", path.display())]
-    NotConfirmed {
+    /// The system's answer to replacing Asya Connect's own file was lost, as when a server goes away:
+    /// it is the version before or the new one, whole in both cases, and which one could not be seen.
+    /// Checking the host again, when the disk answers, shows it; trying again is safe.
+    #[error(
+        "it could not be seen whether the known hosts were saved: the disk or its server did not \
+         answer"
+    )]
+    SaveUnknown {
         /// The file.
         path: PathBuf,
+        /// What went wrong.
+        #[source]
+        source: io::Error,
     },
+    /// "Trust" was asked for a host that no readable line of Asya Connect's own file names, while that
+    /// file has lines that cannot be read ([`crate::Verdict::OwnFileDamaged`]). Nothing was written;
+    /// [`crate::KnownHosts::replace`], after the user typed the host's name, saves the key.
+    #[error(
+        "the known hosts have damaged lines, one of which may be about this host; its key is not \
+         saved as a new one"
+    )]
+    OwnFileDamaged,
     /// A host name or alias is empty, longer than 1,024 bytes, or holds whitespace, control
     /// characters or brackets.
     #[error("the host name is not valid")]
@@ -151,13 +186,40 @@ pub enum KnownHostsError {
     KeyRevoked,
     /// A `RevokedHostKeys` file is set but cannot be read or is not a valid key revocation
     /// list or key list. Like OpenSSH, no host key is accepted then.
-    #[error("the revoked keys file {} cannot be used: {reason}", path.display())]
+    #[error("a revoked keys file cannot be used: {reason}")]
     RevokedKeysFile {
         /// The file.
         path: PathBuf,
         /// Why (a fixed description, never file contents).
         reason: String,
     },
+}
+
+impl fmt::Debug for KnownHostsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut with = |name: &str, field: &str, value: &dyn fmt::Debug| {
+            f.debug_struct(name)
+                .field(field, value)
+                .finish_non_exhaustive()
+        };
+        match self {
+            Self::Read { source, .. } => with("Read", "source", source),
+            Self::FileTooLarge { max, .. } => with("FileTooLarge", "max", max),
+            Self::Write { source, .. } => with("Write", "source", source),
+            Self::UnsafeFolder(found) => with("UnsafeFolder", "why", &found.why),
+            Self::UnsafeFile(found) => with("UnsafeFile", "why", &found.why),
+            Self::SaveUnknown { source, .. } => with("SaveUnknown", "source", source),
+            Self::Key(error) => with("Key", "error", error),
+            Self::RevokedKeysFile { reason, .. } => with("RevokedKeysFile", "reason", reason),
+            Self::NoPrivateDisk { .. } => f.write_str("NoPrivateDisk"),
+            Self::OwnFileDamaged => f.write_str("OwnFileDamaged"),
+            Self::InvalidHostName => f.write_str("InvalidHostName"),
+            Self::UnsavableHostName => f.write_str("UnsavableHostName"),
+            Self::Busy => f.write_str("Busy"),
+            Self::KeyChangedMeanwhile => f.write_str("KeyChangedMeanwhile"),
+            Self::KeyRevoked => f.write_str("KeyRevoked"),
+        }
+    }
 }
 
 /// A server- or file-chosen algorithm name made safe to show: kept when it is 1 to 64
@@ -178,7 +240,48 @@ pub fn algorithm_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use asya_connect_fs::UnsafeWhy;
+
     use super::*;
+
+    #[test]
+    fn no_error_says_where_the_file_is() {
+        let path = || PathBuf::from("home/somebody/known_hosts");
+        let found = || Unsafe {
+            path: path(),
+            why: UnsafeWhy::OthersMayWrite,
+        };
+        let source = || source_of(FsError::Unsafe(found()));
+        for error in [
+            KnownHostsError::Read {
+                path: path(),
+                source: source(),
+            },
+            KnownHostsError::FileTooLarge {
+                path: path(),
+                max: 1,
+            },
+            KnownHostsError::Write {
+                path: path(),
+                source: source(),
+            },
+            KnownHostsError::UnsafeFolder(found()),
+            KnownHostsError::UnsafeFile(found()),
+            KnownHostsError::NoPrivateDisk { path: path() },
+            KnownHostsError::SaveUnknown {
+                path: path(),
+                source: source(),
+            },
+            KnownHostsError::RevokedKeysFile {
+                path: path(),
+                reason: "damaged".to_owned(),
+            },
+        ] {
+            let source = std::error::Error::source(&error).map(ToString::to_string);
+            let text = format!("{error} {error:?} {source:?}");
+            assert!(!text.contains("somebody"), "{text}");
+        }
+    }
 
     #[test]
     fn algorithm_names_are_escaped() {

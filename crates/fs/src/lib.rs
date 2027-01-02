@@ -38,9 +38,8 @@
 //! # Where it is weaker
 //!
 //! **FAT and exFAT** (memory sticks) know no owners and no access lists.
-//! - Private: refused on Windows and macOS ([`FsError::NoRights`]). On Linux the mount decides, which
-//!   the desktop makes for the user who is at the computer; whoever holds the stick can read all
-//!   of it.
+//! - Private: refused ([`FsError::NoRights`]), on Linux too: the mount there may let in only the user
+//!   who is at the computer, but whoever holds the stick can read and change all of it.
 //! - Replacing is one step for other programs, but FAT has no journal: a power cut in that moment can
 //!   damage the folder itself, the old file included.
 //! - Times are in steps of two seconds, and a file's number is where its entry is: it changes when
@@ -89,7 +88,7 @@ mod rights;
 mod trust;
 mod volume;
 
-pub use entry::{Entry, EntryKind, FileId, Rights, Signature, Volume, VolumeKind};
+pub use entry::{Entry, EntryKind, FileId, Others, Rights, Signature, Volume, VolumeKind};
 pub use error::{FsError, Unsafe, UnsafeWhy};
 pub use flush::Synced;
 pub use folder::{Folder, NewFile, Privacy, Replace, Written};

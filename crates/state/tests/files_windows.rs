@@ -73,6 +73,44 @@ fn a_folder_others_can_change_is_refused() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
 
+/// Others could have put an approval into a database they could write to.
+#[test]
+fn what_others_could_write_to_is_not_believed() {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        for (right, believed) in [("R", true), ("M", false)] {
+            let root = folder();
+            let path = root.path().join("state.sqlite");
+            let planted = key();
+            Store::open(&path)
+                .unwrap()
+                .store
+                .approve(planted, &digest(), UNIX_EPOCH)
+                .unwrap();
+            let file = sibling(&path, suffix);
+            if !suffix.is_empty() {
+                fs::write(&file, b"").unwrap();
+            }
+            let status = Command::new("icacls")
+                .arg(&file)
+                .args(["/grant", &format!("*S-1-1-0:{right}")])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let opened = Store::open(&path).unwrap();
+            assert_eq!(
+                opened.store.is_approved(planted, &digest()).unwrap(),
+                believed,
+                "{suffix} {right}"
+            );
+            assert_eq!(
+                opened.recovery.map(|recovery| recovery.damage),
+                (!believed).then_some(Damage::OpenToOthers),
+                "{suffix} {right}"
+            );
+        }
+    }
+}
+
 /// SQLite makes its own files with the rights of the folder: they are private because it is.
 #[test]
 fn a_folder_others_can_read_becomes_private_with_everything_in_it() {

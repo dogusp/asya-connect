@@ -9,9 +9,6 @@ use crate::error::FsError;
 use crate::file::{Dir, from_io, from_status};
 use crate::raw;
 
-/// Whether a private folder is refused on a disk that does not keep rights: Windows mounts a memory
-/// stick for every user of the computer.
-pub(crate) const PRIVATE_NEEDS_RIGHTS: bool = true;
 /// Whether the access list of a file on a server says who can open it. It is in terms of the
 /// server's users, which this computer cannot judge.
 pub(crate) const RIGHTS_OF_SERVERS_COUNT: bool = false;

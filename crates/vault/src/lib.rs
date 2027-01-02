@@ -15,6 +15,8 @@
 //! - Saving is atomic, keeps the previous version as `<vault>.bak`, and opening falls back to it
 //!   (and says so, [`Opened::recovery`]) when the vault file is damaged or missing. A save says
 //!   whether it is known to outlive a power cut ([`Saved`]); on Windows that is never known.
+//! - A backup that may hold what the vault file does not, as when an older vault file was put back
+//!   beside it, is never overwritten: it is moved aside and the user is told ([`KeptBackup`]).
 //! - Changing the password, or replacing or removing the keyring slot, replaces the vault key,
 //!   so an old copy of the file opens with the old password or keyring key only to its own old
 //!   contents. A new keyring key is handed over after the save that writes it
@@ -48,8 +50,12 @@
 //!     // Tell the user the backup was opened, and why.
 //!     let _ = recovery;
 //! }
+//! if let Some(kept) = opened.kept_backup {
+//!     // Tell the user that a backup was moved aside, where it is, and why.
+//!     let _ = (kept.path, kept.reason);
+//! }
 //! if let Some(error) = opened.retire_error {
-//!     // An interrupted change left an old backup that could not be replaced yet.
+//!     // The backup could not be replaced or moved aside yet.
 //!     let _ = error;
 //! }
 //! # Ok(()) }
@@ -98,5 +104,5 @@ pub use memory::available_memory;
 /// The password type the API takes, re-exported so callers use the same `secrecy` version.
 pub use secrecy::SecretString;
 pub use secret::{KEY_LEN, KeyringKey, SecretBytes};
-pub use store::Saved;
+pub use store::{ByOthers, Exposure, KeptBackup, KeptReason, Saved, VaultFile};
 pub use vault::{KeyringUpdate, Opened, Recovery, Vault};

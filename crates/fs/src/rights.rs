@@ -1,8 +1,8 @@
 //! Who besides the user can read, change or replace a file or folder.
 //!
-//! One file per system: `check` (one folder or program), `tighten` (a folder), `secure` (a file, by
-//! name), `check_lock_file`, `keep` (a replaced file's rights, for the new one) and `Held` (a new file
-//! whose rights keep even us from removing it).
+//! One file per system: `check` (one folder or program), `tighten` (a folder), `others` (what they can
+//! do with a file, by name), `secure` (that file), `check_lock_file`, `keep` (a replaced file's rights,
+//! for the new one) and `Held` (a new file whose rights keep even us from removing it).
 
 use std::path::Path;
 
@@ -17,7 +17,7 @@ mod sys;
 
 #[cfg(windows)]
 pub(crate) use sys::private_list;
-pub(crate) use sys::{Held, check_path, keep, secure, tighten};
+pub(crate) use sys::{Held, check_path, keep, others, secure, tighten};
 
 /// What is being checked, which decides what others may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,10 +45,10 @@ pub(crate) enum Say {
 pub(crate) fn say(dir: &Dir) -> Result<Say, FsError> {
     Ok(match volume::volume(dir)?.rights {
         Rights::Kept => Say::Checked,
-        Rights::NotKept if volume::PRIVATE_NEEDS_RIGHTS => return Err(FsError::NoRights),
+        Rights::NotKept => return Err(FsError::NoRights),
         Rights::Unsure if !volume::RIGHTS_OF_SERVERS_COUNT => Say::Nothing,
         // What the mount shows is checked: it says who can reach the files from this computer.
-        Rights::NotKept | Rights::Unsure => Say::Checked,
+        Rights::Unsure => Say::Checked,
     })
 }
 
@@ -64,6 +64,22 @@ pub(crate) fn check_private(dir: &Dir, path: &Path, home: Option<&Path>) -> Resu
     }
     sys::is_there(dir, path)?;
     for above in path.ancestors().skip(1) {
+        check_path(above, Role::Above)?;
+        if home == Some(above) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Checks the nearest folder that is there, open, before private ones are made below it: as a folder
+/// above them, and everything above it. Nothing is made where it would be refused afterwards.
+pub(crate) fn check_above(dir: &Dir, path: &Path, home: Option<&Path>) -> Result<(), FsError> {
+    if say(dir)? == Say::Nothing {
+        return Ok(());
+    }
+    sys::is_there(dir, path)?;
+    for above in path.ancestors() {
         check_path(above, Role::Above)?;
         if home == Some(above) {
             break;

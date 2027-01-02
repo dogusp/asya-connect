@@ -29,6 +29,18 @@ pub struct Entry {
     pub links: u64,
 }
 
+/// What people other than the user can do with a file ([`crate::Folder::others`]). Those who administer
+/// the computer are not counted; they can do everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Others {
+    /// Nothing.
+    Nothing,
+    /// Read it.
+    Read,
+    /// Change it, or give themselves that right. What it says may be theirs.
+    Write,
+}
+
 /// Which file or folder it is, whatever it is called: the disk and the number the disk gives it.
 ///
 /// Two names with the same identity are the same file **while it exists**; a number is given away

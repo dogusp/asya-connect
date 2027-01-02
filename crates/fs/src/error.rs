@@ -1,5 +1,6 @@
 //! What can go wrong, in the same words on every system.
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -115,13 +116,24 @@ impl From<FsError> for io::Error {
 }
 
 /// A file or folder that somebody else could read, change or replace.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+///
+/// The text names it, for the user. [`Debug`](std::fmt::Debug) does not: a path can hold the user's
+/// name, and that form ends up in logs.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{} {why}", .path.display())]
 pub struct Unsafe {
     /// What was looked at: the file or folder itself, or the folder above it that is at fault.
     pub path: PathBuf,
     /// What is wrong with it.
     pub why: UnsafeWhy,
+}
+
+impl fmt::Debug for Unsafe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unsafe")
+            .field("why", &self.why)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Unsafe {

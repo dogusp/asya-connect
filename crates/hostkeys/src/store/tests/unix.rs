@@ -25,7 +25,7 @@ fn our_file_and_its_folder_are_private() {
     assert_eq!(mode(store.own_path()), 0o600);
     // One that others could read is private again after the next change.
     fs::set_permissions(store.own_path(), Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(store.forget(&target).unwrap(), 1);
+    assert_eq!(store.forget(&target).unwrap().removed, 1);
     assert_eq!(mode(store.own_path()), 0o600);
 }
 
@@ -66,9 +66,8 @@ fn our_file_is_not_used_in_a_folder_others_can_change() {
                 }
                 other => panic!("{mode:o}: {other:?}"),
             }
-            // It says which folder it is, and what to do.
+            // It says what to do. Which folder it is, is in the value.
             let text = error.to_string();
-            assert!(text.contains(&*found_name(unsafe_folder)), "{text}");
             assert!(
                 text.contains("let only yourself change that folder"),
                 "{text}"
@@ -88,8 +87,60 @@ fn our_file_is_not_used_in_a_folder_others_can_change() {
     ));
 }
 
-fn found_name(path: &Path) -> String {
-    path.file_name().unwrap().to_str().unwrap().to_owned()
+/// Others could have put a key of theirs in, or taken out the one that no longer fits.
+#[test]
+fn our_file_is_not_used_when_others_could_write_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, store, target) = with_our_file(dir.path());
+    let before = fs::read(store.own_path()).unwrap();
+    let other = PublicKey::from_openssh(EC).unwrap();
+    let now = SystemTime::now();
+    let set = |mode| fs::set_permissions(store.own_path(), Permissions::from_mode(mode)).unwrap();
+    for mode in [0o620, 0o666] {
+        set(mode);
+        for error in [
+            store.check(&target, &offered(ED), now).unwrap_err(),
+            store.trust(&target, &other, now).unwrap_err(),
+            store.replace(&target, &other, now).unwrap_err(),
+            store.forget(&target).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, KnownHostsError::UnsafeFile(found)
+                    if found.path == store.own_path().canonicalize().unwrap()),
+                "{mode:o}: {error:?}"
+            );
+        }
+        // Nor is it made to look sound.
+        let now = fs::metadata(store.own_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, mode);
+        assert_eq!(fs::read(store.own_path()).unwrap(), before);
+    }
+    // One that others can read is no danger.
+    set(0o644);
+    assert!(matches!(
+        store.check(&target, &offered(ED), now).unwrap().verdict,
+        Verdict::Known(_)
+    ));
+}
+
+/// The disk a folder's link leads to may not be there now: the keys are not gone, and a changed one
+/// must not look new.
+#[test]
+fn our_file_behind_a_folder_link_that_leads_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    symlink(dir.path().join("unplugged"), dir.path().join("link")).unwrap();
+    let target = Target::new("a.example.org", 22).unwrap();
+    let key = PublicKey::from_openssh(ED).unwrap();
+    for below in ["known_hosts", "asya-connect/known_hosts"] {
+        let store = KnownHosts::new(dir.path().join("link").join(below), vec![], vec![]);
+        assert!(
+            matches!(store.snapshot(), Err(KnownHostsError::Read { .. })),
+            "{below}"
+        );
+        assert!(store.trust(&target, &key, SystemTime::now()).is_err());
+        assert!(store.forget(&target).is_err());
+    }
+    assert!(!dir.path().join("unplugged").exists());
 }
 
 /// A folder others can only read is no danger: known hosts are no secret.
@@ -98,7 +149,7 @@ fn our_file_is_used_in_a_folder_others_can_read() {
     let dir = tempfile::tempdir().unwrap();
     let (folder, store, target) = with_our_file(dir.path());
     fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(store.forget(&target).unwrap(), 1);
+    assert_eq!(store.forget(&target).unwrap().removed, 1);
 }
 
 /// The user's own OpenSSH files are believed as `ssh` believes them: it does not look at their

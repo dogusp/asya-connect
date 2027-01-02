@@ -100,6 +100,7 @@ fn what_is_missing_is_an_answer_or_its_own_error() {
     assert!(!folder.remove_empty(&none).unwrap());
     assert!(!folder.remove_all(&none).unwrap());
     assert!(!folder.secure(&none).unwrap());
+    assert_eq!(folder.others(&none).unwrap(), None);
     assert!(matches!(folder.sub(&none), Err(FsError::NotFound)));
     assert!(matches!(
         folder.rename_new(&none, &folder, &name("other")),
@@ -277,6 +278,28 @@ fn a_file_with_a_second_name_is_not_secured_nor_locked() {
     ));
 }
 
+/// A path can hold the user's name, and `{:?}` ends up in logs.
+#[test]
+fn what_is_written_for_logs_has_no_path() {
+    let root = tempfile::Builder::new()
+        .prefix("somebody")
+        .tempdir()
+        .unwrap();
+    let folder = private(root.path());
+    let _ = folder.write(&name("file"), b"", Replace::New).unwrap();
+    std::fs::hard_link(root.path().join("file"), root.path().join("second")).unwrap();
+    let error = folder.secure(&name("file")).unwrap_err();
+    assert!(error.to_string().contains("somebody"));
+    let place = place_of(&root.path().join("file")).unwrap();
+    for text in [
+        format!("{folder:?}"),
+        format!("{error:?}"),
+        format!("{place:?}"),
+    ] {
+        assert!(!text.contains("somebody"), "{text}");
+    }
+}
+
 #[test]
 fn a_process_opens_a_lock_file_once() {
     let root = tempfile::tempdir().unwrap();
@@ -339,6 +362,7 @@ fn a_file_is_only_made_private_in_a_private_folder() {
     let shared = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
     let _ = shared.write(&name("file"), b"", Replace::New).unwrap();
     assert!(shared.secure(&name("file")).is_err());
+    assert!(shared.others(&name("file")).is_err());
     assert!(private(root.path()).secure(&name("file")).unwrap());
 }
 

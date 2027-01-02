@@ -45,6 +45,37 @@ fn our_file_is_not_used_in_a_folder_others_can_change() {
     assert!(is_known(&store, &target));
 }
 
+/// Others could have put a key of theirs in, or taken out the one that no longer fits.
+#[test]
+fn our_file_is_not_used_when_others_could_write_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = KnownHosts::new(dir.path().join("known_hosts"), vec![], vec![]);
+    let target = Target::new("a.example.org", 22).unwrap();
+    let key = PublicKey::from_openssh(ED).unwrap();
+    store.trust(&target, &key, SystemTime::now()).unwrap();
+    everybody(store.own_path(), &["/grant", "*S-1-1-0:R"]);
+    assert!(is_known(&store, &target));
+    everybody(store.own_path(), &["/grant", "*S-1-1-0:M"]);
+    for error in [
+        store.snapshot().map(drop).unwrap_err(),
+        store.forget(&target).map(drop).unwrap_err(),
+    ] {
+        assert!(matches!(error, KnownHostsError::UnsafeFile(_)), "{error:?}");
+    }
+}
+
+/// The system cannot say that a new name is on the disk, so the caller is told.
+#[test]
+fn a_change_never_claims_that_it_outlives_a_power_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = KnownHosts::new(dir.path().join("known_hosts"), vec![], vec![]);
+    let target = Target::new("a.example.org", 22).unwrap();
+    let key = PublicKey::from_openssh(ED).unwrap();
+    let saved = store.trust(&target, &key, SystemTime::now()).unwrap();
+    assert_eq!(saved, Saved::Unconfirmed);
+    assert_eq!(store.forget(&target).unwrap().saved, Saved::Unconfirmed);
+}
+
 #[test]
 fn our_file_behind_a_junction_is_found() {
     let dir = tempfile::tempdir().unwrap();

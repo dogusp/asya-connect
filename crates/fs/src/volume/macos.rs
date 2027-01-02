@@ -11,10 +11,6 @@ use crate::file::{Dir, from_io};
 /// Errors that mean the disk is out of reach and that only macOS has: none.
 pub(crate) const ALSO_UNREACHABLE: &[Errno] = &[];
 
-/// Whether a private folder is refused on a disk that does not keep rights: on a disk mounted
-/// "noowners" every user of the Mac is shown as the owner of every file.
-pub(crate) const PRIVATE_NEEDS_RIGHTS: bool = true;
-
 /// Whether the rights a server or a program shows for its files are checked. The mode a mount shows is what this
 /// Mac goes by.
 pub(crate) const RIGHTS_OF_SERVERS_COUNT: bool = true;
