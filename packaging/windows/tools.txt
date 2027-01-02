@@ -1,3 +1,8 @@
-# Inno Setup, which makes the installer. GitHub publishes the checksum with the release.
+# What the build for Windows fetches besides Qt.
+# Rust (rust.sh), of the version in rust-toolchain.toml. Inno Setup, which makes the installer; GitHub publishes its checksum with
+# the release.
 # <SHA-256> <address> <name>
+89d7f3846c892f5c025dfbb8b9a0291895cf51c80441b9e9e4a1139b7218ea6c https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-pc-windows-msvc.tar.xz rustc.tar.xz
+2b11b1e1838b7a4725d3a1c9a8ada9224725a288a7aefaa2f63a172f2428fc1c https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-x86_64-pc-windows-msvc.tar.xz cargo.tar.xz
+d0c5ef973943cc926f5d57716ffbaec82f94f30557da4607a668ba9b09b922a6 https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-x86_64-pc-windows-msvc.tar.xz rust-std.tar.xz
 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0 https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe innosetup.exe

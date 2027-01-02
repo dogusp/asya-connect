@@ -1,10 +1,14 @@
 """What the packages promise about rights and links is the same in every file that says it."""
 
+import hashlib
+import os
 import plistlib
 import re
 import struct
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -116,16 +120,95 @@ class Imports(unittest.TestCase):
         self.assertEqual(self.wrong(a_dot_exe=window), ["there is no asya-connect-worker.exe"])
 
 
+TOOLS = ("linux/tools.txt", "windows/tools.txt", "macos/tools.txt")
+
+
+def lines_of(name: str) -> list[str]:
+    return [line for line in (PACKAGING / name).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")]
+
+
 class Downloads(unittest.TestCase):
     def test_everything_fetched_has_a_checksum_and_https(self) -> None:
-        lists = ["qt/sources.txt", "linux/tools.txt", "linux/appimage-sources.txt", "windows/tools.txt"]
-        for name in lists:
-            lines = [line for line in (PACKAGING / name).read_text(encoding="utf-8").splitlines()
-                     if line.strip() and not line.startswith("#")]
-            self.assertTrue(lines, name)
-            for line in lines:
+        for name in ("qt/sources.txt", *TOOLS, "linux/appimage-sources.txt"):
+            self.assertTrue(lines_of(name), name)
+            for line in lines_of(name):
                 with self.subTest(line):
                     self.assertRegex(line, r"^[0-9a-f]{64} https://\S+( \S+)?$")
+
+    def test_every_system_builds_with_the_rust_of_this_repository(self) -> None:
+        version = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$", "a name such as stable is another compiler every six weeks")
+        oldest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["rust-version"]
+        self.assertGreaterEqual([int(part) for part in version.split(".")], [int(part) for part in oldest.split(".")])
+        for name, hosts, libraries in (
+            (TOOLS[0], "x86_64-unknown-linux-gnu", ["x86_64-unknown-linux-gnu"]),
+            (TOOLS[1], "x86_64-pc-windows-msvc", ["x86_64-pc-windows-msvc"]),
+            (TOOLS[2], "aarch64-apple-darwin", ["aarch64-apple-darwin", "x86_64-apple-darwin"]),
+        ):
+            with self.subTest(name):
+                found = [re.search(r"static\.rust-lang\.org/dist/[\d-]+/(\S+)\.tar\.xz (\S+)$", line) for line in lines_of(name)]
+                archives = {archive[1]: archive[2] for archive in found if archive}
+                self.assertEqual(sorted(archives), sorted([f"rustc-{version}-{hosts}", f"cargo-{version}-{hosts}",
+                                                           *(f"rust-std-{version}-{library}" for library in libraries)]))
+                for kept in archives.values():
+                    # What rust.sh looks for.
+                    self.assertRegex(kept, r"^(rustc|cargo|rust-std(-[a-z0-9_]+)?)\.tar\.xz$")
+
+    def test_the_flatpak_is_built_with_runtimes_by_their_commits(self) -> None:
+        pinned = {}
+        for line in lines_of("flatpak/runtimes.txt"):
+            found = re.fullmatch(r"([0-9a-f]{64}) ([\w.-]+)/x86_64/([\d.]+)", line)
+            assert found is not None, line
+            pinned[found[2]] = found[3]
+        branch = re.search(r"^runtime-version: '(.+)'$", MANIFEST, re.MULTILINE)
+        assert branch is not None
+        extensions = re.findall(r"^  - (org\.freedesktop\.Sdk\.Extension\.\S+)$", MANIFEST, re.MULTILINE)
+        self.assertTrue(extensions)
+        self.assertEqual(set(pinned), {"org.kde.Platform", "org.kde.Sdk", *extensions})
+        self.assertEqual({pinned["org.kde.Platform"], pinned["org.kde.Sdk"]}, {branch[1]})
+
+    def fetch(self, content: bytes, kept: bytes) -> tuple[int, str, bytes | None]:
+        """fetch.sh with one archive that was kept, under the checksum of `content`. Its address leads nowhere."""
+        wanted = hashlib.sha256(content).hexdigest()
+        with tempfile.TemporaryDirectory() as made:
+            root = Path(made)
+            (root / "kept").mkdir()
+            (root / "kept" / wanted).write_bytes(kept)
+            (root / "list").write_text(f"# a list\n{wanted} https://address.invalid/a.tar a.tar\n")
+            done = subprocess.run(["bash", PACKAGING / "fetch.sh", root / "list", root / "got"], capture_output=True, text=True,
+                                  env={**os.environ, "ASYA_CONNECT_KEPT": str(root / "kept")}, check=False)
+            got = root / "got/a.tar"
+            return done.returncode, done.stderr, got.read_bytes() if got.exists() else None
+
+    def test_what_was_kept_is_used_and_looked_at_again(self) -> None:
+        self.assertEqual(self.fetch(b"as it was", b"as it was"), (0, "", b"as it was"))
+        status, says, got = self.fetch(b"as it was", b"changed")
+        self.assertEqual((status, got), (1, None))
+        self.assertIn("has the checksum", says)
+
+
+class Advice(unittest.TestCase):
+    def test_nobody_is_told_to_let_an_appimage_unpack_itself_into_tmp(self) -> None:
+        # Its start program takes a folder there that somebody else may have made (packaging/README.md, "An AppImage without FUSE").
+        option = "extract-and-" + "run"
+        for folder in ("packaging", ".github", "data", "app", "docs", ".claude/skills"):
+            for file in (ROOT / folder).rglob("*"):
+                if not file.is_file() or file.suffix in {".pyc", ".png", ".ttf", ".icns", ".ico"}:
+                    continue
+                for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if option in line.lower().replace("_", "-"):
+                        with self.subTest(f"{file.relative_to(ROOT)}: {line}"):
+                            self.assertIn("**Never**", line)
+
+
+class Worker(unittest.TestCase):
+    def test_the_builds_look_for_the_mark_that_the_worker_of_the_tests_has(self) -> None:
+        mark = "misbehaves on purpose; never ship"
+        self.assertIn(mark, (ROOT / "crates/worker/src/test_worker/main.rs").read_text(encoding="utf-8"))
+        for script in ("linux/build-programs.sh", "windows/build.sh", "macos/build.sh"):
+            with self.subTest(script):
+                self.assertIn(f"grep -aqF '{mark}'", (PACKAGING / script).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

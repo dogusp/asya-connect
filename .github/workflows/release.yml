@@ -3,7 +3,7 @@
 #
 # Only the owner releases, after testing the build (CLAUDE.md, "Never release on your own"). So this starts by hand alone, never
 # by a push, on a tag vX.Y.Z, by the repository's owner, with the repository's variable RELEASES_ENABLED set to "true", and only
-# when CI and Ports were green for that commit:
+# when CI and Ports were green for that commit and the variable OWN_MACHINES names the owner's Mac (packaging/README.md):
 #
 #   gh workflow run release.yml --ref v1.0.0
 #
@@ -60,6 +60,16 @@ jobs:
             fi
           done
 
+      - name: The owner's Mac is named to build the .dmg
+        # A release does not wait for a Mac at GitHub, and does not fall back to one unseen.
+        env:
+          MAC: ${{ fromJSON(vars.OWN_MACHINES || '{}')['macos-26'] }}
+        run: |
+          if [[ -z "$MAC" ]]; then
+            echo "::error::OWN_MACHINES names no Mac (packaging/README.md, The owner's Mac)"
+            exit 1
+          fi
+
       - name: Keep the notes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -72,21 +82,36 @@ jobs:
     name: Linux
     needs: allowed
     uses: ./.github/workflows/packages.yml
+    # What its jobs that build may do; the trials there have less.
+    permissions:
+      contents: read
+      # For the attestations, which each of them makes of what it built.
+      id-token: write
+      attestations: write
     with:
-      keep: true
+      release: true
 
   installers:
     name: Windows and macOS
     needs: allowed
     uses: ./.github/workflows/installers.yml
+    # What its jobs that build may do; the trials there have less.
+    permissions:
+      contents: read
+      # For the attestations, which each of them makes of what it built.
+      id-token: write
+      attestations: write
     with:
-      keep: true
+      release: true
 
   collect:
     name: Every file and its checksum
     needs: [packages, installers]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,6 +138,24 @@ jobs:
       - name: Collect
         run: python3 -I packaging/collect.py "$RUNNER_TEMP/packages" "$RUNNER_TEMP/sources" "$RUNNER_TEMP/release"
 
+      - name: Each of ours is what its job attested, for this tag and commit
+        # Between that job and here it was only an artifact. Only the .dmg may come from another machine than GitHub's.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          ours=(*.rpm *.deb *.AppImage *.AppImage.zsync *.flatpak *-setup.exe *.dmg asya-connect-*.tar.xz)
+          for file in "${ours[@]}"; do
+            workflow=packages.yml machine=(--deny-self-hosted-runners)
+            case $file in
+              *-setup.exe) workflow=installers.yml ;;
+              *.dmg) workflow=installers.yml machine=() ;;
+            esac
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" "${machine[@]}" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/$workflow" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+
       - name: Hand them to the draft
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -132,9 +175,6 @@ jobs:
     environment: release
     permissions:
       contents: write
-      # For the attestation alone.
-      id-token: write
-      attestations: write
     steps:
       - name: Take the release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -151,12 +191,6 @@ jobs:
       - name: Check them
         working-directory: release
         run: sha256sum --check --strict SHA256SUMS
-
-      - name: Attest that this workflow built them from this commit
-        # Anybody can ask: gh attestation verify <file> --repo dogusp/asya-connect
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-checksums: release/SHA256SUMS
 
       - name: Make the draft
         env:

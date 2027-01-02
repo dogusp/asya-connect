@@ -1,0 +1,13 @@
+# What the Flatpak is built with and on, each by its commit at Flathub (build-flatpak.sh). The branch of the two extensions is that of
+# the Freedesktop SDK which KDE's SDK is made from.
+#
+# Refreshed by hand, with the digests of linux/run.sh: https://dl.flathub.org/repo/refs/heads/runtime/<name>/x86_64/<branch> is the
+# newest commit. Flathub doesn't promise how long it keeps an older one; when one is gone the build stops and says so.
+#
+# Not pinned, and in no package: what Flathub adds to these by itself (translations, the graphics driver of the trial). On the
+# user's computer Flatpak takes the newest commit of the runtime, with its repairs, whatever stands here.
+# <commit> <name>/<architecture>/<branch>
+03b61ebf8fe621defc8368c736a75a8f2690f9b9e251080a9e33a39ff4783dd7 org.kde.Platform/x86_64/6.12
+5cf4fed44bfcc5ee8ad6c23b9668011c8fabf072fe49d15fa3293a5d539220d7 org.kde.Sdk/x86_64/6.12
+93b293587a9f7bb490c6ed51e8b2647a99e2065587ee368d99d53bb1f5560d72 org.freedesktop.Sdk.Extension.rust-stable/x86_64/26.08
+dce3c1958ec49f0c8b5934ed671e938e1992febb1738c6bb8ebb28770c71d70d org.freedesktop.Sdk.Extension.llvm22/x86_64/26.08

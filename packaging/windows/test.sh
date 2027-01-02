@@ -4,7 +4,8 @@
 #   packaging/windows/test.sh <folder of build.sh> <folder for logs>
 #
 # It uses the user's own folders and registry, so it runs only on a machine that is thrown away or kept for tests, with
-# ASYA_CONNECT_THROWAWAY_MACHINE=yes, and refuses one where Asya Connect is already. Its window is shown on that machine.
+# ASYA_CONNECT_THROWAWAY_MACHINE=yes, and refuses one where Asya Connect is already. Its window is shown on that machine. No process
+# of the worker runs without a connection on Windows: that it loads is shown here, and its lock is not.
 set -euo pipefail
 
 [[ ${ASYA_CONNECT_THROWAWAY_MACHINE:-} == yes ]] || { echo "error: see the top of $0" >&2; exit 2; }
@@ -72,6 +73,21 @@ if setup "${new[0]}" refused-other "/DIR=$(cygpath -w "$elsewhere")"; then wrong
 if setup "${new[0]}" refused-data "/DIR=$(cygpath -w "$data")"; then wrong "it was installed where the vault belongs"; fi
 [[ ! -e $data ]] || wrong "it made the folder of the data"
 
+say "refuses a folder that is not this user's own"
+# Its disk lets every user make files in such a folder.
+shared=$(cygpath -u "${SYSTEMDRIVE:?}\\")asya-connect-shared
+[[ ! -e $shared ]] || wrong "$shared is here already"
+if setup "${new[0]}" refused-shared "/DIR=$(cygpath -w "$shared")"; then wrong "it was installed where others may change it"; fi
+[[ ! -e $shared ]] || wrong "it made $shared"
+# The same folder by a way that looks like the user's.
+mkdir "$shared"
+way=$local/Programs/asya-connect-way
+cmd.exe /d /c mklink /j "$(cygpath -w "$way")" "$(cygpath -w "$shared")"
+if setup "${new[0]}" refused-link "/DIR=$(cygpath -w "$way/inner")"; then wrong "it was installed through a link"; fi
+[[ -z $(ls -A "$shared") ]] || wrong "it wrote through a link"
+cmd.exe /d /c rmdir "$(cygpath -w "$way")"
+rmdir "$shared"
+
 say "installs an older version, for this user"
 setup "${old[0]}" install-older
 [[ -x $place/asya-connect.exe && -e $place/gone/gone.txt ]] || wrong "it is not there"
@@ -88,7 +104,8 @@ closed_its_sources before-the-update
 reg.exe query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${id}_is1" /v DisplayVersion | grep -F "$version"
 
 say "has all it needs"
-# Nothing of the machine that built it.
+# Nothing of the machine that built it, but Microsoft's C++ runtime may be in System32 here: that ours is in the folder, imports.py
+# looked at when it was built.
 system=$(cygpath -u "$SYSTEMROOT")
 export PATH=/usr/bin:$system/System32:$system:$system/System32/WindowsPowerShell/v1.0
 unset QT QMAKE
@@ -115,6 +132,26 @@ wait_for 30 ended || wrong "it did not end"
 closed_its_sources started
 
 say "is removed, and what the user made stays"
+excluded='HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications'
+containers='HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
+no_reports() { [[ $(reg.exe query "$excluded" 2> /dev/null || true) == *asya-connect* ]]; }
+has_container() {
+  local there
+  there=$(reg.exe query "$containers" /s 2> /dev/null || true)
+  # Windows may write names in small letters.
+  [[ ${there,,} == *"${id,,}.worker"* ]]
+}
+# Both have to be there first, or that they are gone says nothing.
+no_reports || wrong "Asya Connect did not ask Windows for no crash reports of its programs"
+# The first session makes the workers' container (crates/sandbox, made.rs). None was opened, so it is made here by the same call.
+make_container="\$ErrorActionPreference = 'Stop'
+Add-Type -Namespace AsyaConnect -Name Container -MemberDefinition '[DllImport(\"userenv.dll\", CharSet = CharSet.Unicode)]
+public static extern int CreateAppContainerProfile(string name, string shown, string says, IntPtr rights, uint count, out IntPtr sid);'
+\$sid = [IntPtr]::Zero
+\$said = [AsyaConnect.Container]::CreateAppContainerProfile('$id.worker', 'Asya Connect', 'Asya Connect', [IntPtr]::Zero, 0, [ref]\$sid)
+if (\$said -ne 0) { Write-Error ('0x{0:x8}' -f \$said); exit 1 }"
+powershell.exe -NoProfile -NonInteractive -EncodedCommand "$(printf '%s' "$make_container" | iconv -t UTF-16LE | base64 -w 0)"
+has_container || wrong "the workers' container is not where this looks for it"
 remove remove
 [[ ! -e $place ]] || { find "$place" >&2; wrong "this was left behind"; }
 [[ ! -e $menu ]] || wrong "the entry in the Start menu was left behind"
@@ -123,13 +160,8 @@ for key in AsyaConnect 'Classes\AsyaConnect.ssh' 'Classes\AsyaConnect.rdp' 'Clas
   if registered "$key"; then wrong "$key was left in the registry"; fi
 done
 if reg.exe query 'HKCU\Software\RegisteredApplications' /v AsyaConnect > /dev/null 2>&1; then wrong "it is still registered"; fi
-if reg.exe query 'HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications' 2> /dev/null | grep -i asya-connect; then
-  wrong "Windows still has its programs on the list of those without crash reports"
-fi
-if reg.exe query 'HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' /s \
-  2> /dev/null | grep -iF "$id.worker"; then
-  wrong "the workers' container was left behind"
-fi
+if no_reports; then wrong "Windows still has its programs on the list of those without crash reports"; fi
+if has_container; then wrong "the workers' container was left behind"; fi
 theirs | diff "$kept/schemes-before.txt" - || wrong "it changed another program's links"
 [[ $(< "$data/theirs.txt") == "the user's own" ]] || wrong "what the user made is gone"
 echo "nothing is left but what the user made"

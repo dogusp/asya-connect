@@ -13,6 +13,7 @@
 # git, cargo, tar, xz and Python 3.11.
 #
 #   JOBS                       how many compilers run at once (4)
+#   ASYA_CONNECT_KEPT          a folder of keep.sh, whose archives are used instead of fetching them
 #   ASYA_CONNECT_ON_SCREEN=1   the windows of the trials are shown on this computer's Wayland desktop; else they are hidden
 set -euo pipefail
 
@@ -58,9 +59,12 @@ trap 'podman unshare rm -rf "${work:?}"' EXIT
 
 # `image <name> <Containerfile> <system of bases>`: says the image's name.
 image() {
-  local name=localhost/asya-connect-$1
-  podman build --quiet --pull=missing --tag "$name" --build-arg "BASE=${bases[$3]}" --file "$here/containers/$2.Containerfile" \
-    "$packaging" > /dev/null
+  local name=localhost/asya-connect-$1 kept=()
+  if [[ -n ${ASYA_CONNECT_KEPT:-} && $2 == bundle ]]; then
+    kept=(--volume "$(cd "$ASYA_CONNECT_KEPT" && pwd):/kept:ro" --security-opt label=disable --build-arg ASYA_CONNECT_KEPT=/kept)
+  fi
+  podman build --quiet --pull=missing --tag "$name" "${kept[@]}" --build-arg "BASE=${bases[$3]}" \
+    --file "$here/containers/$2.Containerfile" "$packaging" > /dev/null
   echo "$name"
 }
 # The folders are read as they are, not labelled anew for SELinux. podman's own filters would be tried instead of the
@@ -106,8 +110,8 @@ for target in "$@"; do
       name=$(image build-flatpak flatpak fedora)
       # flatpak-builder makes a sandbox of its own in the container, and the runtime comes from Flathub; the build in that
       # sandbox has no network. The home is a volume: a container's own file system is slow with the runtime's many files.
-      podman run "${options[@]}" --privileged --volume /home/tester "${screen[@]}" --volume "$out/$target:/out" \
-        --env "BUILD_ONLY=$build_only" "$name" bash /packaging/linux/build-flatpak.sh
+      podman run "${options[@]}" --privileged --volume /home/tester --volume /var/lib/flatpak "${screen[@]}" \
+        --volume "$out/$target:/out" --env "BUILD_ONLY=$build_only" "$name" bash /packaging/linux/build-flatpak.sh
       ;;
   esac
   (cd "$out/$target" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' | LC_ALL=C sort -z |

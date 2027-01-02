@@ -17,7 +17,7 @@ The model and core crates, the CLI, and changes that cross the specialists' crat
 desktop). No interface types under `crates/`: they build and test without the UI toolkit.
 
 ## Standards
-- Edition 2024, stable toolchain, `cargo fmt`; written to pass `cargo clippy --all-targets -- -D
+- Edition 2024, the exact toolchain of `rust-toolchain.toml`, `cargo fmt`; written to pass `cargo clippy --all-targets -- -D
   warnings` and the workspace lints in `Cargo.toml` (read them), which the build round checks.
 - Libraries return typed errors (`thiserror`); `anyhow` only at the application edge. No `unwrap()`
   or `expect()` outside tests, unless an invariant is proven in a comment beside it.

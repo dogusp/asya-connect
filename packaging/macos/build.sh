@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the disk image for macOS, for both kinds of Mac in one, on a Mac with Xcode, Rust and Python 3.
+# Builds the disk image for macOS, for both kinds of Mac in one, on a Mac with Apple silicon, Xcode's
+# command line tools and the Rust of packaging/rust.sh.
 #
 #   packaging/macos/build.sh <folder>
 #
@@ -31,6 +32,11 @@ version=$(number version)
 numbers=${version%%-*}
 # The oldest for Qt 6.12.
 export MACOSX_DEPLOYMENT_TARGET=14.4
+rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+[[ $(rustc --version) == "rustc $rust "* ]] || { echo "error: this is not Rust $rust: $(rustc --version)" >&2; exit 1; }
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+  [[ -d $(rustc --print sysroot)/lib/rustlib/$target/lib ]] || { echo "error: Rust has no library for $target" >&2; exit 1; }
+done
 
 echo "== licences and the icon"
 # First, as they take a minute and the rest many.
@@ -40,7 +46,6 @@ python3 packaging/licences.py "$contents/Resources/licences" --target aarch64-ap
   --qt-source "$work/qt-sources/qtbase-everywhere-src-6.12.1.tar.xz" --also packaging/macos/SOURCES.txt
 
 echo "== the programs"
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
 # No path of this machine in them, and room for the places that macdeployqt writes.
 export RUSTFLAGS="--remap-path-prefix=$root=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo -C strip=symbols -C link-arg=-Wl,-headerpad_max_install_names"
 export CARGO_TARGET_DIR=$root/target

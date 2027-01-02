@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the installer for Windows, in Git's bash on a Windows with Visual Studio 2022's C++ tools, Rust, Python and 7-Zip.
+# Builds the installer for Windows, in Git's bash on a Windows with Visual Studio 2022's C++ tools, Python and 7-Zip, and with the
+# Rust of packaging/rust.sh.
 #
 #   packaging/windows/build.sh <folder>
 #
@@ -25,11 +26,14 @@ windows() { cygpath -w "$1"; }
 export MSYS2_ARG_CONV_EXCL='*' MSYS2_ENV_CONV_EXCL=RUSTFLAGS
 qt=$(cygpath -u "$QT")
 target=x86_64-pc-windows-msvc
+rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' <(tr -d '\r' < rust-toolchain.toml))
+[[ $(rustc --version) == "rustc $rust "* ]] || { echo "error: this is not Rust $rust: $(rustc --version)" >&2; exit 1; }
 
 echo "== licences, icons and Inno Setup"
 # First, as they take a minute and the rest many.
 "$python" packaging/icons/convert.py --check
-packaging/fetch.sh packaging/windows/tools.txt "$work/tools"
+grep ' innosetup\.exe' packaging/windows/tools.txt > "$work/tools.txt"
+packaging/fetch.sh "$work/tools.txt" "$work/tools"
 packaging/fetch.sh packaging/qt/sources.txt "$work/qt-sources"
 "$python" packaging/licences.py "$(windows "$bundle/licences")" --target "$target" --qt "$QT" \
   --qt-source "$(windows "$work/qt-sources/qtbase-everywhere-src-6.12.1.tar.xz")" --also packaging/windows/SOURCES.txt

@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # stable: fmt, clippy, docs and every test. msrv: the workspace compiles with the
+        # stable: fmt, clippy, docs and every test, with the version in rust-toolchain.toml. msrv: the workspace compiles with the
         # `rust-version` of Cargo.toml.
         toolchain: [stable, msrv]
     container:
@@ -412,14 +412,15 @@ jobs:
   # advisories. They are not kept; a release builds its own (release.yml).
   packages:
     name: Packages
-    # No hours of machines, the owner's Mac among them, for code whose tests fail.
+    # No hours of machines for code whose tests fail.
     needs: [fedora, checks]
     if: github.event_name != 'schedule'
     uses: ./.github/workflows/packages.yml
 
+  # All on GitHub's machines: the owner's Mac builds for a release only.
   installers:
     name: Installers
-    # No hours of machines, the owner's Mac among them, for code whose tests fail.
+    # No hours of machines for code whose tests fail.
     needs: [fedora, checks]
     if: github.event_name != 'schedule'
     uses: ./.github/workflows/installers.yml

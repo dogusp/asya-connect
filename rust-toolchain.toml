@@ -1,4 +1,6 @@
+# The exact compiler, so that the same commit is built by the same one everywhere: here, in CI and in the packages (the .rpm and
+# the Flatpak are built by Fedora's and the Flatpak SDK's). packaging/README.md, "Raising Rust's version", says what moves with it.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

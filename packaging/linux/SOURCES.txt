@@ -15,8 +15,8 @@ at the start of the AppImage (appimage-*):
 Qt is used under the GNU Lesser General Public License, version 3 (Qt/texts/LGPL-3.0-only.txt). It is here as shared
 libraries, unchanged, in the folders "lib", "plugins" and "qml" beside this one. You may put your own build of the same Qt
 version in their place, and Asya Connect will use it: in the .deb they are in /opt/asya-connect; an AppImage is unpacked with
---appimage-extract and started by its AppRun. Qt/*.spdx says what each part of Qt is made of, who wrote it and under
-which licence. ICU, which Qt uses, is in the same folder (icu.txt).
+--appimage-extract, in a folder of your own that nobody else may write to, and started by its AppRun. Qt/*.spdx says what
+each part of Qt is made of, who wrote it and under which licence. ICU, which Qt uses, is in the same folder (icu.txt).
 
 The libraries of Rocky Linux that are here are named in libraries.txt, each with its package and licence; the texts are in
 the folder "libraries". Their source is at https://download.rockylinux.org.

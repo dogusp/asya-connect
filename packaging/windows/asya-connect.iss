@@ -29,7 +29,7 @@ ArchitecturesAllowed=x64compatible
 ; Windows 10, version 1809: the oldest for Qt 6.12 and for the worker's lock (docs/PORT.md 3).
 MinVersion=10.0.17763
 DefaultDirName={userpf}\{#Name}
-; Another folder can be given (/DIR=); PrepareToInstall looks at it.
+; Another folder of the user's own can be given (/DIR=); PrepareToInstall looks at it.
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UninstallDisplayName={#Name}
@@ -109,6 +109,35 @@ begin
   Result := Pos(Lowercase(AddBackslash(Outer)), Lowercase(AddBackslash(Inner))) = 1;
 end;
 
+{ Whether `Folder` is the user's own, by its place: what lies in their profile only they, the administrators and the system may
+  change, unless they opened it themselves. Anywhere else, `C:\` or another disk to begin with, other users may make or change files
+  by what Windows sets there, and could put their own program in the place of ours. No link may lead out of the profile on the way.
+  Who may change a folder is not read here: Asya Connect does that itself before it starts a program of its own
+  (crates/sandbox, windows/program.rs), and then opens no session. }
+function IsTheUsersOwn(Folder: String): Boolean;
+var
+  Profile, Part: String;
+  Found: TFindRec;
+begin
+  Profile := RemoveBackslashUnlessRoot(GetEnv('USERPROFILE'));
+  { Where it goes by itself, also where the user's folders are elsewhere. }
+  Result := CompareText(Folder, ExpandConstant('{userpf}\{#Name}')) = 0;
+  if Result or (Length(Profile) <= 3) or not IsWithin(Folder, Profile) then
+    Exit;
+  Result := True;
+  Part := Folder;
+  while Result and (Length(Part) > Length(Profile)) do
+  begin
+    { What is not there yet is no link. }
+    if FindFirst(Part, Found) then
+    begin
+      Result := (Found.Attributes and IsALink) = 0;
+      FindClose(Found);
+    end;
+    Part := ExtractFileDir(Part);
+  end;
+end;
+
 { Whether Windows has Asya Connect installed in this folder. }
 function IsInstalledIn(Folder: String): Boolean;
 var
@@ -147,6 +176,12 @@ begin
   if IsWithin(Folder, DataFolder) or IsWithin(DataFolder, Folder) then
   begin
     Result := 'Asya Connect keeps your vault and connections in ' + DataFolder + ', so it can''t be installed there.';
+    Exit;
+  end;
+  if not IsTheUsersOwn(Folder) then
+  begin
+    Result := 'Other users of this computer may be able to change files in ' + Folder + '. Asya Connect is installed only in a ' +
+      'folder of your own, in ' + GetEnv('USERPROFILE') + '.';
     Exit;
   end;
   if IsInstalledIn(Folder) then

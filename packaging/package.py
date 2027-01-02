@@ -6,7 +6,7 @@ compared with it by `check`: Cargo.lock, CHANGELOG.md, the releases in the AppSt
 
     package.py version [semver|native|numbers]   1.0.0-dev, 1.0.0~dev (.rpm and .deb), 1.0.0 (Windows, macOS)
     package.py check [--tag vX.Y.Z]              all of them agree; with --tag, as a release asks
-    package.py notes X.Y.Z                       that version's section of CHANGELOG.md
+    package.py notes X.Y.Z                       the text of its page: its section of CHANGELOG.md, then release-notes.md
     package.py sources <folder> [--commit REV]   the two source archives and what the package jobs read
 
 `sources` needs git, cargo, tar and xz. Only committed files go in, and every time stamp is the commit's.
@@ -80,6 +80,12 @@ def notes(root: Path, version: str) -> str:
                 raise Wrong(f"CHANGELOG.md says nothing about {version}")
             return text
     raise Wrong(f"CHANGELOG.md has no section {version}")
+
+
+def page(root: Path, version: str) -> str:
+    """What the page of a release says: what is new, how to start it, how to check it."""
+    always = (root / "packaging/release-notes.md").read_text(encoding="utf-8")
+    return f"{notes(root, version)}\n\n{always.replace('@VERSION@', version).strip()}"
 
 
 def check(root: Path, tag: str | None = None) -> str:
@@ -160,7 +166,7 @@ def main() -> int:
         elif given.command == "check":
             print(f"{check(ROOT, given.tag)}: everything agrees")
         elif given.command == "notes":
-            print(notes(ROOT, given.version))
+            print(page(ROOT, given.version))
         else:
             sources(ROOT, given.folder, given.commit)
     except (Wrong, OSError, subprocess.CalledProcessError) as error:

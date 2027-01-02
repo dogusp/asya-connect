@@ -41,7 +41,8 @@ signed() {
   local says rights
   says=$(codesign --display --verbose=2 "$1" 2>&1)
   grep -q 'flags=.*runtime' <<< "$says" || wrong "$1 is not in the hardened runtime"
-  rights=$(codesign --display --entitlements - --xml "$1" 2> /dev/null || true)
+  # Without any it says nothing, and that is no error.
+  rights=$(codesign --display --entitlements - --xml "$1" 2> /dev/null) || wrong "codesign does not say what $1 may do"
   [[ $(grep -o '<key>' <<< "$rights" | wc -l | tr -d ' ') == "$2" ]] || wrong "$1 has other exceptions: $rights"
 }
 signed "$app" 1

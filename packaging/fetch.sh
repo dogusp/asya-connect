@@ -3,6 +3,8 @@
 #
 #   packaging/fetch.sh <list> <folder>     lines of the list: <SHA-256> <address> [<name>]
 #
+#   ASYA_CONNECT_KEPT   a folder of keep.sh: what is there, under its checksum, is taken from there and not from its address
+#
 # Runs on Linux, in Git's bash on Windows, and in macOS' bash 3.2.
 set -euo pipefail
 
@@ -19,8 +21,12 @@ while read -r wanted address name || [[ -n $wanted ]]; do
   case $wanted in '' | '#'*) continue ;; esac
   name=${name%$'\r'}
   name=${name:-$(basename "$address")}
-  # In the folder: on Windows curl may be the system's own, which does not know the paths of Git's bash.
-  (cd "$folder" && curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -fsSL -o "$name" "$address")
+  if [[ -n ${ASYA_CONNECT_KEPT:-} && -f $ASYA_CONNECT_KEPT/$wanted ]]; then
+    cp "$ASYA_CONNECT_KEPT/$wanted" "$folder/$name"
+  else
+    # In the folder: on Windows curl may be the system's own, which does not know the paths of Git's bash.
+    (cd "$folder" && curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -fsSL -o "$name" "$address")
+  fi
   seen=$(checksum_of "$folder/$name")
   if [[ $seen != "$wanted" ]]; then
     rm -f "${folder:?}/${name:?}"

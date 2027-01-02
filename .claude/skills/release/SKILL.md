@@ -19,7 +19,7 @@ here, for this project. What exists today is under "CI"; what is still to be wri
   Fedora 44 has 6.11.3, Ubuntu 26.04 6.10.2). Fedora 45 is both the oldest and the current
   supported release; when Fedora 46 is out it joins the matrix and 45 stays as the oldest.
   Packages are installed as root, everything else runs as the unprivileged `builder` (the job's
-  default shell is `setpriv`). The `stable` leg runs `cargo fmt --all --check`,
+  default shell is `setpriv`). The `stable` leg, with the version in `rust-toolchain.toml`, runs `cargo fmt --all --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings`,
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` and
   `cargo test --locked --workspace`; the `msrv` leg `cargo check --locked --workspace --all-targets`
@@ -58,28 +58,35 @@ Flatpak, AppImage (with `.zsync`), `.rpm`, `.deb`, `.exe` and `.dmg`, offered on
 (CLAUDE.md "Packages"). `packaging/README.md` says what each package is, how it is built and tried, how the
 owner's Mac is connected, the steps of a release and the list of trials by hand. Qt's version moves in
 `qt/programs.txt`, `qt/sources.txt`, the Flatpak's `runtime-version` and the three build scripts together.
-Container digests and checksums in `packaging/` are moved on by hand with those of `ci.yml`.
+Container digests, the Flatpak's commits and checksums in `packaging/` are moved on by hand with those of `ci.yml`. Rust's exact
+version is in `rust-toolchain.toml` and the three `tools.txt` (`packaging/README.md`, "Raising Rust's version").
 
 - `packages.yml`: the Linux packages, each built offline from one set of sources, linted, installed,
   updated and removed in a container of its own distribution.
 - `installers.yml`: the `.exe` and the `.dmg`, built, installed, updated and removed on their systems. Both
-  are called by `ci.yml` on every push to `main`, and by `release.yml`, which alone keeps the packages.
+  are called by `ci.yml` on every push to `main`, and by `release.yml` with `release: true`, which alone keeps the packages,
+  has them attested and uses the owner's Mac.
 - `release.yml`: builds the packages of a tagged version and puts them with their checksums and the
-  changelog's notes into a **draft**. It starts by hand only, on a tag `vX.Y.Z`, by the repository's owner,
+  changelog's notes into a **draft**. Each job that builds attests what it built, so the attestation says where that was; they are
+  compared before the draft is made. It starts by hand only, on a tag `vX.Y.Z`, by the repository's owner,
   with the variable `RELEASES_ENABLED` set to `true` and CI green for that commit. Jobs with a secret or the
   right to write are in the environment `release`, which only a tag `v*` can use.
 
 ### The owner's Mac
-The `.dmg` is built by [GitHub's agent](https://github.com/actions/runner) on the owner's Mac, so that no
+A release's `.dmg` is built by [GitHub's agent](https://github.com/actions/runner) on the owner's Mac, so that no
 release waits for a free machine at GitHub:
 
-- the job's `runs-on` takes the machine from the repository variable `OWN_MACHINES`, and GitHub's own when
-  the variable is missing;
+- only for a release: the job's `runs-on` takes the machine from the repository variable `OWN_MACHINES` when `release.yml` calls
+  it, and `release.yml` does not begin without the variable. Every other run uses GitHub's Mac;
 - only the job that builds goes there. The trials of the package on clean machines, a signature and the
   draft stay at GitHub, and no secret ever reaches the Mac;
-- the agent has one label of its own, none of the default ones, and a home folder of its own. It runs only
-  while a package is built; when it is stopped the variable goes too, or jobs wait for a day;
-- nobody else's code runs there: no workflow starts for a pull request.
+- the agent runs as a macOS user of its own, without administrator rights, with one label of its own and none of the default
+  ones. It is started with `--ephemeral` for one job, when that job waits; afterwards the variable goes too;
+- what keeps others' code away is the repository's setting **"Require approval for all external contributors"**, not that our
+  workflows start for no pull request: a fork can bring a workflow file of its own. The setting is asked for before each start of
+  the agent (`gh api repos/dogusp/asya-connect/actions/permissions/fork-pr-contributor-approval`); the steps, in their order, are in
+  `packaging/README.md`, "The owner's Mac". Nobody's pull request is approved to run before its workflow files were read, nor while
+  the agent runs.
 
 ## Trying a release (the owner's permanent rule, 2027-01-02)
 With the very files of the draft, and again with what the release page gives, on Linux, Windows and macOS at
@@ -99,7 +106,8 @@ Only the owner decides when a release goes out, after testing the build. Without
   user-facing words, `Unreleased` on top.
 - Release: move `Unreleased` under the new version and date, bump `Cargo.toml`, commit
   "Release X.Y.Z: <headline>", tag `vX.Y.Z`, push, create the GitHub release with that changelog
-  section as notes, attach the packages and their SHA-256 checksums.
+  section as notes (`packaging/release-notes.md` comes after it), attach the packages and their SHA-256 checksums.
+- Afterwards keep what it was built from: `packaging/keep.sh` (`packaging/README.md`, "What is kept of a release").
 
 ## Third-party licences
 `packaging/licences.py` makes `THIRD-PARTY-LICENSES` for each package from `Cargo.lock`, with the notices of

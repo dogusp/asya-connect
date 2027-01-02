@@ -14,6 +14,8 @@ RUN dnf install --assumeyes --setopt=install_weak_deps=False 'dnf-command(config
         libwayland-cursor libwayland-egl \
         xcb-util xcb-util-cursor xcb-util-image xcb-util-keysyms xcb-util-renderutil xcb-util-wm \
     && dnf clean all
+# Where run.sh shows the archives that keep.sh kept, if there are any.
+ARG ASYA_CONNECT_KEPT=
 COPY fetch.sh /packaging/
 COPY qt /packaging/qt
 COPY linux/tools.txt /packaging/linux/

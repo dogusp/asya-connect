@@ -49,6 +49,7 @@ env:
     -p asya-connect-platform
     -p asya-connect-sandbox
     -p asya-connect-settings
+    -p asya-connect-sftp
     -p asya-connect-sources
     -p asya-connect-ssh-config
     -p asya-connect-ssh-wire

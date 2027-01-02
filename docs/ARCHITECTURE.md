@@ -1894,6 +1894,14 @@ package never removes the vault, the connections or the settings. Oldest systems
 Debian 12 and Ubuntu 22.04 (`.deb`), glibc 2.34 (AppImage), Windows 10 1809, macOS 14.4 (the oldest Qt 6.12
 takes).
 
+Everything a build fetches is pinned (2027-01-02): archives by SHA-256, containers by digest, the Flatpak's
+runtime and SDK by commit, Rust by its exact version. Not pinned: the distributions' packages added to the
+containers, Visual Studio, Xcode, and the runtime Flatpak installs for the user. Each job that builds a
+release's package attests it; the `.dmg`'s attestation says `self-hosted`, as it is built on the owner's Mac.
+Only a release uses that Mac. On Windows Asya Connect is installed only in the user's own profile. The
+AppImage needs FUSE.
+**Never** `--appimage-extract-and-run`: another local user can prepare what it runs.
+
 ## 7. Errors and logs
 
 - Libraries return typed errors (`thiserror`); the interface turns each into the sentence the
@@ -2208,6 +2216,15 @@ nothing in `crates/` depends on the interface toolkit).
   Connect shows, and could answer a file chooser in the portal's place if it also defeated the
   sender check; it gains nothing it could not get as the same user, and no secret ever passes
   through the helper.
+- **The owner's Mac** (2027-01-02). What keeps others' code from it is GitHub's approval for all external
+  contributors, a setting and no file of ours. A dependency's build script runs there during a release, as a
+  user without rights to the owner's files, and can change the `.dmg` it is part of.
+- **Attestations** say which job built a file, not that its compiler or dependencies were honest. During a
+  release every build script in such a job could ask for one.
+- **An AppImage's update** trusts the release page for both the file and its checksum.
+- **Flatpak's names are given whole**: with `org.freedesktop.secrets` Asya Connect could read the whole open
+  keyring, with ScreenSaver keep the screen from locking, with login1 ask for what the user may do. Once all
+  that is kept in the keyring goes through the Secret portal, which gives only our own key, the first may go.
 - **Ubuntu's rule against user namespaces** (2027-01-02): the `.deb` brings an AppArmor profile that lets our
   worker make one, as browsers' packages do. Any user of that computer can start the worker so that code of
   theirs gets a user namespace (with `LD_PRELOAD`, say), which Ubuntu's rule was to refuse them. Without the

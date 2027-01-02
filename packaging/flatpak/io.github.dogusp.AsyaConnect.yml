@@ -29,10 +29,14 @@ finish-args:
   # of servers is in its own known_hosts. No session's process gets this folder (Landlock, docs/ARCHITECTURE.md 2.2).
   - --filesystem=~/.ssh:ro
   # The Secret Service, for the key with which the vault opens by itself. It gives every entry of the user's open keyring,
-  # not only ours: the service knows no narrower right.
+  # not only ours: the service knows no narrower right. The Secret portal (org.freedesktop.portal.Secret) needs no permission and
+  # gives this program a key of its own and nothing else; once everything that is kept in the keyring has its way through the
+  # portal, this permission may go (docs/ARCHITECTURE.md 6).
   - --talk-name=org.freedesktop.secrets
   # The screen was locked, or the computer goes to sleep: the vault locks (session_lock). Plasma says the first on the
-  # session's bus, everybody else through logind.
+  # session's bus, everybody else through logind. We only listen, but a name is given whole: with the first a program can also keep
+  # the screen from locking, or lock it; with the second it can ask logind for what the user may do, such as suspending the
+  # computer, switching it off or ending a session. A manifest can't give less than a name.
   - --talk-name=org.freedesktop.ScreenSaver
   - --system-talk-name=org.freedesktop.login1
   # KDE's runtime gives these to every program. Ours draws itself and reads no setting of the desktop but through the portal.

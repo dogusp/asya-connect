@@ -1,8 +1,9 @@
 # The installer for Windows and the disk image for macOS, built, installed, started, updated and removed on their systems.
 #
-# One job here, and no other in this repository, can run on a machine of the owner's: the one that builds the disk image. The
-# repository's variable OWN_MACHINES says which, as in {"macos-26": "<the label of its agent>"}; without it GitHub's own machine
-# does the work (packaging/README.md, "The owner's Mac"). The trials are always GitHub's, whose machines are thrown away.
+# One job here, and no other in this repository, can run on a machine of the owner's: the one that builds the disk image, and only for
+# a release. The repository's variable OWN_MACHINES says which, as in {"macos-26": "<the label of its agent>"}; release.yml does not
+# begin without it. Every other run uses GitHub's own machine. The trials are always GitHub's, whose machines are thrown away
+# (packaging/README.md, "The owner's Mac").
 #
 # ci.yml calls this for every push to main, and release.yml for a release. It has no secret and publishes nothing.
 name: Installers
@@ -10,13 +11,15 @@ name: Installers
 on:
   workflow_call:
     inputs:
-      keep:
-        description: Whether the installer for Windows is kept as an artifact, for a release. The disk image always is, for its trials.
+      release:
+        description: >-
+          For a release: the disk image is built on the owner's Mac, both packages are attested, and the installer for Windows is
+          kept as an artifact (the disk image always is, for its trials). Only release.yml says so.
         type: boolean
         default: false
 
-permissions:
-  contents: read
+# No `permissions` here on purpose: the two jobs that build have what the caller's job has. That is `contents: read` from ci.yml, and
+# from release.yml also what an attestation needs. Written here, GitHub would refuse the call from ci.yml, which gives no such right.
 
 defaults:
   run:
@@ -39,9 +42,8 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: |
-          rustup toolchain install
-          rustc --version --verbose
+        # By our own checksums; rustup has none of ours.
+        run: packaging/rust.sh "$RUNNER_TEMP/rust"
 
       - name: Install Qt
         run: packaging/qt/get.sh "$RUNNER_TEMP/qt"
@@ -64,8 +66,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Attest that this job built the installer
+        # By the job itself: an attestation names the workflow and the kind of machine it is made on.
+        if: inputs.release
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/installer/*-setup.exe
+
       - name: Keep the installer
-        if: inputs.keep
+        if: inputs.release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-windows
@@ -79,7 +88,7 @@ jobs:
 
   macos:
     name: The .dmg
-    runs-on: ${{ fromJSON(vars.OWN_MACHINES || '{}')['macos-26'] || 'macos-26' }}
+    runs-on: ${{ inputs.release && fromJSON(vars.OWN_MACHINES || '{}')['macos-26'] || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Check out
@@ -87,16 +96,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
+      - name: Keep what Cargo fetches in this run's own folder
+        # On the owner's Mac nothing of an earlier run is used, and nothing is left for a later one: the agent empties this folder
+        # before and after every job.
         run: |
-          rustup toolchain install
-          rustc --version --verbose
+          mkdir "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/rustup"
+          printf '%s\n' "CARGO_HOME=$RUNNER_TEMP/cargo" "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        # By our own checksums; rustup has none of ours.
+        run: packaging/rust.sh "$RUNNER_TEMP/rust"
 
       - name: Install Qt
         run: packaging/qt/get.sh "$RUNNER_TEMP/qt"
 
       - name: Build
         run: packaging/macos/build.sh "$RUNNER_TEMP/image"
+
+      - name: Attest that this job built the image
+        # By the job itself: an attestation names the workflow and the kind of machine it is made on.
+        if: inputs.release
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/image/*.dmg
 
       - name: Hand it to the trials
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -114,6 +136,8 @@ jobs:
     needs: macos
     runs-on: ${{ matrix.system }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:

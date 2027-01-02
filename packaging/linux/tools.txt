@@ -1,6 +1,6 @@
 # What the container that builds the .deb and the AppImage has besides Rocky Linux's own packages and Qt.
-# Rust's three parts are of one version; their checksums are in its channel-rust-<version>.toml. Rust's own archives and not
-# rustup, which would fetch the toolchain without a checksum of ours. Not older than `rust-version` in Cargo.toml.
+# Rust's three parts are of one version, that of rust-toolchain.toml; their checksums are in its
+# channel-rust-<version>.toml. Rust's own archives and not rustup, which would fetch the compiler without a checksum of ours.
 # <SHA-256> <address> <name>
 e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rustc.tar.xz
 f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638 https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz cargo.tar.xz

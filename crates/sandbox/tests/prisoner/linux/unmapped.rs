@@ -1,9 +1,10 @@
 //! A main process in a user namespace that maps the user alone, as bubblewrap makes it for Flatpak: root's
 //! files have an owner there that is nobody.
 //!
-//! Only the refusal can be shown here, as this test program is the user's: what came with a program of
-//! root's is tested with facts in `src/linux/program.rs`, and with a real system-wide installation by
-//! the trial of the packages.
+//! Only the refusal can be shown here, as this test program is the user's. That what came with a program
+//! of root's is accepted is tested with facts in `src/linux/program.rs`, and with a real installation by
+//! the Flatpak's trial (`packaging/linux/build-flatpak.sh`, "starts from an installation for the whole
+//! computer"): root installs it, a user starts it, and the worker's program has to be accepted and run.
 
 use std::process::Command;
 

@@ -26,7 +26,8 @@ make_data() {
 }
 data_is_there() { [[ $(cat "$1/theirs") == "the user's own" ]] || wrong "what the user made is gone"; }
 
-# The worker ends with 64 when it is started by hand. Any other answer, such as the loader's, means it can't run here.
+# The worker ends with 64 when it is started by hand. Any other answer, such as the loader's, means it can't run here. That it loads
+# is all this says: its lock is not tried here.
 worker_loads() {
   local status=0
   as_tester "$1" < /dev/null > /dev/null 2>&1 || status=$?
@@ -36,12 +37,17 @@ worker_loads() {
 # `needs_are_here <folder of our libraries or nothing> <place>...`: every program and library there finds what it needs on this
 # system. The folder is named because Rocky's libraries don't say where they look: the program does that for them.
 needs_are_here() {
-  local file libraries=$1
+  local file says libraries=$1 count=0
   shift
+  find -L "$@" -type f -print0 > /tmp/looked-at
   while IFS= read -r -d '' file; do
-    if [[ $(head -c 4 "$file" | tr -d '\0') == $'\x7fELF' ]] &&
-      LD_LIBRARY_PATH=$libraries ldd "$file" | grep -F 'not found'; then
-      wrong "$file needs what is not there"
-    fi
-  done < <(find -L "$@" -type f -print0)
+    [[ $(head -c 4 "$file" | tr -d '\0') == $'\x7fELF' ]] || continue
+    # No answer is no good answer.
+    says=$(LD_LIBRARY_PATH=$libraries ldd "$file" 2>&1) || wrong "$file can't be looked at: $says"
+    [[ $says != *'not found'* ]] || wrong "$file needs what is not there: $says"
+    count=$((count + 1))
+  done < /tmp/looked-at
+  # The window's program and the worker at the least.
+  ((count >= 2)) || wrong "only $count programs and libraries were found in $*"
+  echo "$count programs and libraries find all they need"
 }

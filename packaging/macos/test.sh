@@ -5,7 +5,8 @@
 #
 # It uses the user's own folders and /Applications, so it runs only on a Mac that is thrown away afterwards, with
 # ASYA_CONNECT_THROWAWAY_MACHINE=yes, and refuses one where Asya Connect is already. Its window is shown there. A browser marks what it
-# downloads, and macOS then asks about it; nothing marks it here, so that question is tried by hand (packaging/README.md).
+# downloads, and macOS then asks about it; nothing marks it here, so that question is tried by hand (packaging/README.md). No process
+# of the worker runs without a connection on a Mac: that it loads is shown here, and its lock is not.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -75,8 +76,19 @@ echo "the user's own" > "$data/theirs.txt"
 say "is offered for links"
 register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 "$register" -f "$app"
-"$register" -dump > "$kept/registered.txt"
-grep -A 60 -F "$app" "$kept/registered.txt" | grep -F 'ssh:' || wrong "macOS does not know that it opens ssh links"
+# The same question as the system's settings ask. Other programs are in the answer too: ours has to be.
+cat > "$kept/opens.js" << 'SCRIPT'
+ObjC.import('AppKit');
+function run(given) {
+  const link = $.NSURL.URLWithString(given[0] + '://example.invalid');
+  const programs = $.NSWorkspace.sharedWorkspace.URLsForApplicationsToOpenURL(link);
+  return ObjC.deepUnwrap(programs.valueForKey('path')).join('\n');
+}
+SCRIPT
+for scheme in ssh rdp vnc; do
+  osascript -l JavaScript "$kept/opens.js" "$scheme" > "$kept/opens-$scheme.txt"
+  grep -xF "$app" "$kept/opens-$scheme.txt" || wrong "macOS does not know that it opens $scheme links"
+done
 
 say "updates"
 # A bundle that is replaced whole leaves nothing of the one before; this shows it with a file that only that one has.

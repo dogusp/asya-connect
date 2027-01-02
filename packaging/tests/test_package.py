@@ -44,6 +44,14 @@ class Version(unittest.TestCase):
         self.assertEqual(package.check(self.root, "v1.2.0"), "1.2.0")
         self.assertEqual(package.notes(self.root, "1.2.0"), "- New.")
 
+    def test_the_page_of_a_release_says_what_is_new_and_how_to_check_it(self) -> None:
+        (self.root / "packaging").mkdir()
+        (self.root / "packaging/release-notes.md").write_bytes((ROOT / "packaging/release-notes.md").read_bytes())
+        page = package.page(self.root, "1.2.0")
+        self.assertTrue(page.startswith("- New.\n\n## The first start\n"))
+        self.assertIn("gh attestation verify <file> --repo dogusp/asya-connect --source-ref refs/tags/v1.2.0\n", page)
+        self.assertNotIn("@", page)
+
     def test_what_does_not_agree_is_refused(self) -> None:
         for wrong in (
             {"lock": "1.1.0"},
