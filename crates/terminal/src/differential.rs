@@ -1,5 +1,6 @@
 //! Differential tests of the whole terminal against an unfiltered `alacritty_terminal`: the
-//! byte filter's work budget may split a repeat (`CSI n b`) across steps, and the screen, the
+//! byte filter's work budget may split a repeat (`CSI n b`) across steps and end a step inside a
+//! sequence, and the guard stops a backward tab (`CSI n Z`) that no longer moves; the screen, the
 //! scrollback, the cursor and the modes must end exactly as when the parser gets every byte at
 //! once with nothing in between.
 //!
@@ -157,6 +158,51 @@ fn a_repeated_combining_mark_ends_as_written_on_tiny_screens() {
     }
 }
 
+/// Backward tabs with and without tab stops: the guard leaves out only the tabs that move
+/// nothing.
+#[test]
+fn backward_tabs_end_where_they_would_unguarded() {
+    for stops in [
+        "",
+        "\x1b[3g",
+        "\x1b[3g\x1b[5G\x1bH\x1b[12G\x1bH",
+        "\x1b[1G\x1b[g",
+    ] {
+        for column in [1u32, 2, 5, 6, 12, 20, 40] {
+            for count in [0u32, 1, 2, 3, 7, 300] {
+                let input = format!("{stops}\x1b[{column}G\x1b[{count}ZZ");
+                compare(40, 2, 64, 4096, input.as_bytes());
+            }
+        }
+    }
+    // The widest screen without a tab stop, a read full of the largest count. Unguarded this is
+    // 69 thousand million columns looked at, which no build finishes in a test's time.
+    let mut t = ours(2048, 1, 2048);
+    let flood = [&b"\x1b[3g\x1b[2048G"[..], &b"\x1b[65535Z".repeat(512)].concat();
+    feed_in_steps(&mut t, &flood, 4096);
+    assert_eq!(t.term().grid().cursor.point.column.0, 2047);
+}
+
+/// Scrolling a region, by line feeds alone and among text, ends the same however few cells a
+/// step may touch.
+#[test]
+fn a_scrolled_region_ends_as_written_in_small_steps() {
+    let lines: String = ('a'..='h').map(|c| format!("{c}\r\n")).collect();
+    for region in ["\x1b[r", "\x1b[1;5r", "\x1b[2;5r", "\x1b[3r"] {
+        for scroll in [
+            "\n\x0b\x0c\n",
+            "\x1bD\x1bE",
+            "\x1b[H\x1bM\x1bM",
+            "\x1b[\n\n1m\n",
+        ] {
+            let input = format!("{lines}{region}\x1b[5;1Hone{scroll}two{scroll}{scroll}three");
+            for budget in [1, 20, 200] {
+                compare(6, 8, budget, 4096, input.as_bytes());
+            }
+        }
+    }
+}
+
 fn token() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => "[a-z]{1,4}".prop_map(String::into_bytes),
@@ -174,6 +220,16 @@ fn token() -> impl Strategy<Value = Vec<u8>> {
         ])
         .prop_map(<[u8]>::to_vec),
         1 => (1u32..6, 1u32..6).prop_map(|(a, b)| format!("\x1b[{a};{b}r").into_bytes()),
+        // What the work count weighs: tabs without stops, scrolls, screens cleared and switched,
+        // and controls inside a sequence.
+        1 => (0u32..3000, prop::sample::select(vec!['Z', 'I', 'S', 'T', 'L', 'M', '@', 'P', 'X']))
+            .prop_map(|(n, last)| format!("\x1b[{n}{last}").into_bytes()),
+        1 => prop::sample::select(vec![
+            &b"\x1b[3g"[..], b"\x1b[g", b"\x1bH", b"\x1b[?3h", b"\x1b[?3l", b"\x1b[?1049h",
+            b"\x1b[?1049l", b"\x1b[J", b"\x1b[1J", b"\x1b[2J", b"\x1b[3J", b"\x1b[K", b"\x1b#8",
+            b"\x1bE", b"\x1b[\n\t\n1m", b"\x1b\n7", b"\x1b[1?\n\nm", b"\x1b[41m", b"\x1b[m",
+        ])
+        .prop_map(<[u8]>::to_vec),
         1 => (1u32..6, 1u32..10).prop_map(|(a, b)| format!("\x1b[{a};{b}H").into_bytes()),
     ]
 }

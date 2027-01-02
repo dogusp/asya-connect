@@ -6,7 +6,8 @@
 //! ```
 //!
 //! First the cost of one unit of work of each kind (the fastest of seven runs, in nanoseconds),
-//! which sets [`asya_connect_terminal::limits::REPEAT_CELL_COST`]; then each 4 KiB input fed one
+//! which sets `REPEAT_CELL_COST`, `LINE_MOVE_COST` and `TITLE_PUSH_COST` in
+//! [`asya_connect_terminal::limits`]; then each 4 KiB input fed one
 //! step at a time (the deadline has always passed) on three screen sizes. The numbers depend on the
 //! machine and its load: write both down with them. On a loaded machine the longest step is
 //! mostly the scheduler's doing; the mean says more.
@@ -15,6 +16,7 @@
 
 use std::time::{Duration, Instant};
 
+use asya_connect_terminal::limits::{DEFAULT_SCROLLBACK_LINES, MAX_TITLE_BYTES};
 use asya_connect_terminal::wire::TerminalSize;
 use asya_connect_terminal::{Terminal, TerminalConfig};
 
@@ -43,6 +45,16 @@ fn terminal(columns: u16, rows: u16) -> Terminal {
         },
         ..TerminalConfig::default()
     })
+}
+
+/// Sets a scroll region from the second row to the last and puts the cursor at its bottom.
+fn region_bottom(rows: u16) -> Vec<u8> {
+    format!("\x1b[2;{rows}r\x1b[{rows};1H").into_bytes()
+}
+
+/// Sets a title of the longest length kept.
+fn title() -> Vec<u8> {
+    format!("\x1b]0;{}\x07", "t".repeat(MAX_TITLE_BYTES)).into_bytes()
 }
 
 /// Feeds `input` step by step; returns the steps, the longest one and the total, and whether
@@ -110,6 +122,32 @@ fn main() {
              wide repeat {wide:.2}, insert-mode repeat per column {insert:.2}"
         );
     }
+    // A line moved in a scroll region, and a title pushed on a full stack. In cells, they are
+    // these over the cost of a DECALN cell above.
+    for (columns, rows) in [(80u16, 24u16), (200, 50), (2048, 1024)] {
+        let moved = unit_cost(
+            columns,
+            rows,
+            &region_bottom(rows),
+            &[b'\n'; INPUT_BYTES],
+            INPUT_BYTES * (usize::from(rows) - 2),
+        );
+        println!("{columns}x{rows} ns per line moved by a line feed: {moved:.2}");
+    }
+    let mut full_stack = title();
+    full_stack.extend_from_slice(&b"\x1b[22t".repeat(4096));
+    let push = unit_cost(80, 24, &full_stack, &b"\x1b[22t".repeat(1000), 1000);
+    println!("ns per title pushed on a full stack: {push:.0}");
+    // The one operation no budget can split: freeing the longest scrollback.
+    for (columns, rows) in [(200u16, 50u16), (2048, 1024)] {
+        for (name, sequence) in [("RIS", &b"\x1bc"[..]), ("CSI 3 J", b"\x1b[3J")] {
+            let mut t = terminal(columns, rows);
+            let lines = usize::try_from(DEFAULT_SCROLLBACK_LINES).unwrap_or(usize::MAX);
+            let _ = measure(&mut t, &b"x\r\n".repeat(lines + usize::from(rows)));
+            let (_, longest, _, _) = measure(&mut t, sequence);
+            println!("{columns}x{rows} {name} with {lines} lines of scrollback: {longest:.1?}");
+        }
+    }
     let inputs: Vec<(&str, Vec<u8>)> = vec![
         ("REP narrow", filled(b"x", b"\x1b[65535b")),
         ("REP wide", filled("漢".as_bytes(), b"\x1b[65535b")),
@@ -120,9 +158,48 @@ fn main() {
         ),
         ("text insert mode", filled(b"\x1b[4h", b"x")),
         ("DECALN", filled(b"", b"\x1b#8")),
+        ("LF, whole screen", filled(b"\x1b[9999H", b"\n")),
+        (
+            "ordinary lines",
+            filled(b"", b"an ordinary line of output\r\n"),
+        ),
+        ("tabs without stops", filled(b"\x1b[3g", b"\r\t")),
+        (
+            "CBT without stops",
+            filled(b"\x1b[3g\x1b[9999G", b"\x1b[65535Z"),
+        ),
+        ("DECCOLM", filled(b"", b"\x1b[41m\x1b[?3h\x1b[m\x1b[?3h")),
+        (
+            "alternate screen",
+            filled(
+                b"",
+                b"\x1b[41m\x1b[?1049h\x1b[?1049l\x1b[m\x1b[?1049h\x1b[?1049l",
+            ),
+        ),
+        ("title pushes", filled(&title(), b"\x1b[22t")),
     ];
     for (columns, rows) in [(80u16, 24u16), (200, 50), (2048, 1024)] {
-        for (name, input) in &inputs {
+        // The same in a scroll region below the top row, with the cursor at its bottom.
+        let bottom = region_bottom(rows);
+        let corner = [bottom.as_slice(), b"\x1b[9999Gx\x1b7"].concat();
+        let region = [
+            ("LF, region", filled(&bottom, b"\n")),
+            (
+                "LF inside a sequence, region",
+                filled(&[bottom.as_slice(), b"\x1b["].concat(), b"\n"),
+            ),
+            ("wraps after ESC 8, region", filled(&corner, b"\x1b8x")),
+            (
+                "REP, region",
+                filled(&[bottom.as_slice(), b"x"].concat(), b"\x1b[65535b"),
+            ),
+            (
+                "RI, region",
+                filled(&[bottom.as_slice(), b"\x1b[2H"].concat(), b"\x1bM"),
+            ),
+            ("SU, region", filled(&bottom, b"\x1b[S")),
+        ];
+        for (name, input) in inputs.iter().chain(&region) {
             let mut t = terminal(columns, rows);
             let (steps, longest, total, stopped) = measure(&mut t, input);
             let mean = total / u32::try_from(steps.max(1)).unwrap_or(u32::MAX);

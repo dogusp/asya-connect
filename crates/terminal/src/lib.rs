@@ -16,7 +16,7 @@
 //!   with an `http` or `https` target or a plain `mailto` address ([`wire::link`]), opened only
 //!   by the user;
 //! - work per parser step is bounded: a step ends once its budget of cells is used up
-//!   (`ESC # 8`, erasing, text in insert mode), a repeat (`CSI n b`) larger than the budget is
+//!   (`ESC # 8`, erasing, text in insert mode, line feeds that move a scroll region), a repeat (`CSI n b`) larger than the budget is
 //!   split across steps without changing what it prints, and [`Terminal::feed`] stops at its
 //!   deadline, so the worker answers the window between steps;
 //! - `alacritty_terminal` and `vte` log through the `log` crate, at trace and debug level with

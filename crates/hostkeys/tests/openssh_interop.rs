@@ -829,6 +829,42 @@ fn key_revocation_lists_agree_with_ssh_keygen() {
     }
     assert!(keygen_revoked(d, "wildcard.krl", "h-ca2-7-hid-cert.pub"));
 
+    // A key id with a NUL at its end (`sshbuf_get_cstring` takes it off), which
+    // `ssh-keygen -k` does not write either.
+    let ca = wire(d, "ca.pub");
+    for id in [&b"hid"[..], b"hid\0"] {
+        fs::write(d.join("nul.krl"), key_id_krl(&ca, id)).unwrap();
+        for file in &files {
+            let theirs = keygen_revoked(d, "nul.krl", file);
+            let ours = our_revoked(d, "nul.krl", file);
+            assert_eq!(ours.is_some(), theirs, "{id:?} {file}");
+        }
+        assert!(
+            keygen_revoked(d, "nul.krl", "h-ca-0-hid-cert.pub"),
+            "{id:?}"
+        );
+    }
+    // A NUL before the end makes the whole list unusable, for both.
+    for id in [&b"h\0id"[..], b"hid\0\0", b"\0hid"] {
+        let krl = key_id_krl(&ca, id);
+        fs::write(d.join("nul.krl"), &krl).unwrap();
+        let output = Command::new("ssh-keygen")
+            .args(["-Q", "-f", "nul.krl", "h-ca-0-hid-cert.pub"])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{id:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !text.contains(": REVOKED") && !text.contains(": ok"),
+            "{id:?}: {text}"
+        );
+        let ours = Snapshot::from_contents(vec![])
+            .unwrap()
+            .with_revoked_keys(PathBuf::from("nul.krl"), krl);
+        assert!(ours.is_err(), "{id:?}");
+    }
+
     // The scenarios do revoke things (not only "ok" everywhere).
     assert!(revoked_somewhere >= 10, "{revoked_somewhere}");
     // Revoked through its CA.
@@ -887,6 +923,27 @@ fn rsa_certificate_authorities_up_to_16384_bits() {
         HostKey::from_wire(&tampered),
         Err(KeyError::BadCertificateSignature)
     ));
+}
+
+/// A KRL (`PROTOCOL.krl`) revoking the certificates of `ca` that have the key id `id`.
+fn key_id_krl(ca: &[u8], id: &[u8]) -> Vec<u8> {
+    let string = |bytes: &[u8]| {
+        let mut out = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(bytes);
+        out
+    };
+    let mut section = string(ca);
+    section.extend(string(b"")); // reserved
+    section.push(0x23); // KRL_SECTION_CERT_KEY_ID
+    section.extend(string(&string(id)));
+    let mut out = b"SSHKRL\n\0".to_vec();
+    out.extend(1u32.to_be_bytes()); // format version
+    out.extend([0; 24]); // KRL version, date, flags
+    out.extend(string(b"")); // reserved
+    out.extend(string(b"")); // comment
+    out.push(1); // KRL_SECTION_CERTIFICATES
+    out.extend(string(&section));
+    out
 }
 
 /// A KRL whose single certificate section names its CA, rewritten with an empty CA key.

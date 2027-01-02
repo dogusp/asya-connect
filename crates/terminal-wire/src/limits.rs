@@ -83,7 +83,7 @@ pub const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
 /// The most bytes of text in one [`crate::CopyChunk`] or [`crate::PasteChunk`].
 pub const MAX_TEXT_CHUNK_BYTES: usize = 32 * 1024;
 
-/// A paste longer than this is worth a confirmation (Windows Terminal's threshold).
+/// A paste longer than this is always reviewed (Windows Terminal's threshold).
 pub const LARGE_PASTE_BYTES: usize = 5 * 1024;
 
 /// Frames sent but not yet shown by the window. The worker sends no further frame until the

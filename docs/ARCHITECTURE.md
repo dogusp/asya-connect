@@ -690,7 +690,12 @@ and refuses if its key changed meanwhile. `StrictHostKeyChecking` is read but ne
 check cannot be switched off. `RevokedHostKeys` is honoured: key revocation lists (OpenSSH's
 `PROTOCOL.krl`: certificate serials, ranges and bitmaps, key ids, explicit keys, SHA-1 and SHA-256
 hashes) and plain key lists are read with bounds and fuzzed, and a revocation file that is set
-but missing or damaged stops every connection, as in OpenSSH. RSA keys of 1,024 to 16,384 bits
+but missing or damaged stops every connection, as in OpenSSH. What counts as damaged is OpenSSH
+10.6p1's own rule: a text in a KRL may end with one NUL, which is not part of it, and with a NUL
+anywhere before that the list is refused (`sshbuf_get_cstring`; the key id and the names of a
+host certificate are read the same way); in a key list only spaces and tabs are skipped at the
+start of a line, so a line that starts with a carriage return, a vertical tab or a form feed
+makes the list unusable (`sshkey_in_file`). RSA keys of 1,024 to 16,384 bits
 are accepted as in OpenSSH. Bounds: known-hosts lines 64 KiB, files 64 MiB, key blobs 32 KiB,
 256 principals, revocation lists 16 MiB; ssh_config files regular and at most 1 MiB, all files of one
 configuration at most 4 MiB together (counted before parsing), `Include` at most 16 deep and
@@ -843,13 +848,27 @@ before `vte` does:
   checked against `vte` by differential property tests); titles plain, at most 1024 bytes; at
   most 16 combining marks per cell.
 - **Work per step is bounded**: `ESC # 8`, erases, scrolls and `CSI n b` (REP) touch many cells
-  for few bytes, and in insert mode (`CSI 4 h`) every printed character shifts the rest of its
-  line, so the filter counts their cells (a repeated character 16, a line more in insert mode;
-  a byte of text 1, a line more in insert mode) and ends a step after one screen's worth (at
-  least 64 Ki cells); `Terminal::feed` parses until a deadline and returns what it took, and the
+  for few bytes, in insert mode (`CSI 4 h`) every printed character shifts the rest of its
+  line, and a line feed at the bottom of a scroll region moves the region's lines, so the filter
+  counts their cells (a repeated character 16, a line more in insert mode; a byte of text 1, a
+  line more in insert mode; a line feed a line, and 8 for each line it moves) and ends a step
+  after one screen's worth (at least 64 Ki cells), also inside a sequence, where line feeds run
+  too; `Terminal::feed` parses until a deadline and returns what it took, and the
   worker answers the window between steps. The filter follows insert mode as `vte` and `Term`
   do (`CSI … 4 … h`/`l` without intermediates, reset by RIS) and takes the emulator's own mode
-  before every step.
+  before every step. It follows the scroll region (`CSI t ; b r`, reset by RIS, `CSI ? 3 h`/`l`
+  and a resize) without the emulator, which does not tell it. The lines a line feed moves are
+  the region's when it starts below the top row, and the ones below it when it starts at the
+  top, so none on a whole screen.
+  Counted the same way, after a reading of every operation of `Term` 0.26.0: a wrap (a line feed
+  for one character after `ESC 8`), reverse index, a tab (without tab stops it runs through the
+  line), `CSI ? 3 h`/`l` and `CSI ? 1049 h` (a screen cleared for each), and `CSI 22 t` (a full
+  title stack moves 96 KiB for each title pushed: 2,048 cells). `CSI n Z` with no tab stop left
+  of the cursor went through the line up to 65,535 times, 134 million columns for 8 bytes; the
+  guard ends it when the cursor no longer moves, which changes nothing it does. One operation
+  cannot be split: RIS and `CSI 3 J` free the scrollback in one piece, in a step of their own.
+  The weights of a moved line and a title are derived, not yet measured alone: 97 ms for a step
+  of 4,096 line feeds at 2048 by 1024 when each counted as 1, and the bytes a push moves.
   A repeat larger than what is left of a step is **split, never shortened** (decided
   2026-12-22, after a review showed that cutting it by the screen's geometry was wrong for a
   wide character on an odd number of columns and for combining marks on small screens): the
@@ -900,7 +919,10 @@ before `vte` does:
   the background colour, 10.5); no setting turns these off, since pastejacking works through
   them. A line break that would run at once (bracketed paste off) also asks by default; that
   one question each user can switch off, for one connection or for all, kept in local state so
-  no source can switch it off (2026-12-22, DESIGN "The editor's Terminal page"). The window sends
+  no source can switch it off (2026-12-22, DESIGN "The editor's Terminal page"). The types keep the
+  two apart: the setting is an argument of `PasteReview::confirmation`, which applies it to the
+  line-break question alone; a paste with any of the other reasons is a `Review`, which names
+  all of them and also says when lines would run at once. The window sends
   the mode it reviewed with; the worker refuses a paste whose mode changed since, and refuses keys,
   text and mouse input while a paste is open.
 - `vte` and alacritty log session content through the `log` crate, so the worker never connects

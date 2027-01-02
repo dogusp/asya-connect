@@ -54,6 +54,11 @@ pub enum KeyError {
     /// More than 256 principals (OpenSSH's `SSHKEY_CERT_MAX_PRINCIPALS`).
     #[error("the certificate lists too many names")]
     TooManyPrincipals,
+    /// The certificate's key id or one of its names has a NUL character before its end, which
+    /// OpenSSH refuses (`sshbuf_get_cstring`): a C program would read a shorter text than the
+    /// CA signed.
+    #[error("the certificate has a name with a NUL character in it")]
+    NulInCertificate,
     /// The CA signature does not verify over the certificate.
     #[error("the certificate's signature is not valid")]
     BadCertificateSignature,

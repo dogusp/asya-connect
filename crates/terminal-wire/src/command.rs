@@ -15,8 +15,9 @@ pub enum TerminalCommand {
     /// Text committed by an input method; sent as typed, with control characters removed.
     Text(BoundedString<MAX_TEXT_CHUNK_BYTES>),
     /// Part of a paste. The window inspects the whole paste first
-    /// ([`crate::paste::inspect_paste`]) and asks the user when that says so, then sends its
-    /// chunks one after another. While a paste is open nothing else reaches the server: keys,
+    /// ([`crate::paste::inspect_paste`]) and asks the user when
+    /// [`crate::paste::PasteReview::confirmation`] says so, then sends its chunks one after
+    /// another. While a paste is open nothing else reaches the server: keys,
     /// text, mouse and wheel input are refused, and a focus change is not reported.
     Paste(PasteChunk),
     /// A mouse button or motion, for a server that asked for mouse reports.

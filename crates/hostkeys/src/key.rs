@@ -216,6 +216,21 @@ pub(crate) fn decode_key_fields(name: &[u8], encoded: &[u8]) -> Result<PublicKey
     Ok(key)
 }
 
+/// A wire string read as a C string, by the rule of OpenSSH 10.6p1's `sshbuf_get_cstring`: a
+/// NUL is allowed only as the last byte and is not part of the text; `None` for one anywhere
+/// before.
+pub(crate) fn c_string(value: &[u8]) -> Option<&[u8]> {
+    let text = value.strip_suffix(b"\0").unwrap_or(value);
+    (!text.contains(&0)).then_some(text)
+}
+
+/// A certificate's key id or principal as OpenSSH's `cert_parse` reads it ([`c_string`]).
+fn certificate_text(value: &str) -> Result<String, KeyError> {
+    let text = c_string(value.as_bytes()).ok_or(KeyError::NulInCertificate)?;
+    // Only a final NUL, one byte of its own in UTF-8, was taken off.
+    Ok(value[..text.len()].to_owned())
+}
+
 fn check_blob_size(blob: &[u8]) -> Result<(), KeyError> {
     if blob.len() > MAX_KEY_BLOB {
         return Err(KeyError::TooLarge {
@@ -273,7 +288,7 @@ impl HostKey {
     /// # Errors
     /// [`KeyError`] for oversized, malformed or unsupported blobs and for certificates that are
     /// not valid certificates of any kind (bad signature, CA that is itself a certificate,
-    /// unknown certificate type, too many principals).
+    /// unknown certificate type, too many principals, a NUL inside the key id or a principal).
     pub fn from_wire(blob: &[u8]) -> Result<Self, KeyError> {
         check_blob_size(blob)?;
         let key = ssh_key::PublicKey::from_bytes(blob).map_err(KeyError::Malformed)?;
@@ -363,8 +378,12 @@ impl HostCertificate {
             ca,
             kind,
             serial: certificate.serial(),
-            key_id: certificate.key_id().to_owned(),
-            principals: certificate.valid_principals().to_vec(),
+            key_id: certificate_text(certificate.key_id())?,
+            principals: certificate
+                .valid_principals()
+                .iter()
+                .map(|principal| certificate_text(principal))
+                .collect::<Result<_, _>>()?,
             valid_after: certificate.valid_after(),
             valid_before: certificate.valid_before(),
             critical_options: certificate.critical_options().keys().cloned().collect(),
@@ -521,8 +540,62 @@ fn verify_large_rsa(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A host certificate with this key id and one principal, signed by a fixed test CA.
+    pub(crate) fn certificate(key_id: &str, principal: &str) -> Result<HostKey, KeyError> {
+        use ssh_key::certificate::{Builder, CertType};
+        use ssh_key::private::{Ed25519Keypair, PrivateKey};
+
+        let ca = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let host = Ed25519Keypair::from_seed(&[9; 32]);
+        let mut builder = Builder::new(vec![0; 32], host.public, 0, u64::MAX).unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.key_id(key_id).unwrap();
+        builder.valid_principal(principal).unwrap();
+        let blob = builder.sign(&ca).unwrap().to_bytes().unwrap();
+        HostKey::from_wire(&blob)
+    }
+
+    /// `cert_parse` reads the key id and the principals with `sshbuf_get_cstring`.
+    #[test]
+    fn a_certificate_text_may_only_end_with_a_nul() {
+        let read = certificate("hid\0", "web.example.org\0").unwrap();
+        let read = read.certificate().unwrap();
+        assert_eq!(read.key_id(), "hid");
+        assert_eq!(read.principals(), ["web.example.org"]);
+        for (key_id, principal) in [
+            ("hid\0x", "web.example.org"),
+            ("hid\0\0", "web.example.org"),
+            ("hid", "web.example.org\0.evil.example"),
+            ("hid", "\0web.example.org"),
+        ] {
+            assert!(
+                matches!(
+                    certificate(key_id, principal),
+                    Err(KeyError::NulInCertificate)
+                ),
+                "{key_id:?} {principal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_strings() {
+        let cases: [(&[u8], Option<&[u8]>); 7] = [
+            (b"hid", Some(b"hid")),
+            (b"hid\0", Some(b"hid")),
+            (b"", Some(b"")),
+            (b"\0", Some(b"")),
+            (b"\0\0", None),
+            (b"h\0id", None),
+            (b"hid\0\0", None),
+        ];
+        for (value, text) in cases {
+            assert_eq!(c_string(value), text, "{value:?}");
+        }
+    }
 
     const ED25519: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJqCYPJAzU3si4cB1C/HSKw4itGEF6d6pi62laOd7U/7 c";

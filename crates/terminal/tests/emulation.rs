@@ -112,6 +112,24 @@ fn feeding_stops_at_the_deadline_between_steps() {
     assert_eq!(screen(&t)[23], format!("{}Y", "x".repeat(16)));
 }
 
+/// Line feeds at the bottom of a scroll region move its lines: a step ends after as many as a
+/// screen of `ESC # 8` is worth, not after a whole read of them.
+#[test]
+fn line_feeds_in_a_scroll_region_end_a_step() {
+    use asya_connect_terminal::limits::LINE_MOVE_COST;
+
+    let past = std::time::Instant::now();
+    let mut t = terminal(80, 1000);
+    t.feed_all(b"\x1b[2r\x1b[1000;1Hlast");
+    let flood = [b'\n'; 4096];
+    let cost = 1 + 80 + 999 * LINE_MOVE_COST;
+    assert_eq!(t.feed(&flood, past), (80 * 1000usize).div_ceil(cost));
+    // The same bytes on the whole screen move nothing but the new line.
+    let mut t = terminal(80, 1000);
+    t.feed_all(b"\x1b[1000;1Hlast");
+    assert_eq!(t.feed(&flood, past), (80 * 1000usize).div_ceil(81));
+}
+
 #[test]
 fn dec_special_graphics() {
     let mut t = terminal(6, 1);

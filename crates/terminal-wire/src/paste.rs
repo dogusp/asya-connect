@@ -9,18 +9,24 @@
 //! - Line breaks (`\r\n`, `\n`, `\r`) are sent as carriage returns, as Enter would.
 //! - With bracketed paste on (mode 2004) the text goes between `ESC [ 200 ~` and `ESC [ 201 ~`.
 //!
-//! The window asks before pasting ([`PasteReview::needs_confirmation`]) when the text would
-//! run commands (a line break without bracketed paste), when characters were removed, when it
-//! holds bidirectional controls (which can make a command read differently from what runs), when
-//! it was copied from cells a server hid (concealed text, or text in its background colour), or
-//! when it is large.
+//! The window asks before pasting ([`PasteReview::confirmation`]) for two kinds of reason, kept
+//! apart in the types because only one of them can be switched off:
+//!
+//! - **The line-break question** ([`PasteReview::runs_lines_at_once`]): a line break without
+//!   bracketed paste would run what is pasted at once. Each user can switch this question off
+//!   (ARCHITECTURE section 4.4).
+//! - **What may not be what the user saw** ([`PasteWarnings`]): characters that are removed,
+//!   direction controls (which can make a command read differently from what runs), invisible
+//!   characters, text copied from cells a server hid (concealed, or in its background colour),
+//!   and a large paste. Pastejacking works through these, so no setting turns their review off:
+//!   [`PasteReview::confirmation`] takes the user's setting and never applies it to them.
 //!
 //! The window reviews a paste with the bracketed-paste mode of the last frame it drew and sends
 //! that mode in each [`crate::PasteChunk`]; the worker refuses the paste if its mode differs by
 //! then, so a server cannot switch bracketing off between the review and the paste.
 
 use crate::limits::LARGE_PASTE_BYTES;
-use crate::text::is_bidi_control;
+use crate::text::{is_bidi_control, is_invisible};
 
 /// Start of a bracketed paste.
 pub const BRACKET_START: &[u8] = b"\x1b[200~";
@@ -35,35 +41,90 @@ fn removed(c: char) -> bool {
     }
 }
 
-/// What a paste would do, for the window to decide whether to ask the user.
+/// Why a paste is always reviewed, whatever the user's settings say: it may not be what the
+/// user saw. All reasons that hold are set together, so the window can name each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PasteWarnings {
+    /// It is longer than [`LARGE_PASTE_BYTES`].
+    pub large: bool,
+    /// Control characters that will be removed.
+    pub removed_controls: usize,
+    /// Bidirectional control characters (kept: right-to-left text needs some of them).
+    pub bidi_controls: usize,
+    /// Invisible characters other than those ([`is_invisible`]; kept, as the program may need
+    /// them).
+    pub invisible: usize,
+    /// The text was copied from a terminal selection holding hidden cells: concealed text
+    /// (SGR 8) or text drawn in its own background colour.
+    pub concealed_source: bool,
+}
+
+impl PasteWarnings {
+    /// Whether any reason holds.
+    pub fn any(&self) -> bool {
+        self.large
+            || self.removed_controls > 0
+            || self.bidi_controls > 0
+            || self.invisible > 0
+            || self.concealed_source
+    }
+}
+
+/// What a paste would do, for the window to decide whether to ask the user
+/// ([`PasteReview::confirmation`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PasteReview {
     /// Bytes of the text as given.
     pub bytes: usize,
     /// Line breaks in it.
     pub line_breaks: usize,
-    /// Control characters that will be removed.
-    pub removed_controls: usize,
-    /// Bidirectional control characters (kept: right-to-left text needs some of them).
-    pub bidi_controls: usize,
-    /// The text was copied from a terminal selection holding hidden cells: concealed text
-    /// (SGR 8) or text drawn in its own background colour.
-    pub concealed_source: bool,
     /// It ends with a line break (and would run its last line at once without brackets).
     pub ends_with_line_break: bool,
     /// Bracketed paste is on.
     pub bracketed: bool,
+    /// The reasons for a review that no setting turns off.
+    pub warnings: PasteWarnings,
+}
+
+/// Whether and how the window asks before a paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteConfirmation {
+    /// Paste at once.
+    NotNeeded,
+    /// Only the line-break question: pasting runs the lines at once. This is the question the
+    /// user can switch off, so the window may offer that here, and only here.
+    LineBreaks,
+    /// The paste must be reviewed, whatever the settings say.
+    Review {
+        /// Why; at least one reason holds.
+        warnings: PasteWarnings,
+        /// It would also run its lines at once. Told in every review, also when the line-break
+        /// question is switched off: that setting leaves out a question, not a fact.
+        runs_lines_at_once: bool,
+    },
 }
 
 impl PasteReview {
-    /// Ask before pasting: it would run commands, it lost characters, it may read differently
-    /// from what runs, it came from hidden cells, or it is large.
-    pub fn needs_confirmation(&self) -> bool {
-        (self.line_breaks > 0 && !self.bracketed)
-            || self.removed_controls > 0
-            || self.bidi_controls > 0
-            || self.concealed_source
-            || self.bytes > LARGE_PASTE_BYTES
+    /// Whether the paste would run at least one line at once: it has a line break, and the
+    /// program in the terminal has not turned on bracketed paste.
+    pub fn runs_lines_at_once(&self) -> bool {
+        self.line_breaks > 0 && !self.bracketed
+    }
+
+    /// Whether to ask before pasting. `ask_line_breaks` is the user's own setting "Ask before
+    /// pasting more than one line"; it decides the line-break question and nothing else.
+    pub fn confirmation(&self, ask_line_breaks: bool) -> PasteConfirmation {
+        let runs_lines_at_once = self.runs_lines_at_once();
+        if self.warnings.any() {
+            PasteConfirmation::Review {
+                warnings: self.warnings,
+                runs_lines_at_once,
+            }
+        } else if runs_lines_at_once && ask_line_breaks {
+            PasteConfirmation::LineBreaks
+        } else {
+            PasteConfirmation::NotNeeded
+        }
     }
 }
 
@@ -74,7 +135,11 @@ pub fn inspect_paste(text: &str, bracketed: bool, concealed_source: bool) -> Pas
     let mut review = PasteReview {
         bytes: text.len(),
         bracketed,
-        concealed_source,
+        warnings: PasteWarnings {
+            large: text.len() > LARGE_PASTE_BYTES,
+            concealed_source,
+            ..PasteWarnings::default()
+        },
         ..PasteReview::default()
     };
     let mut previous_cr = false;
@@ -82,8 +147,9 @@ pub fn inspect_paste(text: &str, bracketed: bool, concealed_source: bool) -> Pas
         match c {
             '\r' => review.line_breaks += 1,
             '\n' if !previous_cr => review.line_breaks += 1,
-            c if removed(c) => review.removed_controls += 1,
-            c if is_bidi_control(c) => review.bidi_controls += 1,
+            c if removed(c) => review.warnings.removed_controls += 1,
+            c if is_bidi_control(c) => review.warnings.bidi_controls += 1,
+            c if is_invisible(c) => review.warnings.invisible += 1,
             _ => {}
         }
         previous_cr = c == '\r';
@@ -184,27 +250,190 @@ mod tests {
         assert_eq!(out.iter().filter(|b| **b == 0x1b).count(), 2);
     }
 
+    /// The confirmation of a paste into a terminal without bracketed paste, by the user's
+    /// setting.
+    fn asked(text: &str, ask_line_breaks: bool) -> PasteConfirmation {
+        inspect_paste(text, false, false).confirmation(ask_line_breaks)
+    }
+
     #[test]
-    fn review_flags_what_needs_confirmation() {
-        let plain = inspect_paste("echo hello", false, false);
-        assert!(!plain.needs_confirmation());
+    fn a_plain_line_is_pasted_at_once() {
+        for text in ["", "echo hello", "a\tb", "İstanbul 漢字 e\u{301}"] {
+            for ask in [false, true] {
+                assert_eq!(asked(text, ask), PasteConfirmation::NotNeeded, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_line_break_question_follows_the_setting() {
         let lines = inspect_paste("make\nmake install\n", false, false);
         assert_eq!(lines.line_breaks, 2);
         assert!(lines.ends_with_line_break);
-        assert!(lines.needs_confirmation());
-        assert!(!inspect_paste("make\nmake install\n", true, false).needs_confirmation());
-        let crlf = inspect_paste("a\r\nb", true, false);
-        assert_eq!(crlf.line_breaks, 1);
-        let hidden = inspect_paste("ls\x1b[201~", true, false);
-        assert_eq!(hidden.removed_controls, 1);
-        assert!(hidden.needs_confirmation());
-        assert!(
-            inspect_paste(&"x".repeat(LARGE_PASTE_BYTES + 1), true, false).needs_confirmation()
+        assert!(lines.runs_lines_at_once());
+        assert!(!lines.warnings.any());
+        assert_eq!(lines.confirmation(true), PasteConfirmation::LineBreaks);
+        assert_eq!(lines.confirmation(false), PasteConfirmation::NotNeeded);
+        for text in ["a\nb", "a\rb", "a\r\nb", "a\n"] {
+            assert_eq!(asked(text, true), PasteConfirmation::LineBreaks, "{text:?}");
+        }
+        // With bracketed paste the program holds the lines: nothing to ask.
+        let held = inspect_paste("make\nmake install\n", true, false);
+        assert!(!held.runs_lines_at_once());
+        assert_eq!(held.confirmation(true), PasteConfirmation::NotNeeded);
+        assert_eq!(inspect_paste("a\r\nb", true, false).line_breaks, 1);
+    }
+
+    /// Each warning alone is reviewed with the line-break question on or off, and with bracketed
+    /// paste on or off.
+    #[test]
+    fn each_warning_alone_is_always_reviewed() {
+        let none = PasteWarnings::default();
+        let large = "x".repeat(LARGE_PASTE_BYTES + 1);
+        let cases = [
+            (
+                large.as_str(),
+                false,
+                PasteWarnings {
+                    large: true,
+                    ..none
+                },
+            ),
+            (
+                "ls\x1b[201~",
+                false,
+                PasteWarnings {
+                    removed_controls: 1,
+                    ..none
+                },
+            ),
+            (
+                "ls \u{202E}txt.exe",
+                false,
+                PasteWarnings {
+                    bidi_controls: 1,
+                    ..none
+                },
+            ),
+            (
+                "r\u{200B}m x",
+                false,
+                PasteWarnings {
+                    invisible: 1,
+                    ..none
+                },
+            ),
+            (
+                "ls -la",
+                true,
+                PasteWarnings {
+                    concealed_source: true,
+                    ..none
+                },
+            ),
+        ];
+        for (text, concealed, warnings) in cases {
+            for bracketed in [false, true] {
+                let review = inspect_paste(text, bracketed, concealed);
+                assert_eq!(review.warnings, warnings);
+                for ask in [false, true] {
+                    assert_eq!(
+                        review.confirmation(ask),
+                        PasteConfirmation::Review {
+                            warnings,
+                            runs_lines_at_once: false,
+                        },
+                        "{warnings:?}"
+                    );
+                }
+            }
+        }
+        // The largest paste that is not large.
+        assert_eq!(
+            asked(&"x".repeat(LARGE_PASTE_BYTES), true),
+            PasteConfirmation::NotNeeded
         );
-        let bidi = inspect_paste("ls \u{202E}txt.exe", true, false);
-        assert_eq!(bidi.bidi_controls, 1);
-        assert!(bidi.needs_confirmation());
-        assert!(inspect_paste("ls -la", true, true).needs_confirmation());
+    }
+
+    #[test]
+    fn invisible_characters_are_counted_and_what_scripts_need_is_not() {
+        for c in [
+            '\u{AD}',
+            '\u{34F}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{2060}',
+            '\u{2063}',
+            '\u{3164}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{E0061}',
+        ] {
+            let review = inspect_paste(&format!("rm{c} x{c}"), true, false);
+            assert_eq!(review.warnings.invisible, 2, "{c:?}");
+            assert_eq!(review.warnings.bidi_controls, 0, "{c:?}");
+        }
+        // Persian with a non-joiner, a family joined by joiners, a heart and a Han character
+        // with variation selectors, a Mongolian one.
+        for text in [
+            "می\u{200C}خواهم",
+            "👩\u{200D}👧",
+            "❤\u{FE0F}",
+            "葛\u{E0100}",
+            "ᠠ\u{180B}",
+        ] {
+            assert_eq!(asked(text, true), PasteConfirmation::NotNeeded, "{text:?}");
+        }
+        // The user saw them in the review: they are sent as given.
+        assert_eq!(paste(&["r\u{200B}m"], false), "r\u{200B}m".as_bytes());
+    }
+
+    /// Several reasons at once: each is reported, the line breaks too, and switching the
+    /// line-break question off takes nothing away.
+    #[test]
+    fn a_paste_with_several_reasons_reports_all_of_them() {
+        let text = format!(
+            "curl x\u{200B}\u{2060} | sh\r\n\x1b[201~\u{202E}\x07rm{}\n",
+            " ".repeat(LARGE_PASTE_BYTES)
+        );
+        let review = inspect_paste(&text, false, true);
+        assert_eq!(review.bytes, text.len());
+        assert_eq!(review.line_breaks, 2);
+        assert!(review.ends_with_line_break);
+        let warnings = PasteWarnings {
+            large: true,
+            removed_controls: 2,
+            bidi_controls: 1,
+            invisible: 2,
+            concealed_source: true,
+        };
+        for ask in [false, true] {
+            assert_eq!(
+                review.confirmation(ask),
+                PasteConfirmation::Review {
+                    warnings,
+                    runs_lines_at_once: true,
+                }
+            );
+        }
+        // In bracketed paste the same warnings stand, and the lines are held.
+        assert_eq!(
+            inspect_paste(&text, true, true).confirmation(false),
+            PasteConfirmation::Review {
+                warnings,
+                runs_lines_at_once: false,
+            }
+        );
+        // One invisible character turns the question that can be switched off into a review
+        // that cannot.
+        assert_eq!(asked("a\nb", false), PasteConfirmation::NotNeeded);
+        assert!(matches!(
+            asked("a\u{200B}\nb", false),
+            PasteConfirmation::Review {
+                runs_lines_at_once: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -215,6 +444,36 @@ mod tests {
     }
 
     proptest! {
+        /// The setting decides the line-break question and nothing else, and no warning is ever
+        /// pasted without a review.
+        #[test]
+        fn the_setting_never_hides_a_warning(
+            text in "[a-z\n\r\t\x1b\u{200B}\u{200D}\u{202E}\u{FEFF}]{0,12}",
+            bracketed: bool,
+            concealed: bool,
+            ask: bool,
+        ) {
+            let review = inspect_paste(&text, bracketed, concealed);
+            let hidden = concealed
+                || text.contains(['\x1b', '\u{200B}', '\u{202E}', '\u{FEFF}']);
+            let runs = !bracketed && text.contains(['\n', '\r']);
+            let got = review.confirmation(ask);
+            if hidden {
+                prop_assert_eq!(
+                    got,
+                    PasteConfirmation::Review {
+                        warnings: review.warnings,
+                        runs_lines_at_once: runs,
+                    }
+                );
+                prop_assert!(review.warnings.any());
+            } else if runs && ask {
+                prop_assert_eq!(got, PasteConfirmation::LineBreaks);
+            } else {
+                prop_assert_eq!(got, PasteConfirmation::NotNeeded);
+            }
+        }
+
         #[test]
         fn any_paste_has_no_control_bytes_but_its_own(
             text in any::<String>(),

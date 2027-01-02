@@ -11,7 +11,7 @@
 
 use sha1::{Digest, Sha1};
 
-use crate::key::{HostKey, PublicKey};
+use crate::key::{HostKey, PublicKey, c_string};
 use crate::store::RevokedKey;
 
 /// The largest `RevokedHostKeys` file read, in bytes.
@@ -49,7 +49,8 @@ pub(crate) enum RevocationProblem {
     UnknownSection,
     /// A section holds data after its last field.
     TrailingData,
-    /// A hash of the wrong length, a string with a NUL in it, or a key that cannot be read.
+    /// A hash of the wrong length, a string with a NUL before its end, or a key that cannot be
+    /// read.
     BadField,
     /// A serial of zero, a range whose start is after its end, or a bitmap that wraps.
     BadSerial,
@@ -128,14 +129,18 @@ impl Revocations {
     }
 }
 
-/// `sshkey_in_file`: blank lines and `#` comments are skipped; every other line must be a
-/// public key or a certificate (`sshkey_read`), else the whole file is unusable. RSA keys of a
+/// `sshkey_in_file`: after leading spaces and tabs (nothing else is skipped), empty lines and
+/// `#` comments are passed over; every other line must be a public key or a certificate
+/// (`sshkey_read`), else the whole file is unusable. That includes a line of only a carriage
+/// return, so a list with DOS line ends may hold keys but no blank lines, as for OpenSSH. Lines
+/// that start with a NUL are empty to OpenSSH's C strings, and so they are here. RSA keys of a
 /// size OpenSSH refuses are skipped, as OpenSSH skips `SSH_ERR_KEY_LENGTH`. A certificate
 /// line revokes its certified key.
 fn parse_key_list(contents: &[u8]) -> Result<Vec<(usize, PublicKey)>, RevocationProblem> {
     let mut keys = Vec::new();
     for (number, raw) in raw_lines(contents) {
-        let line = raw.trim_ascii_start();
+        let blanks = raw.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let line = &raw[blanks..];
         if line.is_empty() || line[0] == b'#' || line[0] == 0 {
             continue;
         }
@@ -283,13 +288,9 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
-    /// `sshbuf_get_cstring`: a string without a NUL inside.
+    /// `sshbuf_get_cstring`: a string read as a C string ([`c_string`]).
     fn cstring(&mut self) -> Result<&'a [u8], RevocationProblem> {
-        let value = self.string()?;
-        if value.contains(&0) {
-            return Err(RevocationProblem::BadField);
-        }
-        Ok(value)
+        c_string(self.string()?).ok_or(RevocationProblem::BadField)
     }
 }
 
@@ -605,10 +606,68 @@ mod tests {
             Revocations::parse(section(CERT_SERIAL_RANGE, &extra)).unwrap_err(),
             RevocationProblem::TrailingData
         );
-        assert_eq!(
-            Revocations::parse(section(CERT_KEY_ID, &string(b"a\0b"))).unwrap_err(),
-            RevocationProblem::BadField
-        );
+    }
+
+    /// `sshbuf_get_cstring` (OpenSSH 10.6p1) allows a NUL only as the last byte, in every text
+    /// field of a KRL.
+    #[test]
+    fn a_nul_is_allowed_only_at_the_end_of_a_text() {
+        let key_id = |id: &[u8]| {
+            let mut out = string(b"");
+            out.extend(string(b""));
+            out.push(CERT_KEY_ID);
+            out.extend(string(&string(id)));
+            with_section(SECTION_CERTIFICATES, &out)
+        };
+        let comment = |text: &[u8]| {
+            let mut out = header();
+            out.truncate(out.len() - string(b"comment").len());
+            out.extend(string(text));
+            out
+        };
+        let extension = |name: &[u8]| {
+            let mut out = string(name);
+            out.push(0);
+            out.extend(string(b""));
+            with_section(SECTION_EXTENSION, &out)
+        };
+        let krls: [&dyn Fn(&[u8]) -> Vec<u8>; 3] = [&key_id, &comment, &extension];
+        for krl in krls {
+            for good in [&b"hid"[..], b"hid\0", b"", b"\0"] {
+                assert!(Revocations::parse(krl(good)).is_ok(), "{good:?}");
+            }
+            for bad in [&b"h\0id"[..], b"\0hid", b"hid\0\0", b"\0\0", b"h\0id\0"] {
+                assert_eq!(
+                    Revocations::parse(krl(bad)).unwrap_err(),
+                    RevocationProblem::BadField,
+                    "{bad:?}"
+                );
+            }
+        }
+    }
+
+    /// A key id listed with a final NUL revokes the certificate with that id, and no other, as
+    /// `strcmp` decides it in OpenSSH (`key_id_cmp`).
+    #[test]
+    fn a_key_id_with_a_final_nul_revokes_its_certificate() {
+        let list = |id: &[u8]| {
+            let mut out = string(b"");
+            out.extend(string(b""));
+            out.push(CERT_KEY_ID);
+            out.extend(string(&string(id)));
+            Revocations::parse(with_section(SECTION_CERTIFICATES, &out)).unwrap()
+        };
+        let revoked = Some((RevokedKey::HostKey, 0));
+        for listed in [&b"hid"[..], b"hid\0"] {
+            for offered in ["hid", "hid\0"] {
+                let offered = crate::key::tests::certificate(offered, "web.example.org").unwrap();
+                assert_eq!(list(listed).check(&offered), revoked, "{listed:?}");
+            }
+            for other in ["hi", "hidx", ""] {
+                let other = crate::key::tests::certificate(other, "web.example.org").unwrap();
+                assert_eq!(list(listed).check(&other), None, "{listed:?}");
+            }
+        }
     }
 
     #[test]
@@ -652,5 +711,30 @@ mod tests {
         assert_eq!(list.check(&offered), Some((RevokedKey::HostKey, 3)));
         assert!(Revocations::parse(b"garbage\n".to_vec()).is_err());
         assert!(Revocations::parse(b"ssh-ed25519\n".to_vec()).is_err());
+
+        // Spaces and tabs before a key, a comment or the end of a line are skipped.
+        let parse = |text: String| match Revocations::parse(text.into_bytes()) {
+            Ok(Revocations::Keys(keys)) => Ok(keys.len()),
+            Ok(Revocations::Krl(_)) => panic!("not a key list"),
+            Err(problem) => Err(problem),
+        };
+        assert_eq!(parse(format!(" \t {KEY}\n\t# x\n \t\n\n  ")), Ok(1));
+        // A NUL ends the line for OpenSSH: nothing is on it.
+        assert_eq!(parse(format!("\0\n \0x\n{KEY}\n")), Ok(1));
+        // Any other white space there is not skipped: OpenSSH refuses the whole file.
+        for blank in ["\r", "\x0b", "\x0c", " \r", "\t\x0c", "\r "] {
+            for text in [
+                format!("{blank}\n{KEY}\n"),
+                format!("{blank}{KEY}\n"),
+                format!("{KEY}\n{blank}# comment\n"),
+                format!("{KEY}\n{blank}"),
+            ] {
+                assert_eq!(
+                    parse(text.clone()),
+                    Err(RevocationProblem::BadKeyLine),
+                    "{text:?}"
+                );
+            }
+        }
     }
 }

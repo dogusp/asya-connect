@@ -328,7 +328,8 @@ fn verdicts_agree_with_ssh_against_a_live_server() {
     run(d, "ssh-keygen", &["-q", "-H", "-f", "hashed"]);
 
     // Revocation files: a KRL revoking the certificate's serial, one revoking the plain key,
-    // a key list, and a file that does not exist.
+    // a key list, key lists whose first line starts with white space `sshkey_in_file` skips and
+    // with white space it does not, and a file that does not exist.
     fs::write(d.join("serial.spec"), "serial: 9\n").unwrap();
     run(
         d,
@@ -346,11 +347,21 @@ fn verdicts_agree_with_ssh_against_a_live_server() {
     fs::write(d.join("key.spec"), format!("key: {host}\n")).unwrap();
     run(d, "ssh-keygen", &["-q", "-k", "-f", "key.krl", "key.spec"]);
     fs::write(d.join("list"), format!("# revoked\n{host}\n")).unwrap();
-    let revocations: [Option<PathBuf>; 5] = [
+    fs::write(
+        d.join("indented"),
+        format!(" \t# revoked\n \t\n\t {host}\n"),
+    )
+    .unwrap();
+    fs::write(d.join("blank-cr"), format!("\r\n{host}\r\n")).unwrap();
+    fs::write(d.join("blank-ff"), format!("\x0c{host}\n")).unwrap();
+    let revocations: [Option<PathBuf>; 8] = [
         None,
         Some(d.join("serial.krl")),
         Some(d.join("key.krl")),
         Some(d.join("list")),
+        Some(d.join("indented")),
+        Some(d.join("blank-cr")),
+        Some(d.join("blank-ff")),
         Some(d.join("missing")),
     ];
 

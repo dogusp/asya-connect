@@ -12,6 +12,41 @@ pub fn is_bidi_control(c: char) -> bool {
     )
 }
 
+/// Unicode's Default_Ignorable_Code_Point (DerivedCoreProperties.txt, Unicode 18.0.0, 4,174 code
+/// points) without what scripts, emoji and the direction check need: the zero-width joiner and
+/// non-joiner (U+200D, U+200C), the characters of property Variation_Selector (PropList.txt), and
+/// the direction controls, which [`is_bidi_control`] answers for. Sorted ranges, both ends
+/// included. The property covers reserved code points too, so that it holds for characters
+/// assigned later.
+const INVISIBLE: [(char, char); 16] = [
+    ('\u{00AD}', '\u{00AD}'),   // soft hyphen
+    ('\u{034F}', '\u{034F}'),   // combining grapheme joiner
+    ('\u{115F}', '\u{1160}'),   // Hangul choseong and jungseong fillers
+    ('\u{17B4}', '\u{17B5}'),   // Khmer inherent vowels
+    ('\u{180E}', '\u{180E}'),   // Mongolian vowel separator
+    ('\u{200B}', '\u{200B}'),   // zero width space
+    ('\u{2060}', '\u{2065}'),   // word joiner, invisible operators
+    ('\u{206A}', '\u{206F}'),   // deprecated format characters
+    ('\u{3164}', '\u{3164}'),   // Hangul filler
+    ('\u{FEFF}', '\u{FEFF}'),   // zero width no-break space, byte order mark
+    ('\u{FFA0}', '\u{FFA0}'),   // halfwidth Hangul filler
+    ('\u{FFF0}', '\u{FFF8}'),   // reserved
+    ('\u{1BCA0}', '\u{1BCA3}'), // shorthand format controls
+    ('\u{1D173}', '\u{1D17A}'), // musical format controls
+    ('\u{E0000}', '\u{E00FF}'), // tags
+    ('\u{E01F0}', '\u{E0FFF}'), // reserved
+];
+
+/// Whether `c` draws nothing, so text holding it is not what it looks like: a character of
+/// Unicode's Default_Ignorable_Code_Point, except the zero-width joiner and non-joiner and the
+/// variation selectors, which scripts and emoji need, and the direction controls, which
+/// [`is_bidi_control`] tells apart.
+pub fn is_invisible(c: char) -> bool {
+    INVISIBLE
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
+}
+
 /// `c` as something visible if it is a control character: C0 controls and DEL become their
 /// Unicode control pictures (`␛`, `␤`…), C1 controls the replacement character. Bidirectional
 /// controls become nothing. Anything else is returned as it is.
@@ -73,6 +108,60 @@ mod tests {
             plain("İstanbul: vim ~/notes 漢字 👩‍👧", 100),
             "İstanbul: vim ~/notes 漢字 👩‍👧"
         );
+    }
+
+    #[test]
+    fn invisible_characters_are_the_ignorable_ones_scripts_do_not_need() {
+        let count = |test: fn(char) -> bool| ('\0'..=char::MAX).filter(|&c| test(c)).count();
+        // Default_Ignorable_Code_Point has 4,174 code points in Unicode 18.0.0, among them the
+        // 260 variation selectors, the two joiners and the 12 direction controls.
+        assert_eq!(count(is_bidi_control), 12);
+        assert_eq!(count(is_invisible), 4174 - 260 - 2 - 12);
+        assert!(INVISIBLE.iter().all(|(first, last)| first <= last));
+        assert!(INVISIBLE.windows(2).all(|pair| pair[0].1 < pair[1].0));
+        for c in [
+            '\u{AD}',
+            '\u{34F}',
+            '\u{115F}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{2060}',
+            '\u{2063}',
+            '\u{206F}',
+            '\u{3164}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            assert!(is_invisible(c) && !is_bidi_control(c), "{c:?}");
+        }
+        for c in [
+            // The joiners and the variation selectors.
+            '\u{200C}',
+            '\u{200D}',
+            '\u{180B}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            // Direction controls are told apart.
+            '\u{200E}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{61C}',
+            // And what can be seen.
+            'a',
+            ' ',
+            '\u{A0}',
+            '\u{301}',
+            '漢',
+        ] {
+            assert!(!is_invisible(c), "{c:?}");
+        }
     }
 
     #[test]

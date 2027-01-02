@@ -29,9 +29,10 @@ pub const SEARCH_CONTEXT_LINES: usize = 100;
 pub const SEARCH_SLICE_LINES: usize = 512;
 
 /// The least work a single parser step may do, in cells; a step may always do one screen's
-/// cells, the most a single sequence costs. Some sequences touch many cells for few bytes
+/// cells, about the most a single sequence costs (a mode list that clears both screens does two,
+/// and freeing the scrollback, RIS or `CSI 3 J`, takes as long as the scrollback is). Some sequences touch many cells for few bytes
 /// (`ESC # 8` fills the screen for three bytes, `CSI n b` repeats a character `n` times, every
-/// character printed in insert mode shifts its line), so a step ends once its budget is used
+/// character printed in insert mode shifts its line, a line feed moves a scroll region), so a step ends once its budget is used
 /// up, a repeat larger than the budget is split across steps, and [`crate::Terminal::feed`]
 /// checks its deadline between steps. The measurements are in ARCHITECTURE section 4.4 and
 /// come from `examples/step_costs.rs`.
@@ -47,6 +48,19 @@ pub const MIN_STEP_CELLS: usize = 64 * 1024;
 /// Sixteen keeps a step of wide repeats near a step of `ESC # 8`; narrow ones take less. In
 /// insert mode each character costs a line's cells more (2.6 ns per column shifted).
 pub const REPEAT_CELL_COST: usize = 16;
+
+/// The work of moving one line of the screen by a place, in cells of the step budget: a line
+/// feed at the bottom of a scroll region that does not start at the top swaps every line of the
+/// region (`Grid::scroll_up`, alacritty_terminal 0.26.0), for one byte. When a line feed counted
+/// as one cell, a step of them (4,096, [`FEED_STEP_BYTES`]) took 97 ms on the largest screen.
+/// With a region of nearly all its 1,024 lines that is 23 ns a line, against 2.6 to 3.5 ns for a
+/// cell of `ESC # 8`: seven to nine cells. `examples/step_costs.rs` measures it directly.
+pub const LINE_MOVE_COST: usize = 8;
+
+/// The work of `CSI 22 t` (push the title), in cells of the step budget: with `Term`'s title
+/// stack full (4,096 titles) each push moves the whole stack, 96 KiB, down by one and copies a
+/// title. Estimated from the bytes it moves; `examples/step_costs.rs` measures it.
+pub const TITLE_PUSH_COST: usize = 2048;
 
 /// The most lines one scroll request moves the view; the scrollback and a screen are less.
 pub const MAX_SCROLL_LINES: i32 = MAX_SCROLLBACK_LINES as i32 + MAX_ROWS as i32;

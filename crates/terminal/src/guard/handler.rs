@@ -8,6 +8,10 @@
 //!   and the refusal is reported to the window.
 //! - Hyperlinks (OSC 8) are kept only as [`hyperlink_allowed`] says (`http`, `https`, a plain
 //!   `mailto` address); others leave the text as plain text.
+//! - A backward tab (`CSI n Z`) stops when the cursor no longer moves. `Term` (0.26.0) goes
+//!   through the line again for each of up to 65,535 tabs when no tab stop is left of the
+//!   cursor (`CSI 3 g` clears them all), 134 million columns for eight bytes on the widest
+//!   screen; the cursor ends at the same column either way.
 //! - Synchronised output (mode 2026) is noted for the terminal, which holds frames back while
 //!   it lasts; the parser itself is never asked to buffer (see `crate::emulator`).
 //!
@@ -122,6 +126,16 @@ impl Handler for Guard<'_> {
         Handler::unset_private_mode(self.term, mode);
     }
 
+    fn move_backward_tabs(&mut self, count: u16) {
+        for _ in 0..count {
+            let before = self.term.grid().cursor.point.column;
+            Handler::move_backward_tabs(self.term, 1);
+            if self.term.grid().cursor.point.column == before {
+                break;
+            }
+        }
+    }
+
     fn clipboard_store(&mut self, _clipboard: u8, _base64: &[u8]) {
         self.events.clipboard_refused = true;
     }
@@ -159,7 +173,6 @@ impl Handler for Guard<'_> {
         fn delete_lines(&mut self, count: usize);
         fn erase_chars(&mut self, count: usize);
         fn delete_chars(&mut self, count: usize);
-        fn move_backward_tabs(&mut self, count: u16);
         fn move_forward_tabs(&mut self, count: u16);
         fn save_cursor_position(&mut self);
         fn restore_cursor_position(&mut self);
