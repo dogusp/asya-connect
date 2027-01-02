@@ -995,7 +995,8 @@ What we add, measured as necessary:
   OpenSSH's default is off and NAT routers and firewalls then drop idle sessions silently.
 - **X11**: untrusted, its made-up cookie checked by the worker and the display opened by the main process
   with the real one; full access is a power of its own. FIDO keys through an agent, and from a key file or
-  the vault by `crates/fido`.
+  the vault by `crates/fido`, which asks for the PIN only where the SSH key or the security key wants it and never
+  touches the credential that opens the vault.
 - **Servers with nothing but `ssh-rsa` (SHA-1) host keys** are refused. A connection may accept them: a
   power, RSA of 2,048 bits or more, with a warning in the header for the whole session. Never DSA, and
   nothing of ours is signed with SHA-1.

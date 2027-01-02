@@ -9,6 +9,7 @@ use crate::cbor::{self, Map, Value, Writer};
 use crate::error::FidoError;
 use crate::pin::{Agreement, PinHash, Protocol, Token};
 use crate::request::{self, Application, CLIENT_DATA, USER_NAME};
+use crate::signature::{SkSignature, SshSign, USER_PRESENT, USER_VERIFIED};
 
 const MAKE_CREDENTIAL: u8 = 0x01;
 const GET_ASSERTION: u8 = 0x02;
@@ -87,6 +88,12 @@ fn message(command: u8, writer: Writer) -> Vec<u8> {
 pub(crate) struct Info {
     /// Whether it has what a secret needs: CTAP2, `hmac-secret`, `credProtect`, and a PIN that may be used.
     pub(crate) capable: bool,
+    /// Whether it speaks CTAP2, which is all a signature without a PIN needs.
+    pub(crate) ctap2: bool,
+    /// Whether its PIN may be used for an assertion.
+    pub(crate) pin_usable: bool,
+    /// Whether it does nothing without verifying its user (CTAP 2.1, section 7.2).
+    pub(crate) always_verifies: bool,
     pub(crate) pin_set: bool,
     /// Whether it gives tokens with permissions (CTAP 2.1), rather than the older kind.
     pub(crate) permissions: bool,
@@ -144,16 +151,21 @@ impl Info {
         };
         // `clientPin` is absent on a key that can't have a PIN, false on one that has none yet.
         let pin = option("clientPin");
-        let capable = versions
+        let ctap2 = versions
             .iter()
-            .any(|version| version.starts_with("FIDO_2_"))
-            && extensions.contains(&"hmac-secret")
-            && extensions.contains(&"credProtect")
-            && pin.is_some()
+            .any(|version| version.starts_with("FIDO_2_"));
+        let pin_usable = pin.is_some()
             && option("noMcGaPermissionsWithClientPin") != Some(true)
             && protocol.is_some();
+        let capable = ctap2
+            && extensions.contains(&"hmac-secret")
+            && extensions.contains(&"credProtect")
+            && pin_usable;
         Ok(Self {
             capable,
+            ctap2,
+            pin_usable,
+            always_verifies: option("alwaysUv") == Some(true),
             pin_set: pin == Some(true),
             permissions: option("pinUvAuthToken") == Some(true),
             selection: newer,
@@ -369,20 +381,63 @@ pub(crate) fn read_credential(
     Ok(id.to_vec())
 }
 
-/// Asks, without a touch, whether the key holds a credential.
+/// Asks, without a touch, whether the key holds a credential. Without a token it keeps quiet about one that
+/// wants its user verified.
 pub(crate) fn probe(
     application: &Application<'_>,
     credential_id: &[u8],
-    token: &Token,
+    token: Option<&Token>,
 ) -> Result<Vec<u8>, FidoError> {
     let hash = client_data_hash();
     let mut writer = Writer::default();
-    writer.map(6);
+    writer.map(if token.is_some() { 6 } else { 4 });
     write_assertion(&mut writer, application, &hash, credential_id);
     writer.unsigned(5).map(1).text("up").bool(false);
-    writer.unsigned(6).bytes(&token.authenticate(&hash)?);
-    writer.unsigned(7).unsigned(token.protocol().number());
+    write_token(&mut writer, token, &hash)?;
     Ok(message(GET_ASSERTION, writer))
+}
+
+/// The parameters 6 and 7 of getAssertion.
+fn write_token(
+    writer: &mut Writer,
+    token: Option<&Token>,
+    hash: &[u8; 32],
+) -> Result<(), FidoError> {
+    if let Some(token) = token {
+        writer.unsigned(6).bytes(&token.authenticate(hash)?);
+        writer.unsigned(7).unsigned(token.protocol().number());
+    }
+    Ok(())
+}
+
+/// Asks for a signature, which needs a touch. With a token the key also says that it verified its user.
+pub(crate) fn sign(request: &SshSign<'_>, token: Option<&Token>) -> Result<Vec<u8>, FidoError> {
+    let hash = request.hash();
+    let mut writer = Writer::default();
+    writer.map(if token.is_some() { 5 } else { 3 });
+    write_assertion(
+        &mut writer,
+        &request.application(),
+        &hash,
+        request.key_handle,
+    );
+    write_token(&mut writer, token, &hash)?;
+    Ok(message(GET_ASSERTION, writer))
+}
+
+/// The signature in the answer to [`sign`].
+pub(crate) fn read_signature(
+    answer: &[u8],
+    request: &SshSign<'_>,
+) -> Result<SkSignature, FidoError> {
+    let what = "its signature";
+    let map = read_assertion(answer, request.key_handle, what)?;
+    let bytes = |key| {
+        map.number(key)
+            .and_then(Value::bytes)
+            .ok_or(FidoError::Misbehaves(what))
+    };
+    request.read(bytes(2)?, bytes(3)?)
 }
 
 /// Whether the answer to [`probe`] means that the key holds the credential.
@@ -421,8 +476,7 @@ pub(crate) fn get_secret(
     if two {
         writer.unsigned(4).unsigned(2);
     }
-    writer.unsigned(6).bytes(&token.authenticate(&hash)?);
-    writer.unsigned(7).unsigned(token.protocol().number());
+    write_token(&mut writer, Some(token), &hash)?;
     Ok(message(GET_ASSERTION, writer))
 }
 
@@ -440,6 +494,26 @@ fn write_assertion(
     writer.text("type").text("public-key");
 }
 
+/// The map of an answer to getAssertion, after checking that it is for the credential that was named.
+fn read_assertion<'a>(
+    answer: &'a [u8],
+    credential_id: &[u8],
+    what: &'static str,
+) -> Result<Map<'a>, FidoError> {
+    let map = match split(answer)?.0 {
+        status::NO_CREDENTIALS | status::INVALID_CREDENTIAL => return Err(FidoError::NotThisKey),
+        _ => body(answer, what)?,
+    };
+    // A key may leave out which credential it used when only one was named.
+    if let Some(used) = map.number(1) {
+        let id = used.map().and_then(|map| map.name("id"));
+        if id.and_then(Value::bytes) != Some(credential_id) {
+            return Err(FidoError::Misbehaves(what));
+        }
+    }
+    Ok(map)
+}
+
 /// The secret in the answer to [`get_secret`].
 pub(crate) fn read_secret(
     answer: &[u8],
@@ -449,17 +523,7 @@ pub(crate) fn read_secret(
 ) -> Result<crate::secret::KeySecret, FidoError> {
     let what = "its secret";
     let wrong = FidoError::Misbehaves(what);
-    let map = match split(answer)?.0 {
-        status::NO_CREDENTIALS | status::INVALID_CREDENTIAL => return Err(FidoError::NotThisKey),
-        _ => body(answer, what)?,
-    };
-    // A key may leave out which credential it used when only one was named.
-    if let Some(used) = map.number(1) {
-        let id = used.map().and_then(|map| map.name("id"));
-        if id.and_then(Value::bytes) != Some(credential_id) {
-            return Err(wrong);
-        }
-    }
+    let map = read_assertion(answer, credential_id, what)?;
     let data = map
         .number(2)
         .and_then(Value::bytes)
@@ -481,8 +545,6 @@ struct AuthenticatorData<'a> {
     extensions: Option<Map<'a>>,
 }
 
-const USER_PRESENT: u8 = 0x01;
-const USER_VERIFIED: u8 = 0x04;
 const HAS_CREDENTIAL: u8 = 0x40;
 const HAS_EXTENSIONS: u8 = 0x80;
 
@@ -691,6 +753,40 @@ mod tests {
             );
         }
         assert!(read_made(&[0; 36]).is_err());
+    }
+
+    #[test]
+    fn a_signature_is_for_the_key_that_was_named() {
+        let request = SshSign {
+            application: "ssh:",
+            key_handle: &[1; 16],
+            message: b"what is signed",
+            verify_user: false,
+            algorithm: crate::signature::SkAlgorithm::Ed25519,
+        };
+        let answer = |id: &[u8], count: u64| {
+            good(|writer| {
+                writer.map(count).unsigned(1).map(2);
+                writer.text("id").bytes(id);
+                writer.text("type").text("public-key");
+                writer.unsigned(2).bytes(&data("ssh:", USER_PRESENT, &[]));
+                if count == 3 {
+                    writer.unsigned(3).bytes(&[7; 64]);
+                }
+            })
+        };
+        let signed = read_signature(&answer(&[1; 16], 3), &request).unwrap();
+        assert_eq!((signed.flags, signed.counter), (1, 1));
+        assert!(read_signature(&answer(&[2; 16], 3), &request).is_err());
+        assert!(read_signature(&answer(&[1; 16], 2), &request).is_err());
+        assert_eq!(
+            read_signature(&[status::NO_CREDENTIALS], &request),
+            Err(FidoError::NotThisKey)
+        );
+        assert_eq!(
+            read_signature(&[status::OPERATION_DENIED], &request),
+            Err(FidoError::Refused)
+        );
     }
 
     #[test]

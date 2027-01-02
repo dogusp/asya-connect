@@ -10,11 +10,12 @@ use windows_sys::core::HRESULT;
 
 use crate::cancel::Cancel;
 use crate::error::FidoError;
-use crate::raw::{Asserted, Service};
+use crate::raw::{Asserted, FIRST, FIRST_WITH_SECRETS, Service, Signed};
 use crate::request::{
     self, Added, Application, Conversation, Credential, Opened, Step, Window, is_credential_id,
     prf_salt,
 };
+use crate::signature::{SkSignature, SshSign};
 
 pub(crate) fn add(
     application: &Application<'_>,
@@ -23,7 +24,7 @@ pub(crate) fn add(
     ask: &mut dyn Conversation,
     cancel: &Cancel,
 ) -> Result<Added, FidoError> {
-    let service = Service::load().ok_or(FidoError::Unsupported)?;
+    let service = Service::load(FIRST_WITH_SECRETS).ok_or(FidoError::Unsupported)?;
     let salt = request::random()?;
     // A credential stored on the key takes the place of one with the same user, so each has its own.
     let user_id = request::random()?;
@@ -62,9 +63,37 @@ pub(crate) fn open(
     ask: &mut dyn Conversation,
     cancel: &Cancel,
 ) -> Result<Opened, FidoError> {
-    let service = Service::load().ok_or(FidoError::Unsupported)?;
+    let service = Service::load(FIRST_WITH_SECRETS).ok_or(FidoError::Unsupported)?;
     ask.show(Step::SystemWindow);
     open_with(&service, application, credentials, window, cancel)
+}
+
+pub(crate) fn sign(
+    request: &SshSign<'_>,
+    window: Window,
+    ask: &mut dyn Conversation,
+    cancel: &Cancel,
+) -> Result<SkSignature, FidoError> {
+    let service = Service::load(FIRST).ok_or(FidoError::Unsupported)?;
+    if cancel.is_cancelled() {
+        return Err(FidoError::Cancelled);
+    }
+    ask.show(Step::SystemWindow);
+    let signed =
+        service
+            .sign(request, window, cancel)
+            .map_err(|result| match error_of(result, cancel) {
+                FidoError::NotCapable => FidoError::CannotSign,
+                other => other,
+            })?;
+    signature_of(&signed, request)
+}
+
+fn signature_of(signed: &Signed, request: &SshSign<'_>) -> Result<SkSignature, FidoError> {
+    if signed.credential_id != request.key_handle {
+        return Err(FidoError::NotThisKey);
+    }
+    request.read(&signed.data, &signed.signature)
 }
 
 fn open_with(
@@ -190,6 +219,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_signature_is_checked() {
+        use sha2::{Digest, Sha256};
+
+        use crate::signature::SkAlgorithm;
+
+        let request = SshSign {
+            application: "ssh:",
+            key_handle: &[1; 64],
+            message: b"what is signed",
+            verify_user: false,
+            algorithm: SkAlgorithm::Ed25519,
+        };
+        let mut signed = Signed {
+            credential_id: vec![1; 64],
+            data: [&Sha256::digest("ssh:")[..], &[1, 0, 0, 0, 9]].concat(),
+            signature: vec![7; 64],
+        };
+        assert_eq!(signature_of(&signed, &request).unwrap().counter, 9);
+        signed.credential_id = vec![2; 64];
+        assert_eq!(signature_of(&signed, &request), Err(FidoError::NotThisKey));
+    }
+
     /// The structures we give Windows are the ones of the version we claim: this asks for what nobody has
     /// and is cancelled at once, so no window stays.
     #[test]
@@ -202,7 +254,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_secs(2));
             other.cancel();
         });
-        let service = Service::load().unwrap();
+        let service = Service::load(FIRST_WITH_SECRETS).unwrap();
         let result = open_with(
             &service,
             &Application {

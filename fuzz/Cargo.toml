@@ -16,6 +16,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 asya-connect-broker = { path = "../crates/broker", features = ["fuzzing"] }
+asya-connect-credentials = { path = "../crates/credentials", features = ["fuzzing"] }
 asya-connect-fido = { path = "../crates/fido", features = ["fuzzing"] }
 asya-connect-hashivault = { path = "../crates/hashivault", features = ["fuzzing"] }
 asya-connect-hostkeys = { path = "../crates/hostkeys" }
@@ -296,6 +297,27 @@ bench = false
 [[bin]]
 name = "x11_display"
 path = "fuzz_targets/x11_display.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_answers"
+path = "fuzz_targets/agent_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed_data"
+path = "fuzz_targets/signed_data.rs"
 test = false
 doc = false
 bench = false

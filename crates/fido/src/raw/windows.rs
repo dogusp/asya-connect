@@ -17,6 +17,7 @@ use windows_sys::Win32::Foundation::{HMODULE, HWND};
 use windows_sys::Win32::Networking::WindowsWebServices::{
     WEBAUTHN_ASSERTION, WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
     WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM, WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS,
+    WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_3,
     WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_6,
     WEBAUTHN_AUTHENTICATOR_HMAC_SECRET_VALUES_FLAG, WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS,
     WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_5,
@@ -31,6 +32,7 @@ use windows_sys::Win32::Networking::WindowsWebServices::{
     WEBAUTHN_HASH_ALGORITHM_SHA_256, WEBAUTHN_HMAC_SECRET_SALT, WEBAUTHN_HMAC_SECRET_SALT_VALUES,
     WEBAUTHN_RP_ENTITY_INFORMATION, WEBAUTHN_RP_ENTITY_INFORMATION_CURRENT_VERSION,
     WEBAUTHN_USER_ENTITY_INFORMATION, WEBAUTHN_USER_ENTITY_INFORMATION_CURRENT_VERSION,
+    WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED,
     WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -43,9 +45,12 @@ use zeroize::Zeroize;
 use crate::cancel::Cancel;
 use crate::request::{Application, CLIENT_DATA, Credential, USER_NAME, Window};
 use crate::secret::KeySecret;
+use crate::signature::SshSign;
 
 /// The first version that gives a secret: assertions of structure version 3, `pHmacSecret`.
-const FIRST_WITH_SECRETS: u32 = 4;
+pub(crate) const FIRST_WITH_SECRETS: u32 = 4;
+/// The first version of all, which signs.
+pub(crate) const FIRST: u32 = 1;
 /// The first version with `bEnablePrf`: secrets from credentials that are not stored on the key.
 const FIRST_WITH_PRF: u32 = 6;
 /// How long Windows' windows stay open. The PIN is typed in this time too.
@@ -80,7 +85,7 @@ type FreeAssertion = unsafe extern "system" fn(*const WEBAUTHN_ASSERTION);
 type GetCancellationId = unsafe extern "system" fn(*mut GUID) -> HRESULT;
 type CancelOperation = unsafe extern "system" fn(*const GUID) -> HRESULT;
 
-/// Windows' service for security keys, of a version that gives secrets.
+/// Windows' service for security keys.
 pub(crate) struct Service {
     version: u32,
     make_credential: MakeCredential,
@@ -107,6 +112,13 @@ pub(crate) struct Asserted {
     pub(crate) secret: Option<KeySecret>,
 }
 
+/// An assertion as it is, for SSH.
+pub(crate) struct Signed {
+    pub(crate) credential_id: Vec<u8>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) signature: Vec<u8>,
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -125,12 +137,13 @@ fn handle(window: Window) -> HWND {
     }
 }
 
-fn client_data() -> WEBAUTHN_CLIENT_DATA {
+/// What Windows hashes, whatever it holds.
+fn client_data(data: &[u8]) -> WEBAUTHN_CLIENT_DATA {
     WEBAUTHN_CLIENT_DATA {
         dwVersion: WEBAUTHN_CLIENT_DATA_CURRENT_VERSION,
-        cbClientDataJSON: count(CLIENT_DATA.len()),
+        cbClientDataJSON: count(data.len()),
         // Only read, whatever the declaration says.
-        pbClientDataJSON: CLIENT_DATA.as_ptr().cast_mut(),
+        pbClientDataJSON: data.as_ptr().cast_mut(),
         pwszHashAlgId: WEBAUTHN_HASH_ALGORITHM_SHA_256,
     }
 }
@@ -202,8 +215,8 @@ unsafe fn extension(extensions: &WEBAUTHN_EXTENSIONS, name: PCWSTR) -> Option<u3
 }
 
 impl Service {
-    /// Loads it; `None` when this Windows has none, or one that gives no secrets.
-    pub(crate) fn load() -> Option<Self> {
+    /// Loads it; `None` when this Windows has none, or one older than version `first`.
+    pub(crate) fn load(first: u32) -> Option<Self> {
         // SAFETY: the name ends in a zero; only Windows' own folder is searched. The library stays loaded.
         let library = unsafe {
             LoadLibraryExW(
@@ -221,7 +234,7 @@ impl Service {
                 library,
                 c"WebAuthNGetApiVersionNumber",
             )?)();
-            if version < FIRST_WITH_SECRETS {
+            if version < first {
                 return None;
             }
             Some(Self {
@@ -291,7 +304,7 @@ impl Service {
             cCredentialParameters: 1,
             pCredentialParameters: &raw mut algorithm,
         };
-        let client_data = client_data();
+        let client_data = client_data(CLIENT_DATA);
         let mut wanted: BOOL = 1;
         let mut protection = WEBAUTHN_CRED_PROTECT_EXTENSION_IN {
             dwCredProtect: PROTECT_LEVEL,
@@ -394,7 +407,7 @@ impl Service {
         cancel: &Cancel,
     ) -> Result<Asserted, HRESULT> {
         let id = wide(application.id);
-        let client_data = client_data();
+        let client_data = client_data(CLIENT_DATA);
         let mut allowed = list(credentials);
         let mut salts: Vec<_> = salts
             .iter()
@@ -472,6 +485,67 @@ impl Service {
                 user_verified: data.get(32).is_some_and(|flags| flags & USER_VERIFIED != 0),
                 secret,
             })
+        }
+    }
+
+    /// Has the key that holds an SSH key sign.
+    pub(crate) fn sign(
+        &self,
+        request: &SshSign<'_>,
+        window: Window,
+        cancel: &Cancel,
+    ) -> Result<Signed, HRESULT> {
+        let id = wide(request.application);
+        let client_data = client_data(request.message);
+        let mut key = WEBAUTHN_CREDENTIAL {
+            dwVersion: WEBAUTHN_CREDENTIAL_CURRENT_VERSION,
+            cbId: count(request.key_handle.len()),
+            pbId: request.key_handle.as_ptr().cast_mut(),
+            pwszCredentialType: WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
+        };
+        let mut given: *mut WEBAUTHN_ASSERTION = ptr::null_mut();
+        let result = self.cancellable(cancel, |cancellation| {
+            let options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
+                // The first with a cancellation, which every service knows.
+                dwVersion: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_3,
+                dwTimeoutMilliseconds: TIMEOUT_MS,
+                CredentialList: WEBAUTHN_CREDENTIALS {
+                    cCredentials: 1,
+                    pCredentials: &raw mut key,
+                },
+                dwAuthenticatorAttachment: WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
+                dwUserVerificationRequirement: if request.verify_user {
+                    WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED
+                } else {
+                    WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED
+                },
+                pCancellationId: cancellation,
+                ..Default::default()
+            };
+            // SAFETY: as in `make`.
+            unsafe {
+                (self.get_assertion)(
+                    handle(window),
+                    id.as_ptr(),
+                    &raw const client_data,
+                    &raw const options,
+                    &raw mut given,
+                )
+            }
+        });
+        // SAFETY: null, or what the call gave, which is freed below and not before.
+        let Some(assertion) = (unsafe { given.as_ref() }).filter(|_| result >= 0) else {
+            return Err(failure(result));
+        };
+        // SAFETY: as in `make`.
+        unsafe {
+            let signed = Signed {
+                credential_id: copy(assertion.Credential.pbId, assertion.Credential.cbId),
+                data: copy(assertion.pbAuthenticatorData, assertion.cbAuthenticatorData),
+                signature: copy(assertion.pbSignature, assertion.cbSignature),
+            };
+            (self.free_assertion)(given);
+            Ok(signed)
         }
     }
 

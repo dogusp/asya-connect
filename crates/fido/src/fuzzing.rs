@@ -10,6 +10,7 @@ use crate::channel::{Channel, Device, DeviceError, MAX_REPORT, Polled};
 use crate::ctap::{self, Info, Retries};
 use crate::pin::{Agreement, Protocol};
 use crate::request::Application;
+use crate::signature::{SkAlgorithm, SshSign};
 use crate::{cbor, descriptor};
 
 const APPLICATION: Application<'static> = Application {
@@ -53,6 +54,20 @@ pub fn answer(data: &[u8]) {
         }
         6 => _ = ctap::read_probe(data),
         7 => _ = descriptor::fido_reports(data),
+        9 => {
+            for algorithm in [SkAlgorithm::Ed25519, SkAlgorithm::EcdsaP256] {
+                let request = SshSign {
+                    application: APPLICATION.id,
+                    key_handle: &[1; 16],
+                    message: b"what is signed",
+                    verify_user: kind & 0x80 != 0,
+                    algorithm,
+                };
+                if let Ok(signed) = ctap::read_signature(data, &request) {
+                    assert!(signed.flags & 1 != 0 && signed.signature.len() <= 72);
+                }
+            }
+        }
         _ => reports(data),
     }
 }

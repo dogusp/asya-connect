@@ -6,6 +6,7 @@ use crate::client::{self, Keys, OpenError, Timing};
 use crate::error::FidoError;
 use crate::raw::{self, HidKey, Plugged};
 use crate::request::{Added, Application, Conversation, Credential, Opened, Window, plain_name};
+use crate::signature::{SkSignature, SshSign};
 
 pub(crate) fn add(
     application: &Application<'_>,
@@ -25,6 +26,15 @@ pub(crate) fn open(
     cancel: &Cancel,
 ) -> Result<Opened, FidoError> {
     client::open(IoKit, Timing::USUAL, application, credentials, ask, cancel)
+}
+
+pub(crate) fn sign(
+    request: &SshSign<'_>,
+    _window: Window,
+    ask: &mut dyn Conversation,
+    cancel: &Cancel,
+) -> Result<SkSignature, FidoError> {
+    client::sign(IoKit, Timing::USUAL, request, ask, cancel)
 }
 
 pub(crate) fn key_present() -> bool {

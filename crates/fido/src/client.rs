@@ -1,6 +1,6 @@
 //! The conversation with the keys that are plugged in: finding the one to use, its PIN, and the requests
-//! that lead to a secret. Linux and macOS use it with their own way to a key ([`Keys`]), the tests with a
-//! key in software.
+//! that lead to a secret or a signature. Linux and macOS use it with their own way to a key ([`Keys`]), the
+//! tests with a key in software.
 //!
 //! One thread does all of it. It never waits for long in one place, so a cancel, a key taken out and a
 //! deadline are noticed wherever it is, while the user types the PIN too.
@@ -18,6 +18,7 @@ use crate::request::{
     Step,
 };
 use crate::secret::{KeySecret, MAX_PIN_BYTES, Pin};
+use crate::signature::{SkSignature, SshSign};
 
 /// The keys of this computer, in the system's own way.
 pub(crate) trait Keys {
@@ -82,7 +83,7 @@ pub(crate) fn add<K: Keys>(
     cancel: &Cancel,
 ) -> Result<Added, FidoError> {
     let salt = request::random()?;
-    let mut key = choose(keys, timing, ask, cancel)?;
+    let mut key = choose(keys, Use::Secret, timing, ask, cancel)?;
     let (pin, held) = key.ask_pin(application, existing, ask)?;
     if held.is_some() {
         return Err(FidoError::AlreadyAdded(held));
@@ -119,7 +120,7 @@ pub(crate) fn open<K: Keys>(
     ask: &mut dyn Conversation,
     cancel: &Cancel,
 ) -> Result<Opened, FidoError> {
-    let mut key = choose(keys, timing, ask, cancel)?;
+    let mut key = choose(keys, Use::Secret, timing, ask, cancel)?;
     let (pin, held) = key.ask_pin(application, credentials, ask)?;
     let (index, credential) = held
         .and_then(|index| Some((index, credentials.get(index)?)))
@@ -128,6 +129,80 @@ pub(crate) fn open<K: Keys>(
         ask.show(Step::TouchForSecret(Some(index)));
     })?;
     Ok(Opened { index, secret })
+}
+
+/// [`crate::sign`] with this system's keys.
+pub(crate) fn sign<K: Keys>(
+    keys: K,
+    timing: Timing,
+    request: &SshSign<'_>,
+    ask: &mut dyn Conversation,
+    cancel: &Cancel,
+) -> Result<SkSignature, FidoError> {
+    let verify_user = request.verify_user;
+    let mut key = choose(keys, Use::Signature { verify_user }, timing, ask, cancel)?;
+    let application = request.application();
+    let credentials = [Credential {
+        id: request.key_handle,
+        // No secret is asked for.
+        salt: &[0; request::SALT_LEN],
+    }];
+    let (held, token) = if verify_user || key.info.always_verifies {
+        let (pin, held) = key.ask_pin(&application, &credentials, ask)?;
+        let token = match held {
+            Some(_) => Some(key.token(&pin, Permission::GetAssertion, &application)?.1),
+            None => None,
+        };
+        (held, token)
+    } else {
+        ask.show(Step::Working);
+        (key.find(&application, &credentials, None)?, None)
+    };
+    if held.is_none() {
+        return Err(FidoError::NotThisKey);
+    }
+    let message = ctap::sign(request, token.as_ref())?;
+    ask.show(Step::TouchToSign);
+    let answer = key.touch(message)?;
+    ctap::read_signature(&answer, request)
+}
+
+/// What a key is wanted for.
+#[derive(Debug, Clone, Copy)]
+enum Use {
+    Secret,
+    Signature { verify_user: bool },
+}
+
+impl Use {
+    /// Why a key is of no use for it. `None`: it is.
+    fn trouble(self, info: &Info) -> Option<FidoError> {
+        let (can, missing, wants_pin) = match self {
+            Self::Secret => (info.capable, FidoError::NotCapable, true),
+            Self::Signature { verify_user } => {
+                let wants_pin = verify_user || info.always_verifies;
+                let can = info.ctap2 && (info.pin_usable || !wants_pin);
+                (can, FidoError::CannotSign, wants_pin)
+            }
+        };
+        if !can {
+            Some(missing)
+        } else if wants_pin && !info.pin_set {
+            Some(FidoError::NoPin)
+        } else if wants_pin && info.pin_must_change {
+            Some(FidoError::PinMustChange)
+        } else {
+            None
+        }
+    }
+
+    /// The error for a key that only speaks U2F.
+    fn too_old(self) -> FidoError {
+        match self {
+            Self::Secret => FidoError::NotCapable,
+            Self::Signature { .. } => FidoError::CannotSign,
+        }
+    }
 }
 
 /// The error for a key that was being talked to.
@@ -200,7 +275,7 @@ impl<K: Keys> Key<'_, K> {
                 problem = Some(PinProblem::Wrong);
                 continue;
             };
-            let held = self.find(application, credentials, &token)?;
+            let held = self.find(application, credentials, Some(&token))?;
             return Ok((hash, held));
         }
     }
@@ -293,7 +368,7 @@ impl<K: Keys> Key<'_, K> {
         &mut self,
         application: &Application<'_>,
         credentials: &[Credential<'_>],
-        token: &Token,
+        token: Option<&Token>,
     ) -> Result<Option<usize>, FidoError> {
         for (index, credential) in credentials.iter().enumerate() {
             // Longer than what the key takes: another key made it.
@@ -358,6 +433,7 @@ impl<D: Device> State<D> {
     fn of<K: Keys<Device = D>>(
         keys: &mut K,
         place: &K::Place,
+        wanted: Use,
         timing: &Timing,
         cancel: &Cancel,
     ) -> Self {
@@ -381,29 +457,22 @@ impl<D: Device> State<D> {
                 Ok(info) => (channel, info),
                 Err(error) => return Self::Unusable(error),
             },
-            Ok((_, None)) => return Self::Unusable(FidoError::NotCapable),
+            Ok((_, None)) => return Self::Unusable(wanted.too_old()),
             Err(trouble @ (Trouble::Device(_) | Trouble::Cancelled | Trouble::Random)) => {
                 return Self::OutOfReach(error_of(trouble));
             }
             // One that used up all its time is not asked again: it would hold up the others each time.
             Err(trouble) => return Self::Unusable(error_of(trouble)),
         };
-        match info.protocol {
-            Some(protocol) if info.capable => {
-                if !info.pin_set {
-                    Self::Unusable(FidoError::NoPin)
-                } else if info.pin_must_change {
-                    Self::Unusable(FidoError::PinMustChange)
-                } else {
-                    Self::Usable {
-                        channel,
-                        info,
-                        protocol,
-                        asked: false,
-                    }
-                }
-            }
-            _ => Self::Unusable(FidoError::NotCapable),
+        match wanted.trouble(&info) {
+            Some(error) => Self::Unusable(error),
+            None => Self::Usable {
+                channel,
+                // One that names only protocols we don't know is used without a PIN, if at all.
+                protocol: info.protocol.unwrap_or(Protocol::One),
+                info,
+                asked: false,
+            },
         }
     }
 
@@ -465,6 +534,7 @@ impl<D: Device> State<D> {
 /// one to be put in when there is none.
 fn choose<'a, K: Keys>(
     mut keys: K,
+    wanted: Use,
     timing: Timing,
     ask: &mut dyn Conversation,
     cancel: &'a Cancel,
@@ -485,7 +555,7 @@ fn choose<'a, K: Keys>(
             break Err(FidoError::Cancelled);
         }
         if Instant::now() >= next_look {
-            match look(&mut keys, &mut found, &timing, cancel) {
+            match look(&mut keys, &mut found, wanted, &timing, cancel) {
                 Ok(()) => next_look = Instant::now() + timing.rescan,
                 Err(error) => break Err(error),
             }
@@ -552,6 +622,7 @@ fn choose<'a, K: Keys>(
 fn look<K: Keys>(
     keys: &mut K,
     found: &mut Vec<Found<K::Place, K::Device>>,
+    wanted: Use,
     timing: &Timing,
     cancel: &Cancel,
 ) -> Result<(), FidoError> {
@@ -561,12 +632,12 @@ fn look<K: Keys>(
         match found.iter_mut().find(|key| key.place == place) {
             Some(key) => {
                 if matches!(key.state, State::OutOfReach(_)) {
-                    key.state = State::of(keys, &place, timing, cancel);
+                    key.state = State::of(keys, &place, wanted, timing, cancel);
                 }
             }
             None => found.push(Found {
                 since: Instant::now(),
-                state: State::of(keys, &place, timing, cancel),
+                state: State::of(keys, &place, wanted, timing, cancel),
                 place,
             }),
         }

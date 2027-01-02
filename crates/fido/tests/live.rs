@@ -11,6 +11,10 @@
 //! Windows, Windows asks for it. The key is touched twice while a credential is made and once for each time
 //! it is opened; nothing is stored on it, save on an older Windows.
 //!
+//! The second test signs with an SSH key that `ssh-keygen -t ed25519-sk` or `-t ecdsa-sk` made for this
+//! test, and checks the signature with its public key. It needs the key's file without a passphrase, in
+//! `ASYA_CONNECT_KEY_SSH`.
+//!
 //! To see that one credential gives the same secret on every system, run it on the first with
 //! `ASYA_CONNECT_KEY_CREDENTIAL` unset, and on the others with what it prints. What is compared is the
 //! SHA-256 of the secret, of a credential that exists for this test only.
@@ -25,7 +29,7 @@ use std::time::Duration;
 
 use asya_connect_fido::{
     Application, Cancel, Conversation, Credential, FidoError, KeySecret, Pin, PinAnswer, PinPrompt,
-    Step, Window, add, key_present, open,
+    SkAlgorithm, SshSign, Step, Window, add, key_present, open, sign,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -83,6 +87,7 @@ impl Conversation for Person {
                 Step::Working => "the key is working",
                 Step::TouchToAdd => "touch the key: it makes a credential",
                 Step::TouchForSecret(_) => "touch the key: it gives its secret",
+                Step::TouchToSign => "touch the key: it signs",
                 Step::SystemWindow => "follow Windows' window",
                 _ => "something new",
             }
@@ -203,4 +208,71 @@ fn a_real_key_gives_the_same_secret_again() {
         hex(&added.salt),
         digest(&added.secret)
     );
+}
+
+/// Signs as `asya-connect-credentials` does. Its own tests check how the signature is written for SSH.
+#[test]
+#[ignore = "needs a real security key and a person to touch it"]
+fn a_real_key_signs_for_ssh() {
+    use p256::ecdsa::signature::Verifier;
+    use ssh_key::private::KeypairData;
+
+    let Some(file) = std::env::var_os("ASYA_CONNECT_KEY_SSH") else {
+        eprintln!(
+            ">> NOT RUN: set ASYA_CONNECT_KEY_SSH to the file of an SSH key on a security key"
+        );
+        return;
+    };
+    let key = ssh_key::PrivateKey::from_openssh(std::fs::read(file).unwrap()).unwrap();
+    let (algorithm, application, key_handle, flags) = match key.key_data() {
+        KeypairData::SkEd25519(key) => (
+            SkAlgorithm::Ed25519,
+            key.public().application(),
+            key.key_handle(),
+            key.flags(),
+        ),
+        KeypairData::SkEcdsaSha2NistP256(key) => (
+            SkAlgorithm::EcdsaP256,
+            key.public().application(),
+            key.key_handle(),
+            key.flags(),
+        ),
+        _ => panic!("ASYA_CONNECT_KEY_SSH is not a key that lives on a security key"),
+    };
+    // Bytes as SSH signs them, which are no JSON: what Windows makes of them is seen here.
+    let message = b"\0\0\0\x20\xff\xfe not text \x32";
+    let signed = sign(
+        &SshSign {
+            application,
+            key_handle,
+            message,
+            verify_user: flags & 4 != 0,
+            algorithm,
+        },
+        Window::default(),
+        &mut person(),
+        &Cancel::new(),
+    )
+    .unwrap();
+    eprintln!(">> flags {}, counter {}", signed.flags, signed.counter);
+
+    let mut data = Sha256::digest(application).to_vec();
+    data.push(signed.flags);
+    data.extend(signed.counter.to_be_bytes());
+    data.extend(Sha256::digest(message));
+    match key.public_key().key_data() {
+        ssh_key::public::KeyData::SkEd25519(public) => {
+            let signature =
+                ssh_key::Signature::new(ssh_key::Algorithm::Ed25519, signed.signature).unwrap();
+            public.public_key().verify(&data, &signature).unwrap();
+        }
+        ssh_key::public::KeyData::SkEcdsaSha2NistP256(public) => {
+            let signature = p256::ecdsa::Signature::from_der(&signed.signature).unwrap();
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(public.ec_point().as_bytes())
+                .unwrap()
+                .verify(&data, &signature)
+                .unwrap();
+        }
+        _ => panic!("its public half is of another kind"),
+    }
 }

@@ -76,6 +76,8 @@ pub enum Step {
     TouchToAdd,
     /// Touch the key so that it gives its secret. When opening, `Some` is the credential it holds.
     TouchForSecret(Option<usize>),
+    /// Touch the key so that it signs.
+    TouchToSign,
     /// Windows shows its own window: follow that.
     SystemWindow,
 }
@@ -116,8 +118,9 @@ pub enum PinAnswer {
 }
 
 /// The user's side of a conversation with a key. All of it is called on the thread that called
-/// [`add`](crate::add) or [`open`](crate::open), which looks after the key while the user types: when it is
-/// taken out, or nobody answers for two minutes, the operation ends. Never asked for a PIN on Windows.
+/// [`add`](crate::add), [`open`](crate::open) or [`sign`](crate::sign), which looks after the key while the
+/// user types: when it is taken out, or nobody answers for two minutes, the operation ends. Never asked for
+/// a PIN on Windows.
 pub trait Conversation {
     /// Tells what to do now. Must return at once.
     fn show(&mut self, step: Step);

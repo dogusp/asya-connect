@@ -3,10 +3,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
 use proptest::prelude::*;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::signature::SkAlgorithm;
 use crate::virtual_key::{Desk, Key, Touch};
 
 const APP: Application<'static> = Application {
@@ -556,6 +560,203 @@ fn a_key_that_does_not_protect_is_refused() {
     }));
     let result = add_to(&key, &mut user(&["2468"]), &[]);
     assert_eq!(result.err(), Some(FidoError::NotCapable));
+}
+
+/// A key with an SSH key on it, and what the SSH key's file says.
+struct WithSsh {
+    key: Shared,
+    handle: Vec<u8>,
+    public: VerifyingKey,
+    verifies: bool,
+}
+
+const MESSAGE: &[u8] = b"a request to sign in";
+
+fn with_ssh(key: Shared, verifies: bool) -> WithSsh {
+    let (handle, public) = key.borrow_mut().hold_ssh_key("ssh:", verifies);
+    WithSsh {
+        key,
+        handle,
+        public,
+        verifies,
+    }
+}
+
+impl WithSsh {
+    fn sign_at(&self, desk: Desk, user: &mut User) -> Result<SkSignature, FidoError> {
+        let request = SshSign {
+            application: "ssh:",
+            key_handle: &self.handle,
+            message: MESSAGE,
+            verify_user: self.verifies,
+            algorithm: SkAlgorithm::EcdsaP256,
+        };
+        sign(desk, SHORT, &request, user, &Cancel::new())
+    }
+
+    fn sign(&self, user: &mut User) -> Result<SkSignature, FidoError> {
+        self.sign_at(Desk::with(&[&self.key]), user)
+    }
+
+    /// Checks it as an SSH server does (`PROTOCOL.u2f`).
+    fn holds(&self, signed: &SkSignature) -> bool {
+        let mut data = Sha256::digest("ssh:").to_vec();
+        data.push(signed.flags);
+        data.extend(signed.counter.to_be_bytes());
+        data.extend(Sha256::digest(MESSAGE));
+        let signature = Signature::from_der(&signed.signature).unwrap();
+        self.public.verify(&data, &signature).is_ok()
+    }
+}
+
+#[test]
+fn an_ssh_key_signs_with_a_touch_alone() {
+    for key in [Key::new(), Key::old()] {
+        // What the vault needs is not needed here.
+        key.borrow_mut().extensions.clear();
+        for pin in [Some("2468"), None] {
+            key.borrow_mut().pin = pin;
+            let ssh = with_ssh(Rc::clone(&key), false);
+            key.borrow_mut().commands.clear();
+            key.borrow_mut().touches = 0;
+            let mut user = user(&[]);
+            let signed = ssh.sign(&mut user).unwrap();
+            assert!(ssh.holds(&signed));
+            assert_eq!((signed.flags, signed.counter), (1, 9));
+            assert_eq!(user.steps, [Step::Working, Step::TouchToSign]);
+            assert!(user.prompts.is_empty());
+            assert_eq!(key.borrow().touches, 1);
+            // What it can do, whether it has the key, and the signature: no PIN, no token.
+            assert_eq!(key.borrow().commands, [0x04, 0x02, 0x02]);
+        }
+    }
+}
+
+#[test]
+fn the_pin_is_asked_for_where_the_ssh_key_wants_it() {
+    for key in [Key::new(), Key::old()] {
+        let ssh = with_ssh(key, true);
+        let mut user = user(&["1357", "2468"]);
+        let signed = ssh.sign(&mut user).unwrap();
+        assert!(ssh.holds(&signed));
+        assert_eq!(signed.flags, 5);
+        assert_eq!(user.prompts.len(), 2);
+        assert_eq!(user.prompts[1].problem, Some(PinProblem::Wrong));
+        assert_eq!(user.steps.last(), Some(&Step::TouchToSign));
+    }
+    // And where the security key always does.
+    let key = Key::new();
+    key.borrow_mut().options.push(("alwaysUv", true));
+    let ssh = with_ssh(key, false);
+    let signed = ssh.sign(&mut user(&["2468"])).unwrap();
+    assert!(ssh.holds(&signed));
+    assert_eq!(signed.flags, 5);
+}
+
+#[test]
+fn a_key_that_cannot_sign_is_told_apart() {
+    type Change = fn(&mut Key);
+    let cases: [(bool, Change, FidoError); 5] = [
+        (true, |key| key.pin = None, FidoError::NoPin),
+        (
+            true,
+            |key| key.pin_must_change = true,
+            FidoError::PinMustChange,
+        ),
+        (
+            true,
+            |key| key.options.push(("noMcGaPermissionsWithClientPin", true)),
+            FidoError::CannotSign,
+        ),
+        (
+            false,
+            |key| key.versions = vec!["U2F_V2"],
+            FidoError::CannotSign,
+        ),
+        (
+            false,
+            |key| key.touch = Touch::Answer(status::OPERATION_DENIED),
+            FidoError::Refused,
+        ),
+    ];
+    for (verifies, change, error) in cases {
+        let ssh = with_ssh(Key::new(), verifies);
+        change(&mut ssh.key.borrow_mut());
+        assert_eq!(ssh.sign(&mut user(&["2468"])), Err(error));
+    }
+}
+
+#[test]
+fn another_key_is_not_touched_for_nothing() {
+    let other = Key::new();
+    for verifies in [false, true] {
+        let ssh = with_ssh(Key::new(), verifies);
+        let signed = ssh.sign_at(Desk::with(&[&other]), &mut user(&["2468"]));
+        assert_eq!(signed, Err(FidoError::NotThisKey));
+    }
+    assert_eq!(other.borrow().touches, 0);
+
+    // A handle longer than it takes can't be its own, and is not sent.
+    let mut ssh = with_ssh(Rc::clone(&other), false);
+    ssh.handle = vec![1; 200];
+    assert_eq!(ssh.sign(&mut user(&[])), Err(FidoError::NotThisKey));
+}
+
+/// The vault's credential stays hidden from whoever has the key and not its PIN, and is no SSH key.
+#[test]
+fn the_vaults_credential_signs_nothing_without_the_pin() {
+    let (key, added) = enrolled(Key::new());
+    let request = SshSign {
+        application: APP.id,
+        key_handle: &added.credential_id,
+        message: MESSAGE,
+        verify_user: false,
+        algorithm: SkAlgorithm::EcdsaP256,
+    };
+    let signed = sign(
+        Desk::with(&[&key]),
+        SHORT,
+        &request,
+        &mut user(&[]),
+        &Cancel::new(),
+    );
+    assert_eq!(signed, Err(FidoError::NotThisKey));
+}
+
+#[test]
+fn a_cancel_ends_the_wait_for_a_signature() {
+    let ssh = with_ssh(Key::new(), false);
+    ssh.key.borrow_mut().touch = Touch::Never;
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let request = SshSign {
+        application: "ssh:",
+        key_handle: &ssh.handle,
+        message: MESSAGE,
+        verify_user: false,
+        algorithm: SkAlgorithm::EcdsaP256,
+    };
+    let desk = || Desk::with(&[&ssh.key]);
+    let signed = sign(desk(), SHORT, &request, &mut user(&[]), &cancel);
+    assert_eq!(signed, Err(FidoError::Cancelled));
+    assert_eq!(ssh.sign(&mut user(&[])), Err(FidoError::NotTouched));
+}
+
+proptest! {
+    /// Whatever a key answers, signing ends, and what is given has the form of a signature.
+    #[test]
+    fn a_hostile_key_signs_nothing_of_another_form(
+        answers in proptest::collection::vec(
+            proptest::collection::vec(any::<u8>(), 0..300), 1..6,
+        ),
+    ) {
+        let ssh = with_ssh(Key::new(), false);
+        let mut answers = answers.into_iter().cycle();
+        ssh.key.borrow_mut().tamper = Some(Box::new(move |command, _, answer| {
+            if command == 0x04 { answer } else { answers.next().unwrap_or_default() }
+        }));
+        prop_assert!(ssh.sign(&mut user(&[])).is_err());
+    }
 }
 
 proptest! {

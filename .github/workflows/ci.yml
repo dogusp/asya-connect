@@ -325,6 +325,7 @@ jobs:
             echo "::error::cargo fuzz list found no targets"
             exit 1
           fi
+          python3 -I key_seeds.py
           for target in $targets; do
             echo "::group::$target"
             # The prebuilt cargo-fuzz is a musl binary and defaults to its own target triple,

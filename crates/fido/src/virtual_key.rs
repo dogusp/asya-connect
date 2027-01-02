@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use p256::SecretKey;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::cbor::{self, Map, Value, Writer, is_canonical};
@@ -38,6 +40,8 @@ struct Made {
     application: String,
     with_user: [u8; 32],
     without_user: [u8; 32],
+    /// An SSH key: what it signs with, and whether it shows itself only to a verified user.
+    ssh: Option<(SigningKey, bool)>,
 }
 
 /// Changes an answer before it is sent, by the command and how many of it came before.
@@ -119,6 +123,26 @@ impl Key {
             key.max_credential_id = None;
         }
         key
+    }
+
+    /// Puts an SSH key on it, as `ssh-keygen -t ecdsa-sk` does; `verifies` as with `-O verify-required`.
+    /// Gives its handle and its public key.
+    pub(crate) fn hold_ssh_key(
+        &mut self,
+        application: &str,
+        verifies: bool,
+    ) -> (Vec<u8>, VerifyingKey) {
+        let signing = SigningKey::from(&secret_key());
+        let public = *signing.verifying_key();
+        let id = random::<64>().to_vec();
+        self.made.push(Made {
+            id: id.clone(),
+            application: application.to_owned(),
+            with_user: random(),
+            without_user: random(),
+            ssh: Some((signing, verifies)),
+        });
+        (id, public)
     }
 
     /// How many credentials it was ever asked to make and made.
@@ -319,6 +343,7 @@ impl Key {
             application: application.to_owned(),
             with_user: random(),
             without_user: random(),
+            ssh: None,
         };
         let mut data = authenticator_data(application, 0xc5);
         data.extend([0xaa; 16]);
@@ -353,8 +378,10 @@ impl Key {
     fn get_assertion(&mut self, map: &Map<'_>) -> (Result<Vec<u8>, u8>, bool) {
         let application = map.number(1).unwrap().text().unwrap();
         let hash = map.number(2).unwrap().bytes().unwrap();
-        // Without the PIN it does not even say whether it has the credential.
-        if let Err(status) = self.is_authorised(hash, map.number(6), map.number(7), 2) {
+        let verified = map.number(6).is_some();
+        if (verified || self.options.contains(&("alwaysUv", true)))
+            && let Err(status) = self.is_authorised(hash, map.number(6), map.number(7), 2)
+        {
             return (Err(status), false);
         }
         let allowed = map.number(3).unwrap().array().unwrap();
@@ -364,6 +391,8 @@ impl Key {
             .made
             .iter()
             .find(|made| made.id == wanted && made.application == application)
+            // Without the PIN it does not even say whether it has one that wants it.
+            .filter(|made| verified || matches!(made.ssh, Some((_, false))))
         else {
             return (Err(0x2e), false);
         };
@@ -393,14 +422,22 @@ impl Key {
             writer.map(1).text("hmac-secret");
             writer.bytes(&shared.encrypt(&secret).unwrap());
             data.extend(writer.finish());
-        } else if touched {
-            data[32] = 0x05;
+        } else {
+            data[32] = u8::from(touched) | if verified { 0x04 } else { 0 };
         }
+        let signature = match &made.ssh {
+            Some((key, _)) => {
+                let signature: Signature = key.sign(&[&data[..], hash].concat());
+                signature.to_der().as_bytes().to_vec()
+            }
+            None => vec![0; 70],
+        };
         let mut writer = Writer::default();
         writer.map(3).unsigned(1).map(2);
         writer.text("id").bytes(wanted);
         writer.text("type").text("public-key");
-        writer.unsigned(2).bytes(&data).unsigned(3).bytes(&[0; 70]);
+        writer.unsigned(2).bytes(&data);
+        writer.unsigned(3).bytes(&signature);
         if touched {
             self.permissions = 0;
         }

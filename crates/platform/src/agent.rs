@@ -1,5 +1,5 @@
 //! The connection to the user's ssh-agent. The bytes on it are the agent protocol's, which
-//! `asya-connect-ssh` speaks; here it is only found, and its owner looked at.
+//! `asya-connect-credentials` speaks; here it is only found, and its owner looked at.
 //!
 //! | | Linux, macOS | Windows |
 //! | --- | --- | --- |

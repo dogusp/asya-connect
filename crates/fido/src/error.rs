@@ -1,6 +1,6 @@
 //! Everything that can go wrong with a key, each told apart.
 
-/// Why a security key gave no secret. None of the texts holds anything a key sent.
+/// Why a security key gave no secret or no signature. None of the texts holds anything a key sent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FidoError {
@@ -17,6 +17,9 @@ pub enum FidoError {
     /// The key lacks `hmac-secret` or `credProtect`, or speaks only U2F.
     #[error("this security key can't give a secret: it lacks hmac-secret or credProtect")]
     NotCapable,
+    /// The key can't sign for SSH: it speaks only U2F, or can't verify its user where the SSH key wants that.
+    #[error("this security key can't sign for SSH here")]
+    CannotSign,
     /// The key has no PIN. One has to be set first.
     #[error("this security key has no PIN")]
     NoPin,
@@ -57,8 +60,9 @@ pub enum FidoError {
     /// The key has no room for another credential.
     #[error("the security key has no room left")]
     Full,
-    /// This system can't do it: a Windows without a WebAuthn service, or with one older than version 4.
-    #[error("this system can't get a secret from a security key")]
+    /// This system can't do it: a Windows without a WebAuthn service, or for a secret with one older than
+    /// version 4.
+    #[error("this system can't use a security key for this")]
     Unsupported,
     /// The random number generator of the system failed.
     #[error("the system's random number generator failed")]

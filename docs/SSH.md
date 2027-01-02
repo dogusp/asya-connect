@@ -499,46 +499,33 @@ Each lasts as long as the sign-in does and gives one signature for each key that
 `crates/credentials` (main process; `Places` in it, which says where a name leads, is there already; `resolve` begins with it):
 
 ```rust
-pub struct Credentials { own: Arc<dyn OwnVault>, signer: Arc<dyn CertificateSigner>, /* the key files, the agent, security keys */ }
+Credentials::new(CredentialParts { choices, own, hashicorp, home, agent_variable })
+  .resolve(&SignInWith, &dyn AskUser).await -> Result<SignIn { user, with, notes, keep }, CredentialError>
+  .unlock(&SigningKey, &dyn AskUser).await -> Result<(Vec<Note>, Vec<ToKeep>), CredentialError>
+  .users_agent() -> UsersAgent
+/// The effective sign-in of one connection with its user, service, host and port, and the key that worked last.
+SignInWith { sign_in, user, service, host, port, last: Option<[u8; 32]>, forwards: Forwards { agent, x11 } }
+/// Secrets inside are wiped when it is dropped, which is right after the sign-in.
+Resolved  { Password(SecretBytes), Keys(Vec<SigningKey>), Agent(AgentKeys), Ask }
 
-/// What the connection signs in with, resolved. Secrets inside are wiped when it is dropped, which is right after the sign-in.
-pub enum Resolved { Password { user: Option<UserName>, password: SecretBytes }, Keys(Vec<SigningKey>), Agent(AgentKeys), Ask }
+ProvenSession::check(accepted: &PublicKey, &Binding, RsaHashes) -> Result<Self, NotProven>     // as soon as `Secured` arrives
+AgentKeys::open(&ProvenSession).await -> Result<Offer { keys, held, notes }, AgentProblem>
+SigningKey::{label, public, certificate, offered, is_locked, algorithms(RsaBest)}              // no algorithms: it isn't offered
+SigningKey::sign(&ProvenSession, user, algorithm, &Arc<dyn Touch>).await -> Result<Vec<u8>, SignError>
 
-/// The effective sign-in of one connection (`SignInBy`: 7.6) with its user, service, host and port, and the key that worked last.
-pub struct SignInWith<'a> { pub sign_in: &'a SignInBy, pub user: Option<&'a UserName>, pub sent_to: &'a broker::Target, pub last: Option<Fingerprint>, pub forwards: Forwards }
-
-pub struct SigningKey { pub public: PublicKey, pub certificate: Option<Vec<u8>>, source: KeySource }
-enum KeySource { Private(Box<ssh_key::PrivateKey>), Agent(AgentKey), SecurityKey(SkKey) }
-
-impl Credentials {
-    pub async fn resolve(&self, what: &SignInWith<'_>, ask: &dyn AskUser) -> Result<Resolved, CredentialError>;
-}
-impl SigningKey {
-    /// The algorithms to try with this key, best first. `rsa` counts for RSA keys alone. Empty: the key isn't offered.
-    pub fn algorithms(&self, rsa: RsaBest) -> Vec<&'static str>;
-    /// `data` is made by `userauth_bytes` and by nothing else: the type says so.
-    pub async fn sign(&self, data: &AuthBytes, algorithm: &str, touch: &dyn Touch) -> Result<Vec<u8>, SignError>;
-}
-pub struct AuthBytes(Vec<u8>);
-pub fn userauth_bytes(session_id: &[u8], user: &str, algorithm: &str, key: &[u8]) -> AuthBytes;
-
-pub trait AskUser: Send + Sync {          // answered by the window; `None` is Cancel
-    fn passphrase(&self, key: &KeyLabel, again: bool) -> BoxFuture<'_, Option<Typed>>;
-    fn unlock_vault(&self, for_what: &CredentialName) -> BoxFuture<'_, bool>;
-    fn set_up(&self, name: &CredentialName) -> BoxFuture<'_, bool>;
-    fn vault_sign_in(&self, server: &str) -> BoxFuture<'_, bool>;
-}
-pub struct Typed { pub secret: SecretBytes, pub keep: Option<KeepAs> }
-pub trait OwnVault: Send + Sync { fn secret(&self, name: &CredentialName) -> Result<Secret, OwnVaultError>; fn put(&self, name: &CredentialName, secret: Secret) -> Result<(), OwnVaultError>; }
-pub trait CertificateSigner: Send + Sync { fn sign(&self, role: &VaultRole, request: &SignRequest) -> BoxFuture<'_, Result<UserCertificate, CertificateError>>; }
-pub trait Touch: Send + Sync { fn show(&self, step: fido::Step); fn pin(&self, prompt: fido::PinPrompt) -> Option<fido::Pin>; fn cancel(&self) -> fido::Cancel; }
+trait Touch { window, show(Step), ask_pin(PinPrompt), pin_answer(Duration) -> PinAnswer }      // never blocks
+// The application's: Choices, OwnVault, HashiCorpVault, AskUser
 ```
+
+**A signature needs a `ProvenSession`**, which only the check of `Binding` makes; `sign` takes the parts and builds the bytes itself, and looks at every signature before it gives it on. An agent's keys are listed only after that, as it is bound first.
+A locked key is unlocked (`unlock`) once the server takes it. This crate writes nothing: what the user wants kept comes back as `ToKeep`, and is put into the vault only after `SignedIn`. Dropping `sign` cancels a security key.
 
 - **RSA**: before the first RSA key the main process sends `AskRsaHash`. `Sha512`: `rsa-sha2-512`. `Sha256`: `rsa-sha2-256`. `Unknown`: 512 first, then 256. `Sha1Only`: no RSA key is offered, and if that leaves none, the words of 11 say so. Never `ssh-rsa`.
   russh tells the best one only. OpenSSH 7.4 names an incomplete list (`SSH_BUG_SIGTYPE74`) **[measure: S4]**: what it makes of it is looked at, and `Sha1Only` from a server that calls itself `OpenSSH_7.4` is taken for `Unknown`.
   RSA below 2,048 bits signs nothing.
 - **Key files** (`key.rs`): read by the main process with `fs::read_file`, at most 64 KiB, regular file only, only after approval (a power). Formats: OpenSSH's; PKCS#1, PKCS#8 (plain and
-  encrypted), SEC1, as cloud providers hand them out; PuTTY's `.ppk` 2 and 3. Refused with words: a key encrypted the old way (`Proc-Type: 4,ENCRYPTED`, MD5), DSA, a `.pub` file. bcrypt and Argon2 run on a blocking thread, with their cost bounded (1,024 rounds; 1 GiB and 16 passes).
+  encrypted), SEC1, as cloud providers hand them out; PuTTY's `.ppk` 2 and 3. Refused with words: a key encrypted the old way (`Proc-Type: 4,ENCRYPTED`, MD5), DSA, a `.pub` file. bcrypt and Argon2 run on a blocking thread, with their cost bounded: bcrypt 1,024 rounds, Argon2 1 GiB and 16 GiB of memory times passes (PuTTY's own files take more than 16 passes), PBKDF2 10 million rounds, scrypt 1 GiB.
+  RSA above 8,192 bits and EC keys without their public half are refused.
   OpenSSH refuses a file others can read; we go on and write it into the log: the connection would not become safer by failing, and Windows' lists say yes to administrators.
   A certificate beside it (`<key>-cert.pub`) is used if it is for this key and valid.
 - **Agent** (`agent.rs`): `platform::agent::connect`; `session-bind@openssh.com` first (an agent that does not know it answers FAILURE, which is fine [ossh-agent]) **[measure: S5]**; then the list. Certificates first, then keys, in the agent's order; the one that worked last time
@@ -554,6 +541,7 @@ pub fn sign(request: &SshSign<'_>, window: Window, ask: &mut dyn Conversation, c
 
   The blob is `string algorithm, string signature, byte flags, uint32 counter`; `message` is the bytes of 5.3, and the key signs over their SHA-256. They are given whole because `webauthn.dll` makes the hash itself, of what it calls `clientDataJSON`; whether it takes
   any bytes there is **[measure: S6]**. `verify_user` is the flag 0x04 in the key. Screen H1.
+  With several security keys plugged in, the user touches one to choose it and again to sign. A key that only speaks U2F can't sign.
 
 ### 5.4 A certificate from HashiCorp Vault
 
@@ -800,7 +788,7 @@ pub struct ResolvedHop { pub of: Option<ConnectionRef>, pub name: String, pub ta
     pub host_keys: HostKeySettings, pub keep_alive: KeepAlive, pub proxy_command: Option<model::ProxyCommand> }      // the command only in the first
 pub enum CameFrom { Saved(ConnectionRef), Typed, UsersConfig }
 /// `model::SignIn`, owned, and OpenSSH's way for quick connect.
-pub enum SignInBy { Credential(CredentialName), VaultCertificate(VaultRole), Agent, KeyFile(KeyPath), Ask,
+pub enum SignInBy { Credential(CredentialName), VaultCertificate(VaultCertificate), Agent, KeyFile(KeyPath), Ask,
     AsOpenSsh { files: Vec<PathBuf>, certificates: Vec<PathBuf>, agent: WhichAgent, only_these: bool } }      // lives in crates/credentials
 pub enum WhichAgent { Users, At(AgentAddress), None }
 
@@ -1220,6 +1208,8 @@ pub enum AgentAnswer { Keys(BoundedVec<AgentKeyLine, 128>), Signature(SignatureB
 Everything else (adding, removing, locking, other extensions) is answered with FAILURE in the worker. A message over 64 KiB ends the channel; 8 channels at once, 32 signatures a minute.
 
 The main process opens **a connection to the agent for each channel**, binds it with this session's `Binding` and `is_forwarding = true`, as OpenSSH does (`ssh_agent_bind_hostkey`), and passes on what follows. Keys restricted with `ssh-add -h` are so refused by the agent itself where they should be.
+
+An RSA request without exactly one of the SHA-2 flags is refused. A `Bind` whose signature doesn't hold is not passed on.
 
 **Each signature is asked for** (to-draw B3, 7): the key's kind and fingerprint, Refuse in front, 30 s. A switch for this user alone, "Ask each time", is on until it is switched off (`state::Switch::AgentUseQuestion`). One question at a time; five more wait, the rest fail.
 

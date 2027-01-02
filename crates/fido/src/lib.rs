@@ -5,12 +5,14 @@
 //! - [`add`] makes a credential and gets its first secret; [`open`] finds which of several credentials a
 //!   key holds and gets that one's secret. Both block for as long as the user takes: run them on a thread
 //!   of their own. [`Cancel`] ends them from any thread.
+//! - [`sign`] has a key sign for an SSH key that lives on it (docs/SSH.md section 5.3). It has nothing to do
+//!   with the vault's credentials: another application, and no secret is asked for.
 //! - [`Conversation`] is the caller's side: it is told what the user should do ([`Step`]) and asked for the
 //!   key's PIN ([`PinPrompt`]).
 //! - [`key_present`] says whether a key is plugged in.
 //!
-//! A key is always asked to verify its user, and its credentials are made so that they can't even be seen
-//! without (`credProtect` 3): a found key opens nothing.
+//! For the vault, a key is always asked to verify its user, and its credentials are made so that they can't
+//! even be seen without (`credProtect` 3): a found key opens nothing.
 //!
 //! # The same secret everywhere
 //!
@@ -29,10 +31,10 @@
 //!   shows its own windows for PIN and touch.
 //!
 //! On Linux and macOS the key is spoken to by the small CTAP2 client in this crate, over USB. It is written
-//! for exactly this (one PIN, one credential, one secret) and holds no cryptography of its own: the
-//! protocol's steps are CTAP's, the primitives RustCrypto's. What a key answers is read as hostile: every
-//! length is bounded, every wait has an end, and nothing of it is shown but the name the key gives itself,
-//! made plain and short ([`PinPrompt::key`]).
+//! for exactly this (one PIN, one credential, one secret or signature) and holds no cryptography of its
+//! own: the protocol's steps are CTAP's, the primitives RustCrypto's. What a key answers is read as
+//! hostile: every length is bounded, every wait has an end, and nothing of it is shown but the name the key
+//! gives itself, made plain and short ([`PinPrompt::key`]).
 //!
 //! PINs and secrets are in types that are wiped when dropped and never printed. Copies that the compiler
 //! leaves in registers and on the stack, and the inner state of the hash functions, are not.
@@ -61,6 +63,7 @@ mod pin;
 mod raw;
 mod request;
 mod secret;
+mod signature;
 mod system;
 #[cfg(test)]
 mod virtual_key;
@@ -72,6 +75,7 @@ pub use request::{
     PinAnswer, PinProblem, PinPrompt, SALT_LEN, Step, Window,
 };
 pub use secret::{KeySecret, Pin};
+pub use signature::{SkAlgorithm, SkSignature, SshSign};
 
 /// Makes a credential for `application` on a security key and gets its secret.
 ///
@@ -116,6 +120,26 @@ pub fn open(
         return Err(FidoError::NotThisKey);
     }
     system::open(application, credentials, window, ask, cancel)
+}
+
+/// Signs with an SSH key that lives on a security key.
+///
+/// The user touches the key once (and once before, to choose, when several keys are plugged in). They are
+/// asked for its PIN only where the SSH key was made with `verify-required`, or the security key always
+/// wants it. On Windows this happens in Windows' own windows, in front of `window`.
+///
+/// Whether the signature holds is for the caller to check, who has the public key.
+///
+/// # Errors
+/// Every trouble is its own [`FidoError`]; [`FidoError::NotThisKey`] when the SSH key is on another one.
+pub fn sign(
+    request: &SshSign<'_>,
+    window: Window,
+    ask: &mut dyn Conversation,
+    cancel: &Cancel,
+) -> Result<SkSignature, FidoError> {
+    request.check()?;
+    system::sign(request, window, ask, cancel)
 }
 
 /// Whether a security key is plugged in, without asking it anything. Always `false` on Windows, which

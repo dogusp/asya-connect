@@ -1,6 +1,6 @@
 [package]
 name = "asya-connect-fido"
-description = "FIDO2 security keys on Linux, Windows and macOS: makes a credential on a key and asks the key for its secret (CTAP2, hmac-secret)"
+description = "FIDO2 security keys on Linux, Windows and macOS: makes a credential on a key and asks the key for its secret (CTAP2, hmac-secret), and has a key sign for an SSH key on it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -62,5 +62,9 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# The software key signs for SSH.
+p256 = { workspace = true, features = ["ecdsa"] }
 proptest = { workspace = true, features = ["std"] }
+# The live test signs with the key file that `ssh-keygen` made.
+ssh-key = { workspace = true, features = ["alloc", "ed25519", "p256"] }
 tempfile.workspace = true

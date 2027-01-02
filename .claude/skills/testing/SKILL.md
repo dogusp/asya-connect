@@ -65,6 +65,8 @@ ran green in the build round (SSH changes run the SSH live tests, not RDP's or V
   down. The script and its images are part of the repository; CI runs them too where it can.
 - Each server is also run hostile on purpose: a changed host key, a wrong certificate, a dropped
   connection, a server that floods escape sequences or never answers.
+- No private key lies in the repository, not even a published test key: tests read those from the libraries' packages
+  (`crates/credentials/src/key/vectors.rs`), and `python3 -I fuzz/key_seeds.py` puts them into the corpus of `key_file`.
 - Every package's trial runs `asya-connect --check-isolation` (packaging/README.md).
 - SFTP: `python3 -I tools/live/sftp/servers.py start`, then `ASYA_CONNECT_LIVE=1 cargo test -p
   asya-connect-sftp --test live -- --ignored --test-threads=1`, then `stop`. On Windows and macOS only that

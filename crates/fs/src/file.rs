@@ -42,12 +42,14 @@ pub(crate) enum Doing {
 }
 
 /// Reads an open file to its end, at most `max` bytes. `len` is its size as the system gave it; a
-/// file that grew since is noticed by reading one byte more than the limit.
+/// file that grew since is noticed by reading one byte more than the limit. Room for all of it is
+/// taken at once: a buffer that grows leaves copies behind that nobody wipes, and this may be a
+/// key. The 32 bytes more keep `read_to_end` from trying the end with a buffer of its own.
 pub(crate) fn read_to_end(file: &File, len: u64, max: u64) -> Result<Vec<u8>, FsError> {
     if len > max {
         return Err(FsError::TooLarge { max });
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0).saturating_add(32));
     file.take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(from_io)?;
