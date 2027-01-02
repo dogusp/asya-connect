@@ -781,11 +781,12 @@ pub(crate) fn is_safe(file: &File) -> io::Result<bool>;
 ### 6.8 The system's certificates
 
 The vault-client helper reads them itself today, before its lock. On Windows and macOS the libraries for it would need services and, on Windows, win32k. So there **the main process reads
-them** and sends them as the "CA file" the helper already knows (PEM, 1 MiB at most). `core/src/vault/roots/{linux,macos,windows}.rs`: `pub(crate) fn system_roots() -> Result<Roots, RootsError>` with `enum Roots { ReadByHelper, Pem(Vec<u8>) }`.
+them** and sends them as the "CA file" the helper already knows (PEM, 1 MiB at most). `core/src/vault/roots/{linux,macos,windows}.rs`: `system_roots() -> Result<Roots, SystemRootsError>` with `enum Roots { ReadByHelper, Pem(Vec<u8>) }`.
 
 - Windows: `schannel`, store `ROOT` of the user (which contains the machine's), only valid ones that may be used for servers, without those in `Disallowed`.
-- macOS: `security-framework`, trust settings of the user, the administrator and the system in this order, only those trusted as a root for TLS.
+- macOS: `security-framework`, trust settings of the user, the administrator and the system in this order, only those trusted as a root for TLS. A certificate with settings for other purposes only is not trusted for TLS.
 - `rustls-native-certs` does just this, but lets `SSL_CERT_FILE` choose whom to trust, and was turned down for that (ARCHITECTURE section 9).
+- `Trust::system()` gives `NoSystemRoots` on Windows and macOS.
 - Windows fetches rarely used roots only when something asks for them. Such a server is then unknown to us. The message says so and points to the CA file. 
 
 ### 6.9 Keeping others out of the main process

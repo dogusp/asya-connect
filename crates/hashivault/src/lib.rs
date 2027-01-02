@@ -4,10 +4,10 @@
 //! (ARCHITECTURE sections 2.3, 2.5 and 9).
 //!
 //! It runs in the vault-client helper, a confined process that parses what the server writes so
-//! the main process never does. The helper gets a connected socket from the broker, the token for
-//! one request through a one-shot descriptor, and returns the one secret or certificate asked
-//! for; it keeps nothing between requests. This crate is that helper's library: it opens no
-//! connection and resolves no name of its own.
+//! the main process never does. The helper gets a connection from the broker, the token for
+//! one request in one-shot memory, and returns the one secret or certificate asked for; it keeps
+//! nothing between requests. This crate is that helper's library: it opens no connection, listens
+//! nowhere and resolves no name of its own.
 //!
 //! ```no_run
 //! # async fn example(socket: tokio::net::TcpStream, token: asya_connect_hashivault::VaultToken)
@@ -33,7 +33,8 @@
 //! # Safety of what comes back
 //!
 //! - **TLS** is always verified, against the system's CA store or a CA file the user chose
-//!   ([`Trust`]); there is no way to accept any certificate. `http://` is accepted only to this
+//!   ([`Trust`], which reads that store itself on Linux only); there is no way to accept any
+//!   certificate. `http://` is accepted only to this
 //!   computer ([`VaultAddress::parse`]), and `localhost` is never resolved: the caller connects
 //!   to the loopback addresses [`VaultAddress::connect_target`] names.
 //! - **Bounds**: answers of at most [`MAX_RESPONSE_BYTES`], headers of at most
@@ -88,14 +89,14 @@ pub use kv::{
     MAX_LIST_ENTRIES, MAX_VERSIONS, SecretValue, VersionMetadata,
 };
 pub use oidc::{
-    CallbackHost, MAX_CALLBACK_TIMEOUT, OidcCallback, OidcError, OidcPending, OpenUrl, RedirectUri,
-    sign_in_oidc, wait_for_callback,
+    BrowserConnection, CallbackHost, MAX_CALLBACK_TIMEOUT, OidcCallback, OidcError, OidcPending,
+    OpenUrl, RedirectUri, sign_in_oidc, wait_for_callback,
 };
 pub use secret::{InvalidToken, MAX_TOKEN_LEN, SecretText, VaultToken};
 pub use ssh::{CertificateCheckError, DEFAULT_SIGN_TTL, Extensions, SignRequest, UserCertificate};
 pub use text::{MAX_SERVER_MESSAGE_CHARS, MAX_SERVER_MESSAGES, ServerText};
 pub use tls::{
     MAX_CA_CERTIFICATES, MAX_CA_FILE, MAX_SYSTEM_BUNDLE, MAX_SYSTEM_CERTIFICATES, SYSTEM_BUNDLES,
-    Trust,
+    Trust, encode_pem,
 };
 pub use transport::{MAX_HEADER_BYTES, MAX_REDIRECTS, MAX_RESPONSE_BYTES, Timeouts};

@@ -2,14 +2,17 @@
 //!
 //! Two choices, as `vault` itself offers them (`VAULT_CACERT`):
 //!
-//! - [`Trust::system`]: the system's CA store, the bundle file the distribution's tools write
-//!   (on Fedora `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, which `update-ca-trust`
-//!   writes, so a company CA installed on the system is trusted), found in a fixed list of
-//!   places ([`SYSTEM_BUNDLES`]). `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read: whoever can
-//!   set this process's environment must not be able to choose whom it trusts (the vault-client
-//!   helper starts with an empty environment anyway, ARCHITECTURE section 2.2);
-//! - [`Trust::from_pem`]: only the authorities in a CA file the user chose, for a server with a
-//!   private CA that the system does not trust.
+//! - [`Trust::system`]: the system's CA store. On Linux that is the bundle file the distribution's
+//!   tools write (on Fedora `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, which
+//!   `update-ca-trust` writes, so a company CA installed on the system is trusted), found in a
+//!   fixed list of places ([`SYSTEM_BUNDLES`]). `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read:
+//!   whoever can set this process's environment must not be able to choose whom it trusts (the
+//!   vault-client helper starts with an empty environment anyway, ARCHITECTURE section 2.2).
+//!   Windows and macOS keep theirs behind services and libraries that the locked helper cannot
+//!   have: there the main process reads it (`asya_connect_core`), writes it with [`encode_pem`]
+//!   and hands it over as a CA file (docs/PORT.md 6.8);
+//! - [`Trust::from_pem`]: only the authorities in a CA file, the one the user chose for a server
+//!   with a private CA that the system does not trust, or the one the main process wrote.
 //!
 //! There is no way to accept any certificate: every handshake is verified by `rustls`'s WebPKI
 //! verifier against one of these, for the host name of the address. TLS 1.3 and 1.2 (rustls's
@@ -17,20 +20,26 @@
 //! which prefers the post-quantum hybrid key exchange `X25519MLKEM768` where the server offers
 //! it. ALPN offers `http/1.1` only.
 //!
-//! In the vault-client helper, the system store is read before the helper confines itself (its
-//! Landlock rules allow no file access afterwards); a chosen CA file is opened by the main process
-//! and its bytes are handed over.
+//! In the vault-client helper, the system store is read before the helper confines itself, as it can
+//! open no file afterwards; a chosen CA file is opened by the main process and its bytes are handed
+//! over.
 
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use base64ct::{Base64, Encoding};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 
 use crate::error::TlsError;
+
+#[cfg_attr(target_os = "linux", path = "tls/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "tls/macos.rs")]
+#[cfg_attr(windows, path = "tls/windows.rs")]
+mod sys;
 
 /// The largest CA file accepted, in bytes.
 pub const MAX_CA_FILE: usize = 1 << 20;
@@ -40,18 +49,9 @@ pub const MAX_CA_CERTIFICATES: usize = 1024;
 pub const MAX_SYSTEM_BUNDLE: u64 = 8 << 20;
 /// The most certificates taken from the system bundle.
 pub const MAX_SYSTEM_CERTIFICATES: usize = 4096;
-/// Where Linux distributions keep the bundle of every authority the system trusts, in the order
-/// tried: Fedora, RHEL, CentOS and their kin; Debian, Ubuntu, Arch, Gentoo, NixOS, Void and
-/// Alpine; openSUSE and SLES; the older Fedora and RHEL name; Alpine and others' `cert.pem`.
-/// The first that exists is read; the directories of single certificates beside them hold the
-/// same authorities.
-pub const SYSTEM_BUNDLES: &[&str] = &[
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/cert.pem",
-];
+/// Where this system keeps a file with every authority it trusts, in the order tried. None on Windows
+/// and macOS, where such a file does not exist or does not say what the user trusts.
+pub const SYSTEM_BUNDLES: &[&str] = sys::BUNDLES;
 
 /// The authorities a server certificate must chain to.
 #[derive(Clone)]
@@ -65,9 +65,9 @@ impl Trust {
     /// own TLS libraries do.
     ///
     /// # Errors
-    /// [`TlsError::NoSystemRoots`] if no bundle was found, the first one found cannot be read
-    /// (never falling back to a later path), it is larger than [`MAX_SYSTEM_BUNDLE`], or it
-    /// holds no usable certificate.
+    /// [`TlsError::NoSystemRoots`] always on Windows and macOS (see the module); elsewhere if no
+    /// bundle was found, the first one found cannot be read (never falling back to a later path),
+    /// it is larger than [`MAX_SYSTEM_BUNDLE`], or it holds no usable certificate.
     pub fn system() -> Result<Self, TlsError> {
         Self::from_bundles(SYSTEM_BUNDLES.iter().map(Path::new))
     }
@@ -173,6 +173,24 @@ impl fmt::Debug for Trust {
     }
 }
 
+/// The certificates as a PEM file, which [`Trust::from_pem`] reads: how the main process hands over
+/// the CA store of a system that keeps it in no file. The caller keeps to [`MAX_CA_CERTIFICATES`]
+/// and [`MAX_CA_FILE`].
+#[must_use]
+pub fn encode_pem<'a>(certificates: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut pem = Vec::new();
+    for certificate in certificates {
+        pem.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+        // 64 characters a line (RFC 7468 section 2).
+        for line in Base64::encode_string(certificate).as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    }
+    pem
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,7 +209,23 @@ mod tests {
         assert_eq!(Trust::from_pem(&huge).unwrap_err(), TlsError::CaFile);
     }
 
-    fn generated_ca() -> String {
+    #[test]
+    fn what_is_encoded_is_read_back() {
+        let pem = generated_ca() + &generated_ca();
+        let certificates: Vec<CertificateDer<'_>> = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let encoded = encode_pem(certificates.iter().map(AsRef::as_ref));
+        assert!(encoded.split(|byte| *byte == b'\n').all(|l| l.len() <= 64));
+        let again: Vec<CertificateDer<'_>> = CertificateDer::pem_slice_iter(&encoded)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(again, certificates);
+        assert_eq!(Trust::from_pem(&encoded).unwrap().len(), 2);
+        assert!(encode_pem([]).is_empty());
+    }
+
+    pub(super) fn generated_ca() -> String {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -222,39 +256,12 @@ mod tests {
             Trust::from_bundles([bundle.as_path()]).unwrap_err(),
             TlsError::NoSystemRoots
         );
-        // A bundle that exists but cannot be read stops the search: no fallback to the next.
-        std::fs::write(&bundle, generated_ca()).unwrap();
-        let mut permissions = std::fs::metadata(&bundle).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o000);
-        std::fs::set_permissions(&bundle, permissions).unwrap();
-        // Root opens any file whatever its mode (a CI container may run as root), so this part
-        // can only be checked as another user; the symbolic-link loop below is checked always.
-        if std::fs::File::open(&bundle).is_err() {
-            assert_eq!(
-                Trust::from_bundles([bundle.as_path(), second.as_path()]).unwrap_err(),
-                TlsError::NoSystemRoots
-            );
-        }
-        std::fs::remove_file(&bundle).unwrap();
-        let looping = folder.path().join("loop.pem");
-        std::os::unix::fs::symlink(&looping, &looping).unwrap();
-        assert_eq!(
-            Trust::from_bundles([missing.as_path(), looping.as_path(), second.as_path()])
-                .unwrap_err(),
-            TlsError::NoSystemRoots
-        );
         let huge = std::fs::File::create(&bundle).unwrap();
         huge.set_len(MAX_SYSTEM_BUNDLE + 1).unwrap();
         assert_eq!(
             Trust::from_bundles([bundle.as_path()]).unwrap_err(),
             TlsError::NoSystemRoots
         );
-    }
-
-    #[test]
-    fn this_system_has_a_bundle() {
-        // Every supported distribution ships one of them; CI and the owner's machines do.
-        assert!(Trust::system().unwrap().len() > 10);
     }
 
     #[test]

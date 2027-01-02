@@ -1194,6 +1194,13 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   The helper reads the system store before it confines itself; a chosen CA file is opened by
   the main process and its bytes handed over. Only a missing file moves on to the next path:
   one that exists but cannot be read fails, never falling back to another bundle.
+  On Windows and macOS the main process reads whom the system trusts, as a locked process cannot, and
+  sends it as a CA file, anew for every request (2027-01-02). Windows: the user's `ROOT` store, what is
+  valid now and may identify a server, without `Disallowed`. macOS: the trust settings of the user, the
+  computer and the system, in this order, only what is trusted as a root for TLS; a setting that
+  cannot be read counts as distrust. If a store cannot be read there is no request. Windows fetches
+  rarely used authorities only when one of its own programs meets them; such a server is refused until
+  its CA file is chosen.
 - **Inside Flatpak** (checked 2026-12-22 on `org.freedesktop.Platform` 25.08): `/etc` in the
   sandbox is the runtime's, so the first path found is the runtime's own bundle
   (`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, Mozilla's authorities, fixed when the
@@ -1267,8 +1274,8 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   the ID token itself. Asya Connect sends a random 256-bit client nonce with `auth_url`, which Vault
   requires back at the callback, so an intercepted code is useless to anyone else; checks that
   the authorisation URL is `https` (or `http` to this computer), carries exactly one `state` and
-  one `redirect_uri`, and that the redirect URI is ours; and answers the browser on listeners on
-  the loopback address (the broker opens them), by default
+  one `redirect_uri`, and that the redirect URI is ours; and answers the browser on
+  connections that the main process accepts on the loopback address and hands over, by default
   `http://localhost:8250/oidc/callback` as Vault's documentation and CLI use. For `localhost`
   they are `127.0.0.1` and `::1` both, since browsers often try `::1` first: a program holding
   `::1` would otherwise receive the callback. The broker leaves `::1` out only when the
@@ -1277,13 +1284,14 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   others get an error page and are ignored, never counted towards ending the sign-in, so a web
   page that floods the port cannot cancel it (at most 16 connections live at once, each for at most 10 s,
   which the main process measures and enforces itself; a further one waits in the system's queue; at
-  most 256 in one sign-in). Query and `form_post` answers are both read; the page shown is fixed text
+  most 256 in one sign-in; after the last one the browser has 11 s more, then the sign-in ends and says
+  that something floods the port). Query and `form_post` answers are both read; the page shown is fixed text
   with `Content-Security-Policy: default-src 'none'`, and it is written to the browser before
   the sign-in goes on. The wait is at most 10 minutes, the time Vault keeps a sign-in's state.
   The sign-in completes on a new connection, since the browser may take minutes. OpenBao's `direct` and `device` callback modes are not used; Vault's login MFA is
   reported as not supported yet.
 - **Token life**: a sign-in returns the token and its lease to the caller, which keeps the
-  token in the Secret Service (the platform crate); the lease says when to renew (after two
+  token in the system's credential store (the platform crate); the lease says when to renew (after two
   thirds of its time to live, as Vault's `LifetimeWatcher`), and a renewal reports when Vault
   gave less than asked (the token nears its maximum and a new sign-in will be needed).
 - **Tests**: unit and property tests for every parser; in-process fake servers for what is
@@ -1338,15 +1346,16 @@ parses nothing the server sent:
   is always `https`). For OIDC it opens the redirect URI's listeners (`listen_loopback`:
   `127.0.0.1`, and `::1` with `IPV6_V6ONLY` for `localhost`, left out only when the computer has
   no IPv6 loopback); a port another program holds stops the sign-in before any helper starts.
-- **The main process** (`asya_connect_core::VaultClient`): the isolation probe, the connection and
-  listeners, the helper started with no environment and the channel on descriptor 3, its report
-  read into an `Isolation` and the kernel's view checked (a seccomp filter of its own, `no_new_privs`, no
-  tracer, limited memory) as
-  for a session worker; then the request, after which its copies of the descriptors are closed.
+- **The main process** (`asya_connect_core::VaultClient`): the sign-in's port,
+  then the helper, started with no environment and its channel; its report is read into an
+  `Isolation` and the system is asked whether it is so (on Linux a seccomp filter of its own,
+  `no_new_privs`, no tracer, limited memory), as for a session worker. Only then is the connection to
+  the server made and the request sent. The credential's memory is overwritten at the helper's next
+  step, and its copies of the descriptors are closed once they were sent.
   During an OIDC sign-in, and only then, the helper may ask once to open a page: the URL must
   pass `check_auth_url` for **this** sign-in's redirect URI and be a `WebLink` (`https`, or
-  `http` to this computer), then it goes to the portal helper (`UrlOpener` for
-  `PortalHelper`); and once, after that, for the second connection, made exactly as the first.
+  `http` to this computer), then it goes to the desktop's services (`UrlOpener` for
+  `DesktopServices`); and once, after that, for the second connection, made exactly as the first.
   The answer is read from its room into wiped memory, decoded with bounds, checked to answer
   this operation, and every text in it made plain; names that become the same after that are
   refused. A signed certificate is decoded and checked again here (`UserCertificate::from_wire`
@@ -1356,8 +1365,8 @@ parses nothing the server sent:
   turn) is a protocol break: the helper is killed. Every request has a deadline (its two server
   timeouts, the OIDC wait, and 10 s); a helper still there then is killed, one that answered is
   given 2 s to exit, and dropping the request kills and collects it.
-- **The account** (`asya_connect_core::VaultAccount`): the token lives only in the Secret Service
-  (`SecretServiceStore`, through the platform crate's own client, section 6), one item per
+- **The account** (`asya_connect_core::VaultAccount`): the token lives only in the system's credential
+  store (`SystemTokenStore`, section 6), one item per
   server address and namespace; it is read from there at each use and dropped, wiped, right
   after. While the account exists and is signed in, a timer renews the token at two thirds of
   its time to live, asking for the first lease again; Vault giving less is reported as capped,
@@ -1367,6 +1376,8 @@ parses nothing the server sent:
   would expire before then is left to. A renewal that gives no time (`lease_duration` 0) means
   that the token has expired: only a lookup or a sign-in says 0 for a token that never expires,
   and a lookup that says 0 together with an `expire_time` is a token in its last second.
+  A store that kept the new token but could not remove the older one counts as signed in, and the
+  account says so (`OldTokenRemains`).
   - **Who refused** (2027-01-02). Only a 403 whose body is Vault's `{"errors": [...]}` with at least
     one message is Vault's refusal. A 401, or a 403 with any other body, is a proxy's, a firewall's
     or a captive portal's (`NotVault`): it counts as no answer, so the timer tries again, a start
@@ -1766,6 +1777,8 @@ nothing in `crates/` depends on the interface toolkit).
   | `rustls`, `tokio-rustls` | 0.23, 0.26 | Apache-2.0/ISC/MIT, MIT/Apache-2.0 | hashivault; worker (tests only) | TLS 1.3 and 1.2, verified, never optional (4.5) |
   | `aws-lc-rs` (through `rustls`) | 1.20 | ISC AND (Apache-2.0 OR ISC); AWS-LC: Apache-2.0, ISC, MIT, BSD-3-Clause | hashivault | rustls's default provider, with post-quantum hybrid key exchange (4.5) |
   | `rustls-pki-types` | 1.16 | MIT/Apache-2.0 | hashivault; worker (tests only) | certificates, server names, and PEM decoding of the system's CA bundle and of a chosen CA file (`rustls-native-certs` was not taken: it lets `SSL_CERT_FILE` choose the trusted CAs, 4.5) |
+  | `schannel` | 0.1 | MIT | core, Windows only | the certificate stores: whom the system trusts |
+  | `security-framework-sys` | 2.17 | MIT/Apache-2.0 | core, macOS only | counts a certificate's trust settings, which the safe crate does not tell |
   | `rcgen` | 0.14 | MIT/Apache-2.0 | hashivault, worker (tests only) | test CAs and certificates (unknown, impostor, wrong name, expired) |
   | `quick-xml` | 0.43 | MIT | import | mRemoteNG and Remote Desktop Manager XML (3.3): a pull reader by the `tafia/quick-xml` project (since 2016, released 2026), no default features (no serde, no encoding detection: the import decodes UTF-8 and UTF-16 itself); a document type declaration is refused and only XML's five entities are read. Its RustSec advisories (RUSTSEC-2026-0194, quadratic duplicate-attribute check; RUSTSEC-2026-0195, `NsReader` namespace allocation) are fixed from 0.41; the import also caps attributes per element and does not use `NsReader` |
   | `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | import | NFC and NFD of the name rule (DESIGN "Names"), at Unicode 18.0, by the `unicode-rs` project; no RustSec advisories. Its `tinyvec` (Zlib/Apache-2.0/MIT) comes with it. The case folding is our own table from `CaseFolding.txt` at the same version (checked by a test) |

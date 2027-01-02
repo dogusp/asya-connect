@@ -1,7 +1,8 @@
 //! The client against in-process fake servers: what it sends, how it follows or refuses
 //! redirects, its bounds and timeouts, TLS verification, and an OIDC sign-in from start to end
-//! with a scripted browser. No network: each server is the other end of an in-memory pipe, or a
-//! listener on the loopback address for the OIDC callback.
+//! with a scripted browser. No network: each server is the other end of an in-memory pipe; the
+//! browser comes back to listeners on the loopback address, whose connections are handed on as the
+//! main process does it.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,9 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asya_connect_hashivault::{
-    CallbackHost, Client, ClientConfig, Error, KvEntry, MountPath, Name, Namespace, OidcError,
-    OpenUrl, RedirectUri, SecretPath, SecretText, ServerErrorKind, Stage, Timeouts, TlsError,
-    Trust, VaultAddress, VaultToken, sign_in_oidc, wait_for_callback,
+    BrowserConnection, CallbackHost, Client, ClientConfig, Error, KvEntry, MountPath, Name,
+    Namespace, OidcError, OpenUrl, RedirectUri, SecretPath, SecretText, ServerErrorKind, Stage,
+    Timeouts, TlsError, Trust, VaultAddress, VaultToken, sign_in_oidc, wait_for_callback,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
@@ -740,12 +741,31 @@ async fn localhost_listeners() -> (Vec<tokio::net::TcpListener>, u16) {
     }
 }
 
-/// Sends one request to the callback listener as a browser would, and returns the status.
+/// Accepts on `listeners` for as long as the connections are wanted.
+fn accepting(
+    listeners: Vec<tokio::net::TcpListener>,
+) -> tokio::sync::mpsc::Receiver<BrowserConnection<tokio::net::TcpStream, ()>> {
+    let (sender, connections) = tokio::sync::mpsc::channel(16);
+    for listener in listeners {
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let connection = BrowserConnection { stream, guard: () };
+                if sender.send(connection).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    connections
+}
+
+/// Sends one request to the redirect URI as a browser would, and returns the status.
 async fn browser_request(port: u16, raw: String) -> u16 {
     browser_request_to(std::net::Ipv4Addr::LOCALHOST.into(), port, raw).await
 }
 
-/// The same, to the listener on `ip`.
+/// The same, to `ip`.
 async fn browser_request_to(ip: std::net::IpAddr, port: u16, raw: String) -> u16 {
     let mut stream = tokio::net::TcpStream::connect((ip, port)).await.unwrap();
     stream.write_all(raw.as_bytes()).await.unwrap();
@@ -769,6 +789,7 @@ async fn an_oidc_sign_in_from_start_to_end() {
     let host = format!("localhost:{port}");
     // The browser comes back on ::1 when it is there, as browsers try it first.
     let last = listeners.last().unwrap().local_addr().unwrap().ip();
+    let mut connections = accepting(listeners);
     let browse = async {
         // Wait until the URL was "opened".
         loop {
@@ -840,7 +861,7 @@ async fn an_oidc_sign_in_from_start_to_end() {
         &oidc_mount,
         Some(&role),
         &redirect,
-        &listeners,
+        &mut connections,
         &mut browser,
         Duration::from_secs(30),
     );
@@ -861,6 +882,7 @@ async fn an_oidc_sign_in_from_start_to_end() {
 async fn oidc_form_post_and_provider_errors() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let mut connections = accepting(vec![listener]);
     let redirect = RedirectUri::new(CallbackHost::Ipv4Loopback, port).unwrap();
     let handler = oidc_vault(redirect.as_string());
     let host = format!("127.0.0.1:{port}");
@@ -885,12 +907,7 @@ async fn oidc_form_post_and_provider_errors() {
     );
     // The page is written before the wait ends: the browser, still reading, gets all of it.
     let browser = tokio::spawn(browser_request(port, post));
-    let callback = wait_for_callback(
-        &pending,
-        std::slice::from_ref(&listener),
-        Duration::from_secs(30),
-    )
-    .await;
+    let callback = wait_for_callback(&pending, &mut connections, Duration::from_secs(30)).await;
     assert_eq!(browser.await.unwrap(), 200);
     let signed_in = client
         .oidc_complete(&pending, callback.unwrap())
@@ -904,12 +921,7 @@ async fn oidc_form_post_and_provider_errors() {
         "GET /oidc/callback?state=st-42&error=access_denied&error_description=user%20cancelled%1b HTTP/1.1\r\nHost: {host}\r\n\r\n"
     );
     let browser = tokio::spawn(browser_request(port, get));
-    let result = wait_for_callback(
-        &pending,
-        std::slice::from_ref(&listener),
-        Duration::from_secs(30),
-    )
-    .await;
+    let result = wait_for_callback(&pending, &mut connections, Duration::from_secs(30)).await;
     assert_eq!(browser.await.unwrap(), 200);
     let error = result.unwrap_err();
     let Error::Oidc(OidcError::Provider { error, description }) = &error else {
@@ -920,7 +932,7 @@ async fn oidc_form_post_and_provider_errors() {
 }
 
 #[tokio::test]
-async fn oidc_refuses_bad_listeners_and_empty_auth_urls() {
+async fn oidc_refuses_an_empty_auth_url_and_one_for_another_address() {
     let (stream, _) = fake(Arc::new(|_| {
         json_reply(200, serde_json::json!({"data": {"auth_url": ""}}))
     }));
@@ -936,79 +948,31 @@ async fn oidc_refuses_bad_listeners_and_empty_auth_urls() {
         "{error:?}"
     );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let wrong_port =
-        RedirectUri::new(CallbackHost::Ipv4Loopback, port.wrapping_add(1).max(1)).unwrap();
-    let handler = oidc_vault(wrong_port.as_string());
-    let (stream, _) = fake(handler);
+    // A hostile server that would send the browser's answer to another port.
+    let (stream, _) = fake(Arc::new(|_| {
+        let elsewhere = "http%3A%2F%2F127.0.0.1%3A8251%2Foidc%2Fcallback";
+        let auth_url = format!("https://idp.example/auth?state=s&redirect_uri={elsewhere}");
+        json_reply(200, serde_json::json!({"data": {"auth_url": auth_url}}))
+    }));
     let mut client = Client::connect(config("http://127.0.0.1:8200"), stream)
         .await
         .unwrap();
-    let pending = client
-        .oidc_begin(
-            &mount("oidc"),
-            Some(&Name::parse("dev").unwrap()),
-            &wrong_port,
-        )
+    let redirect = RedirectUri::new(CallbackHost::Ipv4Loopback, 8250).unwrap();
+    let error = client
+        .oidc_begin(&mount("oidc"), None, &redirect)
         .await
-        .unwrap();
-    let error = wait_for_callback(
-        &pending,
-        std::slice::from_ref(&listener),
-        Duration::from_secs(1),
-    )
-    .await
-    .unwrap_err();
+        .unwrap_err();
     assert!(
-        matches!(error, Error::Oidc(OidcError::BadListener)),
+        matches!(error, Error::Oidc(OidcError::BadAuthUrl)),
         "{error:?}"
     );
-
-    // No listener, ::1 alone, ::1 for a 127.0.0.1 redirect, or 127.0.0.2: all refused.
-    let right_port = RedirectUri::new(CallbackHost::Ipv4Loopback, port).unwrap();
-    let (stream, _) = fake(oidc_vault(right_port.as_string()));
-    let mut client = Client::connect(config("http://127.0.0.1:8200"), stream)
-        .await
-        .unwrap();
-    let pending = client
-        .oidc_begin(
-            &mount("oidc"),
-            Some(&Name::parse("dev").unwrap()),
-            &right_port,
-        )
-        .await
-        .unwrap();
-    let refused =
-        |result: Result<_, Error>| matches!(result, Err(Error::Oidc(OidcError::BadListener)));
-    assert!(refused(
-        wait_for_callback(&pending, &[], Duration::from_secs(1)).await
-    ));
-    if let Ok(v6) = tokio::net::TcpListener::bind(("::1", port)).await {
-        assert!(refused(
-            wait_for_callback(&pending, std::slice::from_ref(&v6), Duration::from_secs(1)).await
-        ));
-        let both = [listener, v6];
-        assert!(refused(
-            wait_for_callback(&pending, &both, Duration::from_secs(1)).await
-        ));
-    }
-    if let Ok(other) = tokio::net::TcpListener::bind(("127.0.0.2", port)).await {
-        assert!(refused(
-            wait_for_callback(
-                &pending,
-                std::slice::from_ref(&other),
-                Duration::from_secs(1)
-            )
-            .await
-        ));
-    }
 }
 
 #[tokio::test]
 async fn stray_requests_never_end_the_wait() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let mut connections = accepting(vec![listener]);
     let redirect = RedirectUri::new(CallbackHost::Ipv4Loopback, port).unwrap();
     let (stream, _) = fake(oidc_vault(redirect.as_string()));
     let mut client = Client::connect(config("http://127.0.0.1:8200"), stream)
@@ -1044,7 +1008,7 @@ async fn stray_requests_never_end_the_wait() {
     };
     // The longest timeout there is: shortened, never an overflow.
     let (result, status) = tokio::join!(
-        wait_for_callback(&pending, std::slice::from_ref(&listener), Duration::MAX),
+        wait_for_callback(&pending, &mut connections, Duration::MAX),
         flood
     );
     assert_eq!(status, 200);

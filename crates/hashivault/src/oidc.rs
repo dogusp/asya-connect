@@ -10,15 +10,16 @@
 //!    the PKCE verifier and checks the ID token's nonce itself. The URL must be `https` (or
 //!    `http` to this computer), carry exactly one `state` and one `redirect_uri`, and that
 //!    redirect URI must be ours.
-//! 2. The caller opens that URL in the browser ([`OpenUrl`]; in Asya Connect through the portal
-//!    helper) and [`wait_for_callback`] answers the browser's return on listeners bound to the
-//!    loopback addresses (in Asya Connect the broker opens them: for `localhost`, both `127.0.0.1`
-//!    and `::1`, so no other program can take the address the browser tries). A request is taken
+//! 2. The caller opens that URL in the browser ([`OpenUrl`]; in Asya Connect through the desktop's
+//!    services) and [`wait_for_callback`] answers the browser's return. It listens nowhere: the
+//!    caller gives it each connection somebody made to the redirect URI (in Asya Connect the main
+//!    process listens and accepts, for `localhost` on both `127.0.0.1` and `::1`, so no other
+//!    program can take the address the browser tries). A request is taken
 //!    only at the redirect URI's path, with its `Host`, and with the `state` of this sign-in:
 //!    anything else (another page, a forged request from a web page, a request rebinding a DNS
-//!    name to 127.0.0.1) is answered with an error page and ignored. Ignoring them costs
-//!    nothing, since at most [`MAX_CONNECTIONS`] are served at once, each for at most 10 s, and
-//!    a web page that floods the port cannot end the sign-in. Both the query
+//!    name to 127.0.0.1) is answered with an error page and ignored: none of them ends the wait.
+//!    At most [`MAX_CONNECTIONS`] are served at once, each for at most 10 s; how many there may be
+//!    in all is for whoever accepts them to say. Both the query
 //!    (`response_mode=query`) and a form post (`response_mode=form_post`) are read. The page
 //!    shown is fixed text: nothing from the request is reflected into it, and it is written to
 //!    the browser before the sign-in goes on.
@@ -34,7 +35,6 @@
 
 use std::convert::Infallible;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,7 +47,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
@@ -74,7 +74,9 @@ pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// The longest authorisation URL accepted, in bytes.
 pub const MAX_AUTH_URL: usize = 16 * 1024;
-/// The most connections served at once on the callback listeners.
+/// The most connections of the browser served at once. This is [`wait_for_callback`]'s own limit,
+/// behind the one of whoever accepts the connections: one more is not refused, it waits until
+/// another ended, which takes 10 s at most.
 pub const MAX_CONNECTIONS: usize = 16;
 /// The largest form body accepted on the callback, in bytes.
 const MAX_CALLBACK_BODY: usize = 64 * 1024;
@@ -95,15 +97,12 @@ pub enum OidcError {
     /// characters a URL may not, carries no `state`, or names another redirect URI.
     #[error("the sign-in address Vault gave cannot be used")]
     BadAuthUrl,
-    /// The listeners are not one or two, not bound to the loopback address the redirect URI
-    /// names (`127.0.0.1`, and for `localhost` optionally `::1` too), or not to its port.
-    #[error(
-        "the sign-in listener must be bound to this computer's loopback address and the redirect URI's port"
-    )]
-    BadListener,
-    /// The listener failed.
-    #[error("the sign-in listener failed ({0})")]
-    Listener(std::io::ErrorKind),
+    /// The redirect URI's port is 0.
+    #[error("the sign-in's port must be from 1 to 65535")]
+    BadPort,
+    /// The caller gives no more connections, and none of those it gave was the browser's return.
+    #[error("the browser can no longer come back to this sign-in")]
+    NoMoreConnections,
     /// The identity provider returned an error (the user cancelled, or was refused).
     #[error("the identity provider refused the sign-in: {error}{}", if .description.is_empty() { String::new() } else { format!(" ({})", .description) })]
     Provider {
@@ -121,7 +120,7 @@ pub enum OidcError {
 }
 
 /// Opens a URL in the user's browser. In Asya Connect the vault-client helper passes the request to
-/// the main process, which asks the portal helper (ARCHITECTURE section 6).
+/// the main process, which asks the desktop's services (ARCHITECTURE section 6).
 pub trait OpenUrl {
     /// Opens `url`.
     ///
@@ -161,10 +160,10 @@ impl RedirectUri {
     /// A redirect URI on `port` (not 0).
     ///
     /// # Errors
-    /// [`OidcError::BadListener`] for port 0.
+    /// [`OidcError::BadPort`] for port 0.
     pub fn new(host: CallbackHost, port: u16) -> Result<Self, OidcError> {
         if port == 0 {
-            return Err(OidcError::BadListener);
+            return Err(OidcError::BadPort);
         }
         Ok(Self { host, port })
     }
@@ -175,7 +174,7 @@ impl RedirectUri {
         self.port
     }
 
-    /// The host, which says which loopback addresses the callback listeners need.
+    /// The host, which says which loopback addresses the browser may come back to.
     #[must_use]
     pub fn host(&self) -> CallbackHost {
         self.host
@@ -373,8 +372,15 @@ fn new_client_nonce() -> Result<SecretText, Error> {
     Ok(SecretText::copy_from(&text))
 }
 
+/// Whether RFC 3986 has this byte in a URL at all: unreserved and reserved characters and `%`
+/// (sections 2.1 to 2.3). Everything else has to be percent-encoded.
+fn may_be_in_a_url(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&byte)
+}
+
 /// Checks an authorisation URL as [`Client::oidc_begin`] does, and returns its `state`: `https`
-/// (or `http` to this computer), at most [`MAX_AUTH_URL`] bytes of visible ASCII, no user
+/// (or `http` to this computer), at most [`MAX_AUTH_URL`] bytes, each a character that RFC 3986
+/// allows in a URL (a quotation mark could end the argument on a browser's command line), no user
 /// information, exactly one non-empty `state` and one `redirect_uri`, and that redirect URI is
 /// `redirect`. For a process that is asked by another to open a sign-in's URL (in Asya Connect, the
 /// main process by the vault-client helper) and checks it first.
@@ -382,7 +388,7 @@ fn new_client_nonce() -> Result<SecretText, Error> {
 /// # Errors
 /// [`OidcError::BadAuthUrl`].
 pub fn check_auth_url(url: &str, redirect: &RedirectUri) -> Result<String, OidcError> {
-    if url.len() > MAX_AUTH_URL || !url.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+    if url.len() > MAX_AUTH_URL || !url.bytes().all(may_be_in_a_url) {
         return Err(OidcError::BadAuthUrl);
     }
     let (scheme, rest) = split_scheme(url).ok_or(OidcError::BadAuthUrl)?;
@@ -429,7 +435,7 @@ pub fn check_auth_url(url: &str, redirect: &RedirectUri) -> Result<String, OidcE
     }
 }
 
-/// What one request on the listener came to.
+/// What one request of a connection came to.
 enum Outcome {
     Callback(OidcCallback),
     Refused(OidcError),
@@ -442,102 +448,103 @@ struct Expected {
     host: String,
 }
 
-/// Checks that `listeners` are one or two sockets bound to the redirect URI's port on the
-/// loopback address it names: `127.0.0.1` for both hosts, and for `localhost` also `::1`, which
-/// browsers try first on many systems. The opener of the listeners (in Asya Connect the broker)
-/// binds `::1` for `localhost` too, and may leave it out only when this computer has no IPv6
-/// loopback (`EADDRNOTAVAIL`), never when the address is taken by another program (`EADDRINUSE`):
-/// that program would receive the browser's callback.
-fn check_listeners(listeners: &[TcpListener], redirect: &RedirectUri) -> Result<(), Error> {
-    if listeners.is_empty() || listeners.len() > 2 {
-        return Err(OidcError::BadListener.into());
-    }
-    let mut seen = Vec::with_capacity(2);
-    for listener in listeners {
-        let local = listener
-            .local_addr()
-            .map_err(|error| OidcError::Listener(error.kind()))?;
-        let allowed = match (redirect.host, local.ip()) {
-            (_, IpAddr::V4(ip)) => ip == Ipv4Addr::LOCALHOST,
-            (CallbackHost::Localhost, IpAddr::V6(ip)) => ip == Ipv6Addr::LOCALHOST,
-            (CallbackHost::Ipv4Loopback, IpAddr::V6(_)) => false,
-        };
-        if !allowed || local.port() != redirect.port || seen.contains(&local.ip()) {
-            return Err(OidcError::BadListener.into());
-        }
-        seen.push(local.ip());
-    }
-    if !seen.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)) {
-        return Err(OidcError::BadListener.into());
-    }
-    Ok(())
+/// A connection somebody made to the redirect URI, for [`wait_for_callback`]: the browser's, or that
+/// of any other program of this computer.
+#[derive(Debug)]
+pub struct BrowserConnection<S, G> {
+    /// The connection.
+    pub stream: S,
+    /// Dropped once `stream` is closed, whatever became of it, and never before: how the caller
+    /// learns that another may come in its place.
+    pub guard: G,
 }
 
-/// Accepts a connection on whichever listener has one. Both `accept`s are cancel-safe.
-async fn accept_any(listeners: &[TcpListener]) -> std::io::Result<TcpStream> {
-    match listeners {
-        [one] => one.accept().await.map(|(stream, _)| stream),
-        [first, second, ..] => tokio::select! {
-            accepted = first.accept() => accepted.map(|(stream, _)| stream),
-            accepted = second.accept() => accepted.map(|(stream, _)| stream),
-        },
-        [] => std::future::pending().await,
-    }
-}
-
-/// Waits for the browser to return to the redirect URI on `listeners`, for at most `timeout`,
-/// shortened to [`MAX_CALLBACK_TIMEOUT`].
+/// Waits for the browser to return to the redirect URI, for at most `timeout`, shortened to
+/// [`MAX_CALLBACK_TIMEOUT`]. Each connection that comes on `connections` is served; who accepts
+/// them listens on the redirect URI's port at `127.0.0.1`, and for a `localhost` redirect URI at
+/// `::1` too, unless this computer has no IPv6 loopback at all (never leave it out because
+/// another program holds it: that program would receive the browser's callback).
 ///
-/// `listeners` are one or two sockets bound to the redirect URI's port: `127.0.0.1`, and for a
-/// `localhost` redirect URI also `::1`, which the opener of the listeners binds unless this
-/// computer has no IPv6 loopback at all (never leave it out because another program holds it:
-/// that program would receive the browser's callback).
+/// When this returns, every connection it took is closed and its guard dropped; those it did not
+/// take are still in `connections`. When the future is dropped instead, they are closed as soon as
+/// the runtime gets to it.
 ///
 /// # Errors
-/// [`Error::Timeout`] ([`Stage::OidcCallback`]); [`Error::Oidc`] for listeners that are not as
-/// above, an error from the provider, or a callback without a code.
-pub async fn wait_for_callback(
+/// [`Error::Timeout`] ([`Stage::OidcCallback`]); [`Error::Oidc`] for an error from the provider, a
+/// callback without a code, or when no more connections can come
+/// ([`OidcError::NoMoreConnections`]).
+pub async fn wait_for_callback<S, G>(
     pending: &OidcPending,
-    listeners: &[TcpListener],
+    connections: &mut mpsc::Receiver<BrowserConnection<S, G>>,
     timeout: Duration,
-) -> Result<OidcCallback, Error> {
-    check_listeners(listeners, &pending.redirect)?;
+) -> Result<OidcCallback, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: Send + 'static,
+{
     let timeout = timeout.min(MAX_CALLBACK_TIMEOUT);
     let expected = Arc::new(Expected {
         state: pending.state.clone(),
         host: pending.redirect.host_header(),
     });
-    let deadline = tokio::time::Instant::now() + timeout;
-    let (sender, mut receiver) = mpsc::channel::<Outcome>(MAX_CONNECTIONS);
-    let mut connections = JoinSet::new();
+    let mut serving = JoinSet::new();
+    let served = serve_until_callback(&expected, connections, &mut serving);
+    let result = tokio::time::timeout(timeout, served)
+        .await
+        .unwrap_or(Err(Error::Timeout {
+            stage: Stage::OidcCallback,
+            after: timeout,
+        }));
+    serving.shutdown().await;
+    result
+}
+
+/// Serves connections until one of them was the browser's return.
+async fn serve_until_callback<S, G>(
+    expected: &Arc<Expected>,
+    connections: &mut mpsc::Receiver<BrowserConnection<S, G>>,
+    serving: &mut JoinSet<Option<Outcome>>,
+) -> Result<OidcCallback, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: Send + 'static,
+{
+    let mut more = true;
     loop {
         tokio::select! {
-            () = tokio::time::sleep_until(deadline) => {
-                return Err(Error::Timeout { stage: Stage::OidcCallback, after: timeout });
+            connection = connections.recv(), if more && serving.len() < MAX_CONNECTIONS => {
+                match connection {
+                    Some(connection) => {
+                        serving.spawn(serve_connection(connection, Arc::clone(expected)));
+                    }
+                    None => more = false,
+                }
             }
-            accepted = accept_any(listeners), if connections.len() < MAX_CONNECTIONS => {
-                let stream = accepted.map_err(|error| OidcError::Listener(error.kind()))?;
-                let expected = Arc::clone(&expected);
-                let sender = sender.clone();
-                connections.spawn(serve_connection(stream, expected, sender));
-            }
-            Some(outcome) = receiver.recv() => match outcome {
-                Outcome::Callback(callback) => return Ok(callback),
-                Outcome::Refused(error) => return Err(error.into()),
-                Outcome::Stray => {}
+            Some(served) = serving.join_next() => match served {
+                Ok(Some(Outcome::Callback(callback))) => return Ok(callback),
+                Ok(Some(Outcome::Refused(error))) => return Err(error.into()),
+                Ok(Some(Outcome::Stray) | None) | Err(_) => {}
             },
-            Some(_) = connections.join_next() => {}
+            // Nothing is being served, and nothing will be.
+            else => return Err(OidcError::NoMoreConnections.into()),
         }
     }
 }
 
-/// Serves one browser connection and reports what it came to once the page has been written
-/// (the connection has ended), so the waiting side never cuts the page off by finishing first.
-async fn serve_connection(
-    stream: TcpStream,
+/// Serves one connection and says what it came to, if anything. That is after its end: the page has
+/// been written by then, so the waiting side never cuts it off by finishing first.
+async fn serve_connection<S, G>(
+    connection: BrowserConnection<S, G>,
     expected: Arc<Expected>,
-    sender: mpsc::Sender<Outcome>,
-) {
+) -> Option<Outcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // Declared before what holds the stream, so that it also goes last when this is dropped.
+    let BrowserConnection {
+        guard: _guard,
+        stream,
+    } = connection;
     let slot: Arc<Mutex<Option<Outcome>>> = Arc::default();
     let service_slot = Arc::clone(&slot);
     let service = service_fn(move |request| {
@@ -559,13 +566,9 @@ async fn serve_connection(
         .max_buf_size(MAX_CALLBACK_BODY)
         .timer(TokioTimer::new())
         .header_read_timeout(CONNECTION_TIMEOUT);
-    let connection = builder.serve_connection(TokioIo::new(stream), service);
-    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, connection).await;
-    let outcome = slot.lock().ok().and_then(|mut held| held.take());
-    if let Some(outcome) = outcome {
-        // The waiting side may have finished already; then nothing is waiting for it.
-        let _ = sender.send(outcome).await;
-    }
+    let served = builder.serve_connection(TokioIo::new(stream), service);
+    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, served).await;
+    slot.lock().ok().and_then(|mut held| held.take())
 }
 
 /// The fields of one callback request, decoded.
@@ -723,37 +726,40 @@ fn page(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
     response
 }
 
-/// Signs in through OIDC: begins on one connection, opens the browser, waits for the callback
-/// on `listeners` ([`wait_for_callback`]) for at most `timeout`, and completes on a new
-/// connection. `connect` makes a
-/// client (in Asya Connect: asks the broker for a socket).
+/// Signs in through OIDC: begins on one connection, opens the browser, waits for its return among
+/// `connections` ([`wait_for_callback`]) for at most `timeout`, and completes on a new connection.
+/// `connect` makes a client.
 ///
 /// # Errors
 /// Whatever a step returns.
-pub async fn sign_in_oidc<C>(
+pub async fn sign_in_oidc<C, S, G>(
     mut connect: C,
     mount: &MountPath,
     role: Option<&Name>,
     redirect: &RedirectUri,
-    listeners: &[TcpListener],
+    connections: &mut mpsc::Receiver<BrowserConnection<S, G>>,
     opener: &mut dyn OpenUrl,
     timeout: Duration,
 ) -> Result<SignedIn, Error>
 where
     C: AsyncFnMut() -> Result<Client, Error>,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: Send + 'static,
 {
     let pending = {
         let mut client = connect().await?;
         client.oidc_begin(mount, role, redirect).await?
     };
     opener.open(pending.auth_url())?;
-    let callback = wait_for_callback(&pending, listeners, timeout).await?;
+    let callback = wait_for_callback(&pending, connections, timeout).await?;
     let mut client = connect().await?;
     client.oidc_complete(&pending, callback).await
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
     use super::*;
 
     fn redirect() -> RedirectUri {
@@ -772,7 +778,10 @@ mod tests {
                 .as_string(),
             "http://127.0.0.1:9000/oidc/callback"
         );
-        assert!(RedirectUri::new(CallbackHost::Localhost, 0).is_err());
+        assert_eq!(
+            RedirectUri::new(CallbackHost::Localhost, 0),
+            Err(OidcError::BadPort)
+        );
         assert_eq!(redirect().host(), CallbackHost::Localhost);
     }
 
@@ -804,6 +813,40 @@ mod tests {
     }
 
     #[test]
+    fn only_characters_of_a_url_reach_the_browser() {
+        let uri = "http%3A%2F%2Flocalhost%3A8250%2Foidc%2Fcallback";
+        let with = |text: &str| {
+            [
+                format!("https://idp.example/auth?state=a&redirect_uri={uri}&x={text}"),
+                format!("https://idp.example/{text}/auth?state=a&redirect_uri={uri}"),
+                format!("https://idp.example/auth?state=a&redirect_uri={uri}#{text}"),
+            ]
+        };
+        for url in with("-._~:@!$&'()*+,;=%22aZ09") {
+            assert!(check_auth_url(&url, &redirect()).is_ok(), "{url}");
+        }
+        // Every other byte, and what a quotation mark is for on a command line.
+        let others = (0..=0x7f_u8)
+            .filter(|byte| !may_be_in_a_url(*byte))
+            .map(|byte| char::from(byte).to_string());
+        let others: Vec<String> = others
+            .chain(["\" --switch=x \"".into(), "\u{e9}".into()])
+            .collect();
+        for refused in [
+            "\"", "<", ">", "\\", "^", "`", "{", "|", "}", " ", "\0", "\n", "\u{7f}",
+        ] {
+            assert!(others.iter().any(|other| other == refused), "{refused:?}");
+        }
+        for url in others.iter().flat_map(|other| with(other)) {
+            assert_eq!(
+                check_auth_url(&url, &redirect()),
+                Err(OidcError::BadAuthUrl),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
     fn callback_fields_are_read_once() {
         let fields = read_fields("state=s%2C1&code=c+d&x=1").unwrap();
         assert_eq!(fields.state.as_deref(), Some("s,1"));
@@ -814,15 +857,174 @@ mod tests {
         assert_eq!(fields.error.as_deref(), Some("access_denied"));
     }
 
-    #[test]
-    fn debug_hides_codes_and_nonces() {
-        let pending = OidcPending {
+    fn pending() -> OidcPending {
+        OidcPending {
             mount: MountPath::parse("oidc").unwrap(),
             redirect: redirect(),
             auth_url: "https://idp.example/?state=s".into(),
             state: "s".into(),
             client_nonce: SecretText::copy_from("nonce-secret"),
-        };
+        }
+    }
+
+    /// The browser's return, as it writes it.
+    const RETURN: &[u8] =
+        b"GET /oidc/callback?state=s&code=the-code HTTP/1.1\r\nHost: localhost:8250\r\n\r\n";
+
+    /// Says its number when it is dropped.
+    struct Guard(usize, mpsc::UnboundedSender<usize>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0);
+        }
+    }
+
+    /// Who accepts connections: gives them, and hears of their ends.
+    struct Giver {
+        connections: mpsc::Sender<BrowserConnection<DuplexStream, Guard>>,
+        over: mpsc::UnboundedSender<usize>,
+        ends: mpsc::UnboundedReceiver<usize>,
+    }
+
+    type Taker = mpsc::Receiver<BrowserConnection<DuplexStream, Guard>>;
+
+    impl Giver {
+        fn new() -> (Self, Taker) {
+            let (connections, taker) = mpsc::channel(256);
+            let (over, ends) = mpsc::unbounded_channel();
+            let giver = Self {
+                connections,
+                over,
+                ends,
+            };
+            (giver, taker)
+        }
+
+        /// Gives connection `number`; the browser's end of it.
+        fn give(&self, number: usize) -> DuplexStream {
+            let (browser, stream) = tokio::io::duplex(1 << 16);
+            let guard = Guard(number, self.over.clone());
+            let given = self
+                .connections
+                .try_send(BrowserConnection { stream, guard });
+            assert!(given.is_ok());
+            browser
+        }
+
+        /// The connections that are over by now.
+        fn over(&mut self) -> Vec<usize> {
+            let mut over = Vec::new();
+            while let Ok(number) = self.ends.try_recv() {
+                over.push(number);
+            }
+            over.sort_unstable();
+            over
+        }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[tokio::test(start_paused = true)]
+    async fn one_connection_more_than_are_served_waits_and_is_not_refused() {
+        let (mut giver, mut taker) = Giver::new();
+        // They are open and say nothing.
+        let silent: Vec<_> = (0..MAX_CONNECTIONS).map(|n| giver.give(n)).collect();
+        let mut browser = giver.give(MAX_CONNECTIONS);
+        browser.write_all(RETURN).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let callback = wait_for_callback(&pending(), &mut taker, MINUTE)
+            .await
+            .unwrap();
+        assert_eq!(callback.code.unwrap().expose_secret(), "the-code");
+        // As long as the others were given, and no longer.
+        assert!(started.elapsed() >= CONNECTION_TIMEOUT);
+        assert!(started.elapsed() < CONNECTION_TIMEOUT * 2);
+        assert_eq!(
+            giver.over(),
+            (0..=MAX_CONNECTIONS).collect::<Vec<_>>(),
+            "each end is told once, before the wait returns"
+        );
+        let mut page = String::new();
+        browser.read_to_string(&mut page).await.unwrap();
+        assert!(page.contains(PAGE_DONE), "{page}");
+        drop(silent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guard_goes_after_its_connection() {
+        let (mut giver, mut taker) = Giver::new();
+        let mut stray = giver.give(7);
+        let pending = pending();
+        let waiting =
+            tokio::spawn(async move { wait_for_callback(&pending, &mut taker, MINUTE).await });
+        stray
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost:8250\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(giver.ends.recv().await, Some(7));
+        // Closed already: what is left can be read, and then comes the end.
+        let mut page = String::new();
+        stray.read_to_string(&mut page).await.unwrap();
+        assert!(page.contains(PAGE_NOT_HERE), "{page}");
+        assert!(stray.write_all(b"x").await.is_err());
+        // One whose browser goes away without a word.
+        drop(giver.give(8));
+        assert_eq!(giver.ends.recv().await, Some(8));
+        // And one that lives when the wait is given up.
+        let mut living = giver.give(9);
+        living.write_all(b"GET /oidc").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(giver.over().is_empty());
+        waiting.abort();
+        assert!(waiting.await.is_err_and(|stopped| stopped.is_cancelled()));
+        assert_eq!(giver.ends.recv().await, Some(9));
+        assert!(living.write_all(b"x").await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_coming_ends_the_wait_and_every_connection() {
+        let (mut giver, mut taker) = Giver::new();
+        let _living: Vec<_> = (0..3).map(|n| giver.give(n)).collect();
+        // Shorter than a connection may take.
+        let wait = CONNECTION_TIMEOUT / 2;
+        let error = wait_for_callback(&pending(), &mut taker, wait)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Timeout { stage: Stage::OidcCallback, after } if after == wait),
+            "{error:?}"
+        );
+        assert_eq!(giver.over(), [0, 1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_more_connections_end_the_wait_once_the_last_is_over() {
+        // The last one is the browser's: it still counts.
+        let (giver, mut taker) = Giver::new();
+        let mut browser = giver.give(0);
+        drop(giver);
+        browser.write_all(RETURN).await.unwrap();
+        let returned = wait_for_callback(&pending(), &mut taker, MINUTE).await;
+        assert!(returned.is_ok(), "{returned:?}");
+        // It is not.
+        let (giver, mut taker) = Giver::new();
+        let _silent = giver.give(0);
+        drop(giver);
+        let started = tokio::time::Instant::now();
+        let error = wait_for_callback(&pending(), &mut taker, MINUTE)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Oidc(OidcError::NoMoreConnections)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < MINUTE);
+    }
+
+    #[test]
+    fn debug_hides_codes_and_nonces() {
+        let pending = pending();
         assert!(!format!("{pending:?}").contains("nonce-secret"));
         let callback = OidcCallback {
             code: Some(SecretText::copy_from("code-secret")),

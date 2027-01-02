@@ -18,7 +18,7 @@ workspace = true
 fuzzing = []
 
 [dependencies]
-# Constant-time Base64 of the signed certificate's key blob.
+# Constant-time Base64 of the signed certificate's key blob, and the PEM text of a system's CA store.
 base64ct = { workspace = true, features = ["alloc"] }
 # The request and response bodies' buffer type (`Buf`), as hyper needs it.
 bytes = { workspace = true, features = ["std"] }
@@ -30,7 +30,7 @@ http = { workspace = true, features = ["std"] }
 # request body.
 http-body-util.workspace = true
 # HTTP/1.1 through hyper's connection API, over the one socket the broker opened (`client`), and
-# the one request the OIDC callback listener answers (`server`).
+# the one request of each connection of the browser during an OIDC sign-in (`server`).
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 # `TokioIo`, the adapter between tokio's and hyper's I/O traits, and nothing else.
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -41,7 +41,7 @@ asya-connect-hostkeys = { path = "../hostkeys" }
 # it). AWS-LC's code is under Apache-2.0, ISC, MIT and BSD-3-Clause since its OpenSSL-derived
 # files moved to Apache-2.0 (aws-lc-sys 0.48 `LICENSE`), all GPL-3.0 compatible. No logging.
 rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-# Certificates and server names; PEM decoding of the system's CA bundle (read from fixed paths,
+# Certificates and server names; PEM decoding of Linux's CA bundle (read from fixed paths,
 # not through `rustls-native-certs`, which lets `SSL_CERT_FILE` choose whom to trust) and of a CA
 # file the user chose.
 rustls-pki-types = { workspace = true, features = ["std"] }
@@ -57,9 +57,9 @@ ssh-key = { workspace = true, features = ["alloc"] }
 # Compares two tokens in constant time.
 subtle.workspace = true
 thiserror.workspace = true
-# The runtime of the helper (current-thread), timers for every timeout, the callback listener and
-# the channel its connections report on.
-tokio = { workspace = true, features = ["net", "rt", "time", "io-util", "macros", "sync"] }
+# The runtime of the helper (current-thread), timers for every timeout, and the channel on which the
+# browser's connections come.
+tokio = { workspace = true, features = ["rt", "time", "io-util", "macros", "sync"] }
 # TLS over the broker's socket on tokio.
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 zeroize = { workspace = true, features = ["std"] }

@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use asya_connect_hashivault::{
-    CallbackHost, Client, ClientConfig, ConnectTarget, DEFAULT_SIGN_TTL, Error, Extensions,
-    KvEntry, MountPath, Name, Namespace, OidcError, OpenUrl, RedirectUri, SecretPath, SecretText,
-    ServerErrorKind, SignRequest, Timeouts, TlsError, TokenType, Trust, VaultAddress, VaultToken,
-    sign_in_oidc,
+    BrowserConnection, CallbackHost, Client, ClientConfig, ConnectTarget, DEFAULT_SIGN_TTL, Error,
+    Extensions, KvEntry, MountPath, Name, Namespace, OidcError, OpenUrl, RedirectUri, SecretPath,
+    SecretText, ServerErrorKind, SignRequest, Timeouts, TlsError, TokenType, Trust, VaultAddress,
+    VaultToken, sign_in_oidc,
 };
 use asya_connect_hostkeys::PublicKey;
 use http::Request;
@@ -671,11 +671,20 @@ async fn follow(mut url: String) -> Result<u16, String> {
 async fn oidc_through_dex() {
     let Some(state) = state() else { return };
     for server in &state.servers {
-        let listener = [
-            tokio::net::TcpListener::bind(("127.0.0.1", state.oidc_callback_port))
-                .await
-                .unwrap(),
-        ];
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", state.oidc_callback_port))
+            .await
+            .unwrap();
+        // Ends, and gives the port back, with this server's turn.
+        let (sender, mut connections) = tokio::sync::mpsc::channel(16);
+        let mut accepting = tokio::task::JoinSet::new();
+        accepting.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let connection = BrowserConnection { stream, guard: () };
+                if sender.send(connection).await.is_err() {
+                    break;
+                }
+            }
+        });
         let redirect =
             RedirectUri::new(CallbackHost::Ipv4Loopback, state.oidc_callback_port).unwrap();
         let done = Arc::new(Mutex::new(None));
@@ -689,7 +698,7 @@ async fn oidc_through_dex() {
             &mount("oidc"),
             Some(&Name::parse("dev").unwrap()),
             &redirect,
-            &listener,
+            &mut connections,
             &mut browser,
             Duration::from_secs(60),
         )
@@ -709,6 +718,7 @@ async fn oidc_through_dex() {
             "{}",
             server.name
         );
+        accepting.shutdown().await;
         // The token works with the role's policy.
         let mut client = connect(server).await;
         let secret = client
@@ -750,14 +760,20 @@ async fn tls_with_a_chosen_ca() {
             state.tls.password
         );
     }
-    // The system's store does not trust the dev server's own CA.
-    let error = connect_with(&state.tls.address, Trust::system().unwrap(), None)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, Error::Tls(TlsError::UnknownIssuer)),
-        "{error:?}"
-    );
+    // The system's store does not trust the dev server's own CA. Where the main process reads that
+    // store, this crate has none.
+    match Trust::system() {
+        Ok(system) => {
+            let error = connect_with(&state.tls.address, system, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Tls(TlsError::UnknownIssuer)),
+                "{error:?}"
+            );
+        }
+        Err(error) => assert!(!cfg!(target_os = "linux"), "{error}"),
+    }
     // A name the certificate does not carry (the socket still reaches the same server).
     let port = port_of(&state.tls.address);
     let error = connect_with(
