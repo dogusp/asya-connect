@@ -93,6 +93,13 @@ async fn tokens_are_kept_replaced_kept_apart_and_forgotten() {
     assert_eq!(kept(&store, &team).await.as_deref(), Some("hvs.team"));
     assert_eq!(kept(&store, &vault).await.as_deref(), Some("hvs.second"));
 
+    // The keyring is open: nothing to ask. And a token that is not the one kept is not a reason
+    // to delete that.
+    store.unlock().await.unwrap();
+    store
+        .delete(&vault, &[&token("hvs.first")], true, Prompting::Never)
+        .await
+        .unwrap();
     // With where it came from, and only once.
     let all = store.load_all(&vault, Prompting::Never).await.unwrap();
     assert_eq!(all.tokens.len(), 1);
@@ -101,11 +108,20 @@ async fn tokens_are_kept_replaced_kept_apart_and_forgotten() {
     let team_token = store.load(&team, Prompting::Never).await.unwrap().unwrap();
     assert_eq!(team_token.origin, TokenOrigin::SignIn);
 
-    store.delete(&vault, Prompting::Allowed).await.unwrap();
+    store
+        .delete(&vault, &[&token("hvs.second")], false, Prompting::Allowed)
+        .await
+        .unwrap();
     assert_eq!(kept(&store, &vault).await, None);
     assert_eq!(kept(&store, &team).await.as_deref(), Some("hvs.team"));
     // Forgetting what is not there is no error.
-    store.delete(&vault, Prompting::Allowed).await.unwrap();
-    store.delete(&team, Prompting::Never).await.unwrap();
+    store
+        .delete(&vault, &[&token("hvs.second")], false, Prompting::Allowed)
+        .await
+        .unwrap();
+    store
+        .delete(&team, &[&token("hvs.team")], false, Prompting::Never)
+        .await
+        .unwrap();
     assert_eq!(kept(&store, &team).await, None);
 }

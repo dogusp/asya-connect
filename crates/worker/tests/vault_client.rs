@@ -889,6 +889,8 @@ struct Keyring {
     store_hangs: AtomicBool,
     /// Tokens in another keyring, whose prompt the user dismisses.
     elsewhere: AtomicUsize,
+    /// The items lock between the search and the read, and can be deleted right after.
+    relocks: AtomicBool,
     /// Every call, with what it was allowed to ask.
     calls: Mutex<Vec<(&'static str, Prompting)>>,
 }
@@ -906,11 +908,16 @@ impl Keyring {
         if !self.locked.load(Ordering::SeqCst) {
             return Ok(());
         }
-        Err(match prompting {
+        Err(Self::refusal(prompting))
+    }
+
+    /// What a locked keyring answers.
+    fn refusal(prompting: Prompting) -> TokenStoreError {
+        match prompting {
             Prompting::Never => SecretServiceError::Locked,
             Prompting::Allowed => SecretServiceError::Dismissed,
         }
-        .into())
+        .into()
     }
 }
 
@@ -945,7 +952,11 @@ impl TokenStore for MemoryStore {
             let _hanging = Hanging(&self.1.hangs_now);
             std::future::pending::<()>().await;
         }
-        self.0.lock().unwrap().first().map(read).transpose()
+        let items = self.0.lock().unwrap();
+        if items.is_empty() && self.1.elsewhere.load(Ordering::SeqCst) > 0 {
+            return Err(Keyring::refusal(prompting));
+        }
+        items.first().map(read).transpose()
     }
     async fn load_all(
         &self,
@@ -958,6 +969,10 @@ impl TokenStore for MemoryStore {
             ..KeptTokens::default()
         };
         for item in self.0.lock().unwrap().iter() {
+            if self.1.relocks.load(Ordering::SeqCst) {
+                all.locked += 1;
+                continue;
+            }
             match read(item) {
                 Ok(token) => all.tokens.push(token),
                 Err(error) => all.unreadable = Some(error),
@@ -990,16 +1005,24 @@ impl TokenStore for MemoryStore {
         }
         Err(SecretServiceError::TimedOut.into())
     }
+    async fn unlock(&self) -> Result<(), TokenStoreError> {
+        self.1.call("unlock", Prompting::Allowed)
+    }
     async fn delete(
         &self,
         _server: &VaultServer,
+        tokens: &[&VaultToken],
+        unreadable: bool,
         prompting: Prompting,
     ) -> Result<(), TokenStoreError> {
         self.1.call("delete", prompting)?;
         if self.1.stuck.load(Ordering::SeqCst) {
             return Err(SecretServiceError::InvalidAnswer.into());
         }
-        self.0.lock().unwrap().clear();
+        self.0.lock().unwrap().retain(|item| match read(item) {
+            Ok(kept) => !tokens.iter().any(|token| token.is_same(&kept.token)),
+            Err(_) => !unreadable,
+        });
         if self.1.elsewhere.load(Ordering::SeqCst) > 0 {
             return Err(SecretServiceError::Locked.into());
         }
@@ -1013,6 +1036,14 @@ fn quick() -> RenewalPace {
         floor: Duration::from_millis(100),
         retry: VAULT_RENEWAL_RETRY,
         refused: VAULT_REFUSED_RETRY,
+    }
+}
+
+/// The same, for a store that is read back often.
+fn settling() -> RenewalPace {
+    RenewalPace {
+        retry: Duration::from_millis(500),
+        ..quick()
     }
 }
 
@@ -1125,16 +1156,23 @@ async fn a_while() {
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
-/// A Vault where alice signs in and gets the token `hvs.new` for ten minutes, every token is
-/// alive, and every one can be revoked.
+/// A Vault where alice signs in and gets a token for ten minutes, `hvs.new` the first time and
+/// then `hvs.new2`, `hvs.new3`…, every token is alive, and every one can be revoked.
 async fn login_vault() -> FakeVault {
+    let sign_ins = AtomicUsize::new(0);
     fake_vault(
-        Arc::new(|seen| match seen.target.as_str() {
-            "/v1/auth/userpass/login/alice" => json(
-                200,
-                serde_json::json!({"auth": {"client_token": "hvs.new", "lease_duration": 600,
-                                            "renewable": true}}),
-            ),
+        Arc::new(move |seen| match seen.target.as_str() {
+            "/v1/auth/userpass/login/alice" => {
+                let token = match sign_ins.fetch_add(1, Ordering::SeqCst) {
+                    0 => "hvs.new".to_owned(),
+                    before => format!("hvs.new{}", before + 1),
+                };
+                json(
+                    200,
+                    serde_json::json!({"auth": {"client_token": token, "lease_duration": 600,
+                                                "renewable": true}}),
+                )
+            }
             LOOKUP => alive(60),
             RENEW => renewed(600),
             REVOKE => (204, Vec::new()),
@@ -1291,8 +1329,6 @@ async fn a_token_revoked_elsewhere_ends_the_sign_in() {
         *store.1.calls.lock().unwrap(),
         [
             ("store", Prompting::Allowed),
-            ("load", Prompting::Never),
-            // Still the same token, so it is deleted.
             ("load", Prompting::Never),
             ("delete", Prompting::Never),
         ]
@@ -1879,7 +1915,7 @@ async fn a_sign_ins_token_that_cannot_be_kept_is_revoked() {
     ));
     assert_eq!(
         *store.1.calls.lock().unwrap(),
-        [("load", Prompting::Allowed)]
+        [("unlock", Prompting::Allowed)]
     );
     Keyring::set(&store.1.locked, false);
     until(|| !revoked(&fake).is_empty()).await;
@@ -1902,7 +1938,7 @@ async fn a_store_without_an_answer_is_read_back() {
     for stores in [true, false] {
         let fake = login_vault().await;
         let store = MemoryStore::with(&[("hvs.old", TokenOrigin::SignIn)]);
-        let (account, _events) = account(&fake, &store, quick());
+        let (account, _events) = account(&fake, &store, settling());
         account.resume().await.unwrap();
         *store.1.fault.lock().unwrap() = Some(StoreFault {
             hangs: false,
@@ -1936,11 +1972,7 @@ async fn a_store_without_an_answer_is_read_back() {
 async fn a_store_that_says_nothing_is_asked_again_until_it_does() {
     let fake = login_vault().await;
     let store = MemoryStore::with(&[("hvs.old", TokenOrigin::SignIn)]);
-    let pace = RenewalPace {
-        retry: Duration::from_millis(200),
-        ..quick()
-    };
-    let (account, mut events) = account(&fake, &store, pace);
+    let (account, mut events) = account(&fake, &store, settling());
     *store.1.fault.lock().unwrap() = Some(StoreFault {
         hangs: false,
         stores: true,
@@ -1965,7 +1997,7 @@ async fn a_sign_in_cancelled_while_it_stores_is_settled() {
     for stores in [true, false] {
         let fake = login_vault().await;
         let store = MemoryStore::default();
-        let (account, mut events) = account(&fake, &store, quick());
+        let (account, mut events) = account(&fake, &store, settling());
         *store.1.fault.lock().unwrap() = Some(StoreFault {
             hangs: true,
             stores,
@@ -1993,6 +2025,142 @@ async fn a_sign_in_cancelled_while_it_stores_is_settled() {
     }
 }
 
+/// A store that times out without having stored.
+const LOST: StoreFault = StoreFault {
+    hangs: false,
+    stores: false,
+    silences: false,
+};
+
+#[tokio::test]
+async fn a_token_that_is_stored_after_all_is_taken_up_and_not_revoked() {
+    let fake = login_vault().await;
+    let store = MemoryStore::with(&[("hvs.old", TokenOrigin::SignIn)]);
+    let (account, mut events) = account(&fake, &store, settling());
+    account.resume().await.unwrap();
+    *store.1.fault.lock().unwrap() = Some(LOST);
+    sign_in_alice(&account).await.unwrap_err();
+    // Read back once by now, and not found. The keyring is slow, not idle.
+    assert!(revoked(&fake).is_empty());
+    *store.0.lock().unwrap() = vec![("hvs.new".to_owned(), TokenOrigin::SignIn)];
+    match next_event(&mut events).await {
+        AccountEvent::SignedIn { lease } => assert_eq!(lease.ttl(), Duration::from_secs(600)),
+        other => panic!("{other:?}"),
+    }
+    until(|| !revoked(&fake).is_empty()).await;
+    a_while().await;
+    assert_eq!(revoked(&fake), ["hvs.old"]);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_interrupts_an_unsettled_one_revokes_its_token() {
+    for silences in [false, true] {
+        let fake = login_vault().await;
+        let store = MemoryStore::with(&[("hvs.old", TokenOrigin::SignIn)]);
+        // At the usual pace: nothing is settled by the timer during this test.
+        let (account, _events) = account(&fake, &store, quick());
+        *store.1.fault.lock().unwrap() = Some(StoreFault { silences, ..LOST });
+        sign_in_alice(&account).await.unwrap_err();
+        assert!(revoked(&fake).is_empty());
+        // The user tries again at once, and that works. A keyring that is still silent in the
+        // background does not say what was replaced; the first try knew.
+        *store.1.fault.lock().unwrap() = None;
+        sign_in_alice(&account).await.unwrap();
+        until(|| revoked(&fake).len() >= 2).await;
+        a_while().await;
+        let mut gone = revoked(&fake);
+        gone.sort();
+        assert_eq!(gone, ["hvs.new", "hvs.old"]);
+        assert_eq!(kept(&store).as_deref(), Some("hvs.new2"));
+        assert!(account.lease().is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_revokes_the_token_of_an_unsettled_sign_in() {
+    let fake = login_vault().await;
+    let store = MemoryStore::with(&[("hvs.old", TokenOrigin::SignIn)]);
+    let (account, _events) = account(&fake, &store, quick());
+    *store.1.fault.lock().unwrap() = Some(LOST);
+    sign_in_alice(&account).await.unwrap_err();
+    account.sign_out().await.unwrap();
+    assert_eq!(revoked(&fake), ["hvs.old", "hvs.new"]);
+    assert_eq!(kept(&store), None);
+    // Settled: a second sign-out has nothing to do.
+    account.sign_out().await.unwrap();
+    assert_eq!(revoked(&fake).len(), 2);
+}
+
+#[tokio::test]
+async fn the_held_token_is_renewed_while_another_is_unsettled() {
+    let fake = token_vault(vec![alive(3), alive(600)], vec![renewed(600)], vec![]).await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.old")).await.unwrap();
+    *store.1.fault.lock().unwrap() = Some(LOST);
+    account
+        .sign_in_token(token("hvs.pasted"))
+        .await
+        .unwrap_err();
+    // Long before the store is read back for the last time.
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Renewed { .. }
+    ));
+    assert_eq!(kept(&store).as_deref(), Some("hvs.old"));
+}
+
+#[tokio::test]
+async fn a_sign_in_does_not_ask_for_a_former_keyring() {
+    let fake = login_vault().await;
+    let store = MemoryStore::default();
+    // The only old token is in a keyring that is no longer the default one, and is locked.
+    store.1.elsewhere.store(1, Ordering::SeqCst);
+    let (account, _events) = account(&fake, &store, quick());
+    sign_in_alice(&account).await.unwrap();
+    assert_eq!(kept(&store).as_deref(), Some("hvs.new"));
+    assert_eq!(
+        *store.1.calls.lock().unwrap(),
+        [
+            ("unlock", Prompting::Allowed),
+            ("load_all", Prompting::Never),
+            ("store", Prompting::Allowed),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_locks_before_it_is_read_is_not_deleted_unrevoked() {
+    let fake = login_vault().await;
+    let store = MemoryStore::with(&[("hvs.kept", TokenOrigin::SignIn)]);
+    Keyring::set(&store.1.relocks, true);
+    let (account, _events) = account(&fake, &store, quick());
+    assert!(matches!(
+        account.sign_out().await,
+        Err(VaultAccountError::LeftInLockedKeyring)
+    ));
+    // What the user is told is true: it is still there, and still valid.
+    assert_eq!(kept(&store).as_deref(), Some("hvs.kept"));
+    assert!(revoked(&fake).is_empty());
+    // The next sign-out reads it.
+    Keyring::set(&store.1.relocks, false);
+    account.sign_out().await.unwrap();
+    assert_eq!(revoked(&fake), ["hvs.kept"]);
+    assert_eq!(kept(&store), None);
+}
+
+#[tokio::test]
+async fn only_the_dead_token_is_forgotten() {
+    let fake = token_vault(vec![invalid()], vec![], vec![]).await;
+    let store = MemoryStore::with(&[
+        ("hvs.dead", TokenOrigin::SignIn),
+        ("hvs.other", TokenOrigin::Given),
+    ]);
+    let (account, _events) = account(&fake, &store, quick());
+    assert!(matches!(account.resume().await, Ok(Resumed::Expired)));
+    assert_eq!(kept(&store).as_deref(), Some("hvs.other"));
+}
+
 #[tokio::test]
 async fn what_is_kept_and_is_no_token_blocks_nothing() {
     let fake = login_vault().await;
@@ -2016,7 +2184,10 @@ async fn what_is_kept_and_is_no_token_blocks_nothing() {
     Keyring::set(&store.1.stuck, false);
     let error = account.sign_out().await.unwrap_err();
     assert!(
-        matches!(error, VaultAccountError::UnreadableRemoved { .. }),
+        matches!(
+            error,
+            VaultAccountError::UnreadableRemoved { revoked: false, .. }
+        ),
         "{error:?}"
     );
     assert_eq!(kept(&store), None);
@@ -2052,6 +2223,24 @@ async fn a_sign_out_revokes_every_token_kept_for_the_server() {
         Err(VaultAccountError::NotRevoked { .. })
     ));
     assert_eq!(revoked(&fake), ["hvs.new", "hvs.old"]);
+    assert_eq!(kept(&store), None);
+
+    // When all tokens are revoked, both facts are told.
+    let fake = login_vault().await;
+    let store = MemoryStore::with(&[two[0], ("not a token", TokenOrigin::Given)]);
+    let (mixed, _events) = account(&fake, &store, quick());
+    let error = mixed.sign_out().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            VaultAccountError::UnreadableRemoved { revoked: true, .. }
+        ),
+        "{error:?}"
+    );
+    let shown = error.to_string();
+    assert!(shown.contains("the token is revoked"), "{shown}");
+    assert!(shown.contains("without being revoked"), "{shown}");
+    assert_eq!(revoked(&fake), ["hvs.new"]);
     assert_eq!(kept(&store), None);
 
     // One in a keyring that the user did not unlock stays, is reported, and is asked for once.

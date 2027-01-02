@@ -131,6 +131,8 @@ struct State {
     /// The key of each session, by its path; `None` for a `plain` one.
     sessions: HashMap<String, Option<[u8; 16]>>,
     closed: Vec<String>,
+    /// The items answered for a session that is not the caller's, by path.
+    foreign_items: Vec<String>,
     /// Each ciphertext read back is one byte short.
     damage: bool,
     algorithms: Vec<String>,
@@ -427,6 +429,7 @@ impl FakeItem {
         };
         let session = match &state.answer_session {
             Some(other) => path(other)?,
+            None if state.foreign_items.contains(&self.1) => path("/other/session")?,
             None => session,
         };
         Ok((session, parameters, secret, item.content_type.clone()))
@@ -480,6 +483,7 @@ async fn fake_service(
         client_numbers: Vec::new(),
         sessions: HashMap::new(),
         closed: Vec::new(),
+        foreign_items: Vec::new(),
         damage: false,
         algorithms: Vec::new(),
         answer_session: None,
@@ -562,8 +566,8 @@ async fn a_token_is_stored_read_replaced_and_deleted() -> TestResult {
         Some(&b"hvs.second"[..])
     );
 
-    assert!(secrets.delete(&key(), Prompting::Allowed).await?);
-    assert!(!secrets.delete(&key(), Prompting::Allowed).await?);
+    assert!(secrets.delete(&key(), |_| true, Prompting::Allowed).await?);
+    assert!(!secrets.delete(&key(), |_| true, Prompting::Allowed).await?);
     assert!(secrets.load(&key(), Prompting::Allowed).await?.is_none());
     assert_eq!(
         secrets
@@ -596,7 +600,7 @@ async fn a_locked_keyring_is_unlocked_through_its_prompt() -> TestResult {
         Err(SecretServiceError::Dismissed)
     ));
     assert!(matches!(
-        secrets.delete(&key(), Prompting::Allowed).await,
+        secrets.delete(&key(), |_| true, Prompting::Allowed).await,
         Err(SecretServiceError::Dismissed)
     ));
     assert!(matches!(
@@ -850,7 +854,7 @@ async fn work_in_the_background_never_shows_a_prompt() -> TestResult {
     // Nothing stored is no reason to ask, locked or not.
     lock(&state).locked = true;
     assert!(secrets.load(&key(), Prompting::Never).await?.is_none());
-    assert!(!secrets.delete(&key(), Prompting::Never).await?);
+    assert!(!secrets.delete(&key(), |_| true, Prompting::Never).await?);
     lock(&state).locked = false;
     secrets.store(&key(), "Vault token", b"hvs.token").await?;
     assert_eq!(
@@ -872,7 +876,7 @@ async fn work_in_the_background_never_shows_a_prompt() -> TestResult {
         Err(SecretServiceError::Locked)
     ));
     assert!(matches!(
-        secrets.delete(&key(), Prompting::Never).await,
+        secrets.delete(&key(), |_| true, Prompting::Never).await,
         Err(SecretServiceError::Locked)
     ));
     {
@@ -895,7 +899,7 @@ async fn work_in_the_background_never_shows_a_prompt() -> TestResult {
         state.ask_to_delete = true;
     }
     assert!(matches!(
-        secrets.delete(&key(), Prompting::Never).await,
+        secrets.delete(&key(), |_| true, Prompting::Never).await,
         Err(SecretServiceError::Locked)
     ));
     let state = lock(&state);
@@ -960,7 +964,10 @@ async fn copies_in_other_keyrings_are_read_last_and_go_with_the_next_store() -> 
     ));
     lock(&state).locked_items.clear();
     let all = secrets.load_all(&key(), Prompting::Never).await?;
-    assert_eq!((all.secrets.len(), all.too_large, all.locked), (2, 0, 0));
+    assert_eq!(
+        (all.secrets.len(), all.unreadable.len(), all.locked),
+        (2, 0, 0)
+    );
     assert!(!format!("{all:?}").contains("hvs"));
 
     // A locked copy is left alone by a store, without a prompt.
@@ -998,7 +1005,7 @@ async fn a_locked_copy_keeps_neither_the_others_from_being_read_nor_from_being_d
     assert_eq!(lock(&state).prompts_shown, 1);
 
     assert!(matches!(
-        secrets.delete(&key(), Prompting::Never).await,
+        secrets.delete(&key(), |_| true, Prompting::Never).await,
         Err(SecretServiceError::Locked)
     ));
     assert_eq!(stored(&state), [b"hvs.old".to_vec()]);
@@ -1010,15 +1017,15 @@ async fn a_locked_copy_keeps_neither_the_others_from_being_read_nor_from_being_d
     lock(&state).prompt = PromptAnswer::Accept;
     let all = secrets.load_all(&key(), Prompting::Allowed).await?;
     assert_eq!((all.secrets.len(), all.locked), (1, 0));
-    assert!(secrets.delete(&key(), Prompting::Allowed).await?);
+    assert!(secrets.delete(&key(), |_| true, Prompting::Allowed).await?);
     assert!(stored(&state).is_empty());
 
     // One too large to be a token is counted, not read, and can be deleted.
     secrets.store(&key(), "Vault token", b"x").await?;
     lock(&state).pad_secret = asya_connect_platform::secret_service::MAX_SECRET_BYTES;
     let all = secrets.load_all(&key(), Prompting::Never).await?;
-    assert_eq!((all.secrets.len(), all.too_large), (0, 1));
-    assert!(secrets.delete(&key(), Prompting::Never).await?);
+    assert_eq!((all.secrets.len(), all.unreadable.len()), (0, 1));
+    assert!(secrets.delete(&key(), |_| true, Prompting::Never).await?);
     Ok(())
 }
 
@@ -1049,6 +1056,97 @@ async fn a_prompt_nobody_waits_for_any_more_is_withdrawn() -> TestResult {
         shown = wait(|state| state.prompts_shown == 1) => shown?,
     }
     wait(|state| state.prompts_dismissed == 1).await?;
+    assert!(stored(&state).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_default_keyring_is_unlocked_to_store() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    secrets.store(&key(), "Vault token", b"hvs.now").await?;
+    let old = add_old_copy(&service, &state, b"hvs.old").await?;
+    {
+        // All there is is a copy in the keyring that was the default one, and is locked.
+        let mut state = lock(&state);
+        state.items.truncate(1);
+        state.locked_items = vec![old];
+        state.prompt = PromptAnswer::Dismiss;
+    }
+    secrets.unlock_default().await?;
+    assert_eq!(lock(&state).prompts_shown, 0);
+    secrets.store(&key(), "Vault token", b"hvs.new").await?;
+    assert_eq!(lock(&state).prompts_shown, 0);
+    assert_eq!(stored(&state), [b"hvs.old".to_vec(), b"hvs.new".to_vec()]);
+
+    lock(&state).locked = true;
+    assert!(matches!(
+        secrets.unlock_default().await,
+        Err(SecretServiceError::Dismissed)
+    ));
+    lock(&state).default_alias = false;
+    assert!(matches!(
+        secrets.unlock_default().await,
+        Err(SecretServiceError::NoDefaultCollection)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_what_was_chosen_is_deleted() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    secrets.store(&key(), "Vault token", b"hvs.now").await?;
+    add_old_copy(&service, &state, b"hvs.old").await?;
+    let old = |item: Result<&[u8], &SecretServiceError>| item.is_ok_and(|text| text == b"hvs.old");
+
+    // Locked after the search found them open: counted as locked, and not deleted unread.
+    lock(&state).locked_on_read = true;
+    let all = secrets.load_all(&key(), Prompting::Allowed).await?;
+    assert_eq!((all.secrets.len(), all.locked), (0, 2));
+    assert!(matches!(
+        secrets.delete(&key(), |_| true, Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+    assert_eq!(stored(&state).len(), 2);
+    lock(&state).locked_on_read = false;
+
+    assert!(secrets.delete(&key(), old, Prompting::Never).await?);
+    assert_eq!(stored(&state), [b"hvs.now".to_vec()]);
+    assert!(!secrets.delete(&key(), old, Prompting::Never).await?);
+    assert_eq!(stored(&state).len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_item_answered_wrongly_does_not_keep_the_others() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    secrets.store(&key(), "Vault token", b"hvs.now").await?;
+    let old = add_old_copy(&service, &state, b"hvs.old").await?;
+    lock(&state).foreign_items = vec![old];
+    let all = secrets.load_all(&key(), Prompting::Never).await?;
+    assert_eq!((all.secrets.len(), all.locked), (1, 0));
+    assert!(matches!(
+        all.unreadable[..],
+        [SecretServiceError::InvalidAnswer]
+    ));
+    // Deleted only when it is chosen, and the others either way.
+    assert!(matches!(
+        secrets
+            .delete(&key(), |item| item.is_ok(), Prompting::Never)
+            .await,
+        Err(SecretServiceError::InvalidAnswer)
+    ));
+    assert_eq!(stored(&state), [b"hvs.old".to_vec()]);
+    assert!(
+        secrets
+            .delete(&key(), |item| item.is_err(), Prompting::Never)
+            .await?
+    );
     assert!(stored(&state).is_empty());
     Ok(())
 }

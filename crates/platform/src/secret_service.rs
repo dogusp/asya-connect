@@ -134,8 +134,9 @@ impl fmt::Debug for SecretKey {
 pub struct StoredSecrets {
     /// Those that could be read.
     pub secrets: Vec<Zeroizing<Vec<u8>>>,
-    /// How many are larger than [`MAX_SECRET_BYTES`], and were not read.
-    pub too_large: usize,
+    /// Why each of those that could not be read could not: [`SecretServiceError::TooLarge`] or
+    /// [`SecretServiceError::InvalidAnswer`].
+    pub unreadable: Vec<SecretServiceError>,
     /// How many are locked.
     pub locked: usize,
 }
@@ -144,10 +145,18 @@ impl fmt::Debug for StoredSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredSecrets")
             .field("secrets", &self.secrets.len())
-            .field("too_large", &self.too_large)
+            .field("unreadable", &self.unreadable)
             .field("locked", &self.locked)
             .finish()
     }
+}
+
+/// Whether a failure to read an item is about that item alone, not about the service.
+fn is_about_item(error: &SecretServiceError) -> bool {
+    matches!(
+        error,
+        SecretServiceError::TooLarge | SecretServiceError::InvalidAnswer
+    )
 }
 
 /// Why the Secret Service could not do what was asked.
@@ -369,12 +378,7 @@ impl SecretService {
         label: &str,
         secret: &[u8],
     ) -> Result<(), SecretServiceError> {
-        let collection = self.default_collection().await?;
-        if collection.as_str() == NONE {
-            return Err(SecretServiceError::NoDefaultCollection);
-        }
-        self.unlock(std::slice::from_ref(&collection), Prompting::Allowed)
-            .await?;
+        let collection = self.unlocked_default().await?;
         let collection = proxy(&self.connection, collection.as_str(), COLLECTION).await?;
         let mut properties: HashMap<&str, Variant<'_>> = HashMap::new();
         properties.insert("org.freedesktop.Secret.Item.Label", Variant::from(label));
@@ -401,6 +405,28 @@ impl SecretService {
             self.remove_others(key, &created).await;
         }
         Ok(())
+    }
+
+    /// Unlocks the default collection, where [`store`](Self::store) writes, and no other. The user
+    /// is waiting for it: a locked one shows its prompt.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretServiceError::NoDefaultCollection`], [`SecretServiceError::Dismissed`] when the
+    /// user did not unlock it; others as their names say.
+    pub async fn unlock_default(&self) -> Result<(), SecretServiceError> {
+        self.unlocked_default().await.map(|_| ())
+    }
+
+    /// The path of the default collection, unlocked.
+    async fn unlocked_default(&self) -> Result<OwnedObjectPath, SecretServiceError> {
+        let collection = self.default_collection().await?;
+        if collection.as_str() == NONE {
+            return Err(SecretServiceError::NoDefaultCollection);
+        }
+        self.unlock(std::slice::from_ref(&collection), Prompting::Allowed)
+            .await?;
+        Ok(collection)
     }
 
     /// The secret stored under `key`, if any. When several are, as after the user chose another
@@ -438,7 +464,8 @@ impl SecretService {
 
     /// Every secret stored under `key`, in every collection. A locked one is unlocked when
     /// prompts are allowed; one that stays locked, because they are not or because the user
-    /// dismissed the prompt, is only counted.
+    /// dismissed the prompt, is only counted, and so is one that was locked again before it was
+    /// read. One that cannot be read does not keep the others.
     ///
     /// # Errors
     ///
@@ -469,7 +496,7 @@ impl SecretService {
         for item in &items {
             match self.read(item).await {
                 Ok(secret) => stored.secrets.push(secret),
-                Err(SecretServiceError::TooLarge) => stored.too_large += 1,
+                Err(error) if is_about_item(&error) => stored.unreadable.push(error),
                 Err(SecretServiceError::Locked) => stored.locked += 1,
                 Err(error) => return Err(error),
             }
@@ -505,40 +532,75 @@ impl SecretService {
         Ok(value)
     }
 
-    /// Deletes every secret stored under `key`; whether there was one. Those that are not locked
-    /// go first, and one that cannot be deleted does not keep the others.
+    /// Deletes the secrets stored under `key` that `which` chooses; whether there was one. Each is
+    /// read right before, and `which` gets what it holds, or why that could not be read
+    /// ([`SecretServiceError::TooLarge`], [`SecretServiceError::InvalidAnswer`]): so nothing is
+    /// deleted that the caller has not accounted for, such as one that was locked when it looked,
+    /// or that another program has stored since. Those that are not locked go first, and one that
+    /// cannot be deleted does not keep the others.
     ///
     /// # Errors
     ///
     /// The first failure, after everything else was tried: [`SecretServiceError::Dismissed`] when
     /// the user did not unlock a locked one; [`SecretServiceError::Locked`] when one is locked,
-    /// or the service asks before it deletes, and `prompting` is [`Prompting::Never`]; others as
-    /// their names say.
+    /// or the service asks before it deletes, and `prompting` is [`Prompting::Never`]; why one
+    /// could not be read that `which` did not choose; others as their names say.
     pub async fn delete(
         &self,
         key: &SecretKey,
+        which: impl Fn(Result<&[u8], &SecretServiceError>) -> bool + Send + Sync,
         prompting: Prompting,
     ) -> Result<bool, SecretServiceError> {
-        let (items, locked) = self.search(key).await?;
-        let mut outcome = Ok(!items.is_empty() || !locked.is_empty());
-        for item in &items {
-            if let Err(error) = self.remove(item, prompting).await {
-                outcome = outcome.and(Err(error));
+        let (mut items, locked) = self.search(key).await?;
+        let mut deleted = false;
+        let mut failure = None;
+        for unlocking in [false, true] {
+            if unlocking {
+                if locked.is_empty() {
+                    break;
+                }
+                if let Err(error) = self.unlock(&locked, prompting).await {
+                    failure.get_or_insert(error);
+                    break;
+                }
+                items.clone_from(&locked);
             }
-        }
-        if !locked.is_empty() {
-            match self.unlock(&locked, prompting).await {
-                Ok(()) => {
-                    for item in &locked {
-                        if let Err(error) = self.remove(item, prompting).await {
-                            outcome = outcome.and(Err(error));
-                        }
+            for item in &items {
+                match self.remove_if(item, &which, prompting).await {
+                    Ok(removed) => deleted |= removed,
+                    Err(error) => {
+                        failure.get_or_insert(error);
                     }
                 }
-                Err(error) => outcome = outcome.and(Err(error)),
             }
         }
-        outcome
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(deleted),
+        }
+    }
+
+    /// Deletes one item if `which` chooses what it holds; whether it did.
+    async fn remove_if(
+        &self,
+        item: &OwnedObjectPath,
+        which: &(impl Fn(Result<&[u8], &SecretServiceError>) -> bool + Send + Sync),
+        prompting: Prompting,
+    ) -> Result<bool, SecretServiceError> {
+        match self.read(item).await {
+            Ok(secret) => {
+                if !which(Ok(&secret)) {
+                    return Ok(false);
+                }
+            }
+            Err(error) => {
+                if !is_about_item(&error) || !which(Err(&error)) {
+                    return Err(error);
+                }
+            }
+        }
+        self.remove(item, prompting).await?;
+        Ok(true)
     }
 
     /// Deletes one item.

@@ -1247,7 +1247,7 @@ parses nothing the server sent:
     reports it once (`TokenRefused`, so that the interface can offer a new sign-in), and asks
     again, after half the time left and at most every 5 minutes, until the lease ends.
   - **When a lease ends**, the token in the keyring is looked up once more. One that is alive
-    (another Asya Connect renewed or replaced it) is taken up; one that Vault refuses is deleted;
+    (another Asya Connect renewed or replaced it) is taken up; one that Vault refuses is deleted, and only that one;
     without an answer it stays kept. The account is then signed out.
   - **Nothing in the background asks the user.** The timer reads and deletes the token without
     letting the keyring prompt (`Prompting::Never`); a locked keyring is a failed renewal, tried
@@ -1267,15 +1267,22 @@ parses nothing the server sent:
     background, when it could not be kept, and when a later sign-in has replaced it. Theirs is
     revoked only by a sign-out; and storing a pasted token revokes nothing, as it may be a child
     of the one it replaces and would be revoked with it.
-  - **A store without an answer** (a time-out, a sign-in cancelled while it stores) is settled by
-    reading the item back and comparing it with the new token in constant time, at once or by the
-    timer (up to 10 times, 30 s apart). Only then is it decided which token the account holds and
-    which is revoked. A prompt of the keyring that nobody waits for any more is withdrawn.
-  - **Sign-out** revokes every token kept for the server, then deletes them from the keyring, also
-    when the server did not revoke them. The account counts as signed out only once the outcome is
+  - **A store without an answer** (a time-out, a sign-in cancelled while it stores) leaves the new
+    token unsettled. The item is read back and compared with it in constant time, at once and then
+    by the timer (up to 10 times, 30 s apart), while the token held before is still renewed. Found:
+    the account is signed in with it. Not found three times in a row: it is revoked; not at the
+    first time, as a slow keyring may still store it. A sign-in that succeeds meanwhile revokes the
+    unsettled token and what that would have replaced, and a sign-out revokes it with the others. A
+    prompt of the keyring that nobody waits for any more is withdrawn. A sign-in unlocks only the
+    keyring it writes to, never a former one.
+  - **Sign-out** revokes every token kept for the server, then deletes from the keyring exactly
+    those, each read again right before, and what cannot be read as a token, also when the server
+    did not revoke them. A token that was locked when it was to be read is neither revoked nor
+    deleted, and is reported. The account counts as signed out only once the outcome is
     known: all done; not revoked (it stays valid at the server until it expires); refused both the
     revocation and the lookup, so that the server no longer accepts it and the revocation could not
-    be confirmed; revoked, but still in the keyring; an item that was not a token, removed; a token
+    be confirmed; revoked, but still in the keyring; an item that could not be read as a
+    token, removed without being revoked, and whether other tokens were revoked; a token
     left in another keyring that stayed locked; or neither revoked nor deleted, which reports both
     reasons and leaves the account signed in.
   - **An unencrypted server** (`http://`, 10.5) is told to the interface by
@@ -1478,8 +1485,9 @@ still open).
 - **Several items with the same attributes** (2027-01-02) are possible after the user chose another
   default keyring, as a write replaces only within one. A read takes the default keyring's; a write
   then deletes the others that are not locked, without asking; `load_all` and a deletion reach all
-  of them, and one that is locked, or too large, keeps neither the rest from being read nor from
-  being deleted.
+  of them, and one that is locked, too large or answered wrongly keeps neither the rest from being
+  read nor from being deleted. A deletion reads each item right before and deletes only what the
+  caller chose, never one it has not seen.
 - **Tests**: another implementation's vectors (`oo7`), and a fake service on a private bus, with a
   bus monitor that looks for the token in every message and finds it only in a `plain` session,
   copies in a second keyring, locked and not, and a cancelled prompt;
@@ -1768,7 +1776,9 @@ nothing in `crates/` depends on the interface toolkit).
   a CA this computer trusts can send Vault's own error body, and the token is then treated as above.
 - **Tokens Asya Connect leaves behind.** Revoking a replaced or unkept token is tried once: without
   an answer, or if Asya Connect ends first, it lives at the server until it expires. So does one
-  whose storing the keyring never confirmed, and one that a pasted token replaced. A dead token
+  whose storing the keyring had not confirmed when Asya Connect ended, and one that a pasted token
+  replaced. A keyring that stores a token more than a minute after it was asked to may be left with
+  one that is revoked by then; it is treated as any dead token. A dead token
   stays in the keyring, of no use, when it died while the keyring was locked, when the keyring asks
   before it deletes, when Asya Connect was not running, or when the server could not be reached at
   the end of its lease; the next start, sign-in or sign-out clears it away. A token in a second

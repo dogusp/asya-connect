@@ -26,8 +26,10 @@
 //! - The timer works in the background, so it never makes the keyring ask the user anything
 //!   ([`Prompting::Never`]): a locked keyring is a renewal that failed, and is tried again.
 //! - A new sign-in ends the old timer, and waits for its end, before it stores the new token. When
-//!   the store fails or the sign-in is cancelled half way, the store is read back to find out
-//!   which token it holds, if need be later and by the timer ([`AccountEvent::SignedIn`]).
+//!   the store fails without saying what it did, or the sign-in is cancelled half way, the token
+//!   is unsettled: the store is read back to find out which token it holds, next to the renewal
+//!   of the token the account still has ([`AccountEvent::SignedIn`]). A later sign-in or sign-out
+//!   takes an unsettled token over; it is never forgotten unrevoked because something else began.
 //! - **Tokens that Asya Connect obtained** by a sign-in are revoked when they are not kept, and when
 //!   another sign-in replaced them, in the background and best effort. A token the user gave
 //!   ([`TokenOrigin::Given`]) is theirs and may be in use elsewhere: only a sign-out revokes it.
@@ -36,7 +38,8 @@
 //!   two worked, never before; each way it can fall short has its own error.
 //! - Sign-ins, sign-outs and taking up a kept token change the store one after the other.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use asya_connect_hashivault::oidc::RedirectUri;
@@ -65,6 +68,9 @@ pub const RENEWAL_FLOOR: Duration = Duration::from_secs(5);
 pub const REFUSED_RETRY_EVERY: Duration = Duration::from_secs(300);
 /// How often the store is read back, [`RETRY_EVERY`] apart, to learn whether it kept a token.
 const SETTLE_TRIES: usize = 10;
+/// How many reads in a row must find the store without a token before it counts as not kept: a
+/// store that did not answer in time may still be at work.
+const ABSENT_READS: usize = 3;
 /// The most events waiting to be read; older ones are not kept beyond it.
 const EVENTS: usize = 16;
 
@@ -180,10 +186,17 @@ pub trait TokenStore: Send + Sync + 'static {
         token: &VaultToken,
         origin: TokenOrigin,
     ) -> impl Future<Output = Result<(), TokenStoreError>> + Send;
-    /// Forgets everything kept for `server`.
+    /// Unlocks the place [`store`](Self::store) writes to, and no other. The user is waiting for
+    /// it, so the store may ask.
+    fn unlock(&self) -> impl Future<Output = Result<(), TokenStoreError>> + Send;
+    /// Forgets `tokens`, in every place they are kept for `server`, and, when `unreadable`, what is
+    /// kept there and is no token. Anything else stays: another Asya Connect may have stored it
+    /// since, or it could not be read before.
     fn delete(
         &self,
         server: &VaultServer,
+        tokens: &[&VaultToken],
+        unreadable: bool,
         prompting: Prompting,
     ) -> impl Future<Output = Result<(), TokenStoreError>> + Send;
 }
@@ -259,12 +272,10 @@ impl TokenStore for SecretServiceStore {
         let service = SecretService::open(&self.bus).await?;
         let stored = service.load_all(&key(server), prompting).await?;
         let mut kept = KeptTokens {
+            tokens: Vec::new(),
+            unreadable: stored.unreadable.into_iter().next().map(Into::into),
             locked: stored.locked,
-            ..KeptTokens::default()
         };
-        if stored.too_large > 0 {
-            kept.unreadable = Some(SecretServiceError::TooLarge.into());
-        }
         for bytes in &stored.secrets {
             match decode(bytes) {
                 Ok(token) => kept.tokens.push(token),
@@ -292,13 +303,25 @@ impl TokenStore for SecretServiceStore {
         Ok(())
     }
 
+    async fn unlock(&self) -> Result<(), TokenStoreError> {
+        let service = SecretService::open(&self.bus).await?;
+        service.unlock_default().await?;
+        Ok(())
+    }
+
     async fn delete(
         &self,
         server: &VaultServer,
+        tokens: &[&VaultToken],
+        unreadable: bool,
         prompting: Prompting,
     ) -> Result<(), TokenStoreError> {
         let service = SecretService::open(&self.bus).await?;
-        service.delete(&key(server), prompting).await?;
+        let which = |item: Result<&[u8], &SecretServiceError>| match item.ok().map(decode) {
+            Some(Ok(kept)) => tokens.iter().any(|token| token.is_same(&kept.token)),
+            Some(Err(_)) | None => unreadable,
+        };
+        service.delete(&key(server), which, prompting).await?;
         Ok(())
     }
 }
@@ -414,10 +437,16 @@ pub enum VaultAccountError {
         #[source]
         source: VaultClientError,
     },
-    /// Signed out: what the keyring held for this server was not a token, so there was nothing to
-    /// revoke; it is removed.
-    #[error("signed out; the keyring held something that is not a token, now removed: {source}")]
+    /// Signed out: something that the keyring held for this server could not be read as a token,
+    /// so nothing could be revoked for it; it is removed.
+    #[error(
+        "signed out{}; something in the keyring could not be read as a token and was removed \
+         without being revoked: {source}",
+        and_revoked(.revoked)
+    )]
     UnreadableRemoved {
+        /// Whether tokens were kept there too. All of them are revoked.
+        revoked: bool,
         /// Why it could not be read.
         #[source]
         source: TokenStoreError,
@@ -449,6 +478,15 @@ pub enum VaultAccountError {
     },
 }
 
+/// What [`VaultAccountError::UnreadableRemoved`] says of the other tokens.
+fn and_revoked(revoked: &bool) -> &'static str {
+    if *revoked {
+        " and the token is revoked"
+    } else {
+        ""
+    }
+}
+
 /// The sign-in an account holds.
 #[derive(Debug, Clone, Copy)]
 struct Held {
@@ -465,6 +503,8 @@ struct Inner<S> {
     events: mpsc::Sender<AccountEvent>,
     /// `None` when signed out.
     held: Mutex<Option<Held>>,
+    /// Tokens of sign-ins that may or may not be in the store, the oldest first.
+    unsettled: Mutex<Vec<Pending>>,
 }
 
 impl<S> Inner<S> {
@@ -486,35 +526,102 @@ impl<S> Inner<S> {
         self.hold(None);
         self.event(AccountEvent::Expired);
     }
+
+    fn pending(&self) -> MutexGuard<'_, Vec<Pending>> {
+        self.unsettled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The tokens that may or may not be in the store.
+    fn unsettled(&self) -> Vec<Arc<VaultToken>> {
+        let pending = self.pending();
+        pending.iter().map(|one| Arc::clone(&one.token)).collect()
+    }
 }
 
 impl<S: TokenStore> Inner<S> {
-    /// Whether `token` is the one the store keeps, asked without a prompt; `None` when the store
-    /// does not say.
-    async fn is_kept(&self, token: &VaultToken) -> Option<bool> {
+    /// The token the store keeps, asked without a prompt: `None` also for something that is not a
+    /// token. An error when the store does not say.
+    async fn stored(&self) -> Result<Option<VaultToken>, TokenStoreError> {
         match self.store.load(&self.server, Prompting::Never).await {
-            Ok(Some(kept)) => Some(kept.token.is_same(token)),
-            Ok(None) => Some(false),
-            Err(error) if error.is_unreadable() => Some(false),
-            Err(_) => None,
+            Ok(kept) => Ok(kept.map(|kept| kept.token)),
+            Err(error) if error.is_unreadable() => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
-    /// Deletes `token`, which is dead, if that needs no prompt and it is still the one kept:
-    /// another Asya Connect may have signed in while the server was asked.
+    /// Deletes `token`, which is dead, and nothing else, if that needs no prompt.
     async fn forget_dead(&self, token: &VaultToken) {
-        if self.is_kept(token).await != Some(true) {
-            return;
-        }
-        if let Err(error) = self.store.delete(&self.server, Prompting::Never).await {
+        let deleted = self
+            .store
+            .delete(&self.server, &[token], false, Prompting::Never)
+            .await;
+        if let Err(error) = deleted {
             // The next start, sign-in or sign-out clears it away.
-            debug!(%error, "a dead vault token stays in the keyring");
+            debug!(%error, "a dead vault token may still be in the keyring");
+        }
+    }
+
+    /// The unsettled `token` is in the store: the account is signed in with it. The ones it
+    /// replaces are revoked, and so are those of the sign-ins before it that were unsettled too,
+    /// as the store now holds this one. Its lease; `None` when it was settled before.
+    fn kept(self: &Arc<Self>, token: &Arc<VaultToken>) -> Option<TokenLease> {
+        let mut settled: Vec<Pending> = {
+            let mut pending = self.pending();
+            let at = pending
+                .iter()
+                .position(|one| Arc::ptr_eq(&one.token, token))?;
+            pending.drain(..=at).collect()
+        };
+        let Pending {
+            token,
+            origin,
+            lease,
+            mut replaced,
+        } = settled.pop()?;
+        for earlier in settled {
+            // What an earlier one would have replaced may be a parent of a token the user gave.
+            if origin == TokenOrigin::SignIn {
+                replaced.extend(earlier.replaced);
+            }
+            if earlier.origin == TokenOrigin::SignIn {
+                replaced.push(earlier.token);
+            }
+        }
+        let mut unused: Vec<Arc<VaultToken>> = Vec::with_capacity(replaced.len());
+        for old in replaced {
+            if !old.is_same(&token) && !unused.iter().any(|one| one.is_same(&old)) {
+                unused.push(old);
+            }
+        }
+        self.hold(Some(Held::first(lease)));
+        self.revoke_later(unused);
+        Some(lease)
+    }
+
+    /// The unsettled `token` is not in the store: nothing will ever use it.
+    fn not_kept(self: &Arc<Self>, token: &Arc<VaultToken>) {
+        let settled = {
+            let mut pending = self.pending();
+            let at = pending
+                .iter()
+                .position(|one| Arc::ptr_eq(&one.token, token));
+            at.map(|at| pending.remove(at))
+        };
+        if let Some(Pending {
+            token,
+            origin: TokenOrigin::SignIn,
+            ..
+        }) = settled
+        {
+            self.revoke_later(vec![token]);
         }
     }
 
     /// Revokes `tokens` in the background, best effort: nobody waits for it, and each expires by
     /// itself if the server cannot be reached now.
-    fn revoke_later(self: &Arc<Self>, tokens: Vec<VaultToken>) {
+    fn revoke_later(self: &Arc<Self>, tokens: Vec<Arc<VaultToken>>) {
         if tokens.is_empty() {
             return;
         }
@@ -534,33 +641,11 @@ impl<S: TokenStore> Inner<S> {
 
 /// A sign-in's token on its way into the store.
 struct Pending {
-    token: VaultToken,
+    token: Arc<VaultToken>,
     origin: TokenOrigin,
     lease: TokenLease,
     /// The tokens it replaces that are to be revoked once it is kept.
-    replaced: Vec<VaultToken>,
-}
-
-impl Pending {
-    /// It is kept: the account is signed in with it.
-    fn kept<S: TokenStore>(self, inner: &Arc<Inner<S>>) {
-        let Self {
-            token,
-            lease,
-            mut replaced,
-            ..
-        } = self;
-        replaced.retain(|old| !old.is_same(&token));
-        inner.hold(Some(Held::first(lease)));
-        inner.revoke_later(replaced);
-    }
-
-    /// It is not kept, so nothing will ever use it.
-    fn not_kept<S: TokenStore>(self, inner: &Arc<Inner<S>>) {
-        if self.origin == TokenOrigin::SignIn {
-            inner.revoke_later(vec![self.token]);
-        }
-    }
+    replaced: Vec<Arc<VaultToken>>,
 }
 
 /// One server's account.
@@ -593,8 +678,6 @@ impl<S: TokenStore> Drop for VaultAccount<S> {
 /// expired.
 struct Stopped<'a, S: TokenStore> {
     account: &'a VaultAccount<S>,
-    /// A token that may or may not be in the store: the renewal finds out first.
-    pending: Option<Pending>,
 }
 
 impl<S: TokenStore> Stopped<'_, S> {
@@ -603,24 +686,16 @@ impl<S: TokenStore> Stopped<'_, S> {
         self.account.inner.hold(held);
     }
 
-    /// The pending token is in the store.
-    fn kept(mut self) {
-        if let Some(pending) = self.pending.take() {
-            pending.kept(&self.account.inner);
-        }
-    }
-
-    /// The pending token is not in the store: what was held before still is.
-    fn not_kept(mut self) {
-        if let Some(pending) = self.pending.take() {
-            pending.not_kept(&self.account.inner);
-        }
+    /// The account is signed out, and every token it knew of is dealt with.
+    fn signed_out(self) {
+        self.account.inner.pending().clear();
+        self.changed(None);
     }
 }
 
 impl<S: TokenStore> Drop for Stopped<'_, S> {
     fn drop(&mut self) {
-        self.account.start_renewal(self.pending.take());
+        self.account.start_renewal();
     }
 }
 
@@ -651,6 +726,7 @@ impl<S: TokenStore> VaultAccount<S> {
                 pace,
                 events,
                 held: Mutex::new(None),
+                unsettled: Mutex::new(Vec::new()),
             }),
             turn: tokio::sync::Mutex::new(()),
             renewal: Mutex::new(None),
@@ -828,7 +904,7 @@ impl<S: TokenStore> VaultAccount<S> {
     }
 
     /// Signs out: revokes every token kept for the server and forgets them here, also when the
-    /// server did not revoke them, and what is kept there that is not a token.
+    /// server did not revoke them, and what is kept there and cannot be read as a token.
     ///
     /// # Errors
     ///
@@ -846,14 +922,26 @@ impl<S: TokenStore> VaultAccount<S> {
             unreadable,
             locked,
         } = store.load_all(server, Prompting::Allowed).await?;
+        let mut tokens: Vec<Arc<VaultToken>> = tokens
+            .into_iter()
+            .map(|kept| Arc::new(kept.token))
+            .collect();
+        // Those of sign-ins whose storing was never confirmed are ours to revoke as well.
+        for pending in self.inner.pending().iter() {
+            if pending.origin == TokenOrigin::SignIn
+                && !tokens.iter().any(|token| token.is_same(&pending.token))
+            {
+                tokens.push(Arc::clone(&pending.token));
+            }
+        }
         if tokens.is_empty() && unreadable.is_none() && locked == 0 {
-            stopped.changed(None);
+            stopped.signed_out();
             return Ok(());
         }
         let had_tokens = !tokens.is_empty();
         let mut revocation = Revocation::Done;
-        for kept in tokens {
-            revocation = revocation.worse(self.revoke(&kept.token).await);
+        for token in &tokens {
+            revocation = revocation.worse(self.revoke(token).await);
         }
         // The user was asked to unlock what is locked and did not: not a second time.
         let prompting = if locked == 0 {
@@ -861,13 +949,19 @@ impl<S: TokenStore> VaultAccount<S> {
         } else {
             Prompting::Never
         };
-        match store.delete(server, prompting).await {
+        // Only what was dealt with above: an item that was locked then holds a token that is not
+        // revoked, also when it can be deleted now.
+        let revoked: Vec<&VaultToken> = tokens.iter().map(AsRef::as_ref).collect();
+        let deleted = store
+            .delete(server, &revoked, unreadable.is_some(), prompting)
+            .await;
+        match deleted {
             Ok(()) => {}
             Err(TokenStoreError::SecretService(SecretServiceError::Locked)) if locked > 0 => {}
             Err(forget) => {
                 return Err(match revocation {
                     Revocation::Done if had_tokens => {
-                        stopped.changed(None);
+                        stopped.signed_out();
                         VaultAccountError::NotForgotten { source: forget }
                     }
                     Revocation::Done => forget.into(),
@@ -880,16 +974,17 @@ impl<S: TokenStore> VaultAccount<S> {
                 });
             }
         }
-        stopped.changed(None);
+        stopped.signed_out();
         match (revocation, unreadable) {
             (Revocation::Failed(source), _) => Err(VaultAccountError::NotRevoked { source }),
             (Revocation::Unconfirmed(source), _) => {
                 Err(VaultAccountError::RevocationUnconfirmed { source })
             }
             (Revocation::Done, _) if locked > 0 => Err(VaultAccountError::LeftInLockedKeyring),
-            (Revocation::Done, Some(source)) => {
-                Err(VaultAccountError::UnreadableRemoved { source })
-            }
+            (Revocation::Done, Some(source)) => Err(VaultAccountError::UnreadableRemoved {
+                revoked: had_tokens,
+                source,
+            }),
             (Revocation::Done, None) => Ok(()),
         }
     }
@@ -927,51 +1022,43 @@ impl<S: TokenStore> VaultAccount<S> {
         lease: TokenLease,
     ) -> Result<(), VaultAccountError> {
         let _turn = self.turn.lock().await;
-        let mut stopped = self.stop_renewal().await;
+        // Dropped at the end of this function, which starts the renewal for what is held then.
+        let _stopped = self.stop_renewal().await;
         let inner = &self.inner;
+        let token = Arc::new(token);
         // From here on a cancelled sign-in leaves this to the renewal, which finds out what the
         // store holds.
-        let pending = stopped.pending.insert(Pending {
-            token,
+        inner.pending().push(Pending {
+            token: Arc::clone(&token),
             origin,
             lease,
             replaced: Vec::new(),
         });
         match self.replaced(origin).await {
-            Ok(replaced) => pending.replaced = replaced,
+            Ok(replaced) => {
+                if let Some(pending) = inner.pending().last_mut() {
+                    pending.replaced = replaced;
+                }
+            }
             Err(error) => {
-                stopped.not_kept();
+                inner.not_kept(&token);
                 return Err(error.into());
             }
         }
-        let error = match inner
-            .store
-            .store(&inner.server, &pending.token, origin)
-            .await
+        let Err(error) = inner.store.store(&inner.server, &token, origin).await else {
+            inner.kept(&token);
+            return Ok(());
+        };
+        if error.is_before_storing() {
+            inner.not_kept(&token);
+        } else if let Ok(Some(stored)) = inner.stored().await
+            && stored.is_same(&token)
         {
-            Ok(()) => {
-                stopped.kept();
-                return Ok(());
-            }
-            Err(error) => error,
-        };
-        let kept = if error.is_before_storing() {
-            Some(false)
-        } else {
-            inner.is_kept(&pending.token).await
-        };
-        match kept {
-            Some(true) => {
-                stopped.kept();
-                Ok(())
-            }
-            Some(false) => {
-                stopped.not_kept();
-                Err(error.into())
-            }
-            // The renewal goes on asking.
-            None => Err(error.into()),
+            inner.kept(&token);
+            return Ok(());
         }
+        // Otherwise it stays unsettled: a store that did not answer may still be at work.
+        Err(error.into())
     }
 
     /// The kept tokens to revoke once a token of `origin` has replaced them: those of earlier
@@ -980,15 +1067,17 @@ impl<S: TokenStore> VaultAccount<S> {
     ///
     /// # Errors
     ///
-    /// Only when the user dismissed the keyring's prompt, which storing would show again.
-    async fn replaced(&self, origin: TokenOrigin) -> Result<Vec<VaultToken>, TokenStoreError> {
+    /// Only when the user dismissed the prompt of the keyring the token is to be stored in, which
+    /// storing would show again.
+    async fn replaced(&self, origin: TokenOrigin) -> Result<Vec<Arc<VaultToken>>, TokenStoreError> {
         if origin == TokenOrigin::Given {
             return Ok(Vec::new());
         }
         let Inner { server, store, .. } = &*self.inner;
-        // Unlocks the default keyring, which storing needs anyway, and no other.
+        // Only the keyring that storing needs anyway: an old token in another one is no reason to
+        // ask the user for that one's password.
         if let Err(error @ TokenStoreError::SecretService(SecretServiceError::Dismissed)) =
-            store.load(server, Prompting::Allowed).await
+            store.unlock().await
         {
             return Err(error);
         }
@@ -1000,21 +1089,21 @@ impl<S: TokenStore> VaultAccount<S> {
             .tokens
             .into_iter()
             .filter(|kept| kept.origin == TokenOrigin::SignIn)
-            .map(|kept| kept.token)
+            .map(|kept| Arc::new(kept.token))
             .collect())
     }
 
-    /// Starts the renewal of what the account holds, if it is signed in, after finding out
-    /// whether `pending` is in the store.
-    fn start_renewal(&self, pending: Option<Pending>) {
-        if pending.is_none() && self.inner.held().is_none() {
+    /// Starts the renewal of what the account holds, if it is signed in, and finding out what the
+    /// store holds, if that is not settled.
+    fn start_renewal(&self) {
+        if self.inner.held().is_none() && self.inner.pending().is_empty() {
             return;
         }
         // A future dropped with its runtime has none to go on with.
         let Ok(runtime) = Handle::try_current() else {
             return;
         };
-        let task = runtime.spawn(renew(Arc::clone(&self.inner), pending));
+        let task = runtime.spawn(renew(Arc::clone(&self.inner)));
         let old = self
             .renewal
             .lock()
@@ -1029,10 +1118,7 @@ impl<S: TokenStore> VaultAccount<S> {
     /// next pause, and what it does then must come before what the caller does.
     async fn stop_renewal(&self) -> Stopped<'_, S> {
         let task = self.take_renewal();
-        let stopped = Stopped {
-            account: self,
-            pending: None,
-        };
+        let stopped = Stopped { account: self };
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -1108,17 +1194,35 @@ impl Revocation {
     }
 }
 
-/// The renewal timer of one sign-in. `pending` is a token whose storing was interrupted.
-async fn renew<S: TokenStore>(inner: Arc<Inner<S>>, pending: Option<Pending>) {
-    if let Some(pending) = pending {
-        settle(&inner, pending).await;
+/// The renewal timer: renews the token the account holds, and next to that finds out whether the
+/// store kept the tokens that are unsettled.
+async fn renew<S: TokenStore>(inner: Arc<Inner<S>>) {
+    while renew_and_settle(&inner).await {}
+}
+
+/// Whether an unsettled token turned out to be kept: then it is the one to renew.
+async fn renew_and_settle<S: TokenStore>(inner: &Arc<Inner<S>>) -> bool {
+    let mut renewing = pin!(keep_renewed(inner));
+    let mut settling = pin!(settle(inner));
+    tokio::select! {
+        kept = &mut settling => {
+            if !kept {
+                renewing.await;
+            }
+            kept
+        }
+        () = &mut renewing => settling.await,
     }
+}
+
+/// Renews the token the account holds until it ends.
+async fn keep_renewed<S: TokenStore>(inner: &Inner<S>) {
     let Some(Held { mut lease, wanted }) = inner.held() else {
         return;
     };
     // A token that never expires needs no renewal.
     while lease.expires_at().is_some() {
-        let Some(next) = next_lease(&inner, lease, wanted).await else {
+        let Some(next) = next_lease(inner, lease, wanted).await else {
             inner.expired();
             return;
         };
@@ -1126,25 +1230,40 @@ async fn renew<S: TokenStore>(inner: Arc<Inner<S>>, pending: Option<Pending>) {
     }
 }
 
-/// Finds out whether the store kept `pending`, and acts on it. Given up when the store does not
-/// answer for a while: a token that was kept after all is then found at the next start.
-async fn settle<S: TokenStore>(inner: &Arc<Inner<S>>, pending: Pending) {
+/// Finds out whether the store kept one of the unsettled tokens, and acts on it; whether one was
+/// kept. Given up when the store does not answer for a while: they stay unsettled, and the next
+/// sign-in or sign-out takes them over.
+async fn settle<S: TokenStore>(inner: &Arc<Inner<S>>) -> bool {
+    let mut absent = 0;
     for _ in 0..SETTLE_TRIES {
-        match inner.is_kept(&pending.token).await {
-            Some(true) => {
-                let lease = pending.lease;
-                pending.kept(inner);
-                inner.event(AccountEvent::SignedIn { lease });
-                return;
-            }
-            Some(false) => {
-                pending.not_kept(inner);
-                return;
-            }
-            None => tokio::time::sleep(inner.pace.retry).await,
+        let unsettled = inner.unsettled();
+        if unsettled.is_empty() {
+            return false;
         }
+        match inner.stored().await {
+            Ok(stored) => {
+                let kept =
+                    stored.and_then(|stored| unsettled.iter().find(|token| token.is_same(&stored)));
+                if let Some(token) = kept {
+                    if let Some(lease) = inner.kept(token) {
+                        inner.event(AccountEvent::SignedIn { lease });
+                    }
+                    return true;
+                }
+                absent += 1;
+                if absent == ABSENT_READS {
+                    for token in &unsettled {
+                        inner.not_kept(token);
+                    }
+                    return false;
+                }
+            }
+            Err(_) => absent = 0,
+        }
+        tokio::time::sleep(inner.pace.retry).await;
     }
     debug!("the keyring did not say whether it kept a vault token");
+    false
 }
 
 /// Waits until `lease` is to be renewed and renews it, or waits for its end: the lease that

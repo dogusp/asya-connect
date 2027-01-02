@@ -389,12 +389,23 @@ impl TokenStore for MemoryStore {
         *self.0.lock().unwrap() = Some((token.expose_secret().to_owned(), origin));
         Ok(())
     }
+    async fn unlock(&self) -> Result<(), TokenStoreError> {
+        Ok(())
+    }
     async fn delete(
         &self,
         _server: &VaultServer,
+        tokens: &[&VaultToken],
+        _unreadable: bool,
         _prompting: Prompting,
     ) -> Result<(), TokenStoreError> {
-        *self.0.lock().unwrap() = None;
+        let mut kept = self.0.lock().unwrap();
+        let dead = kept
+            .as_ref()
+            .is_some_and(|(text, _)| tokens.iter().any(|token| token.expose_secret() == text));
+        if dead {
+            *kept = None;
+        }
         Ok(())
     }
 }
