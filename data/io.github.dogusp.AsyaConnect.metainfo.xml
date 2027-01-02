@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.dogusp.AsyaConnect</id>
+  <name>Asya Connect</name>
+  <summary>Keep and open SSH, RDP and VNC connections</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.dogusp">
+    <name>dogusp</name>
+  </developer>
+  <description>
+    <p>
+      Asya Connect keeps your remote connections in folders and opens them in tabs of one window: terminals, files and
+      tunnels over SSH, and remote desktops over RDP and VNC.
+    </p>
+    <p>
+      Passwords and keys stay in an encrypted vault on your computer, or in your HashiCorp Vault or OpenBao. Every session
+      runs in a process of its own that can't reach your files, your vault or the other sessions.
+    </p>
+    <p>It is free software, with no account, no ads and no telemetry.</p>
+  </description>
+  <launchable type="desktop-id">io.github.dogusp.AsyaConnect.desktop</launchable>
+  <provides>
+    <binary>asya-connect</binary>
+  </provides>
+  <url type="homepage">https://github.com/dogusp/asya-connect</url>
+  <url type="bugtracker">https://github.com/dogusp/asya-connect/issues</url>
+  <url type="vcs-browser">https://github.com/dogusp/asya-connect</url>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">600</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <!-- One <release version="X.Y.Z" date="YYYY-MM-DD"/> for each version in CHANGELOG.md; packaging/package.py check
+       compares them. -->
+</component>

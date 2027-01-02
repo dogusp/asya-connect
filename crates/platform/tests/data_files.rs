@@ -72,9 +72,12 @@ fn the_desktop_entry_matches_the_app_id_and_the_instance() -> TestResult {
     assert_eq!(get("StartupWMClass"), Some(APP_ID));
     assert_eq!(get("StartupNotify"), Some("true"));
     assert_eq!(get("SingleMainWindow"), Some("true"));
-    // Links arrive only once the entry declares the URL schemes (M7) and takes them (%U).
-    assert_eq!(get("MimeType"), None);
-    assert!(get("Exec").is_some_and(|exec| !exec.contains('%')));
+    // Links arrive as arguments after `--`, so that none is ever read as an option.
+    assert_eq!(
+        get("MimeType"),
+        Some("x-scheme-handler/ssh;x-scheme-handler/rdp;x-scheme-handler/vnc;")
+    );
+    assert_eq!(get("Exec"), Some("asya-connect -- %U"));
     // D-Bus activation needs the service file that starts the same program.
     if get("DBusActivatable") == Some("true") {
         let service = data_dir().join(format!("{APP_ID}.service"));

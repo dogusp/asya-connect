@@ -1845,6 +1845,19 @@ checked when configured: longer than zero, at most an hour.
 | One instance | a D-Bus name; a second start passes its arguments to the first | `zbus` |
 | ssh-agent | `SSH_AUTH_SOCK` | `ssh-agent-lib` or our own client (M3) |
 
+### 6.1 Packages (2027-01-02, `packaging/`, not built yet)
+
+Packages are built from one set of source archives (`packaging/package.py sources`); the Linux builds have
+no network. The Flatpak's permissions, each with its reason, stand in its manifest, and its trial refuses
+any other. It has neither the home folder nor `--device=all`: folders come through the portal, and who uses
+a security key gives the device right with `flatpak override`. A source that came through the portal is
+polled every 10 s. The `.deb` and the AppImage carry Qt as replaceable shared libraries (LGPL 3); every
+release offers the sources of Qt, ICU and the AppImage's start program. Nothing has a paid signature: the
+user allows Asya Connect once on Windows and macOS. No package updates itself or asks the network. Removing a
+package never removes the vault, the connections or the settings. Oldest systems: Fedora 45 (`.rpm`),
+Debian 12 and Ubuntu 22.04 (`.deb`), glibc 2.34 (AppImage), Windows 10 1809, macOS 14.4 (the oldest Qt 6.12
+takes).
+
 ## 7. Errors and logs
 
 - Libraries return typed errors (`thiserror`); the interface turns each into the sentence the

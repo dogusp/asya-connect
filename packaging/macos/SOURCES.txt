@@ -1,0 +1,20 @@
+The source of Asya Connect and of what comes with it
+====================================================
+
+Asya Connect is free software under the GNU General Public License, version 3 or later (LICENSE). You may use, study,
+change and share it. Its source, with everything that builds this package (the folder "packaging"):
+
+    https://github.com/dogusp/asya-connect
+
+The page of the release that this package is from has the source of that very version and of the crates in it, and beside
+them the source of Qt (qtbase-everywhere-src-*, qtdeclarative-everywhere-src-*):
+
+    https://github.com/dogusp/asya-connect/releases
+
+Qt is used under the GNU Lesser General Public License, version 3 (Qt/texts/LGPL-3.0-only.txt). It is here as shared
+libraries, in Contents/Frameworks, Contents/PlugIns and Contents/Resources/qml of this program; only the places where they
+look for each other and their signatures were changed, by Qt's own macdeployqt and by codesign. You may put your own build of
+the same Qt version in their place, and sign it and the program again: codesign --force --deep --sign - "Asya Connect.app".
+Qt/*.spdx says what each part of Qt is made of, who wrote it and under which licence.
+
+The crates, Rust's standard library and the fonts in the programs are in THIRD-PARTY-LICENSES.

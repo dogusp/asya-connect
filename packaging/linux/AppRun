@@ -1,0 +1,3 @@
+#!/bin/sh
+# The start of the AppImage. It sets no variables: they would reach every program that Asya Connect starts.
+exec "$(dirname "$(readlink -f "$0")")/usr/bin/asya-connect" "$@"

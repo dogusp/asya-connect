@@ -1,6 +1,7 @@
-# Asya Connect's CI: every push to main, on Linux (the `release` skill). Windows and macOS are in
-# ports.yml. It runs the whole suite every time. Until the build round, code is pushed unbuilt and
-# this may be red; from then on it must be green (CLAUDE.md, "Write first, build once").
+# Asya Connect's CI: every push to main, on Linux (the `release` skill), and the packages of all three
+# systems. The tests on Windows and macOS are in ports.yml. It runs the whole suite every time. Until
+# the build round, code is pushed unbuilt and this may be red; from then on it must be green
+# (CLAUDE.md, "Write first, build once").
 name: CI
 
 on:
@@ -366,8 +367,13 @@ jobs:
       - name: Hook tests
         run: python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py'
 
-      - name: No workflow starts for a pull request
+      - name: No workflow starts for a pull request, and every crate is built on Windows and macOS
         run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+      - name: The packages' own tools, and one version everywhere
+        run: |
+          python3 -I -m unittest discover -s packaging/tests -p 'test_*.py' -v
+          python3 -I packaging/package.py check
 
       - name: Node for the vault's second implementation
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -381,11 +387,12 @@ jobs:
         # against the same files.
         run: node crates/vault/tests/vectors/check.mjs
 
-      - name: Desktop entry
+      - name: Desktop entry, its description and icons
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
           desktop-file-validate data/*.desktop
+          appstreamcli validate --no-net data/*.metainfo.xml
 
       - name: Workflows and their scripts
         # actionlint runs shellcheck (preinstalled on the runner) on every `run:` block.
@@ -397,3 +404,22 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
           shellcheck .github/scripts/*.sh
+          git ls-files -z packaging | while IFS= read -r -d '' file; do
+            if [[ "$(head -c 2 "$file" | tr -d '\0')" == '#!' && "$(head -n 1 "$file")" == *sh ]]; then printf '%s\0' "$file"; fi
+          done | xargs -0 shellcheck -x
+
+  # Every package, built, installed, started, updated and removed on its system. Not daily: nothing changed then but the
+  # advisories. They are not kept; a release builds its own (release.yml).
+  packages:
+    name: Packages
+    # No hours of machines, the owner's Mac among them, for code whose tests fail.
+    needs: [fedora, checks]
+    if: github.event_name != 'schedule'
+    uses: ./.github/workflows/packages.yml
+
+  installers:
+    name: Installers
+    # No hours of machines, the owner's Mac among them, for code whose tests fail.
+    needs: [fedora, checks]
+    if: github.event_name != 'schedule'
+    uses: ./.github/workflows/installers.yml

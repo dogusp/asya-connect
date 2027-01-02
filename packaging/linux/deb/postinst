@@ -1,0 +1,18 @@
+#!/bin/sh
+# Gives the sessions' program its profile where AppArmor wants one (asya-connect-worker.apparmor).
+set -e
+
+shipped=/opt/asya-connect/share/apparmor/asya-connect-worker
+profile=/etc/apparmor.d/asya-connect-worker
+
+if [ "$1" = configure ] && [ -d /etc/apparmor.d ] && command -v apparmor_parser >/dev/null; then
+    # AppArmor 3 (Debian 12) can't read it, and restricts no namespaces.
+    if apparmor_parser --skip-kernel-load --skip-cache "$shipped" >/dev/null 2>&1; then
+        install -m 0644 "$shipped" "$profile"
+        # Switched off, or in a container: then it is read at the next start.
+        if aa-enabled --quiet 2>/dev/null; then
+            apparmor_parser --replace --write-cache "$profile" ||
+                echo "Asya Connect: AppArmor did not take $profile. Sessions run with one wall less." >&2
+        fi
+    fi
+fi

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Asya Connect</string>
+	<key>CFBundleExecutable</key>
+	<string>asya-connect</string>
+	<key>CFBundleIconFile</key>
+	<string>asya-connect</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.dogusp.AsyaConnect</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Asya Connect</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- build.sh writes the version. -->
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<!-- The links that Asya Connect can be chosen for. "Alternate" asks macOS to put it behind a program that the user has for
+	     them already; packaging/README.md has the trial by hand that shows whether it does. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>io.github.dogusp.AsyaConnect.link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>ssh</string>
+				<string>rdp</string>
+				<string>vnc</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<!-- The oldest for Qt 6.12. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>14.4</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>GPL-3.0-or-later</string>
+	<!-- macOS asks with these words the first time a computer in the user's own network is reached (docs/SSH.md). -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Asya Connect connects to the computers you choose, also in your own network.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>

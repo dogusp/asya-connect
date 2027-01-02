@@ -1,0 +1,9 @@
+# What rpmlint says and is right as it is, each with its reason. Anything else is mended.
+Filters = [
+    # `asya-connect --help` says it all, and the worker is no command for people.
+    "no-manual-page-for-binary",
+    # The package is offered on GitHub and not in Fedora, and CHANGELOG.md is in it.
+    "no-changelogname-tag",
+    # SPDX has this name for the fonts' licence since its list 3.23; rpmlint's own list may be older.
+    "invalid-license Ubuntu-font-1.0",
+]

@@ -1,0 +1,64 @@
+#!/bin/bash
+# In the container of flatpak.Containerfile, as root: builds the Flatpak from /sources as the user `tester`, looks at its
+# permissions, installs an older one for that user, updates, starts and removes it, and puts the package into /out.
+set -euo pipefail
+id=io.github.dogusp.AsyaConnect
+
+if [[ ${1:-} == build ]]; then
+  cd "$HOME/work"
+  version=$(< /sources/VERSION)
+  sum() { sha256sum < "$1" | cut -d ' ' -f 1; }
+  cp "/sources/asya-connect-$version.tar.xz" "/sources/asya-connect-$version-vendor.tar.xz" .
+  sed -e "s/@VERSION@/$version/" -e "s/@SOURCE@/$(sum "asya-connect-$version.tar.xz")/" \
+    -e "s/@CRATES@/$(sum "asya-connect-$version-vendor.tar.xz")/" "/packaging/flatpak/$id.yml" > "$id.yml"
+  flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+  flatpak-builder --user --install-deps-from=flathub --install-deps-only --disable-rofiles-fuse built "$id.yml"
+  echo "the runtime: $(flatpak info --user --show-commit org.kde.Platform//6.12)"
+  flatpak-builder --user --disable-rofiles-fuse --disable-download --jobs="${JOBS:-4}" \
+    --override-source-date-epoch="$(< /sources/SOURCE_DATE_EPOCH)" --repo=repo --force-clean built "$id.yml"
+  bundle() {
+    flatpak build-bundle "$1" "$2" "$id" --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+  }
+  bundle repo "$id-$version-x86_64.flatpak"
+  # The same files under another commit, for the trial of an update.
+  flatpak build-commit-from --src-repo=repo --subject='an older version' --timestamp=2020-01-01T00:00:00Z --force older \
+    "app/$id/x86_64/master"
+  bundle older older.flatpak
+  exit 0
+fi
+
+install -d -o tester -g tester /home/tester/work
+# shellcheck source=packaging/linux/tests/common.sh
+source /packaging/linux/tests/common.sh
+as_tester env JOBS="${JOBS:-4}" dbus-run-session -- bash "$0" build
+cp "$home/work/$id-$version-x86_64.flatpak" /out/
+# In a run that shows its windows, root in here is not the one who owns the folder outside.
+chown --reference=/out /out/*.flatpak
+[[ ${BUILD_ONLY:-0} == 0 ]] || exit 0
+
+say "installs an older version"
+as_tester dbus-run-session -- flatpak install --user --noninteractive work/older.flatpak
+older=$(as_tester flatpak info --user --show-commit "$id")
+data=$home/.var/app/$id/data/asya-connect
+make_data "$data"
+
+say "updates"
+as_tester dbus-run-session -- flatpak install --user --noninteractive "work/$id-$version-x86_64.flatpak"
+[[ $(as_tester flatpak info --user --show-commit "$id") != "$older" ]] || wrong "it is still the older one"
+data_is_there "$data"
+
+say "has these permissions and no other"
+as_tester flatpak info --user --show-permissions "$id" | tee /dev/stderr | python3 -I "$tests/flatpak-permissions.py"
+
+say "starts"
+[[ $(as_tester dbus-run-session -- flatpak run "$id" --version) == "Asya Connect $version" ]] || wrong "--version says something else"
+as_tester dbus-run-session -- "$tests/start.sh" /tmp/asya-connect.log flatpak run "$id"
+exported=$home/.local/share/flatpak/exports/share
+grep -F 'x-scheme-handler/ssh' "$exported/applications/$id.desktop"
+[[ -e $exported/icons/hicolor/scalable/apps/$id.svg ]] || wrong "the icon is not exported"
+
+say "is removed"
+as_tester dbus-run-session -- flatpak uninstall --user --noninteractive "$id"
+[[ ! -e $exported/applications/$id.desktop ]] || wrong "its entry was left behind"
+data_is_there "$data"
+echo "nothing is left but what the user made"

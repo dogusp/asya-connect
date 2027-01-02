@@ -40,8 +40,7 @@ here, for this project. What exists today is under "CI"; what is still to be wri
 - `fuzz`: every target of `cargo fuzz list` for 60 s on a dated nightly; crashing inputs are kept
   as an artifact for 30 days.
 - `ports.yml`: Windows (`windows-2025`) and both kinds of Mac (`macos-26`, `macos-15-intel`): clippy and
-  tests of the crates ported so far, named in `PORTED`. A crate joins it in the change that ports it;
-  at the end of the port it is the whole workspace, the window included.
+  tests of the whole workspace, named in `PORTED`; `.github/scripts/test_ported.py` keeps it whole.
 - `checks`: the tests of `.claude/hooks` and `.github/scripts`, `desktop-file-validate data/*.desktop`, `actionlint` and
   `shellcheck` on the workflows and `.github/scripts/`.
 - `live` (to come with `tools/`): the containerised test servers where the runner allows it (the
@@ -54,9 +53,12 @@ here, for this project. What exists today is under "CI"; what is still to be wri
   pushed "not built" and may be red (CLAUDE.md "Write first, build once"). Check workflow changes locally with
   `actionlint` and `shellcheck` before pushing.
 
-## Packages (still to be written, with `packaging/`)
+## Packages
 Flatpak, AppImage (with `.zsync`), `.rpm`, `.deb`, `.exe` and `.dmg`, offered on the GitHub releases only
-(CLAUDE.md "Packages"). No workflow names a script before that script exists.
+(CLAUDE.md "Packages"). `packaging/README.md` says what each package is, how it is built and tried, how the
+owner's Mac is connected, the steps of a release and the list of trials by hand. Qt's version moves in
+`qt/programs.txt`, `qt/sources.txt`, the Flatpak's `runtime-version` and the three build scripts together.
+Container digests and checksums in `packaging/` are moved on by hand with those of `ci.yml`.
 
 - `packages.yml`: the Linux packages, each built offline from one set of sources, linted, installed,
   updated and removed in a container of its own distribution.
@@ -100,7 +102,7 @@ Only the owner decides when a release goes out, after testing the build. Without
   section as notes, attach the packages and their SHA-256 checksums.
 
 ## Third-party licences
-`THIRD-PARTY-LICENSES` holds the notices of everything built into our binaries and every bundled
-font and icon set; it is committed and checked by CI against `Cargo.lock`, so a dependency change
-shows its licence change in the same diff. Every package installs `LICENSE` and
+`packaging/licences.py` makes `THIRD-PARTY-LICENSES` for each package from `Cargo.lock`, with the notices of
+every bundled font and icon set; it is not committed. A linked crate without a licence text stops the build;
+its text then goes into `packaging/licences`. `cargo deny` decides which licences are allowed. Every package installs `LICENSE` and
 `THIRD-PARTY-LICENSES` together.

@@ -1,0 +1,13 @@
+# Qt as Qt's own installer has it, with its private headers: the one place that names the version and its checksums. Qt
+# publishes each checksum beside the archive (<address>.sha256). Used by ports.yml, the .exe, the .dmg, the .deb and the
+# AppImage; the .rpm and the Flatpak use the Qt of Fedora and of KDE's runtime. app/build.rs takes 6.12 only.
+# A new version: change these lines and sources.txt together, and look at the lists of linux/lay_out.py again.
+#
+# <system> <SHA-256> <address below https://download.qt.io/>
+linux 4d788ab11c38af56f0d6fead23cf6e133e5fb9c8c31ffe41bfc1df2a21c1dc39 online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427qtbase-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+linux f1099a9debf5c610ea4d59504dda85b62536febc62e68f47e47cb65c870f08d5 online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427qtdeclarative-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+linux 5e2f2e0016e4c3264a2eb38073e65f4a39b7aea8d48424e205551b3ac44c5937 online/qtsdkrepository/linux_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.linux_gcc_64/6.12.1-0-202611180427icu-linux-Rhel8.6-x86_64.7z
+windows 7e96dac9569f350c4e328be9f4a53ed18175ebfeec3e997cdd16832582ceb71e online/qtsdkrepository/windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+windows 00e0c3b59893fdb19379a50d695a795ba0264c5038c99b6f291f5b42752ebbe1 online/qtsdkrepository/windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtdeclarative-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+macos e62976c77ce878b1aa04eac204a5e77eafe08cba7aae7fbf545f00b7df12978c online/qtsdkrepository/mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/6.12.1-0-202611180803qtbase-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+macos 08f53c1a370e2f86f9bc5f7c6b4987b385069f1573fc20555208b54040415106 online/qtsdkrepository/mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/6.12.1-0-202611180803qtdeclarative-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z

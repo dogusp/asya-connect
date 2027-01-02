@@ -1,0 +1,77 @@
+# The Flatpak of Asya Connect, offered as a file on the project's releases (not on Flathub, CLAUDE.md "Packages").
+# build-flatpak.sh puts the version and the checksums of the two source archives in; the build has no network.
+#
+# Every permission stands here with its reason. linux/tests/flatpak-permissions.py compares the built package with its own
+# list, so none comes in unseen: change both, and docs/ARCHITECTURE.md.
+id: io.github.dogusp.AsyaConnect
+# KDE's runtime for its Qt, as a library: one branch of it is one minor version of Qt (app/build.rs takes 6.12). Nothing of
+# the desktop is used.
+runtime: org.kde.Platform
+runtime-version: '6.12'
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  # lld, which cxx-qt links with.
+  - org.freedesktop.Sdk.Extension.llvm22
+command: asya-connect
+finish-args:
+  # It is a program for connections.
+  - --share=network
+  # The window: Wayland, and X11 only where there is no Wayland. X11 needs the shared memory of --share=ipc.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # The graphics card.
+  - --device=dri
+  # The user's ssh-agent, which signs for them; their keys never leave it.
+  - --socket=ssh-auth
+  # ~/.ssh/config, known_hosts, certificates, and the keys that connections name by their path. Only to read: what Asya Connect learns
+  # of servers is in its own known_hosts. No session's process gets this folder (Landlock, docs/ARCHITECTURE.md 2.2).
+  - --filesystem=~/.ssh:ro
+  # The Secret Service, for the key with which the vault opens by itself. It gives every entry of the user's open keyring,
+  # not only ours: the service knows no narrower right.
+  - --talk-name=org.freedesktop.secrets
+  # The screen was locked, or the computer goes to sleep: the vault locks (session_lock). Plasma says the first on the
+  # session's bus, everybody else through logind.
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --system-talk-name=org.freedesktop.login1
+  # KDE's runtime gives these to every program. Ours draws itself and reads no setting of the desktop but through the portal.
+  - --nofilesystem=xdg-config/kdeglobals
+  - --no-talk-name=com.canonical.AppMenu.Registrar
+  - --no-talk-name=org.kde.KGlobalSettings
+  - --no-talk-name=org.kde.kconfig.notify
+# Not given, on purpose:
+#   --filesystem=home or host   Source folders, imports and files for SFTP are chosen in the system's file dialog, and the
+#                               portal hands over that folder alone. It comes as a mounted folder, which reports no changes, so
+#                               such a source is looked at every 10 seconds. For a share:
+#                               flatpak override --user --filesystem=/path/of/the/share io.github.dogusp.AsyaConnect
+#   --filesystem=host-etc       The whole /etc of the computer for one file, its certificates. Inside are Mozilla's; whose
+#                               company has its own authority chooses its file in Settings.
+#   --device=all                Security keys are /dev/hidraw*, and Flatpak has no narrower right for them: `input` is
+#                               /dev/input and `usb` is /dev/bus/usb. It would also give every camera, microphone, serial port
+#                               and keyboard. Who opens the vault or signs in with a security key gives it themselves:
+#                               flatpak override --user --device=all io.github.dogusp.AsyaConnect
+#   Notifications, the file dialog, light and dark and opening links need nothing: they are portals.
+modules:
+  - name: asya-connect
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm22/bin
+      env:
+        QMAKE: /usr/bin/qmake
+        RUSTFLAGS: -Cdebuginfo=2 -Cstrip=none
+    build-commands:
+      - mkdir -p .cargo && mv crates-of-others/vendor vendor && mv crates-of-others/cargo-vendor.toml .cargo/config.toml
+      - CARGO_BUILD_JOBS="$FLATPAK_BUILDER_N_JOBS" sh packaging/linux/build-programs.sh
+      # Beside the program, where crates/core/src/locate looks first.
+      - sh packaging/linux/install.sh "" "$FLATPAK_DEST" bin
+      - python3 packaging/licences.py licences --target x86_64-unknown-linux-gnu
+      - install -D -m 0644 -t "$FLATPAK_DEST/share/licenses/$FLATPAK_ID" licences/LICENSE licences/THIRD-PARTY-LICENSES
+    sources:
+      - type: archive
+        path: asya-connect-@VERSION@.tar.xz
+        sha256: '@SOURCE@'
+      - type: archive
+        path: asya-connect-@VERSION@-vendor.tar.xz
+        sha256: '@CRATES@'
+        dest: crates-of-others

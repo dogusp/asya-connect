@@ -1,0 +1,11 @@
+# What lintian says of a package that is not for Debian's own archive and keeps its Qt in /opt. Anything else is mended.
+dir-or-file-in-opt
+# Qt's own copies, as Qt builds them: their repairs come with Qt's.
+embedded-library
+# ICU as Qt ships it; one of its libraries is all data.
+unstripped-binary-or-object
+shared-library-lacks-prerequisites
+# `asya-connect --help` says it all.
+no-manual-page
+# There is no report to close.
+initial-upload-closes-no-bugs

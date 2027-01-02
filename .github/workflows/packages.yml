@@ -1,0 +1,97 @@
+# The packages for Linux: one set of sources, then the .rpm, the .deb with the AppImage, and the Flatpak, each built without a
+# network, looked at, installed, started, updated and removed in containers of its own distribution (packaging/linux/run.sh, the
+# same script as on a developer's computer).
+#
+# ci.yml calls this for every push to main, and release.yml for a release. It has no secret and publishes nothing.
+name: Packages
+
+on:
+  workflow_call:
+    inputs:
+      keep:
+        description: Whether the packages are kept as artifacts, for a release.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sources:
+    name: Sources
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Pack the commit and the crates it uses
+        run: python3 -I packaging/package.py sources "$RUNNER_TEMP/sources"
+
+      - name: Hand them to the jobs that build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sources
+          path: ${{ runner.temp }}/sources
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  linux:
+    name: ${{ matrix.name }}
+    needs: sources
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      # What one package says is worth knowing whatever another one said.
+      fail-fast: false
+      matrix:
+        include:
+          - target: fedora
+            name: The .rpm
+          - target: bundle
+            name: The .deb and the AppImage
+          - target: flatpak
+            name: The Flatpak
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sources
+          path: ${{ runner.temp }}/packages/sources
+
+      - name: Allow unprivileged user namespaces
+        # Ubuntu lets nothing be mounted in them: neither podman without root nor Flatpak nor the worker's lock has its full path
+        # then. The machine is thrown away after the job.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman uidmap
+          podman version
+
+      - name: Build and try
+        env:
+          TARGET: ${{ matrix.target }}
+        run: JOBS="$(nproc)" packaging/linux/run.sh "$RUNNER_TEMP/packages" "$TARGET"
+
+      - name: Keep the packages
+        if: inputs.keep
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/packages/${{ matrix.target }}
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Takes the profile back. An update keeps it.
+set -e
+
+profile=/etc/apparmor.d/asya-connect-worker
+
+if [ "$1" = remove ] && [ -e "$profile" ]; then
+    if aa-enabled --quiet 2>/dev/null; then
+        apparmor_parser --remove "$profile" || true
+    fi
+    rm -f /etc/apparmor.d/asya-connect-worker
+fi

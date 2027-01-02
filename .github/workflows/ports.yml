@@ -1,7 +1,9 @@
-# Windows and macOS: the crates that are ported so far, built, linted and tested on the systems
-# themselves (ARCHITECTURE section 1.1, ROADMAP P1). `PORTED` names them; a crate joins it in the
-# change that ports it, and at the end of the port it is the whole workspace. Until then the others
-# do not build there, and nothing here says that they do.
+# Windows and macOS: the whole workspace, the window included, built, linted and tested on the systems themselves
+# (ARCHITECTURE section 1.1, ROADMAP P1). `PORTED` names the crates, and .github/scripts/test_ported.py compares it with the
+# workspace: a crate that is missing here is named there with its reason, or the test fails.
+#
+# The programs of research/p1, which measured the port's design, are built here and never run: they are run by hand
+# (measure.yml, or on a machine with a screen; each run.sh says what it shows).
 #
 # These machines are free for a public repository; names with "-large" or "-xlarge" cost money. It
 # publishes nothing and has no secret. Actions are pinned as in ci.yml.
@@ -29,13 +31,38 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  PORTED: -p asya-connect-model -p asya-connect-fs -p asya-connect-sandbox -p asya-connect-ipc -p asya-connect-vault -p asya-connect-hostkeys -p asya-connect-broker -p asya-connect-platform -p asya-connect-dialogs -p asya-connect-sources -p asya-connect-ssh-config -p asya-connect-import -p asya-connect-state -p asya-connect-hashivault -p asya-connect-worker -p asya-connect-core
+  # aws-lc-sys on Windows: its assembler comes with the crate, already assembled. Nothing else reads it.
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+  PORTED: >-
+    -p asya-connect
+    -p asya-connect-broker
+    -p asya-connect-core
+    -p asya-connect-credentials
+    -p asya-connect-dialogs
+    -p asya-connect-fido
+    -p asya-connect-fs
+    -p asya-connect-hashivault
+    -p asya-connect-hostkeys
+    -p asya-connect-import
+    -p asya-connect-ipc
+    -p asya-connect-model
+    -p asya-connect-platform
+    -p asya-connect-sandbox
+    -p asya-connect-settings
+    -p asya-connect-sources
+    -p asya-connect-ssh-config
+    -p asya-connect-ssh-wire
+    -p asya-connect-state
+    -p asya-connect-terminal
+    -p asya-connect-terminal-wire
+    -p asya-connect-vault
+    -p asya-connect-worker
 
 jobs:
   crates:
-    name: Crates (${{ matrix.system }})
+    name: Workspace (${{ matrix.system }})
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       # What one system says is worth knowing whatever another one said.
       fail-fast: false
@@ -58,7 +85,11 @@ jobs:
         # A worker's program is refused when other users could change it, as they can on this
         # machine's second disk, where the sources are.
         if: runner.os == 'Windows'
-        run: echo "CARGO_TARGET_DIR=$USERPROFILE\\asya-connect-target" >> "$GITHUB_ENV"
+        run: printf '%s\n' "CARGO_TARGET_DIR=$USERPROFILE\asya-connect-target" >> "$GITHUB_ENV"
+
+      - name: Install Qt
+        # With its private headers (app/build.rs). On Linux it is Fedora's (ci.yml).
+        run: packaging/qt/get.sh "$RUNNER_TEMP/qt"
 
       - name: Install OpenSSH (macOS)
         # The comparison with `ssh -G` is written against OpenSSH 10. Windows has its own client.
@@ -76,3 +107,42 @@ jobs:
         run: |
           read -ra crates <<<"$PORTED"
           cargo test --locked "${crates[@]}" --no-fail-fast
+
+  probes:
+    name: Probes of the port, built only (${{ matrix.system }})
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, macos-26]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: Build, and run nothing
+        working-directory: research/p1
+        env:
+          SYSTEM: ${{ runner.os == 'Windows' && 'windows' || 'macos' }}
+        run: |
+          failed=0
+          for probe in "$SYSTEM"-* silent-peer; do
+            echo "::group::$probe"
+            if [[ -f $probe/Cargo.toml ]]; then
+              (cd "$probe" && cargo build --release --locked --bins --examples) || failed=1
+            else
+              # The probes in C: each file is a program or a library of its own; run.sh links them.
+              for file in "$probe"/*.c; do
+                clang -Wall -Wextra -mmacosx-version-min=14.4 -c "$file" -o "$RUNNER_TEMP/probe.o" || failed=1
+              done
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"

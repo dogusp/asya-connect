@@ -1,0 +1,6 @@
+# The source of the two parts of Qt that the .exe, the .dmg, the .deb and the AppImage carry, and of ICU, which Qt's build
+# for Linux brings: offered beside every release, as the LGPL 3 asks (section 4; GPL 3, section 6d).
+# <SHA-256> <address>
+cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53 https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz
+91853e52d7ba958bfd85ea46b5efcf4a3b28b02e7bcd0e7c97a7b797ed6d1ecc https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtdeclarative-everywhere-src-6.12.1.tar.xz
+818a80712ed3caacd9b652305e01afc7fa167e6f2e94996da44b90c2ab604ce1 https://github.com/unicode-org/icu/releases/download/release-73-2/icu4c-73_2-src.tgz

@@ -634,7 +634,8 @@ vault-client and import: the lock of 5.1 without a folder. Dialogs: `NSOpenPanel
 ### 5.6 The bundle
 
 `Asya Connect.app/Contents/MacOS/{asya-connect,asya-connect-worker}`. Packages are not signed with a paid certificate, so they carry an **ad-hoc signature**, without which Apple
-silicon runs nothing.
+silicon runs nothing. One bundle serves both processors (`lipo`), from macOS 14.4 on. `macdeployqt` lays out Qt; only the plugin `platforms/libqcocoa` and those of the QML
+modules stay. It is signed from the inside out: libraries, frameworks, worker, bundle. `packaging/macos/check.sh` looks at it after the build and after installing.
 
 - Both programs are signed with the hardened runtime (`codesign -s - --options runtime`) and **without** `com.apple.security.get-task-allow`. It is what keeps other programs of
   the user from `task_for_pid`. **[measure: M4]** whether it does with an ad-hoc signature.
@@ -714,7 +715,7 @@ Interface: today's `claim(...) -> Claim`, without the bus in its signature; `Pla
   writable by the user alone. Whoever gets the first instance is the one. A later start opens it with `SECURITY_IDENTIFICATION`, asks `GetNamedPipeServerProcessId`, checks that this process
   belongs to the same user and runs the same program file, calls `AllowSetForegroundWindow(pid)` (in place of the activation token) and sends one frame (4.1) with the
   `ActivationRequest`. If the name is somebody else's, Asya Connect starts with a warning and is not single, and gives nothing away.
-  Links: the installer writes `HKCU\Software\Classes\AsyaConnect.ssh\shell\open\command` = `"…\asya-connect.exe" -- "%1"`, the same for `rdp` and `vnc`, and `RegisteredApplications` with its
+  The schemes' own keys are never written. Links: the installer writes `HKCU\Software\Classes\AsyaConnect.ssh\shell\open\command` = `"…\asya-connect.exe" -- "%1"`, the same for `rdp` and `vnc`, and `RegisteredApplications` with its
   `Capabilities\URLAssociations`. The user chooses in Windows' settings; Asya Connect never takes a scheme over by itself.
 - **macOS:** the system starts a bundle once and gives links to the running one: `CFBundleURLTypes` in `Info.plist`, which Qt delivers as `QFileOpenEvent` [qt-open]. Against a second start
   from a terminal: a lock on `running.lock` (6.6) in our folder decides, and a local socket `instance.sock` beside it (0600, `getpeereid` checked on both sides) takes the request. The lock decides, never the
@@ -949,6 +950,9 @@ Each crate with a system file keeps `unsafe` in one `raw.rs` per system, every b
 | vault-client, import | yes | yes | yes |
 | relay, folder answers | – | yes | – |
 | "Reduced isolation" in the settings | yes | not shown | not shown |
+
+**The Windows worker's own build call** (`packaging/windows/build.sh`): `-C target-feature=+crt-static` in `RUSTFLAGS` with `--target x86_64-pc-windows-msvc`. The flag must be
+global, as the C code of `aws-lc-sys` looks at it. `packaging/windows/imports.py` reads the import tables of what is installed.
 
 ## 9. Tests
 

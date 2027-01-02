@@ -1,0 +1,9 @@
+# What the container that builds the .deb and the AppImage has besides Rocky Linux's own packages and Qt.
+# Rust's three parts are of one version; their checksums are in its channel-rust-<version>.toml. Rust's own archives and not
+# rustup, which would fetch the toolchain without a checksum of ours. Not older than `rust-version` in Cargo.toml.
+# <SHA-256> <address> <name>
+e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rustc.tar.xz
+f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638 https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz cargo.tar.xz
+27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1 https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz rust-std.tar.xz
+ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage appimagetool
+2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 appimage-runtime

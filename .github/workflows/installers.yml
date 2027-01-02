@@ -1,0 +1,147 @@
+# The installer for Windows and the disk image for macOS, built, installed, started, updated and removed on their systems.
+#
+# One job here, and no other in this repository, can run on a machine of the owner's: the one that builds the disk image. The
+# repository's variable OWN_MACHINES says which, as in {"macos-26": "<the label of its agent>"}; without it GitHub's own machine
+# does the work (packaging/README.md, "The owner's Mac"). The trials are always GitHub's, whose machines are thrown away.
+#
+# ci.yml calls this for every push to main, and release.yml for a release. It has no secret and publishes nothing.
+name: Installers
+
+on:
+  workflow_call:
+    inputs:
+      keep:
+        description: Whether the installer for Windows is kept as an artifact, for a release. The disk image always is, for its trials.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Git's bash on Windows.
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: The .exe
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: Install Qt
+        run: packaging/qt/get.sh "$RUNNER_TEMP/qt"
+
+      - name: Build
+        run: packaging/windows/build.sh "$RUNNER_TEMP/installer"
+
+      - name: Install, start, update and remove
+        env:
+          # This machine is thrown away after the job.
+          ASYA_CONNECT_THROWAWAY_MACHINE: "yes"
+        run: packaging/windows/test.sh "$RUNNER_TEMP/installer" "$RUNNER_TEMP/logs"
+
+      - name: Keep what the trial wrote
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-windows
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Keep the installer
+        if: inputs.keep
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows
+          # Without older/, which is only for the trial.
+          path: |
+            ${{ runner.temp }}/installer/*-setup.exe
+            ${{ runner.temp }}/installer/SHA256SUMS
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  macos:
+    name: The .dmg
+    runs-on: ${{ fromJSON(vars.OWN_MACHINES || '{}')['macos-26'] || 'macos-26' }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: Install Qt
+        run: packaging/qt/get.sh "$RUNNER_TEMP/qt"
+
+      - name: Build
+        run: packaging/macos/build.sh "$RUNNER_TEMP/image"
+
+      - name: Hand it to the trials
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-macos
+          path: |
+            ${{ runner.temp }}/image/*.dmg
+            ${{ runner.temp }}/image/SHA256SUMS
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  macos-trial:
+    name: The .dmg, installed (${{ matrix.system }})
+    needs: macos
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both kinds of Mac.
+        system: [macos-26, macos-15-intel]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-macos
+          path: ${{ runner.temp }}/image
+
+      - name: Install, start, update and remove
+        env:
+          # This machine is thrown away after the job.
+          ASYA_CONNECT_THROWAWAY_MACHINE: "yes"
+        run: packaging/macos/test.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/logs"
+
+      - name: Keep what the trial wrote
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.system }}
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+          retention-days: 7

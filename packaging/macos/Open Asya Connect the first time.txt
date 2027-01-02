@@ -1,0 +1,7 @@
+Asya Connect has no paid certificate of Apple's, so macOS asks you once whether you want it.
+
+1. Drag Asya Connect onto Applications, and open it from there.
+2. macOS says that it could not be checked. Press Done.
+3. Open System Settings, Privacy & Security. At the end of the page, next to "Asya Connect was blocked", press Open Anyway.
+
+After an update macOS asks the same once more.

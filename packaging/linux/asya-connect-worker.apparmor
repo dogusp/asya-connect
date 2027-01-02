@@ -1,0 +1,12 @@
+# Every session of Asya Connect runs in a process that locks itself in (docs/ARCHITECTURE.md, section 2.2). One of its walls
+# are namespaces of its own. Ubuntu 23.10 and later let a program have them only when a profile says so; without this the
+# session still runs behind the others (Landlock and seccomp). The profile allows that and restricts nothing else.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile asya-connect-worker /opt/asya-connect/bin/asya-connect-worker flags=(unconfined) {
+  userns,
+
+  include if exists <local/asya-connect-worker>
+}
