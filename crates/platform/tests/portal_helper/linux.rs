@@ -684,6 +684,12 @@ fn notifications_reach_the_portal() -> TestResult {
             Some("The connection to the server was lost.")
         );
         assert_eq!(call.priority.as_deref(), Some("high"));
+        // A click goes to the main process (`tests/instance.rs`), with the key.
+        assert_eq!(
+            call.default_action.as_deref(),
+            Some("app.show-notification")
+        );
+        assert_eq!(call.default_action_target.as_deref(), Some("session-lost"));
         assert_eq!(recorded.removed, ["session-lost"]);
         Ok(())
     })

@@ -42,9 +42,11 @@ struct Credentials {
 
 impl Store {
     pub(super) async fn open(context: &Context) -> Result<Self, SecretStoreError> {
-        Ok(Self(Blocking::new(Credentials {
+        let credentials = Credentials {
             suffix: Arc::clone(&context.suffix),
-        })))
+        };
+        // Nothing here is a setting of the whole process, so this store has its turns to itself.
+        Ok(Self(Blocking::new(credentials, Arc::default())))
     }
 
     pub(super) async fn store(
@@ -150,10 +152,19 @@ impl Slots for Credentials {
         if let Some(part) = &parts.second {
             raw::write_credential(&second, &label, &comment, part).map_err(sort)?;
         }
-        raw::write_credential(&first, &label, &comment, &parts.first).map_err(sort)?;
+        if let Err(error) = raw::write_credential(&first, &label, &comment, &parts.first) {
+            if parts.second.is_some() {
+                // It belongs to no first part now. That it stays when this fails too changes nothing
+                // about the answer; the next store or deletion takes it away.
+                let _ = raw::delete_credential(&second);
+            }
+            return Err(sort(error));
+        }
         if parts.second.is_none() {
             // What an older, longer secret left.
-            raw::delete_credential(&second).map_err(sort)?;
+            raw::delete_credential(&second).map_err(|error| SecretStoreError::OldRemains {
+                source: error.into(),
+            })?;
         }
         Ok(())
     }
@@ -208,5 +219,30 @@ mod tests {
         assert_eq!(cut("abcdef", 4), "abc");
         // A letter outside the first plane takes two units and is never cut in half.
         assert_eq!(cut("ab\u{1f600}c", 4), "ab");
+    }
+
+    /// In the user's Credential Manager, under a name of this run's own, and taken away again.
+    #[tokio::test]
+    async fn nothing_of_a_long_secret_stays_behind() -> Result<(), Box<dyn std::error::Error>> {
+        let suffix = format!("-test{}", std::process::id());
+        let key = SecretKey::vault_token("https://vault.example:8200", None);
+        let (first, second) = targets(&suffix, &key);
+        let credentials = Credentials {
+            suffix: suffix.into(),
+        };
+        let store = Blocking::new(credentials, Arc::default());
+        let long = vec![b'x'; parts::MAX_SECRET_BYTES];
+
+        store.store(&key, "Vault", &long).await?;
+        assert!(raw::read_credential(&second)?.is_some());
+        store.store(&key, "Vault", b"short").await?;
+        assert!(raw::read_credential(&second)?.is_none());
+
+        // The first part went in another way, for example in Credential Manager itself.
+        store.store(&key, "Vault", &long).await?;
+        assert!(raw::delete_credential(&first)?);
+        assert!(!store.delete(&key, |_| true, Prompting::Never).await?);
+        assert!(raw::read_credential(&second)?.is_none());
+        Ok(())
     }
 }

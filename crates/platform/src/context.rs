@@ -3,7 +3,7 @@
 //!
 //! | | Linux | Windows | macOS |
 //! | --- | --- | --- | --- |
-//! | holds | the session bus | the user's identifier and the number of their session | the folder for the lock and the socket of [`crate::instance`] |
+//! | holds | the session bus, and where clicks on notifications go | the user's identifier and the number of their session | the folder for the lock and the socket of [`crate::instance`] |
 //!
 //! It is made once, early, and handed to everything else here.
 
@@ -15,6 +15,8 @@ use std::path::Path;
 mod sys;
 
 pub(crate) use sys::Context;
+#[cfg(target_os = "linux")]
+pub(crate) use sys::{Clicks, Listening};
 
 /// Any failure of the system, as a source of our own errors. What another program wrote in it is
 /// escaped and cut by the type behind it.

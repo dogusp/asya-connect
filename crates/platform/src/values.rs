@@ -118,6 +118,10 @@ pub enum ValueProblem {
     /// A value that must be printable ASCII without spaces and is not.
     #[error("is not printable ASCII")]
     NotAscii,
+    /// A link with a character that RFC 3986 allows only encoded (`\`, `"`, `<`, `>` and others), or a
+    /// `%` that encodes nothing.
+    #[error("has characters an address does not take")]
+    BadUriCharacter,
     /// A parent window identifier that is neither `x11:<hex>` nor `wayland:<handle>`, or a window
     /// handle of Windows that is none.
     #[error("is not a window")]
@@ -818,8 +822,12 @@ fn without_markup(text: &str) -> String {
 
 /// A link to open in the user's browser (an OIDC sign-in page): `https` to any host, or `http`
 /// to this computer only (`127.0.0.1`, `[::1]`, `localhost`: the redirect to the local listener
-/// of an OIDC sign-in, RFC 8252 7.3); printable ASCII, a host and no user name or password
-/// before it, at most [`MAX_WEB_LINK_LEN`] bytes.
+/// of an OIDC sign-in, RFC 8252 7.3); only characters that RFC 3986 allows in an address, a host
+/// and no user name or password before it, at most [`MAX_WEB_LINK_LEN`] bytes.
+///
+/// The characters matter beyond the rule: some browsers read `\` in a host as `/` and so go to
+/// another one than was checked, and `"` ends an argument on the command line that Windows may
+/// start the browser with.
 ///
 /// The scheme and host are compared without regard to case, as RFC 3986 says; the link is
 /// passed on as it was given.
@@ -848,6 +856,9 @@ impl WebLink {
         }
         if !crate::text::is_printable_ascii(&link, MAX_WEB_LINK_LEN) {
             return Err(ValueError::new(WHAT, ValueProblem::NotAscii));
+        }
+        if !is_uri_text(&link) {
+            return Err(ValueError::new(WHAT, ValueProblem::BadUriCharacter));
         }
         let Some((scheme, rest)) = link.split_once("://") else {
             return Err(ValueError::new(WHAT, ValueProblem::NotWeb));
@@ -886,6 +897,21 @@ impl WebLink {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Whether an address may be written so: RFC 3986 section 2, the reserved and the unreserved
+/// characters, and `%` only before the two digits of an encoded one. Of the printable ones that leaves
+/// out `"`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|` and `}`.
+fn is_uri_text(text: &str) -> bool {
+    let encoded = |rest: &[u8]| {
+        rest.first_chunk::<2>()
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    };
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().all(|(at, byte)| match byte {
+        b'%' => bytes.get(at + 1..).is_some_and(encoded),
+        byte => byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(byte),
+    })
 }
 
 /// An XDG activation token (Wayland) or startup notification ID (X11) passed on to the program
@@ -1293,8 +1319,23 @@ mod tests {
             "http://localhost?x=1",
             "https://[::1]:8443/x",
             "https://example.org#frag",
+            "https://example.org/a-b._~/(c)*+,;=!$&'@:%7B%22",
         ] {
             assert!(WebLink::new(good).is_ok(), "{good:?}");
+        }
+        // Each in the host, in the path and behind the question mark.
+        for c in ['"', '<', '>', '\\', '^', '`', '{', '|', '}'] {
+            for bad in [
+                format!("https://good.example{c}.evil.example/"),
+                format!("https://good.example/{c}"),
+                format!("https://good.example/?x={c}y"),
+            ] {
+                assert_eq!(
+                    WebLink::new(bad.as_str()).map_err(|e| e.problem),
+                    Err(ValueProblem::BadUriCharacter),
+                    "{bad:?}"
+                );
+            }
         }
         let cases = [
             ("", ValueProblem::Empty),
@@ -1317,6 +1358,17 @@ mod tests {
                 "http://login.example.org/authorize",
                 ValueProblem::NotLoopback,
             ),
+            (
+                "https://evil.example\\@good.example/",
+                ValueProblem::BadUriCharacter,
+            ),
+            (
+                "http://evil.example\\.localhost/",
+                ValueProblem::BadUriCharacter,
+            ),
+            ("https://example.org/%", ValueProblem::BadUriCharacter),
+            ("https://example.org/%2", ValueProblem::BadUriCharacter),
+            ("https://example.org/%PATH%", ValueProblem::BadUriCharacter),
             ("http://127.0.0.2:8250/", ValueProblem::NotLoopback),
             ("http://localhost.example.org/", ValueProblem::NotLoopback),
             ("http://localhost./", ValueProblem::NotLoopback),

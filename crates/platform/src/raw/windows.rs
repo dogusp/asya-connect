@@ -5,14 +5,16 @@ use std::ffi::{OsString, c_void};
 use std::io;
 use std::num::NonZeroU32;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{
+    AsHandle as _, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle,
+};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NOT_FOUND, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    LocalFree,
+    LPARAM, LocalFree,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Security::Authorization::{
@@ -42,15 +44,19 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetCurrentProcessId, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTUPINFOEXW,
-    UpdateProcThreadAttribute,
+    CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentProcessId,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    ResumeThread, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
-use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, EnumWindows, GetWindowThreadProcessId, IsHungAppWindow,
+    IsWindowVisible,
+};
 use windows_sys::core::{BOOL, PWSTR};
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -289,9 +295,10 @@ impl Drop for Descriptor {
 }
 
 /// A server end of the pipe `name`, for programs of `user` on this computer alone. With `first`
-/// only if nobody has a pipe of this name yet; otherwise access is denied.
+/// only if nobody has a pipe of this name yet; otherwise access is denied. The pipe belongs to `user`, who
+/// runs this process, also when it runs "as administrator" and Windows would name the administrators.
 pub(crate) fn user_pipe(name: &str, user: &str, first: bool) -> io::Result<NamedPipeServer> {
-    let descriptor = Descriptor::parse(&format!("D:P(A;;GA;;;{user})"))?;
+    let descriptor = Descriptor::parse(&format!("O:{user}D:P(A;;GA;;;{user})"))?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -409,16 +416,47 @@ pub(crate) struct Helper {
     pub(crate) process: OwnedHandle,
     pub(crate) id: u32,
     /// The last handle of the job ends what is in it.
-    _job: OwnedHandle,
+    job: OwnedHandle,
+}
+
+impl Helper {
+    /// Ends it and waits until it has ended, at most five seconds.
+    pub(crate) fn end(self) {
+        /// A process that is being ended is gone in moments, unless a driver holds it.
+        const LIMIT: u32 = 5000;
+        drop(self.job);
+        // SAFETY: an open process. Whether it ended in time changes nothing for the caller.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), LIMIT) };
+    }
 }
 
 /// Starts `program` with `--channel=<number>`, where it finds its copy of `channel`. It inherits that
 /// handle and no other, and ends when the answer is dropped or this process ends. Programs that it
 /// starts itself (a browser) are not in its job and live on.
 ///
+/// `check` looks at the process before its first instruction; if it refuses, the process never runs.
+///
 /// The caller holds `asya_connect_sandbox::starting()`: for a moment the copy is a handle that any
 /// program started at the same time would inherit.
-pub(crate) fn start_helper(program: &Path, channel: BorrowedHandle<'_>) -> io::Result<Helper> {
+pub(crate) fn start_helper(
+    program: &Path,
+    channel: BorrowedHandle<'_>,
+    check: impl FnOnce(BorrowedHandle<'_>) -> io::Result<()>,
+) -> io::Result<Helper> {
+    let (helper, thread) = suspended_helper(program, channel)?;
+    check(helper.process.as_handle())?;
+    // SAFETY: the first thread of the process, which is ours to let run.
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(helper)
+}
+
+/// A helper that has not run yet, and its first thread.
+fn suspended_helper(
+    program: &Path,
+    channel: BorrowedHandle<'_>,
+) -> io::Result<(Helper, OwnedHandle)> {
     let job = helper_job()?;
     let copy = inheritable(channel)?;
     let number = copy.as_raw_handle() as usize as u64;
@@ -434,7 +472,7 @@ pub(crate) fn start_helper(program: &Path, channel: BorrowedHandle<'_>) -> io::R
     // The list only points to these, so they are declared before it and outlive it.
     let handles: [HANDLE; 1] = [copy.as_raw_handle()];
     let jobs: [HANDLE; 1] = [job.as_raw_handle()];
-    let list = AttributeList::new([
+    let mut list = AttributeList::new([
         (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles),
         (PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs),
     ])?;
@@ -452,20 +490,21 @@ pub(crate) fn start_helper(program: &Path, channel: BorrowedHandle<'_>) -> io::R
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS,
+            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_SUSPENDED,
             null(),
             folder.as_ptr(),
             (&raw const startup).cast(),
             &mut made,
         )
     })?;
-    // The thread's handle is closed at once.
-    let _thread = own(made.hThread);
-    Ok(Helper {
-        process: own(made.hProcess)?,
+    // Both are taken over before either can fail.
+    let (process, thread) = (own(made.hProcess), own(made.hThread));
+    let helper = Helper {
+        process: process?,
         id: made.dwProcessId,
-        _job: job,
-    })
+        job,
+    };
+    Ok((helper, thread?))
 }
 
 /// A copy of a handle that a started program can inherit.
@@ -523,7 +562,7 @@ impl AttributeList {
         check(unsafe {
             InitializeProcThreadAttributeList(room.as_mut_ptr().cast(), count, 0, &mut length)
         })?;
-        let list = Self(room);
+        let mut list = Self(room);
         for (attribute, value) in values {
             // SAFETY: an initialised list with room for both, and a value with its length.
             check(unsafe {
@@ -541,8 +580,9 @@ impl AttributeList {
         Ok(list)
     }
 
-    fn pointer(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_ptr().cast_mut().cast()
+    /// `&mut`, as the system writes to the list through it.
+    fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
     }
 }
 
@@ -553,12 +593,62 @@ impl Drop for AttributeList {
     }
 }
 
+// --- The window a dialog belongs to --------------------------------------------------------------
+
+/// A window by its number: 32 bits that are extended with their sign.
+fn window(number: NonZeroU32) -> HWND {
+    number.get().cast_signed() as isize as HWND
+}
+
+/// Lets a window be used again. It waits for the window's own thread, so that thread must not wait for
+/// this one.
+pub(crate) fn enable_window(number: NonZeroU32) {
+    // SAFETY: only a window's number goes in; one that is gone is no window, and nothing happens. The
+    // answer says whether it was switched off before, which makes no difference.
+    unsafe { EnableWindow(window(number), 1) };
+}
+
+/// Whether a process has a window on the screen that still answers. Windows calls one that took no
+/// message for five seconds hung.
+pub(crate) fn shows_living_window(process: u32) -> bool {
+    struct Look {
+        process: u32,
+        found: bool,
+    }
+
+    /// # Safety
+    ///
+    /// `look` is the address of a [`Look`] that nobody else uses during the call.
+    unsafe extern "system" fn each(window: HWND, look: LPARAM) -> BOOL {
+        // SAFETY: as the caller promises.
+        let look = unsafe { &mut *(look as *mut Look) };
+        let mut owner = 0;
+        // SAFETY: a window's number, which may be gone by now, and a place for the answer.
+        look.found = unsafe {
+            GetWindowThreadProcessId(window, &mut owner) != 0
+                && owner == look.process
+                && IsWindowVisible(window) != 0
+                && IsHungAppWindow(window) == 0
+        };
+        // Goes on until one is found.
+        BOOL::from(!look.found)
+    }
+
+    let mut look = Look {
+        process,
+        found: false,
+    };
+    // SAFETY: `look` lives until the call has returned, and only `each` uses it meanwhile. That the
+    // call "fails" when `each` stopped it is no error.
+    unsafe { EnumWindows(Some(each), (&raw mut look) as LPARAM) };
+    look.found
+}
+
 // --- The lock of the session ---------------------------------------------------------------------
 
 /// Asks for, or ends, `WM_WTSSESSION_CHANGE` at a window of this process.
-pub(crate) fn session_messages(window: NonZeroU32, wanted: bool) -> io::Result<()> {
-    // Window handles are numbers of 32 bits that are extended with their sign.
-    let window = window.get().cast_signed() as isize as HWND;
+pub(crate) fn session_messages(number: NonZeroU32, wanted: bool) -> io::Result<()> {
+    let window = window(number);
     // SAFETY: only a window's number goes in; the system refuses one that is none.
     check(unsafe {
         if wanted {
@@ -570,10 +660,41 @@ pub(crate) fn session_messages(window: NonZeroU32, wanted: bool) -> io::Result<(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A window of this thread that is never shown, as its number.
+    pub(crate) fn message_window() -> isize {
+        let class = wide("STATIC").unwrap();
+        // SAFETY: a class of the system's own, no name, no parent and nothing else.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!window.is_null(), "{}", io::Error::last_os_error());
+        window as isize
+    }
+
+    pub(crate) fn destroy_window(window: isize) {
+        // SAFETY: only a window's number goes in; the system refuses one of another thread.
+        unsafe { DestroyWindow(window as HWND) };
+    }
 
     #[test]
     fn this_process_is_described_alike_from_inside_and_outside() -> TestResult {
@@ -594,6 +715,60 @@ mod tests {
         ));
         assert!(!same_path(Path::new(r"C:\a.exe"), Path::new(r"C:\b.exe")));
         assert!(!same_path(Path::new("a\0b"), Path::new("a\0b")));
+    }
+
+    #[tokio::test]
+    async fn a_pipe_says_who_made_it() -> TestResult {
+        let name = format!(r"\\.\pipe\asya-connect-test-owner-{}", std::process::id());
+        let _server = user_pipe(&name, &own_user()?, true)?;
+        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&name)?;
+        assert_eq!(pipe_owner(client.as_handle())?, own_user()?);
+        assert_eq!(pipe_server(client.as_handle())?, std::process::id());
+        Ok(())
+    }
+
+    /// Something of the system's own that ends by itself.
+    fn whoami() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let system = std::env::var_os("SystemRoot").ok_or("no system folder")?;
+        Ok(Path::new(&system).join(r"System32\whoami.exe"))
+    }
+
+    fn has_ended(process: &OwnedHandle) -> bool {
+        // SAFETY: an open process.
+        let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) };
+        waited == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+    }
+
+    #[test]
+    fn a_helper_that_is_refused_never_runs_and_ends() -> TestResult {
+        let program = whoami()?;
+        let channel = std::fs::File::open(&program)?;
+        let mut seen = None;
+        let started = start_helper(&program, channel.as_handle(), |process| {
+            seen = Some(process.try_clone_to_owned()?);
+            Err(io::Error::other("refused"))
+        });
+        assert!(started.is_err_and(|error| error.to_string() == "refused"));
+        assert!(has_ended(&seen.ok_or("nothing was started")?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_helper_that_is_accepted_runs() -> TestResult {
+        let program = whoami()?;
+        let channel = std::fs::File::open(&program)?;
+        let helper = start_helper(&program, channel.as_handle(), |_| Ok(()))?;
+        // It does not know our argument and ends; had it not been let run, it would stay.
+        assert!(has_ended(&helper.process));
+        helper.end();
+        Ok(())
+    }
+
+    #[test]
+    fn a_process_without_a_window_shows_none() {
+        assert!(!shows_living_window(std::process::id()));
+        // A window that is none is left alone.
+        enable_window(NonZeroU32::MAX);
     }
 
     #[test]

@@ -1522,16 +1522,18 @@ On Windows and macOS each need has the system's own service behind the same inte
 
 | Need | Windows | macOS |
 | --- | --- | --- |
-| Credential store | Credential Manager, this computer only; at most 5,083 bytes, in two entries joined by a hash | the default keychain (file-based) |
+| Credential store | Credential Manager, this computer only; at most 5,083 bytes, in two entries joined by a hash | the default keychain (file-based); every secret in a new entry that only this program may read, then the older one is removed |
 | File chooser, links | `asya-connect-dialogs`, a program of its own, as both load shell extensions | `NSOpenPanel`, `NSSavePanel`, `NSWorkspace` |
-| Notifications | toasts, text set through the DOM and never as XML | Notification Center |
+| Notifications | toasts, text set through the DOM and never as XML; a click is the toast's event | Notification Center; a click comes to its delegate |
 | Light or dark, contrast | the toolkit's hints | the toolkit's hints |
-| One instance | the first pipe of a name made of user and session; a later start checks the server's user and program before it sends anything | a locked file and a socket in our own folder |
-| Session lock | `WM_WTSSESSION_CHANGE` | switching users, and the undocumented notice of the screen lock |
-| ssh-agent | `IdentityAgent`, or else `SSH_AUTH_SOCK`, OpenSSH's pipe, Pageant; the pipe's owner must be the user, SYSTEM or Administrators | `SSH_AUTH_SOCK` |
+| One instance | the first pipe of a name made of user and session; a later start checks the pipe's owner and the server's user and program before it sends anything | a locked file and a socket in our own folder |
+| Session lock | `WM_WTSSESSION_CHANGE`: locked, disconnected here or from afar, signed out | switching users, and the undocumented notice of the screen lock |
+| ssh-agent | `IdentityAgent`, or else `SSH_AUTH_SOCK`, OpenSSH's pipe, Pageant; only pipes of this computer; the owner must be the user, SYSTEM or Administrators, otherwise the next is tried | `SSH_AUTH_SOCK`; the other end must be the user or root, on Linux too |
 
 The dialogs helper is started for one request and ends after it. It is not confined, holds no secret,
-and its answer is checked like a server's. Work in the background never shows a prompt, and a deletion
+and its answer is checked like a server's. It is started by its resolved path, and its file is
+checked before its first instruction. Our window is switched on again whenever the helper has ended,
+and when its dialog has not answered for ten seconds; the user can give a dialog up at any time. Work in the background never shows a prompt, and a deletion
 removes only what the caller chose after reading it. Locking the vault with the session is a
 convenience: the vault's own time limit holds where no notice comes.
 
@@ -1560,6 +1562,12 @@ bounded values that the main process checks like any other process's message; it
 restarted (pauses doubling up to a minute), and until then Asya Connect keeps its last light or dark
 state; without a session bus, or with a bus address it cannot pass on, Asya Connect says so once and
 goes on without portals.
+
+**A click on a notification does not come back through the helper** (2027-01-02). The notification's
+default action is `app.show-notification` with its key, and the desktop calls it on Asya Connect's own
+bus name (`org.freedesktop.Application.ActivateAction`), with the token that lets the window come to
+the front. GNOME, KDE Plasma and the GTK portal do so inside and outside a Flatpak. Any program of
+the user can make that call, so it only shows what the notification was about and never connects.
 
 What it is exposed to, said plainly (from the security review, 2026-12-22): its inputs are the
 main process, the portal, **and any program of the user on the session bus**, which can call
@@ -1901,6 +1909,12 @@ nothing in `crates/` depends on the interface toolkit).
   forgotten host key is trusted again. The interface says so after such a change.
 - **Two programs that save one vault in the same moment**: the vault file is compared right before it
   is replaced, but no system replaces a file only if it has certain contents.
+- On Linux a click on a notification does nothing after Asya Connect has quit, nor, outside a Flatpak
+  with a portal older than 1.20, when it was not started from the desktop's menu.
+- On macOS, what the user allowed other programs for a stored secret is gone when the secret is
+  replaced. Another program can add an entry that is then read; it learns none of ours.
+- A secret whose storing was not answered in time (Windows, macOS) may still be stored later; the user
+  is told.
 - With `kernel.yama.ptrace_scope` 0 (Yama off or set to classic ptrace), any program of the user
   can attach to an Asya Connect process between `execve` and its own `PR_SET_DUMPABLE` 0, the main
   process included; a worker that is already traced refuses to confine itself, but a

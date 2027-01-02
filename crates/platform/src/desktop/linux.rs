@@ -1,13 +1,16 @@
 //! Linux: everything goes through the portal helper, a process of its own that the core starts and
 //! starts again ([`crate::portal`]). This asks it for whichever helper runs at the moment.
+//!
+//! Only a click on a notification takes another way: the desktop tells it to the owner of our bus name
+//! ([`crate::instance`]). So clicks come only while this process is the instance.
 
 use std::fmt;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use super::{DesktopError, DesktopFailure};
-use crate::context::Context;
+use super::{DesktopError, DesktopFailure, NotificationClick};
+use crate::context::{Context, Listening};
 use crate::portal::{CallError, PortalClient};
 use crate::values::{
     ChosenFiles, FileChooserRequest, Notification, NotificationKey, OpenLinkRequest, PortalFailure,
@@ -24,6 +27,10 @@ impl DesktopParts {
     pub fn portal(client: impl Fn() -> Option<PortalClient> + Send + Sync + 'static) -> Self {
         Self(Arc::new(client))
     }
+
+    fn client(&self) -> Option<PortalClient> {
+        (self.0)()
+    }
 }
 
 impl fmt::Debug for DesktopParts {
@@ -33,19 +40,27 @@ impl fmt::Debug for DesktopParts {
 }
 
 #[derive(Debug)]
-pub(super) struct Desktop(DesktopParts);
+pub(super) struct Desktop {
+    parts: DesktopParts,
+    _clicks: Listening,
+}
 
 impl Desktop {
     pub(super) async fn start(
-        _context: &Context,
+        context: &Context,
         parts: DesktopParts,
-        _clicks: mpsc::Sender<NotificationKey>,
+        clicks: mpsc::Sender<NotificationClick>,
     ) -> Result<Self, DesktopError> {
-        Ok(Self(parts))
+        Ok(Self {
+            parts,
+            _clicks: context.clicks.listen(clicks),
+        })
     }
 
     fn client(&self) -> Result<PortalClient, DesktopError> {
-        (self.0.0)().ok_or_else(|| DesktopFailure::NotStarted.into())
+        self.parts
+            .client()
+            .ok_or_else(|| DesktopFailure::NotStarted.into())
     }
 
     pub(super) async fn choose_files(
@@ -101,6 +116,7 @@ impl From<CallError> for DesktopError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Clicks;
     use crate::values::{DbusErrorName, PortalError};
 
     #[test]
@@ -121,7 +137,10 @@ mod tests {
 
     #[test]
     fn without_a_helper_there_is_no_client() {
-        let desktop = Desktop(DesktopParts::portal(|| None));
+        let desktop = Desktop {
+            parts: DesktopParts::portal(|| None),
+            _clicks: Clicks::default().listen(mpsc::channel(1).0),
+        };
         assert_eq!(
             desktop.client().map(|_| ()).map_err(|e| e.failure),
             Err(DesktopFailure::NotStarted)

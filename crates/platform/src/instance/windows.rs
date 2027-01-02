@@ -4,8 +4,9 @@
 //! twice, have an Asya Connect each. The pipe takes only programs of the user on this computer.
 //!
 //! **Any program of the user can make a pipe of that name first.** A start therefore looks at who
-//! serves the pipe before it says anything: the process must be the user's and run the same program
-//! file. If it is not, nothing is sent, and Asya Connect starts all the same, with a warning
+//! serves the pipe before it says anything: the pipe and the process must be the user's, and the process
+//! must run the same program file. If that is not so, or a pipe is always busy so that nobody can look,
+//! nothing is sent, and Asya Connect starts all the same, with a warning
 //! ([`InstanceError::may_run_alone`]). That look raises the bar and is no boundary: a program of the
 //! user could run our program file and put its own code into it.
 //!
@@ -105,6 +106,13 @@ impl Place for Pipe {
             Err(error) if is(&error, ERROR_ACCESS_DENIED) => {
                 return Err(InstanceError::NameHeldByAnotherProgram { pid: id });
             }
+            Err(_) => return Ok(None),
+        }
+        // The number may belong to another process by now than the one that made the pipe. Who made it is
+        // written at the pipe itself.
+        match raw::pipe_owner(pipe.as_handle()) {
+            Ok(owner) if *owner == *self.user => {}
+            Ok(_) => return Err(InstanceError::NameHeldByAnotherProgram { pid: id }),
             Err(_) => return Ok(None),
         }
         // The user just started this process, so it may come to the front, and may pass that on. If
@@ -213,6 +221,25 @@ mod tests {
         let _hangs = raw::user_pipe(&name, &context.user, true)?;
         let result = claim(&context, &activate(), &short()).await;
         assert!(matches!(result, Err(InstanceError::NotResponding { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pipe_that_is_always_busy_does_not_keep_us_from_starting() -> TestResult {
+        let context = context("c")?;
+        let name = format!(
+            r"\\.\pipe\{APP_ID}{}-{}-{}",
+            context.suffix, context.user, context.session
+        );
+        let _server = raw::user_pipe(&name, &context.user, true)?;
+        // Its only end is taken, and stays so: nobody can look who it is.
+        let _taken = ClientOptions::new().open(&name)?;
+        let error = claim(&context, &activate(), &short()).await.map(|_| ());
+        let Err(error) = error else {
+            return Err("a request was handed to a pipe that is busy".into());
+        };
+        assert!(matches!(error, InstanceError::NameHeldByOther), "{error:?}");
+        assert!(error.may_run_alone());
         Ok(())
     }
 

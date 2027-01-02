@@ -5,7 +5,10 @@
 //! | --- | --- | --- |
 //! | A connection names one (`IdentityAgent`) | that socket | that pipe, and no other |
 //! | Otherwise | `SSH_AUTH_SOCK` | `SSH_AUTH_SOCK` if it names a pipe, then OpenSSH's agent, then Pageant |
-//! | It must belong to | nobody is asked: the file's rights say who may make it | the user, or the system |
+//! | It must belong to | the user, or root | the user, or the system |
+//!
+//! If one of several places belongs to somebody else, is always busy or fails, the next is tried, and
+//! the first error is the answer when none is left.
 //!
 //! An agent is asked to sign and never gives a key away, but it learns which keys and servers the user
 //! has. A session gets this connection from the main process; it cannot open it itself.

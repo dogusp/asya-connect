@@ -71,6 +71,8 @@ pub struct NotificationCall {
     pub title: Option<String>,
     pub body: Option<String>,
     pub priority: Option<String>,
+    pub default_action: Option<String>,
+    pub default_action_target: Option<String>,
 }
 
 #[derive(Debug)]
@@ -341,6 +343,8 @@ impl FakeNotification {
             title: text("title"),
             body: text("body"),
             priority: text("priority"),
+            default_action: text("default-action"),
+            default_action_target: text("default-action-target"),
         };
         lock(&self.state).recorded.notifications.push(call);
     }

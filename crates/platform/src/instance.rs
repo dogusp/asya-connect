@@ -17,7 +17,9 @@
 //! - at most [`REQUEST_QUEUE_LEN`] wait for the application; more are refused as busy;
 //! - links are [`UntrustedLink`]s: they open the connect dialog filled in, never a connection by
 //!   themselves;
-//! - actions are an allow-list ([`Action`]); Asya Connect has none yet, so every action is refused.
+//! - actions are an allow-list ([`Action`]); Asya Connect has none yet, so every action is refused. On
+//!   Linux the desktop tells of a click on a notification in the same way; that goes to
+//!   [`NotificationClicks`](crate::desktop::NotificationClicks) and only shows something.
 //!
 //! On macOS the system itself starts a program once and hands links to the one that runs; what is
 //! here catches a start from a terminal.
@@ -42,6 +44,8 @@ use crate::text;
 
 #[cfg(target_os = "linux")]
 pub use sys::APPLICATION_INTERFACE;
+#[cfg(target_os = "linux")]
+pub(crate) use sys::SHOW_NOTIFICATION;
 
 /// The most links one `Open` request may carry.
 pub const MAX_URIS: usize = 256;
@@ -218,7 +222,7 @@ pub enum Claim {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InstanceError {
-    /// Asya Connect is running but did not answer: it hangs.
+    /// Asya Connect is running, as far as the system says, but did not answer: it hangs.
     #[error(
         "Asya Connect is already running but did not answer within {} ms; close it and start Asya \
          Connect again",
@@ -244,10 +248,11 @@ pub enum InstanceError {
     /// The running Asya Connect found the request invalid.
     #[error("Asya Connect is already running and refused the request as invalid")]
     Rejected,
-    /// Another program has the name of the running Asya Connect and does not behave like it.
+    /// Whoever has the name of the running Asya Connect does not behave like it, or could never be
+    /// reached to see whether it is Asya Connect.
     #[error(
-        "another program holds the name of a running Asya Connect and is not Asya Connect; close it \
-         and start Asya Connect again"
+        "the name of a running Asya Connect is held by a program that does not answer as Asya \
+         Connect; close it and start Asya Connect again"
     )]
     NameHeldByOther,
     /// Another program, by its executable or its user, has the name of the running Asya Connect;

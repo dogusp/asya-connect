@@ -5,6 +5,7 @@
 //! | --- | --- | --- | --- |
 //! | File chooser | FileChooser portal, in the portal helper | `IFileOpenDialog`, `IFileSaveDialog` in the dialogs helper ([`crate::dialogs`]) | `NSOpenPanel`, `NSSavePanel` on the main thread |
 //! | Notification | Notification portal, in the portal helper | a toast | Notification Center |
+//! | A click on it | the desktop calls our bus name ([`crate::instance`]) | an event of the toast | the center's delegate |
 //! | Link | OpenURI portal, in the portal helper | `ShellExecuteExW` in the dialogs helper | `NSWorkspace` |
 //!
 //! What goes in is checked already ([`crate::values`]): titles, labels and notification text are plain
@@ -20,6 +21,7 @@ use std::fmt;
 use tokio::sync::mpsc;
 
 use crate::context::PlatformContext;
+use crate::instance::PlatformData;
 use crate::values::{
     ChosenFiles, FileChooserRequest, Notification, NotificationKey, OpenLinkRequest,
 };
@@ -117,16 +119,34 @@ impl DesktopError {
     }
 }
 
+/// A click on a notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationClick {
+    /// Which one. It may be one of an earlier run, which means nothing any more; and on Linux any program
+    /// of the session can make a click up.
+    pub key: NotificationKey,
+    /// What lets the window come to the front; only Linux has something there.
+    pub platform_data: PlatformData,
+}
+
+impl From<NotificationKey> for NotificationClick {
+    fn from(key: NotificationKey) -> Self {
+        Self {
+            key,
+            platform_data: PlatformData::default(),
+        }
+    }
+}
+
 /// What the user clicked. Ends with the services.
 #[derive(Debug)]
-pub struct NotificationClicks(mpsc::Receiver<NotificationKey>);
+pub struct NotificationClicks(mpsc::Receiver<NotificationClick>);
 
 impl NotificationClicks {
-    /// The key of the next notification the user clicked: bring the window to the front and show what
-    /// it was about. A click never does anything else by itself. `None` at once on Linux, where the
-    /// portal's answers go to the portal helper, which does not pass clicks on; notifications there
-    /// only inform.
-    pub async fn next(&mut self) -> Option<NotificationKey> {
+    /// The next notification the user clicked: bring the window to the front and show what it was about.
+    /// A click never does anything else by itself. On Linux they come only to the process that is the
+    /// instance ([`crate::instance::claim`] with the same [`PlatformContext`]).
+    pub async fn next(&mut self) -> Option<NotificationClick> {
         self.0.recv().await
     }
 }
@@ -151,7 +171,11 @@ impl DesktopServices {
     }
 
     /// Shows a file chooser and waits for the user; `None` when they dismissed it. There is no time
-    /// limit; dropping the future closes the dialog.
+    /// limit, as a person may think for long; dropping the future closes the dialog.
+    ///
+    /// While it waits the application shows that it does, with a way to give up that drops the future:
+    /// a dialog is another program's, and may hang. On Windows our window takes no clicks while a dialog
+    /// is open, and takes them again when the dialog has not answered for ten seconds.
     ///
     /// # Errors
     ///

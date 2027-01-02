@@ -13,8 +13,9 @@
 //! - decodes the answer with bounds, keeping only what it needs (the chosen URIs), skipping the
 //!   rest without building it.
 //!
-//! Notifications are plain method calls of the Notification portal. The Settings portal is read
-//! by [`crate::appearance::AppearanceWatch`].
+//! Notifications are plain method calls of the Notification portal; what the user clicks does not come
+//! back here but goes to the main process ([`SHOW_NOTIFICATION`](crate::instance::SHOW_NOTIFICATION)).
+//! The Settings portal is read by [`crate::appearance::AppearanceWatch`].
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +28,7 @@ use zbus::proxy::CacheProperties;
 use zbus::{OwnedObjectPath, SerializeDict, Signature, Type};
 
 use crate::APP_ID;
+use crate::instance::SHOW_NOTIFICATION;
 use crate::portal::file_uri::{MAX_FILE_URI_LEN, path_from_file_uri};
 use crate::portal::values::{
     ChooserKind, ChosenFiles, DbusErrorName, FileChooserRequest, FilterPattern, MAX_CHOSEN_FILES,
@@ -195,6 +197,8 @@ impl Portals {
             title: notification.title().to_owned(),
             body: (!notification.body().is_empty()).then(|| notification.body().to_owned()),
             priority: notification.priority().as_portal_str().to_owned(),
+            default_action: format!("app.{SHOW_NOTIFICATION}"),
+            default_action_target: notification.key().as_str().to_owned(),
         };
         timed(proxy.call_method("AddNotification", &(notification.key().as_str(), options)))
             .await
@@ -554,13 +558,17 @@ struct SaveFileOptions {
 }
 
 /// The notification of `Notification.AddNotification`: plain text only (no `markup-body`), no
-/// icon (the portal shows the application's), no actions.
+/// icon (the portal shows the application's), no buttons. A click on it is the only action, and its
+/// target is the notification's key.
 #[derive(Debug, SerializeDict, Type)]
-#[zbus(signature = "a{sv}")]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
 struct NotificationOptions {
     title: String,
     body: Option<String>,
     priority: String,
+    /// Exported by the main process, as the prefix `app.` says.
+    default_action: String,
+    default_action_target: String,
 }
 
 /// The options of `OpenURI.OpenURI`: never `writable`, and `ask` false, so the user's browser

@@ -17,6 +17,7 @@ use zbus::{OwnedVariant, Signature, Type};
 use crate::instance::{
     MAX_ACTION_NAME_LEN, MAX_URI_LEN, MAX_URIS, PlatformData, UntrustedLink, valid_token,
 };
+use crate::values::MAX_NOTIFICATION_KEY_LEN;
 
 /// The most entries of the platform data that are read.
 pub(crate) const MAX_PLATFORM_DATA_ENTRIES: usize = 64;
@@ -118,38 +119,79 @@ impl<'de> Deserialize<'de> for WireActionName {
     }
 }
 
-/// The parameter of `ActivateAction` (`av`), skipped: Asya Connect's actions take none. More than
-/// the one parameter the interface allows is refused.
-pub(crate) struct WireIgnoredParameter;
+/// The parameter of `ActivateAction` (`av`): a short text, which is the target of a click on a
+/// notification. Anything else is skipped without being built. More than the one parameter the interface
+/// allows is refused.
+pub(crate) struct WireActionParameter(pub(crate) Option<String>);
 
-impl Type for WireIgnoredParameter {
+impl Type for WireActionParameter {
     const SIGNATURE: &'static Signature = <Vec<OwnedVariant> as Type>::SIGNATURE;
 }
 
-impl<'de> Deserialize<'de> for WireIgnoredParameter {
+impl<'de> Deserialize<'de> for WireActionParameter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(IgnoredParameterVisitor)
+        deserializer.deserialize_seq(ActionParameterVisitor)
     }
 }
 
-struct IgnoredParameterVisitor;
+struct ActionParameterVisitor;
 
-impl<'de> Visitor<'de> for IgnoredParameterVisitor {
-    type Value = WireIgnoredParameter;
+impl<'de> Visitor<'de> for ActionParameterVisitor {
+    type Value = WireActionParameter;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("at most one action parameter")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireIgnoredParameter, A::Error> {
-        let mut count = 0_usize;
-        while seq.next_element::<IgnoredAny>()?.is_some() {
-            count += 1;
-            if count > 1 {
-                return Err(de::Error::custom("an action takes at most one parameter"));
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireActionParameter, A::Error> {
+        let Some(text) = seq.next_element_seed(TextVariant)? else {
+            return Ok(WireActionParameter(None));
+        };
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::custom("an action takes at most one parameter"));
+        }
+        Ok(WireActionParameter(text))
+    }
+}
+
+/// A variant holding a text of at most [`MAX_NOTIFICATION_KEY_LEN`] bytes, through any layers of variant
+/// (a desktop may wrap the target once more). `None` for any other type.
+struct TextVariant;
+
+impl<'de> DeserializeSeed<'de> for TextVariant {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TextVariant {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a variant")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
+        let signature = seq
+            .next_element_seed(BoundedStr {
+                max: MAX_SIGNATURE_LEN,
+                what: "a signature",
+            })?
+            .ok_or_else(|| de::Error::custom("a variant without its signature"))?;
+        match signature.as_str() {
+            "s" => seq.next_element_seed(BoundedStr {
+                max: MAX_NOTIFICATION_KEY_LEN,
+                what: "an action parameter",
+            }),
+            // Nesting is bounded by D-Bus (at most 64 variants deep).
+            "v" => Ok(seq.next_element_seed(TextVariant)?.flatten()),
+            _ => {
+                seq.next_element::<IgnoredAny>()?;
+                Ok(None)
             }
         }
-        Ok(WireIgnoredParameter)
     }
 }
 
@@ -448,12 +490,22 @@ mod tests {
             "quick-connect"
         );
         assert!(decode::<WireActionName>(&"a".repeat(MAX_ACTION_NAME_LEN + 1)).is_err());
-        decode::<WireIgnoredParameter>(&Vec::<Variant<'_>>::new())?;
-        decode::<WireIgnoredParameter>(&vec![Variant::from("work")])?;
-        assert!(
-            decode::<WireIgnoredParameter>(&vec![Variant::from(1_u32), Variant::from(2_u32)])
-                .is_err()
+        let parameter = |values: Vec<Variant<'_>>| {
+            decode::<WireActionParameter>(&values).map(|parameter| parameter.0)
+        };
+        assert_eq!(parameter(Vec::new())?, None);
+        assert_eq!(
+            parameter(vec![Variant::from("lost")])?.as_deref(),
+            Some("lost")
         );
+        let twice = Variant::Variant(Box::new(Variant::from("lost")));
+        assert_eq!(parameter(vec![twice])?.as_deref(), Some("lost"));
+        assert_eq!(parameter(vec![Variant::from(1_u32)])?, None);
+        let big = Variant::from(zbus::wire::Array::from(vec![1_u32; 1 << 20]));
+        assert_eq!(parameter(vec![big])?, None);
+        assert!(parameter(vec![Variant::from("lost"), Variant::from("more")]).is_err());
+        let long = "x".repeat(MAX_NOTIFICATION_KEY_LEN + 1);
+        assert!(parameter(vec![Variant::from(long)]).is_err());
         Ok(())
     }
 

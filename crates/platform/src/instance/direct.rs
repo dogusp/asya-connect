@@ -262,6 +262,10 @@ pub(super) trait Place: Sync {
 }
 
 /// Takes the name, or hands `request` to whoever has it (`None`), within `limit`.
+///
+/// Only an Asya Connect that was reached and recognised can be said to hang. Whoever has the name and
+/// was never reached (a pipe that always serves somebody else) may be any program, and that must not
+/// keep Asya Connect from starting: [`InstanceError::NameHeldByOther`].
 pub(super) async fn settle<P: Place>(
     place: &P,
     request: &ActivationRequest,
@@ -270,13 +274,17 @@ pub(super) async fn settle<P: Place>(
     let frame = encode(request)?;
     let by = Instant::now() + limit;
     let mut quitting = false;
+    let mut recognised = false;
     loop {
         if let Some(mine) = place.own().await? {
             return Ok(Some(mine));
         }
         let attempt = async {
             match place.reach().await? {
-                Some(stream) => Ok(ask(stream, &frame).await),
+                Some(stream) => {
+                    recognised = true;
+                    Ok(ask(stream, &frame).await)
+                }
                 None => Ok(None),
             }
         };
@@ -293,8 +301,10 @@ pub(super) async fn settle<P: Place>(
         if Instant::now() + LOOK_AGAIN >= by {
             return Err(if quitting {
                 InstanceError::StillQuitting { waited: limit }
-            } else {
+            } else if recognised {
                 InstanceError::NotResponding { waited: limit }
+            } else {
+                InstanceError::NameHeldByOther
             });
         }
         tokio::time::sleep(LOOK_AGAIN).await;
@@ -455,6 +465,29 @@ mod tests {
         let _mine = name.own().await?;
         let result = settle(&name, &open(&["ssh://h"]), SHORT).await.map(|_| ());
         assert!(matches!(result, Err(InstanceError::NotResponding { .. })));
+        Ok(())
+    }
+
+    /// A name that somebody has who can never be reached.
+    struct Unreachable;
+
+    impl Place for Unreachable {
+        type Mine = ();
+        type Stream = DuplexStream;
+
+        async fn own(&self) -> Result<Option<()>, InstanceError> {
+            Ok(None)
+        }
+
+        async fn reach(&self) -> Result<Option<DuplexStream>, InstanceError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_was_never_recognised_is_not_asya_connect() -> TestResult {
+        let result = settle(&Unreachable, &open(&["ssh://h"]), SHORT).await;
+        assert!(matches!(result, Err(InstanceError::NameHeldByOther)));
         Ok(())
     }
 

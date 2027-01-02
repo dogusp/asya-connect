@@ -2,7 +2,7 @@
 //!
 //! | Linux | Windows | macOS |
 //! | --- | --- | --- |
-//! | logind (`Lock`, `LockedHint`) and `org.freedesktop.ScreenSaver` | `WM_WTSSESSION_CHANGE` at the window | switching users (documented), the lock of the screen (not documented) |
+//! | logind (`Lock`, `LockedHint`) and `org.freedesktop.ScreenSaver` | `WM_WTSSESSION_CHANGE` at the window: locked, disconnected, signed out | switching users (documented), the lock of the screen (not documented) |
 //!
 //! **It is a convenience and no wall.** A desktop that says nothing, or a system that changes what is
 //! not documented, leaves the vault open; the vault's own time limit holds all the same. If nothing at

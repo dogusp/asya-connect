@@ -8,11 +8,28 @@
 //! token. Because it is the standard interface, a desktop that starts Asya Connect by D-Bus
 //! activation later talks to it the same way.
 //!
+//! # Clicks on notifications
+//!
+//! The Notification portal has two ways to tell of a click. An action whose name begins with `app.` is
+//! called on the application's own bus name (`ActivateAction`), with the action's target and a token that
+//! lets the window come to the front. Any other is a signal of the portal (`ActionInvoked`) to whoever
+//! sent the notification, which here is the portal helper. The first one is used
+//! ([`SHOW_NOTIFICATION`]): it is the same on every desktop (GNOME Shell, `xdg-desktop-portal-gtk` and
+//! Plasma each make that call themselves), inside a Flatpak and outside, and it reaches the process with
+//! the window without a word more between it and the helper.
+//!
+//! - Any program of the session can make that call, so it is believed no further than a click: it shows
+//!   what the notification with this key was about, and the key has to be one.
+//! - Outside a Flatpak the desktop knows our name because the helper registers it with the portal
+//!   (`org.freedesktop.host.portal.Registry`, since 1.20). An older portal knows it only if the desktop
+//!   started Asya Connect from its menu, and otherwise a click does nothing.
+//! - After Asya Connect has quit, a click does nothing: nothing starts it from the bus.
+//!
 //! zbus holds a whole message (up to the 128 MiB D-Bus allows) while it is decoded, but decoding
 //! never builds more than the limits of the parent module (the `wire` module). Calls are handled one
 //! at a time and in order, without awaiting.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -27,11 +44,13 @@ use super::{
     queue, stop_accepting,
 };
 use crate::bus::{DbusFailure, SessionBus};
-use crate::context::Context;
+use crate::context::{Clicks, Context};
+use crate::desktop::NotificationClick;
 use crate::peer::{self, Owner};
 use crate::text;
+use crate::values::NotificationKey;
 use crate::wire::{
-    ACTIVATION_TOKEN_KEY, STARTUP_ID_KEY, WireActionName, WireIgnoredParameter, WireLinks,
+    ACTIVATION_TOKEN_KEY, STARTUP_ID_KEY, WireActionName, WireActionParameter, WireLinks,
     WirePlatformData,
 };
 use crate::{APP_ID, OBJECT_PATH};
@@ -41,6 +60,10 @@ pub(super) const MAY_RUN_ALONE: bool = false;
 
 /// The D-Bus interface the running instance serves.
 pub const APPLICATION_INTERFACE: &str = "org.freedesktop.Application";
+
+/// The action that a click on a notification calls, with the notification's key. Notifications name it
+/// with `app.` before it.
+pub(crate) const SHOW_NOTIFICATION: &str = "show-notification";
 
 /// How many times [`claim`] tries again when the running instance went away or was quitting.
 const CLAIM_ATTEMPTS: usize = 3;
@@ -133,6 +156,7 @@ impl ServiceError {
 /// `org.freedesktop.Application`, served by the running instance.
 struct ApplicationInterface {
     accepting: Accepting,
+    clicks: Clicks,
 }
 
 impl ApplicationInterface {
@@ -151,6 +175,34 @@ impl ApplicationInterface {
             ))),
         })
     }
+
+    /// Passes a click on. If nobody listens for clicks the window comes to the front at least, which is
+    /// what a click means before anything else.
+    fn clicked(
+        &self,
+        target: Option<String>,
+        platform_data: PlatformData,
+    ) -> Result<(), ServiceError> {
+        let key = target.and_then(|key| NotificationKey::new(key).ok());
+        let Some(key) = key else {
+            return Err(ServiceError::invalid_args(format!(
+                "{SHOW_NOTIFICATION} takes the key of a notification"
+            )));
+        };
+        let quitting = self
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none();
+        if quitting {
+            return Err(ServiceError::quitting());
+        }
+        let click = NotificationClick { key, platform_data };
+        match self.clicks.send(click) {
+            Ok(()) => Ok(()),
+            Err(click) => self.queue(Request::Activate, click.platform_data),
+        }
+    }
 }
 
 // `spawn = false`: calls are handled one at a time, in order, on the connection's own task; the
@@ -167,13 +219,17 @@ impl ApplicationInterface {
         self.queue(Request::Open(uris.0), platform_data.0)
     }
 
-    /// Runs an action: only those of the allow-list, which is empty today.
+    /// Takes a click on a notification, or runs an action: only those of the allow-list, which is empty
+    /// today.
     fn activate_action(
         &self,
         action_name: WireActionName,
-        _parameter: WireIgnoredParameter,
+        parameter: WireActionParameter,
         platform_data: WirePlatformData,
     ) -> Result<(), ServiceError> {
+        if action_name.0 == SHOW_NOTIFICATION {
+            return self.clicked(parameter.0, platform_data.0);
+        }
         match Action::from_name(&action_name.0) {
             Some(action) => self.queue(Request::Action(action), platform_data.0),
             None => Err(ServiceError::invalid_args(format!(
@@ -192,7 +248,7 @@ pub(super) async fn claim(
 ) -> Result<Claim, InstanceError> {
     let bus = &context.bus;
     for _ in 0..CLAIM_ATTEMPTS {
-        if let Some(primary) = try_own(bus).await? {
+        if let Some(primary) = try_own(bus, &context.clicks).await? {
             return Ok(Claim::Primary(primary));
         }
         let dbus = zbus::fdo::DBusProxy::new(bus.connection())
@@ -263,7 +319,7 @@ async fn wait_for_new_owner(
 }
 
 /// Serves the interface and asks for the name; `None` when another process owns it.
-async fn try_own(bus: &SessionBus) -> Result<Option<Primary>, InstanceError> {
+async fn try_own(bus: &SessionBus, clicks: &Clicks) -> Result<Option<Primary>, InstanceError> {
     let connection = bus.connection();
     let (sender, events) = mpsc::channel(REQUEST_QUEUE_LEN);
     let watcher_sender = sender.clone();
@@ -275,6 +331,7 @@ async fn try_own(bus: &SessionBus) -> Result<Option<Primary>, InstanceError> {
             OBJECT_PATH,
             ApplicationInterface {
                 accepting: Arc::clone(&accepting),
+                clicks: clicks.clone(),
             },
         )
         .await

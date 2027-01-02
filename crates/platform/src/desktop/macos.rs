@@ -29,7 +29,7 @@ use objc2_user_notifications::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
-use super::{DesktopError, DesktopFailure, words};
+use super::{DesktopError, DesktopFailure, NotificationClick, words};
 use crate::context::Context;
 use crate::raw;
 use crate::values::{
@@ -40,8 +40,10 @@ use crate::values::{
 pub(super) const MISSING: &str = "macOS does this only for a program in its Applications folder or \
      another bundle, and this copy of Asya Connect is in none";
 
-/// How long opening a link, or showing a notification, may take.
+/// How long opening a link, showing a notification, or any answer of the main loop may take.
 const LIMIT: Duration = Duration::from_secs(30);
+/// How long a panel is waited for until the main loop is asked again whether it runs.
+const PULSE: Duration = Duration::from_secs(10);
 /// How long the user may take to say whether Asya Connect may notify.
 const PERMISSION_LIMIT: Duration = Duration::from_secs(300);
 
@@ -60,7 +62,7 @@ impl Desktop {
     pub(super) async fn start(
         _context: &Context,
         _parts: DesktopParts,
-        clicks: mpsc::Sender<NotificationKey>,
+        clicks: mpsc::Sender<NotificationClick>,
     ) -> Result<Self, DesktopError> {
         // Without a bundle there are no notifications, and nothing to hear from them.
         if let Ok(center) = m6_notification_center() {
@@ -78,8 +80,7 @@ impl Desktop {
         let panel = PanelGuard::default();
         let slot = Arc::clone(&panel.0);
         DispatchQueue::main().exec_async(move || m6_show_panel(&request, &slot, sender));
-        // Ended without an answer: the panel could not be shown.
-        let Some(paths) = answer.await.map_err(|_| DesktopFailure::Failed)? else {
+        let Some(paths) = while_it_lives(answer, main_loop_pulse, PULSE, LIMIT).await? else {
             return Ok(None);
         };
         let paths = paths
@@ -143,6 +144,41 @@ impl Desktop {
 }
 
 // --- The panel -----------------------------------------------------------------------------------
+
+/// Waits for an answer that only a person gives, so without a limit, but no longer than whoever shows
+/// the question lives: `pulse` asks it for a sign, `every` so often, which has to come within `limit`.
+/// Without that, a call would wait for ever once the program's main loop has ended.
+async fn while_it_lives<T>(
+    mut answer: oneshot::Receiver<T>,
+    pulse: impl Fn() -> oneshot::Receiver<()>,
+    every: Duration,
+    limit: Duration,
+) -> Result<T, DesktopFailure> {
+    loop {
+        tokio::select! {
+            biased;
+            // Ended without an answer: nothing could be shown.
+            answer = &mut answer => return answer.map_err(|_| DesktopFailure::Failed),
+            sign = timeout(limit, pulse()) => {
+                if !matches!(sign, Ok(Ok(()))) {
+                    return Err(DesktopFailure::TimedOut);
+                }
+            }
+        }
+        if let Ok(answer) = timeout(every, &mut answer).await {
+            return answer.map_err(|_| DesktopFailure::Failed);
+        }
+    }
+}
+
+/// Comes as soon as the main loop gets to it. An open panel does not keep it from that.
+fn main_loop_pulse() -> oneshot::Receiver<()> {
+    let (sender, sign) = oneshot::channel();
+    DispatchQueue::main().exec_async(move || {
+        let _ = sender.send(());
+    });
+    sign
+}
 
 /// Where the panel of one call is.
 #[derive(Default)]
@@ -319,4 +355,50 @@ fn m6_add_notification(
     });
     m6_notification_center()?.addNotificationRequest_withCompletionHandler(&request, Some(&done));
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(20);
+
+    fn living() -> oneshot::Receiver<()> {
+        let (sender, sign) = oneshot::channel();
+        let _ = sender.send(());
+        sign
+    }
+
+    #[tokio::test]
+    async fn a_person_may_think_for_long() {
+        let (sender, answer) = oneshot::channel();
+        let waiting = tokio::spawn(while_it_lives(answer, living, SHORT, SHORT));
+        // Many times both limits.
+        tokio::time::sleep(SHORT * 10).await;
+        assert!(!waiting.is_finished());
+        sender.send(7).unwrap();
+        assert_eq!(waiting.await.unwrap(), Ok(7));
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_main_loop_that_has_ended() {
+        let (_sender, answer) = oneshot::channel::<()>();
+        // Takes what it is asked and never gets to it.
+        let asked = Mutex::new(Vec::new());
+        let dead = || {
+            let (sender, sign) = oneshot::channel();
+            asked.lock().unwrap().push(sender);
+            sign
+        };
+        let waited = while_it_lives(answer, dead, SHORT, SHORT).await;
+        assert_eq!(waited, Err(DesktopFailure::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn a_panel_that_cannot_be_shown_is_a_failure() {
+        let (sender, answer) = oneshot::channel::<()>();
+        drop(sender);
+        let waited = while_it_lives(answer, living, SHORT, SHORT).await;
+        assert_eq!(waited, Err(DesktopFailure::Failed));
+    }
 }

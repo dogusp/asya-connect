@@ -141,6 +141,18 @@ impl WorkerProgram {
         &self.0.path
     }
 
+    /// The path a process is started by: resolved, without links. For a helper that is not confined
+    /// and so is not started by [`WorkerCommand`](crate::WorkerCommand).
+    pub fn start_path(&self) -> &Path {
+        &self.0.real
+    }
+
+    /// That `process`, which has not run yet, was started from the file that was checked. Ask before it
+    /// runs and before it gets anything.
+    pub fn runs_in(&self, process: BorrowedHandle<'_>) -> Result<(), SpawnError> {
+        w1_runs(process, &self.0.file)
+    }
+
     /// See [`w1_runs`].
     pub(crate) fn w1_runs_in(&self, process: &OwnedHandle) -> Result<(), SpawnError> {
         w1_runs(process.as_handle(), &self.0.file)

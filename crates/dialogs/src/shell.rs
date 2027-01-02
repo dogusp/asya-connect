@@ -6,7 +6,7 @@ use asya_connect_platform::values::{
     ChooserKind, ChosenFiles, FileChooserRequest, MAX_CHOSEN_FILES, OpenLinkRequest, ParentWindow,
     PortalPath,
 };
-use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::Foundation::{E_INVALIDARG, ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree,
@@ -195,7 +195,7 @@ fn path(item: &IShellItem) -> Option<String> {
 /// Opens a link in the user's browser. It is `http` or `https` and nothing else
 /// ([`asya_connect_platform::values::WebLink`]), so Windows never takes it for a program or a file.
 fn open(request: &OpenLinkRequest) -> Result<()> {
-    let link = HSTRING::from(request.link().as_str());
+    let link = argument(request.link().as_str())?;
     let mut asked = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // Done when the call returns, as this program ends then; and no window of its own about
@@ -211,9 +211,35 @@ fn open(request: &OpenLinkRequest) -> Result<()> {
     unsafe { ShellExecuteExW(&mut asked) }
 }
 
+/// The link as Windows gets it. Windows puts it between quotation marks on the command line of the
+/// browser, so one in the link would begin another argument, and a `\` at its end would take the mark's
+/// meaning away. [`asya_connect_platform::values::WebLink`] has neither; it is looked at once more where
+/// it matters.
+fn argument(link: &str) -> Result<HSTRING> {
+    if link.contains(['"', '\\']) || link.chars().any(|c| !c.is_ascii_graphic()) {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok(link.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_stays_one_argument() {
+        let link = "https://login.example.org/authorize?client_id=x&state=%22y";
+        assert!(argument(link).is_ok_and(|argument| argument.to_string() == link));
+        for bad in [
+            "https://example.org/\" --flag \"",
+            "https://example.org/\\",
+            "https://example.org/ --flag",
+            "https://example.org/\0",
+            "https://example.org/\u{201d}",
+        ] {
+            assert!(argument(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn what_was_chosen_is_checked_before_it_is_sent() {

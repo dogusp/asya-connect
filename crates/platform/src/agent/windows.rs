@@ -4,11 +4,12 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::io::AsHandle as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::time::Instant;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
@@ -19,7 +20,10 @@ pub(super) type Stream = NamedPipeClient;
 
 /// The agent of Windows' own OpenSSH; password managers take the same name over.
 const OPENSSH: &str = r"\\.\pipe\openssh-ssh-agent";
-/// How long to wait for a pipe that serves others at the moment.
+/// How long to wait for a pipe that serves others at the moment. Three places fit into the limit of
+/// [`super::connect`], so one that is always busy does not keep the next from being tried.
+const BUSY_LIMIT: Duration = Duration::from_millis(1500);
+/// How long until it is tried again.
 const BUSY: Duration = Duration::from_millis(50);
 
 pub(super) async fn connect(
@@ -32,14 +36,23 @@ pub(super) async fn connect(
         AgentAddress::OfTheUser => w6_pageant_pipe().ok(),
     };
     let places = places(which, variable, pageant).ok_or(AgentError::BadAddress)?;
+    first(&places, BUSY_LIMIT).await
+}
+
+/// The first place where an agent is that may be talked to. One that may not, or does not answer, does
+/// not keep the others from being tried; if there is none at all, its error is the answer.
+async fn first(places: &[PathBuf], busy: Duration) -> Result<NamedPipeClient, AgentError> {
+    let mut failed = None;
     for place in places {
-        match open(&place).await {
+        match open(place, busy).await {
             Ok(Some(pipe)) => return Ok(pipe),
             Ok(None) => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
         }
     }
-    Err(AgentError::NotRunning)
+    Err(failed.unwrap_or(AgentError::NotRunning))
 }
 
 /// Where to look, in this order. `None` when the configured place is no pipe.
@@ -64,16 +77,33 @@ fn places(
 }
 
 /// Whether a path names a pipe of this computer. OpenSSH's own files write it with `/` too.
-fn is_pipe(path: &std::path::Path) -> bool {
-    path.to_str().is_some_and(|path| {
-        let path = path.replace('/', r"\").to_ascii_lowercase();
-        path.strip_prefix(r"\\.\pipe\")
-            .is_some_and(|name| !name.is_empty())
-    })
+///
+/// Windows works out `.` and `..` in such a path before it opens it, so `\\.\pipe\..\UNC\host\pipe\x`
+/// is a pipe of another computer: Windows would sign in there as the user, and who owns the pipe would
+/// be that computer's word. So no part may be one of these, or empty, or anything that Windows could
+/// shorten to one (it takes dots and spaces off the end).
+fn is_pipe(path: &Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    let mut parts = path.split(['\\', '/']);
+    let prefix = [parts.next(), parts.next(), parts.next()] == [Some(""), Some(""), Some(".")]
+        && parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("pipe"));
+    let mut named = false;
+    prefix
+        && parts.all(|part| {
+            named = true;
+            !part.trim_matches(['.', ' ']).is_empty()
+        })
+        && named
 }
 
-/// Opens a pipe; `None` when there is none of that name.
-async fn open(place: &std::path::Path) -> Result<Option<NamedPipeClient>, AgentError> {
+/// Opens a pipe; `None` when there is none of that name. Waits at most `busy` for one that serves
+/// others.
+async fn open(place: &Path, busy: Duration) -> Result<Option<NamedPipeClient>, AgentError> {
+    let by = Instant::now() + busy;
     let pipe = loop {
         match ClientOptions::new()
             .security_qos_flags(SECURITY_IDENTIFICATION)
@@ -81,7 +111,12 @@ async fn open(place: &std::path::Path) -> Result<Option<NamedPipeClient>, AgentE
         {
             Ok(pipe) => break pipe,
             Err(error) if is(&error, ERROR_FILE_NOT_FOUND) => return Ok(None),
-            Err(error) if is(&error, ERROR_PIPE_BUSY) => tokio::time::sleep(BUSY).await,
+            Err(error) if is(&error, ERROR_PIPE_BUSY) => {
+                if Instant::now() + BUSY > by {
+                    return Err(AgentError::TimedOut);
+                }
+                tokio::time::sleep(BUSY).await;
+            }
             Err(error) => return Err(AgentError::Io(error)),
         }
     };
@@ -140,8 +175,6 @@ fn pageant_name(user: &str, encrypted: &[u8]) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::super::connect;
@@ -164,7 +197,46 @@ mod tests {
         assert_eq!(at("//./pipe/x"), Some(vec![PathBuf::from("//./pipe/x")]));
         assert_eq!(at(r"C:\agent"), None);
         assert_eq!(at(r"\\server\pipe\x"), None);
-        assert!(!is_pipe(Path::new(r"\\.\pipe\")));
+    }
+
+    #[test]
+    fn a_pipe_of_another_computer_is_no_place() {
+        for pipe in [
+            r"\\.\pipe\x",
+            "//./pipe/x",
+            r"\\.\PIPE\openssh-ssh-agent",
+            r"\\.\pipe\folder\x",
+            r"\\.\pipe\.hidden..x",
+        ] {
+            assert!(is_pipe(Path::new(pipe)), "{pipe}");
+        }
+        for other in [
+            r"\\.\pipe\..\UNC\host\pipe\x",
+            "//./pipe/../UNC/host/pipe/x",
+            r"\\.\pipe/..\UNC/host\pipe/x",
+            r"\\.\pipe\x\..\..\UNC\host\pipe\x",
+            r"\\.\pipe\.. \UNC\host\pipe\x",
+            r"\\.\pipe\...\UNC\host\pipe\x",
+            r"\\.\pipe\.\x",
+            r"\\.\pipe\\x",
+            r"\\.\pipe\x\",
+            r"\\.\pipe\x\..",
+            r"\\.\pipe\",
+            r"\\.\pipe",
+            r"\\.\UNC\host\pipe\x",
+            r"\\.\C:\agent",
+            r"\\host\pipe\x",
+            r"\\?\pipe\x",
+            r"\.\pipe\x",
+            "",
+        ] {
+            assert!(!is_pipe(Path::new(other)), "{other}");
+            // Neither where a connection names it nor in the variable.
+            let at = AgentAddress::At(other.into());
+            assert_eq!(places(&at, None, None), None, "{other}");
+            let found = places(&AgentAddress::OfTheUser, Some(other.into()), None);
+            assert_eq!(found, Some(vec![PathBuf::from(OPENSSH)]), "{other}");
+        }
     }
 
     #[test]
@@ -199,6 +271,31 @@ mod tests {
         let mut asked = [0; 3];
         agent.read_exact(&mut asked).await?;
         assert_eq!(&asked, b"ask");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_place_that_fails_does_not_keep_the_next_from_being_tried() -> TestResult {
+        let name = |which: &str| {
+            PathBuf::from(format!(
+                r"\\.\pipe\asya-connect-test-agent-{}-{which}",
+                std::process::id()
+            ))
+        };
+        let user = raw::own_user()?;
+        let pipe = |path: &Path| raw::user_pipe(&path.to_string_lossy(), &user, true);
+        let (busy, good) = (name("busy"), name("good"));
+        // Its only end is taken, and stays so.
+        let _server = pipe(&busy)?;
+        let _taken = ClientOptions::new().open(&busy)?;
+        let short = Duration::from_millis(120);
+
+        let alone = first(&[busy.clone(), good.clone()], short).await;
+        assert!(matches!(alone, Err(AgentError::TimedOut)), "{alone:?}");
+        let _agent = pipe(&good)?;
+        assert!(first(&[busy, good.clone()], short).await.is_ok());
+        let none = first(&[name("none")], short).await;
+        assert!(matches!(none, Err(AgentError::NotRunning)), "{none:?}");
         Ok(())
     }
 }

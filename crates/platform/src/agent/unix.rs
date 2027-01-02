@@ -1,4 +1,6 @@
-//! Linux and macOS: a socket.
+//! Linux and macOS: a socket. Who listens at its other end is asked before anything is sent: the user,
+//! or root, as for the socket of systemd or of a forwarded agent. Where a user namespace hides root
+//! (a Flatpak), root's agent looks like nobody's and is refused.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -24,12 +26,23 @@ pub(super) async fn connect(
     if !path.is_absolute() {
         return Err(AgentError::BadAddress);
     }
-    UnixStream::connect(&path)
+    let stream = UnixStream::connect(&path)
         .await
         .map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::ConnectionRefused => AgentError::NotRunning,
             _ => AgentError::Io(error),
-        })
+        })?;
+    let peer = stream.peer_cred().map_err(AgentError::Io)?.uid();
+    if is_trusted(peer, rustix::process::geteuid().as_raw()) {
+        Ok(stream)
+    } else {
+        Err(AgentError::NotTrusted)
+    }
+}
+
+/// Whether the program of this user may be our user's agent. Root can read every key anyway.
+fn is_trusted(peer: u32, user: u32) -> bool {
+    peer == user || peer == 0
 }
 
 #[cfg(test)]
@@ -62,6 +75,16 @@ mod tests {
             assert_eq!(&asked, b"yes");
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_the_user_and_root_are_trusted() {
+        assert!(is_trusted(1000, 1000));
+        assert!(is_trusted(0, 1000));
+        assert!(!is_trusted(1001, 1000));
+        // Whom a user namespace does not know.
+        assert!(!is_trusted(65534, 1000));
+        assert!(!is_trusted(1000, 0));
     }
 
     #[tokio::test]

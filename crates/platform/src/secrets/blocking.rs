@@ -26,10 +26,12 @@ pub(super) trait Slots: Send + Sync + 'static {
         prompting: Prompting,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError>;
 
-    /// Puts the secret in the place of what is under `key`.
+    /// Puts the secret in the place of what is under `key`. [`SecretStoreError::OldRemains`] when it
+    /// is there and only the clearing up failed.
     fn write(&self, key: &SecretKey, label: &str, secret: &[u8]) -> Result<(), SecretStoreError>;
 
-    /// Removes what is under `key`; whether there was something.
+    /// Removes everything under `key`, also what `read` does not give (the rest of an older secret);
+    /// whether there was a secret.
     fn remove(&self, key: &SecretKey, prompting: Prompting) -> Result<bool, SecretStoreError>;
 
     /// Unlocks the place where `write` writes, asking the user if it has to.
@@ -54,10 +56,11 @@ struct Turn {
 }
 
 impl<S: Slots> Blocking<S> {
-    pub(super) fn new(slots: S) -> Self {
+    /// Stores with the same `busy` take turns with each other too.
+    pub(super) fn new(slots: S, busy: Arc<Mutex<()>>) -> Self {
         Self {
             slots: Arc::new(slots),
-            busy: Arc::default(),
+            busy,
             quiet: QUIET_LIMIT,
             prompt: PROMPT_LIMIT,
         }
@@ -107,7 +110,12 @@ impl<S: Slots> Blocking<S> {
         let label = asya_connect_model::sanitize_line(label);
         let (_, result) = self
             .run(turn, move |slots| slots.write(&key, &label, &secret))
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // The thread is still at it.
+                SecretStoreError::TimedOut => SecretStoreError::StillStoring,
+                other => other,
+            })?;
         result
     }
 
@@ -155,7 +163,8 @@ impl<S: Slots> Blocking<S> {
             .run(turn, move |slots| slots.read(&reading, prompting))
             .await?;
         match found {
-            Ok(None) => return Ok(false),
+            // There is no secret, but there may be the rest of one, which is nobody's choice.
+            Ok(None) => {}
             Ok(Some(secret)) => {
                 if !which(Ok(&secret)) {
                     return Ok(false);
@@ -197,6 +206,8 @@ mod tests {
         locked: StdMutex<bool>,
         /// Labels as they came.
         labels: StdMutex<Vec<String>>,
+        /// How often everything under a key was removed.
+        removals: StdMutex<usize>,
         /// While `true`, whoever may ask the user waits.
         asking: StdMutex<bool>,
         answered: Condvar,
@@ -259,6 +270,7 @@ mod tests {
 
         fn remove(&self, key: &SecretKey, prompting: Prompting) -> Result<bool, SecretStoreError> {
             self.gate(prompting)?;
+            *self.removals.lock().unwrap() += 1;
             Ok(self.held.lock().unwrap().remove(&Self::name(key)).is_some())
         }
 
@@ -268,10 +280,14 @@ mod tests {
     }
 
     fn store() -> Blocking<Fake> {
+        store_beside(Arc::default())
+    }
+
+    fn store_beside(busy: Arc<Mutex<()>>) -> Blocking<Fake> {
         Blocking {
             quiet: Duration::from_millis(50),
             prompt: Duration::from_millis(200),
-            ..Blocking::new(Fake::default())
+            ..Blocking::new(Fake::default(), busy)
         }
     }
 
@@ -311,7 +327,27 @@ mod tests {
         store.store(&key(), "Vault", b"old").await?;
         assert!(store.delete(&key(), revoked, Prompting::Never).await?);
         assert!(store.load(&key(), Prompting::Never).await?.is_none());
-        assert!(!store.delete(&key(), |_| true, Prompting::Never).await?);
+        let removals = || *store.slots.removals.lock().unwrap();
+        let before = removals();
+        // Nothing to read: `which` is not asked, and the rest of an older secret goes all the same.
+        assert!(!store.delete(&key(), |_| false, Prompting::Never).await?);
+        assert_eq!(removals(), before + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stores_that_share_their_turns_never_meet() -> TestResult {
+        let busy = Arc::default();
+        let (asking, quiet) = (store_beside(Arc::clone(&busy)), store_beside(busy));
+        *asking.slots.locked.lock().unwrap() = true;
+        *asking.slots.asking.lock().unwrap() = true;
+        let stored = asking.store(&key(), "Vault", b"x").await;
+        assert!(matches!(stored, Err(SecretStoreError::StillStoring)));
+        // The other store is not locked, but somebody is being asked at the first one.
+        let read = quiet.load(&key(), Prompting::Never).await;
+        assert!(matches!(read, Err(SecretStoreError::Locked)));
+        asking.slots.answer();
+        assert!(quiet.load(&key(), Prompting::Allowed).await?.is_none());
         Ok(())
     }
 
@@ -357,7 +393,8 @@ mod tests {
         *store.slots.locked.lock().unwrap() = true;
         *store.slots.asking.lock().unwrap() = true;
         let stored = store.store(&key(), "Vault", b"x").await;
-        assert!(matches!(stored, Err(SecretStoreError::TimedOut)));
+        // The caller is told that it may still come.
+        assert!(matches!(stored, Err(SecretStoreError::StillStoring)));
         // The prompt is still there, so nobody else goes near the store.
         let read = store.load(&key(), Prompting::Never).await;
         assert!(matches!(read, Err(SecretStoreError::Locked)));

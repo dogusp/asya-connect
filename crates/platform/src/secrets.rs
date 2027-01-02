@@ -153,6 +153,19 @@ pub enum SecretStoreError {
     /// The store did not answer, or the user did not answer it, in time.
     #[error("the keyring did not answer in time")]
     TimedOut,
+    /// The store did not answer in time while it was storing, and that cannot be called back: if it, or
+    /// the user, answers later, the secret is stored after all. Whoever gives the secret up deletes it.
+    #[error("the keyring did not answer in time; the secret may still be stored when it does")]
+    StillStoring,
+    /// The secret was stored and counts, but what it replaced could not be taken away: another program
+    /// may still be able to read the older one. The next [`store`](SecretStore::store) and
+    /// [`delete`](SecretStore::delete) try again.
+    #[error("the secret was stored, but the older one it replaces could not be removed")]
+    OldRemains {
+        /// What the system said.
+        #[source]
+        source: Cause,
+    },
     /// The store answered something that makes no sense.
     #[error("the keyring answered something unexpected")]
     InvalidAnswer,
@@ -212,8 +225,9 @@ impl SecretStore {
     ///
     /// # Errors
     ///
-    /// [`SecretStoreError`]. After [`TimedOut`](SecretStoreError::TimedOut) it may have been stored,
-    /// or on macOS still be.
+    /// [`SecretStoreError`]. After [`TimedOut`](SecretStoreError::TimedOut) on Linux it may have been
+    /// stored; after [`StillStoring`](SecretStoreError::StillStoring) it may be stored later; after
+    /// [`OldRemains`](SecretStoreError::OldRemains) it is stored.
     pub async fn store(
         &self,
         key: &SecretKey,
