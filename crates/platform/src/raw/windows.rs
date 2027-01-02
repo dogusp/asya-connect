@@ -40,8 +40,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTSRegisterSessionNotification,
-    WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+    WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
@@ -659,6 +660,46 @@ pub(crate) fn session_messages(number: NonZeroU32, wanted: bool) -> io::Result<(
     })
 }
 
+/// What Windows says of this process's session now: its state (`WTSActive` and others) and its flags
+/// (`WTS_SESSIONSTATE_LOCK` and others).
+pub(crate) fn session_state() -> io::Result<(i32, i32)> {
+    /// The system's memory with the answer.
+    struct Answer(*mut u16);
+
+    impl Drop for Answer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: what the call below gave, once and not used after this.
+                unsafe { WTSFreeMemory(self.0.cast()) };
+            }
+        }
+    }
+
+    let mut answer = Answer(null_mut());
+    let mut size = 0;
+    // SAFETY: this computer, this session, and places for the answer and its size.
+    check(unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut answer.0,
+            &mut size,
+        )
+    })?;
+    if answer.0.is_null() || (size as usize) < size_of::<WTSINFOEXW>() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: there are as many bytes as the structure has, and any bytes are one: it is numbers only.
+    let info = unsafe { answer.0.cast::<WTSINFOEXW>().read_unaligned() };
+    if info.Level != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: the union has this one member, and the level says that it is the one.
+    let session = unsafe { info.Data.WTSInfoExLevel1 };
+    Ok((session.SessionState, session.SessionFlags))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
@@ -762,6 +803,14 @@ pub(crate) mod tests {
         assert!(has_ended(&helper.process));
         helper.end();
         Ok(())
+    }
+
+    #[test]
+    fn windows_says_something_of_the_session() {
+        // What, depends on how this runs (over ssh nobody sits at it). W6 locks the screen.
+        let (state, flags) = session_state().unwrap();
+        assert!((0..=9).contains(&state), "{state}");
+        assert!((-1..=1).contains(&flags), "{flags}");
     }
 
     #[test]

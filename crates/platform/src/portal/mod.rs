@@ -62,8 +62,9 @@ pub use protocol::{
 };
 pub use values::{
     ActivationToken, ChooserKind, ChosenFiles, DbusErrorName, FileChooserRequest, FileFilter,
-    FilterPattern, Notification, NotificationKey, NotificationPriority, OpenLinkRequest,
-    ParentWindow, PortalError, PortalFailure, PortalPath, ValueError, ValueProblem, WebLink,
+    FilterPattern, Notification, NotificationKey, NotificationPriority, NotificationTopic,
+    OpenLinkRequest, ParentWindow, PortalError, PortalFailure, PortalPath, ValueError,
+    ValueProblem, WebLink,
 };
 
 /// The most calls that may wait for their answers at once. A file chooser waits for the user,

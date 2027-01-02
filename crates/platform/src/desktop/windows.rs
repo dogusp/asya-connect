@@ -416,6 +416,7 @@ fn content(notification: &Notification) -> windows::core::Result<XmlDocument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::values::NotificationTopic;
 
     #[test]
     fn a_window_is_switched_on_by_its_last_helper_only() {
@@ -455,7 +456,7 @@ mod tests {
     #[test]
     fn a_notifications_text_stays_text() -> Result<(), Box<dyn std::error::Error>> {
         let notification = Notification::new(
-            NotificationKey::new("transfer")?,
+            NotificationKey::new(NotificationTopic::Transfer)?,
             "Upload \"done\" <b>",
             "one & two\n</text><image src='x'/>",
             NotificationPriority::Normal,

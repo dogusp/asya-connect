@@ -113,7 +113,7 @@ async fn windows_shows_a_dialog_a_link_and_a_toast() {
     use asya_connect_platform::desktop::{DesktopParts, DesktopServices};
     use asya_connect_platform::values::{
         ChooserKind, FileChooserRequest, Notification, NotificationKey, NotificationPriority,
-        OpenLinkRequest, WebLink,
+        NotificationTopic, OpenLinkRequest, WebLink,
     };
 
     if !live() {
@@ -144,7 +144,7 @@ async fn windows_shows_a_dialog_a_link_and_a_toast() {
         .unwrap();
     // `Missing` where Asya Connect was never installed: then there is no shortcut.
     let notification = Notification::new(
-        NotificationKey::new("live-test").unwrap(),
+        NotificationKey::new(NotificationTopic::Transfer).unwrap(),
         "Asya Connect",
         "A test <b>notification</b>",
         NotificationPriority::Normal,

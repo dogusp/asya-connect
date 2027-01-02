@@ -13,9 +13,9 @@ use asya_connect_ipc::{
 use asya_connect_platform::appearance::{ColorScheme, Contrast};
 use asya_connect_platform::portal::{
     CallError, ChooserKind, ClientStartError, ClientTimeouts, FileChooserRequest, FromHelper,
-    HelperEnd, Notification, NotificationKey, NotificationPriority, PROTOCOL_VERSION, PortalClient,
-    PortalEvent, PortalEvents, Registration, ToHelper, WireAnswer, WireAppearance,
-    WireAppearanceStart,
+    HelperEnd, Notification, NotificationKey, NotificationPriority, NotificationTopic,
+    PROTOCOL_VERSION, PortalClient, PortalEvent, PortalEvents, Registration, ToHelper, WireAnswer,
+    WireAppearance, WireAppearanceStart,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -153,7 +153,7 @@ async fn files_for_a_notification_end_the_helper() -> TestResult {
     let (channel, thread) = fake_helper(answer_first_call(path_answer(&["/etc/x"])?))?;
     let (client, mut events) = start(channel).await?;
     let notification = Notification::new(
-        NotificationKey::new("k")?,
+        NotificationKey::new(NotificationTopic::Transfer)?,
         "Title",
         "",
         NotificationPriority::Normal,

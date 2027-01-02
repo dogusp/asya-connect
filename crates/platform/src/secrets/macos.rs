@@ -10,7 +10,12 @@
 //! under our name that everybody may read, and wait for the secret. So every secret goes into an entry
 //! of its own, whose list names only this program, and only then the older ones are removed. An entry
 //! is found by its service, which says what the secret is for; its account is a number, and the highest
-//! one counts. So a crash in between leaves the old secret or the new one, never none.
+//! one counts. So a crash in between leaves the old secret or the new one, never none
+//! ([`super::numbered`], with what holds when another Asya Connect stores at the same time).
+//!
+//! **An entry whose account is no number of ours is left alone**: it is never read, so it is never one of
+//! ours, and it may not even be possible to name it. The old keychain may take an empty account for
+//! "any", and then removing that one would remove them all.
 //!
 //! What it cannot do:
 //!
@@ -19,18 +24,18 @@
 //!   background is [`SecretStoreError::Locked`].
 //! - What the user allowed other programs for an entry, or for an older Asya Connect, is gone when the
 //!   secret is replaced.
-//! - Another program can still add an entry that we then read. It gains a secret of its own making and
-//!   none of ours.
-//! - It has one secret under a key. Only the default keychain is read: after the user made another one
+//! - Another program can still add an entry that we then read, or are asked about when it does not let
+//!   us. It gains a secret of its own making and none of ours.
+//! - Only the default keychain is read: after the user made another one
 //!   the default, what is in the old one is not found and not deleted.
 //! - A question that the user leaves open longer than five minutes cannot be taken back: we stop
 //!   waiting, and a later answer still counts.
 //! - Whether questions may be asked is one setting of the whole process. Nothing else in the main
-//!   process uses the keychain, and the calls of all stores here come one after the other.
+//!   process uses the keychain, and the calls of all stores come one after the other
+//!   ([`super::blocking`]).
 //! - What the system's own libraries copy of a secret is freed, and not wiped.
 
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
 
 use core_foundation::data::CFData;
 use security_framework::base::Error;
@@ -38,10 +43,10 @@ use security_framework::item::{
     ItemAddOptions, ItemAddValue, ItemClass, ItemSearchOptions, Limit, Location,
 };
 use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
-use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-use super::blocking::{Blocking, Slots};
+use super::blocking::{Blocking, Found, Slots};
+use super::numbered::{self, Entries};
 use super::{Prompting, SecretKey, SecretStoreError, StoredSecrets};
 use crate::context::Context;
 
@@ -51,9 +56,6 @@ pub(super) const UNAVAILABLE: &str = "the keychain does not answer in this sessi
 
 /// `kSecAttrAccount`, the key of the account among the attributes of an entry.
 const ACCOUNT: &str = "acct";
-
-/// How many entries under one service are removed at once. There is one, or two after a crash.
-const MAX_ENTRIES: usize = 256;
 
 /// `SecBase.h`. The names are Apple's, without their prefix.
 mod code {
@@ -68,10 +70,6 @@ mod code {
     pub(super) const INTERACTION_REQUIRED: i32 = -25315;
 }
 
-/// One turn for all stores of this process, as [`m5_without_questions`] is a setting of the process: a
-/// store beside another would switch questions off under it, or on.
-static TURNS: LazyLock<Arc<Mutex<()>>> = LazyLock::new(Arc::default);
-
 #[derive(Debug)]
 pub(super) struct Store(Blocking<Keychain>);
 
@@ -84,11 +82,10 @@ struct Keychain {
 
 impl Store {
     pub(super) async fn open(context: &Context) -> Result<Self, SecretStoreError> {
-        let keychain = Keychain {
+        Ok(Self(Blocking::new(Keychain {
             file: None,
             suffix: context.suffix.to_string(),
-        };
-        Ok(Self(Blocking::new(keychain, Arc::clone(&TURNS))))
+        })))
     }
 
     pub(super) async fn store(
@@ -178,62 +175,63 @@ impl Keychain {
         .map_err(sort)
     }
 
-    /// The accounts of all entries under `service`, whoever made them. Only names are read, for which
-    /// the system asks nothing.
-    fn accounts(keychain: &SecKeychain, service: &str) -> Result<Vec<String>, SecretStoreError> {
+    /// The entries of one secret.
+    fn entries(
+        &self,
+        key: &SecretKey,
+        label: &str,
+        prompting: Prompting,
+    ) -> Result<OfOneSecret, SecretStoreError> {
+        Ok(OfOneSecret {
+            quiet: m5_without_questions(prompting)?,
+            keychain: self.open()?,
+            service: service(key, &self.suffix),
+            label: label.to_owned(),
+        })
+    }
+}
+
+/// The entries under one service.
+struct OfOneSecret {
+    keychain: SecKeychain,
+    service: String,
+    /// What Apple's own program shows for a new one.
+    label: String,
+    /// While it is there the user is asked nothing.
+    quiet: Option<KeychainUserInteractionLock>,
+}
+
+impl OfOneSecret {
+    fn search(&self) -> ItemSearchOptions {
         let mut search = ItemSearchOptions::new();
         search
-            .keychains(std::slice::from_ref(keychain))
+            .keychains(std::slice::from_ref(&self.keychain))
             .class(ItemClass::generic_password())
-            .service(service)
-            .load_attributes(true)
-            .limit(Limit::All);
+            .service(&self.service);
+        search
+    }
+}
+
+impl Entries for OfOneSecret {
+    /// Whoever made them. Only names are read, for which the system asks nothing.
+    fn list(&self) -> Result<Vec<u64>, SecretStoreError> {
+        let mut search = self.search();
+        search.load_attributes(true).limit(Limit::All);
         match search.search() {
             Ok(found) => Ok(found
                 .iter()
-                .filter_map(|entry| entry.simplify_dict()?.remove(ACCOUNT))
+                .filter_map(|entry| number(&entry.simplify_dict()?.remove(ACCOUNT)?))
                 .collect()),
             Err(error) if error.code() == code::ITEM_NOT_FOUND => Ok(Vec::new()),
             Err(error) => Err(sort(error)),
         }
     }
 
-    /// Removes the entries under `service`: those with `account`, or all. Whether there was one.
-    fn clear(keychain: &SecKeychain, service: &str, account: Option<&str>) -> Result<bool, Error> {
-        let mut search = ItemSearchOptions::new();
-        search
-            .keychains(std::slice::from_ref(keychain))
-            .class(ItemClass::generic_password())
-            .service(service);
-        if let Some(account) = account {
-            search.account(account);
-        }
-        let mut any = false;
-        // One call may take one entry or all of them, so it is called until there is none.
-        for _ in 0..MAX_ENTRIES {
-            match search.delete() {
-                Ok(()) => any = true,
-                Err(error) if error.code() == code::ITEM_NOT_FOUND => return Ok(any),
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Error::from_code(code::DUPLICATE_ITEM))
-    }
-}
-
-impl Slots for Keychain {
-    fn read(
-        &self,
-        key: &SecretKey,
-        prompting: Prompting,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
-        let _quiet = m5_without_questions(prompting)?;
-        let (keychain, service) = (self.open()?, service(key, &self.suffix));
-        let accounts = Self::accounts(&keychain, &service)?;
-        let Some(latest) = accounts.iter().filter_map(|name| number(name)).max() else {
-            return Ok(None);
-        };
-        match keychain.find_generic_password(&service, &account(latest)) {
+    fn get(&self, number: u64) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
+        let found = self
+            .keychain
+            .find_generic_password(&self.service, &account(number));
+        match found {
             Ok((secret, _item)) if secret.len() > MAX_SECRET_BYTES => {
                 Err(SecretStoreError::TooLarge)
             }
@@ -243,41 +241,74 @@ impl Slots for Keychain {
         }
     }
 
-    fn write(&self, key: &SecretKey, label: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
-        let (keychain, service) = (self.open()?, service(key, &self.suffix));
-        let older = Self::accounts(&keychain, &service)?;
-        let latest = older.iter().filter_map(|name| number(name)).max();
-        // No count of ours gets there: another program made that entry. Deleting under this key
-        // clears it away.
-        let next = latest
-            .unwrap_or_default()
-            .checked_add(1)
-            .ok_or(SecretStoreError::Damaged)?;
+    fn add(&self, number: u64, secret: &[u8]) -> Result<bool, SecretStoreError> {
         let mut options = ItemAddOptions::new(ItemAddValue::Data {
             class: ItemClass::generic_password(),
             data: CFData::from_buffer(secret),
         });
         options
-            .set_service(&service)
-            .set_account_name(account(next))
-            .set_label(label)
-            .set_location(Location::FileKeychain(keychain.clone()));
-        // Adds or fails: if somebody has this very number by now, that entry stays as it is and the
-        // secret does not go into it.
-        options.add().map_err(sort)?;
-        for account in &older {
-            Self::clear(&keychain, &service, Some(account)).map_err(|error| {
-                SecretStoreError::OldRemains {
-                    source: error.into(),
-                }
-            })?;
+            .set_service(&self.service)
+            .set_account_name(account(number))
+            .set_label(&self.label)
+            .set_location(Location::FileKeychain(self.keychain.clone()));
+        match options.add() {
+            Ok(()) => Ok(true),
+            // That entry stays as it is, and the secret does not go into it.
+            Err(error) if error.code() == code::DUPLICATE_ITEM => Ok(false),
+            Err(error) => Err(sort(error)),
+        }
+    }
+
+    fn remove(&self, number: u64) -> Result<bool, SecretStoreError> {
+        let mut search = self.search();
+        // Never empty, which could mean every account.
+        search.account(&account(number));
+        match search.delete() {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == code::ITEM_NOT_FOUND => Ok(false),
+            Err(error) => Err(sort(error)),
+        }
+    }
+
+    fn ask_no_more(&mut self) -> Result<(), SecretStoreError> {
+        if self.quiet.is_none() {
+            self.quiet = m5_without_questions(Prompting::Never)?;
         }
         Ok(())
     }
+}
 
-    fn remove(&self, key: &SecretKey, prompting: Prompting) -> Result<bool, SecretStoreError> {
-        let _quiet = m5_without_questions(prompting)?;
-        Self::clear(&self.open()?, &service(key, &self.suffix), None).map_err(sort)
+impl Slots for Keychain {
+    /// Its number.
+    type Entry = u64;
+
+    fn read(
+        &self,
+        key: &SecretKey,
+        prompting: Prompting,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
+        numbered::read(&self.entries(key, "", prompting)?)
+    }
+
+    fn read_all(
+        &self,
+        key: &SecretKey,
+        prompting: Prompting,
+    ) -> Result<Found<u64>, SecretStoreError> {
+        numbered::read_all(&mut self.entries(key, "", prompting)?)
+    }
+
+    fn write(&self, key: &SecretKey, label: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
+        numbered::write(&self.entries(key, label, Prompting::Allowed)?, secret)
+    }
+
+    fn remove(
+        &self,
+        key: &SecretKey,
+        chosen: Vec<u64>,
+        prompting: Prompting,
+    ) -> Result<bool, SecretStoreError> {
+        numbered::remove(&self.entries(key, "", prompting)?, &chosen)
     }
 
     fn unlock(&self) -> Result<(), SecretStoreError> {
@@ -300,10 +331,14 @@ fn sort(error: Error) -> SecretStoreError {
 mod tests {
     use std::path::Path;
     use std::process::Command;
+    use std::time::Duration;
 
     use security_framework::os::macos::keychain::CreateOptions;
+    use tokio::time::timeout;
 
+    use super::super::SecretStore;
     use super::*;
+    use crate::PlatformContext;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -314,11 +349,41 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let file = folder.path().join("test.keychain");
         CreateOptions::new().password(PASSWORD).create(&file)?;
-        let keychain = Keychain {
-            file: Some(file),
+        Ok((folder, Store(Blocking::new(at(&file)))))
+    }
+
+    fn at(file: &Path) -> Keychain {
+        Keychain {
+            file: Some(file.to_owned()),
             suffix: "-test".to_owned(),
-        };
-        Ok((folder, Store(Blocking::new(keychain, Arc::clone(&TURNS)))))
+        }
+    }
+
+    /// The accounts of all entries, as another program sees them.
+    fn accounts(file: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let text = security(&["dump-keychain"], file)?;
+        let mut accounts: Vec<String> = text
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix(r#""acct"<blob>="#))
+            .map(|account| account.trim_matches('"').to_owned())
+            .collect();
+        accounts.sort();
+        Ok(accounts)
+    }
+
+    /// Another program adds an entry that every program may read.
+    fn bait(file: &Path, service: &str, account: &str) -> TestResult {
+        let add = [
+            "add-generic-password",
+            "-A",
+            "-s",
+            service,
+            "-a",
+            account,
+            "-w",
+            "bait",
+        ];
+        security(&add, file).map(|_| ())
     }
 
     /// Runs the system's own `security` on the test's keychain; what it printed.
@@ -415,33 +480,26 @@ mod tests {
         let file = folder.path().join("test.keychain");
         let key = SecretKey::vault_token("https://vault.example:8200", None);
         let service = service(&key, "-test");
-        // Another program was there first, with the number we would take, one far above it, and a name
-        // of its own; `-A` lets every program read them.
-        for account in [account(1), account(7), "somebody".to_owned()] {
-            let add = [
-                "add-generic-password",
-                "-A",
-                "-s",
-                &service,
-                "-a",
-                &account,
-                "-w",
-                "bait",
-            ];
-            security(&add, &file)?;
+        // Another program was there first, with the number we would take, one far above it, a name of its
+        // own, and none at all; every program may read them.
+        for account in [&*account(1), &*account(7), "somebody", ""] {
+            bait(&file, &service, account)?;
         }
-        assert_eq!(open_to_all(&file)?, [true; 3]);
+        assert_eq!(open_to_all(&file)?, [true; 4]);
 
         store.store(&key, "Vault", b"made-up secret").await?;
-        // Theirs are gone, and ours is another one, for this program alone.
-        assert_eq!(open_to_all(&file)?, [false]);
-        let accounts = Keychain::accounts(&SecKeychain::open(&file)?, &service)?;
-        assert_eq!(accounts, [account(8)]);
+        // Those with a number are gone, and ours is another one, for this program alone. The others are
+        // none of our business; above all, removing one without a name did not remove ours.
+        assert_eq!(accounts(&file)?, ["", &*account(8), "somebody"]);
+        let open = open_to_all(&file)?;
+        assert_eq!(open.iter().filter(|open| !**open).count(), 1, "{open:?}");
         let read = store.load(&key, Prompting::Never).await?;
         assert_eq!(
             read.as_deref().map(Vec::as_slice),
             Some(b"made-up secret".as_slice())
         );
+        assert!(store.delete(&key, |_| true, Prompting::Never).await?);
+        assert_eq!(accounts(&file)?, ["", "somebody"]);
         Ok(())
     }
 
@@ -462,38 +520,45 @@ mod tests {
         newer.add()?;
         let read = store.load(&key, Prompting::Never).await?;
         assert_eq!(read.as_deref().map(Vec::as_slice), Some(b"new".as_slice()));
-        // Deleting leaves neither.
+        // Both are shown, so that both can be revoked, and only what was chosen goes.
+        let all = store.load_all(&key, Prompting::Never).await?;
+        let shown: Vec<&[u8]> = all.secrets.iter().map(|s| s.as_slice()).collect();
+        assert_eq!(shown, [b"new", b"old"]);
+        let new = |item: Result<&[u8], &SecretStoreError>| item.is_ok_and(|s| s == b"new");
+        assert!(store.delete(&key, new, Prompting::Never).await?);
+        let read = store.load(&key, Prompting::Never).await?;
+        assert_eq!(read.as_deref().map(Vec::as_slice), Some(b"old".as_slice()));
         assert!(store.delete(&key, |_| true, Prompting::Never).await?);
         assert!(store.load(&key, Prompting::Never).await?.is_none());
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_number_that_cannot_grow_is_damage_and_can_be_deleted() -> TestResult {
+    async fn the_highest_number_there_is_keeps_nobody_from_storing() -> TestResult {
         let (folder, store) = keychain()?;
         let file = folder.path().join("test.keychain");
         let key = SecretKey::vault_token("https://vault.example:8200", None);
-        let (service, last) = (service(&key, "-test"), account(u64::MAX));
-        let add = [
-            "add-generic-password",
-            "-A",
-            "-s",
-            &service,
-            "-a",
-            &last,
-            "-w",
-            "bait",
-        ];
-        security(&add, &file)?;
-        let stored = store.store(&key, "Vault", b"x").await;
-        assert!(matches!(stored, Err(SecretStoreError::Damaged)));
-        // Straight at the keychain: reading it first would ask the user, as the entry is not ours.
-        let keychain = Keychain {
-            file: Some(file),
-            suffix: "-test".to_owned(),
-        };
-        assert!(keychain.remove(&key, Prompting::Never)?);
+        bait(&file, &service(&key, "-test"), &account(u64::MAX))?;
         store.store(&key, "Vault", b"x").await?;
+        assert_eq!(accounts(&file)?, [account(1)]);
+        assert_eq!(open_to_all(&file)?, [false]);
+        Ok(())
+    }
+
+    /// Opened as the application opens them, once per use. Nothing of the user's keychain is touched.
+    #[tokio::test]
+    async fn two_stores_of_the_process_never_meet() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let context = PlatformContext::separate(&folder.path().join("state"), "turns").await?;
+        let (late, next) = (
+            SecretStore::open(&context).await?,
+            SecretStore::open(&context).await?,
+        );
+        let still_at_it = late.0.0.occupy().await;
+        let waited = timeout(Duration::from_millis(200), next.0.0.occupy()).await;
+        assert!(waited.is_err(), "it did not wait for the other store");
+        drop(still_at_it);
+        let _turn = next.0.0.occupy().await;
         Ok(())
     }
 }

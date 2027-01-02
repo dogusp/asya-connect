@@ -32,6 +32,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net", "io-util"] }
 # Secrets read from or written to a credential store, wiped when dropped.
 zeroize = { workspace = true, features = ["alloc"] }
+# The random part of a notification's key; on Linux also the keys of the Secret Service's session.
+getrandom.workspace = true
 # The names and the check of a secret in Credential Manager (`secrets::parts`, tested everywhere).
 blake2.workspace = true
 
@@ -49,12 +51,11 @@ futures-util = { workspace = true, features = ["std"] }
 # Service, logind.
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 # The Secret Service's encrypted session (`dh-ietf1024-sha256-aes128-cbc-pkcs7`, section 6): the
-# key agreement's arithmetic in constant time, HKDF-SHA256, AES-128-CBC, and the kernel's random
-# numbers. The algorithms are the specification's.
+# key agreement's arithmetic in constant time, HKDF-SHA256, AES-128-CBC. The algorithms are the
+# specification's.
 aes = { workspace = true, features = ["zeroize"] }
 cbc = { workspace = true, features = ["block-padding", "zeroize"] }
 crypto-bigint = { workspace = true, features = ["zeroize"] }
-getrandom.workspace = true
 hkdf.workspace = true
 sha2.workspace = true
 

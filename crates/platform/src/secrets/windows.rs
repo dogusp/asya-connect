@@ -22,7 +22,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Credentials::{CRED_MAX_STRING_LENGTH, CRED_MAX_USERNAME_LENGTH};
 use zeroize::Zeroizing;
 
-use super::blocking::{Blocking, Slots};
+use super::blocking::{Blocking, Found, Slots};
 use super::{Prompting, SecretKey, SecretStoreError, StoredSecrets, parts};
 use crate::context::Context;
 use crate::raw;
@@ -42,11 +42,9 @@ struct Credentials {
 
 impl Store {
     pub(super) async fn open(context: &Context) -> Result<Self, SecretStoreError> {
-        let credentials = Credentials {
+        Ok(Self(Blocking::new(Credentials {
             suffix: Arc::clone(&context.suffix),
-        };
-        // Nothing here is a setting of the whole process, so this store has its turns to itself.
-        Ok(Self(Blocking::new(credentials, Arc::default())))
+        })))
     }
 
     pub(super) async fn store(
@@ -122,6 +120,9 @@ fn cut(text: &str, limit: u32) -> String {
 }
 
 impl Slots for Credentials {
+    /// There is one under a key.
+    type Entry = ();
+
     fn read(
         &self,
         key: &SecretKey,
@@ -139,6 +140,18 @@ impl Slots for Credentials {
         };
         let second = second.as_ref().map(|part| part.as_slice());
         parts::join(&first, second).map(Some).map_err(damaged)
+    }
+
+    fn read_all(
+        &self,
+        key: &SecretKey,
+        prompting: Prompting,
+    ) -> Result<Found<()>, SecretStoreError> {
+        match self.read(key, prompting) {
+            Ok(secret) => Ok(secret.map(|secret| ((), Ok(secret))).into_iter().collect()),
+            Err(error) if error.is_about_item() => Ok(vec![((), Err(error))]),
+            Err(error) => Err(error),
+        }
     }
 
     fn write(&self, key: &SecretKey, label: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
@@ -169,7 +182,12 @@ impl Slots for Credentials {
         Ok(())
     }
 
-    fn remove(&self, key: &SecretKey, _prompting: Prompting) -> Result<bool, SecretStoreError> {
+    fn remove(
+        &self,
+        key: &SecretKey,
+        _chosen: Vec<()>,
+        _prompting: Prompting,
+    ) -> Result<bool, SecretStoreError> {
         let (first, second) = targets(&self.suffix, key);
         // The first goes first: without it the second is worth nothing. Both are tried.
         let removed = raw::delete_credential(&first);
@@ -195,7 +213,14 @@ fn sort(error: io::Error) -> SecretStoreError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::super::SecretStore;
     use super::*;
+    use crate::PlatformContext;
 
     #[test]
     fn an_entry_is_named_after_its_kind_and_a_number() {
@@ -230,7 +255,7 @@ mod tests {
         let credentials = Credentials {
             suffix: suffix.into(),
         };
-        let store = Blocking::new(credentials, Arc::default());
+        let store = Blocking::new(credentials);
         let long = vec![b'x'; parts::MAX_SECRET_BYTES];
 
         store.store(&key, "Vault", &long).await?;
@@ -243,6 +268,28 @@ mod tests {
         assert!(raw::delete_credential(&first)?);
         assert!(!store.delete(&key, |_| true, Prompting::Never).await?);
         assert!(raw::read_credential(&second)?.is_none());
+        Ok(())
+    }
+
+    /// Opened as the application opens them, once per use.
+    #[tokio::test]
+    async fn two_stores_of_the_process_never_meet() -> Result<(), Box<dyn std::error::Error>> {
+        let name = format!("turns{}", std::process::id());
+        let context = PlatformContext::separate(Path::new(""), &name).await?;
+        let (late, next) = (
+            SecretStore::open(&context).await?,
+            SecretStore::open(&context).await?,
+        );
+        let key = SecretKey::vault_token("https://vault.example:8200", None);
+        // As a call that nobody waits for any more.
+        let still_at_it = late.0.0.occupy().await;
+        let waited = timeout(
+            Duration::from_millis(200),
+            next.delete(&key, |_| true, Prompting::Never),
+        );
+        assert!(waited.await.is_err(), "it did not wait for the other store");
+        drop(still_at_it);
+        assert!(!next.delete(&key, |_| true, Prompting::Never).await?);
         Ok(())
     }
 }

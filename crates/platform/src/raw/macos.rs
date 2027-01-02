@@ -60,7 +60,7 @@ define_class!(
             done: &DynBlock<dyn Fn()>,
         ) {
             let name = response.notification().request().identifier();
-            if let Ok(key) = NotificationKey::new(name.to_string()) {
+            if let Ok(key) = NotificationKey::parse(name.to_string()) {
                 // A full queue has clicks enough to bring the window up.
                 let _ = self.ivars().0.try_send(key.into());
             }

@@ -12,7 +12,7 @@ use asya_connect_platform::instance::{
     self, ActivationRequest, Claim, ClaimOptions, InstanceError, InstanceEvent, PlatformData,
     Primary, REQUEST_QUEUE_LEN, Request, UntrustedLink,
 };
-use asya_connect_platform::values::NotificationKey;
+use asya_connect_platform::values::{NotificationKey, NotificationTopic};
 use asya_connect_platform::{
     APP_ID, BusAddress, BusError, OBJECT_PATH, PlatformContext, SessionBus,
 };
@@ -425,7 +425,8 @@ async fn a_click_on_a_notification_comes_back_with_its_token() -> TestResult {
     let (services, mut clicks) =
         DesktopServices::start(&context, DesktopParts::portal(|| None)).await?;
 
-    click(&desktop, vec!["session-lost".into()], "token-1").await?;
+    let key = NotificationKey::new(NotificationTopic::SessionLost)?;
+    click(&desktop, vec![key.as_str().into()], "token-1").await?;
     let clicked = tokio::time::timeout(PROMPTLY, clicks.next()).await?;
     let data = |token: &str| PlatformData {
         activation_token: Some(token.to_owned()),
@@ -434,19 +435,20 @@ async fn a_click_on_a_notification_comes_back_with_its_token() -> TestResult {
     assert_eq!(
         clicked,
         Some(NotificationClick {
-            key: NotificationKey::new("session-lost")?,
+            key: key.clone(),
             platform_data: data("token-1"),
         })
     );
 
     // What is no key is refused, and nothing of it arrives.
-    let refused: [Vec<zbus::Variant<'_>>; 6] = [
+    let refused: [Vec<zbus::Variant<'_>>; 7] = [
         vec![],
         vec!["\u{1b}]0;x".into()],
         vec!["".into()],
         vec![7_u32.into()],
         vec!["x".repeat(4096).into()],
-        vec!["session-lost".into(), "more".into()],
+        vec!["web-01.example.org".into()],
+        vec![key.as_str().into(), "more".into()],
     ];
     for bad in refused {
         assert!(click(&desktop, bad, "token-2").await.is_err());
@@ -455,7 +457,7 @@ async fn a_click_on_a_notification_comes_back_with_its_token() -> TestResult {
     // Without the services a click still brings the window to the front.
     services.shutdown().await;
     assert_eq!(tokio::time::timeout(PROMPTLY, clicks.next()).await?, None);
-    click(&desktop, vec!["session-lost".into()], "token-3").await?;
+    click(&desktop, vec![key.as_str().into()], "token-3").await?;
     assert_eq!(
         next(&mut primary).await?,
         Some(InstanceEvent::Request(ActivationRequest {
@@ -467,7 +469,7 @@ async fn a_click_on_a_notification_comes_back_with_its_token() -> TestResult {
     // And while Asya Connect quits it is told so, as every other call.
     primary.stop_accepting_handle().stop();
     assert!(
-        click(&desktop, vec!["session-lost".into()], "token-4")
+        click(&desktop, vec![key.as_str().into()], "token-4")
             .await
             .is_err()
     );

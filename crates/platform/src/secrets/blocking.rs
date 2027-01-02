@@ -1,8 +1,8 @@
-//! What Windows and macOS share: a store with at most one secret under a key, whose calls block. Here
-//! are the promises of [`SecretStore`](super::SecretStore) that do not depend on the system, tested
-//! with a store made up for it.
+//! What Windows and macOS share: a store whose calls block. Here are the promises of
+//! [`SecretStore`](super::SecretStore) that do not depend on the system, tested with a store made up
+//! for it.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -16,9 +16,21 @@ const QUIET_LIMIT: Duration = Duration::from_secs(10);
 /// How long the user may take to answer.
 const PROMPT_LIMIT: Duration = Duration::from_secs(300);
 
+/// One turn for every store of this process, however often it is opened. A call can go on after its
+/// caller stopped waiting: with turns of its own, another store could delete a secret and this call put
+/// it back, or put an older one over a newer. And on macOS whether the user may be asked is one
+/// setting of the whole process.
+static TURNS: LazyLock<Arc<Mutex<()>>> = LazyLock::new(Arc::default);
+
+/// Secrets with what tells them apart in the store; or why one could not be read.
+pub(super) type Found<E> = Vec<(E, Result<Zeroizing<Vec<u8>>, SecretStoreError>)>;
+
 /// A system's store. Every call may block.
 pub(super) trait Slots: Send + Sync + 'static {
-    /// The secret under `key`; an error that [`SecretStoreError::is_about_item`] when there is
+    /// One of the secrets under a key.
+    type Entry: Send + 'static;
+
+    /// The secret under `key` that counts; an error that [`SecretStoreError::is_about_item`] when there is
     /// something else. Asks the user nothing with [`Prompting::Never`], here and below.
     fn read(
         &self,
@@ -26,13 +38,27 @@ pub(super) trait Slots: Send + Sync + 'static {
         prompting: Prompting,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError>;
 
+    /// Every secret under `key`, the one that counts first. The error of one is
+    /// [`SecretStoreError::is_about_item`], [`SecretStoreError::Locked`] or
+    /// [`SecretStoreError::Dismissed`]; any other is the store's.
+    fn read_all(
+        &self,
+        key: &SecretKey,
+        prompting: Prompting,
+    ) -> Result<Found<Self::Entry>, SecretStoreError>;
+
     /// Puts the secret in the place of what is under `key`. [`SecretStoreError::OldRemains`] when it
     /// is there and only the clearing up failed.
     fn write(&self, key: &SecretKey, label: &str, secret: &[u8]) -> Result<(), SecretStoreError>;
 
-    /// Removes everything under `key`, also what `read` does not give (the rest of an older secret);
-    /// whether there was a secret.
-    fn remove(&self, key: &SecretKey, prompting: Prompting) -> Result<bool, SecretStoreError>;
+    /// Removes the `chosen` ones, and what is no whole secret any more; whether there was one of them.
+    /// With none chosen there is no secret, and only such a rest goes.
+    fn remove(
+        &self,
+        key: &SecretKey,
+        chosen: Vec<Self::Entry>,
+        prompting: Prompting,
+    ) -> Result<bool, SecretStoreError>;
 
     /// Unlocks the place where `write` writes, asking the user if it has to.
     fn unlock(&self) -> Result<(), SecretStoreError>;
@@ -56,27 +82,32 @@ struct Turn {
 }
 
 impl<S: Slots> Blocking<S> {
-    /// Stores with the same `busy` take turns with each other too.
-    pub(super) fn new(slots: S, busy: Arc<Mutex<()>>) -> Self {
+    pub(super) fn new(slots: S) -> Self {
         Self {
             slots: Arc::new(slots),
-            busy,
+            busy: Arc::clone(&TURNS),
             quiet: QUIET_LIMIT,
             prompt: PROMPT_LIMIT,
         }
     }
 
     async fn turn(&self, prompting: Prompting) -> Result<Turn, SecretStoreError> {
-        let (limit, too_late) = match prompting {
-            // Somebody else's prompt is on the screen; nothing was asked for this call.
-            Prompting::Never => (self.quiet, SecretStoreError::Locked),
-            Prompting::Allowed => (self.prompt, SecretStoreError::TimedOut),
+        let limit = match prompting {
+            Prompting::Never => self.quiet,
+            Prompting::Allowed => self.prompt,
         };
         let by = Instant::now() + limit;
         match timeout_at(by, Arc::clone(&self.busy).lock_owned()).await {
             Ok(guard) => Ok(Turn { guard, by }),
-            Err(_elapsed) => Err(too_late),
+            // Nothing was done. Not `Locked`: whoever deletes takes that for an entry they may leave.
+            Err(_elapsed) => Err(SecretStoreError::Busy),
         }
+    }
+
+    /// Takes the turn, as a call of this store that hangs.
+    #[cfg(test)]
+    pub(super) async fn occupy(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.busy).lock_owned().await
     }
 
     /// Runs one call on a thread; the turn comes back with its answer.
@@ -141,12 +172,31 @@ impl<S: Slots> Blocking<S> {
         key: &SecretKey,
         prompting: Prompting,
     ) -> Result<StoredSecrets, SecretStoreError> {
+        let turn = self.turn(prompting).await?;
+        let key = key.clone();
+        let (_, found) = self
+            .run(turn, move |slots| slots.read_all(&key, prompting))
+            .await?;
         let mut stored = StoredSecrets::default();
-        match self.load(key, prompting).await {
-            Ok(secret) => stored.secrets.extend(secret),
+        let mut dismissed = false;
+        match found {
+            Ok(found) => {
+                for (_, secret) in found {
+                    match secret {
+                        Ok(secret) => stored.secrets.push(secret),
+                        Err(error) if error.is_about_item() => stored.unreadable.push(error),
+                        Err(error) => {
+                            dismissed |= matches!(error, SecretStoreError::Dismissed);
+                            stored.locked += 1;
+                        }
+                    }
+                }
+            }
             Err(SecretStoreError::Locked) => stored.locked = 1,
-            Err(error) if error.is_about_item() => stored.unreadable.push(error),
             Err(error) => return Err(error),
+        }
+        if dismissed && stored.secrets.is_empty() && stored.unreadable.is_empty() {
+            return Err(SecretStoreError::Dismissed);
         }
         Ok(stored)
     }
@@ -160,27 +210,37 @@ impl<S: Slots> Blocking<S> {
         let turn = self.turn(prompting).await?;
         let reading = key.clone();
         let (turn, found) = self
-            .run(turn, move |slots| slots.read(&reading, prompting))
+            .run(turn, move |slots| slots.read_all(&reading, prompting))
             .await?;
-        match found {
-            // There is no secret, but there may be the rest of one, which is nobody's choice.
-            Ok(None) => {}
-            Ok(Some(secret)) => {
-                if !which(Ok(&secret)) {
-                    return Ok(false);
-                }
-            }
-            Err(error) => {
-                if !error.is_about_item() || !which(Err(&error)) {
-                    return Err(error);
+        let (mut chosen, mut kept, mut failed) = (Vec::new(), false, None);
+        for (entry, secret) in found? {
+            let choose = match &secret {
+                Ok(secret) => which(Ok(secret)),
+                Err(error) => error.is_about_item() && which(Err(error)),
+            };
+            if choose {
+                chosen.push(entry);
+            } else {
+                kept = true;
+                if let Err(error) = secret {
+                    failed.get_or_insert(error);
                 }
             }
         }
-        // Still the same turn: nobody else of this process was at the store since it was read.
-        let key = key.clone();
-        self.run(turn, move |slots| slots.remove(&key, prompting))
-            .await?
-            .1
+        let mut removed = false;
+        // When there is no secret there may be the rest of one, which is nobody's choice.
+        if !chosen.is_empty() || !kept {
+            // Still the same turn: nobody else of this process was at the store since it was read.
+            let key = key.clone();
+            removed = self
+                .run(turn, move |slots| slots.remove(&key, chosen, prompting))
+                .await?
+                .1?;
+        }
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(removed),
+        }
     }
 }
 
@@ -197,16 +257,29 @@ mod tests {
     enum Held {
         Secret(Vec<u8>),
         Damaged,
+        /// The user has to allow it, and never does.
+        Foreign,
+    }
+
+    impl Held {
+        fn read(&self) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+            match self {
+                Self::Secret(bytes) => Ok(Zeroizing::new(bytes.clone())),
+                Self::Damaged => Err(SecretStoreError::Damaged),
+                Self::Foreign => Err(SecretStoreError::Dismissed),
+            }
+        }
     }
 
     /// A store in memory that can be locked and can hang at a prompt.
     #[derive(Default)]
     struct Fake {
-        held: StdMutex<HashMap<String, Held>>,
+        /// Those under each key, the one that counts first.
+        held: StdMutex<HashMap<String, Vec<Held>>>,
         locked: StdMutex<bool>,
         /// Labels as they came.
         labels: StdMutex<Vec<String>>,
-        /// How often everything under a key was removed.
+        /// How often something was to be removed.
         removals: StdMutex<usize>,
         /// While `true`, whoever may ask the user waits.
         asking: StdMutex<bool>,
@@ -237,20 +310,38 @@ mod tests {
             *self.asking.lock().unwrap() = false;
             self.answered.notify_all();
         }
+
+        fn put(&self, held: Vec<Held>) {
+            self.held.lock().unwrap().insert(Self::name(&key()), held);
+        }
+
+        fn under(&self, key: &SecretKey) -> Vec<Held> {
+            let held = self.held.lock().unwrap();
+            held.get(&Self::name(key)).cloned().unwrap_or_default()
+        }
     }
 
     impl Slots for Fake {
+        /// What it holds.
+        type Entry = Held;
+
         fn read(
             &self,
             key: &SecretKey,
             prompting: Prompting,
         ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretStoreError> {
             self.gate(prompting)?;
-            match self.held.lock().unwrap().get(&Self::name(key)) {
-                None => Ok(None),
-                Some(Held::Secret(bytes)) => Ok(Some(Zeroizing::new(bytes.clone()))),
-                Some(Held::Damaged) => Err(SecretStoreError::Damaged),
-            }
+            self.under(key).first().map(Held::read).transpose()
+        }
+
+        fn read_all(
+            &self,
+            key: &SecretKey,
+            prompting: Prompting,
+        ) -> Result<Found<Held>, SecretStoreError> {
+            self.gate(prompting)?;
+            let all = self.under(key).into_iter();
+            Ok(all.map(|held| (held.clone(), held.read())).collect())
         }
 
         fn write(
@@ -264,14 +355,23 @@ mod tests {
             self.held
                 .lock()
                 .unwrap()
-                .insert(Self::name(key), Held::Secret(secret.to_vec()));
+                .insert(Self::name(key), vec![Held::Secret(secret.to_vec())]);
             Ok(())
         }
 
-        fn remove(&self, key: &SecretKey, prompting: Prompting) -> Result<bool, SecretStoreError> {
+        fn remove(
+            &self,
+            key: &SecretKey,
+            chosen: Vec<Held>,
+            prompting: Prompting,
+        ) -> Result<bool, SecretStoreError> {
             self.gate(prompting)?;
             *self.removals.lock().unwrap() += 1;
-            Ok(self.held.lock().unwrap().remove(&Self::name(key)).is_some())
+            let mut held = self.held.lock().unwrap();
+            let held = held.entry(Self::name(key)).or_default();
+            let before = held.len();
+            held.retain(|held| !chosen.contains(held));
+            Ok(held.len() < before)
         }
 
         fn unlock(&self) -> Result<(), SecretStoreError> {
@@ -285,9 +385,10 @@ mod tests {
 
     fn store_beside(busy: Arc<Mutex<()>>) -> Blocking<Fake> {
         Blocking {
+            busy,
             quiet: Duration::from_millis(50),
             prompt: Duration::from_millis(200),
-            ..Blocking::new(Fake::default(), busy)
+            ..Blocking::new(Fake::default())
         }
     }
 
@@ -343,19 +444,67 @@ mod tests {
         *asking.slots.asking.lock().unwrap() = true;
         let stored = asking.store(&key(), "Vault", b"x").await;
         assert!(matches!(stored, Err(SecretStoreError::StillStoring)));
-        // The other store is not locked, but somebody is being asked at the first one.
+        // The other store is not locked, but somebody is being asked at the first one. A deletion that
+        // waited in vain says that, and not "locked", which could be taken for done.
+        quiet.slots.put(vec![Held::Secret(b"kept".to_vec())]);
         let read = quiet.load(&key(), Prompting::Never).await;
-        assert!(matches!(read, Err(SecretStoreError::Locked)));
+        assert!(matches!(read, Err(SecretStoreError::Busy)));
+        let all = quiet.load_all(&key(), Prompting::Never).await;
+        assert!(matches!(all, Err(SecretStoreError::Busy)));
+        for prompting in [Prompting::Never, Prompting::Allowed] {
+            let deleted = quiet.delete(&key(), |_| true, prompting).await;
+            assert!(matches!(deleted, Err(SecretStoreError::Busy)));
+        }
         asking.slots.answer();
-        assert!(quiet.load(&key(), Prompting::Allowed).await?.is_none());
+        assert!(quiet.load(&key(), Prompting::Allowed).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_store_of_the_process_has_the_same_turn() {
+        let (one, other) = (
+            Blocking::new(Fake::default()),
+            Blocking::new(Fake::default()),
+        );
+        let _turn = one.occupy().await;
+        assert!(other.busy.try_lock().is_err());
+    }
+
+    #[tokio::test]
+    async fn each_of_several_secrets_is_shown_and_chosen_by_itself() -> TestResult {
+        let store = store();
+        let secret = |text: &str| Held::Secret(text.as_bytes().to_vec());
+        store.slots.put(vec![
+            secret("new"),
+            secret("old"),
+            Held::Damaged,
+            Held::Foreign,
+        ]);
+        let found = store.load_all(&key(), Prompting::Allowed).await?;
+        let shown: Vec<&[u8]> = found.secrets.iter().map(|s| s.as_slice()).collect();
+        assert_eq!(shown, [b"new", b"old"]);
+        assert_eq!((found.unreadable.len(), found.locked), (1, 1));
+
+        // Only the chosen one goes; that another one could not be looked at is told all the same.
+        let old = |item: Result<&[u8], &SecretStoreError>| item.is_ok_and(|s| s == b"old");
+        store
+            .slots
+            .put(vec![secret("new"), secret("old"), Held::Foreign]);
+        let deleted = store.delete(&key(), old, Prompting::Allowed).await;
+        assert!(matches!(deleted, Err(SecretStoreError::Dismissed)));
+        assert_eq!(store.slots.under(&key()), [secret("new"), Held::Foreign]);
+
+        // Nothing but what the user did not allow.
+        store.slots.put(vec![Held::Foreign]);
+        let found = store.load_all(&key(), Prompting::Allowed).await;
+        assert!(matches!(found, Err(SecretStoreError::Dismissed)));
         Ok(())
     }
 
     #[tokio::test]
     async fn what_cannot_be_read_goes_only_when_chosen() -> TestResult {
         let store = store();
-        let name = Fake::name(&key());
-        store.slots.held.lock().unwrap().insert(name, Held::Damaged);
+        store.slots.put(vec![Held::Damaged]);
         let found = store.load_all(&key(), Prompting::Never).await?;
         assert!(matches!(found.unreadable[..], [SecretStoreError::Damaged]));
         let kept = store.delete(&key(), |item| item.is_ok(), Prompting::Never);
@@ -397,7 +546,7 @@ mod tests {
         assert!(matches!(stored, Err(SecretStoreError::StillStoring)));
         // The prompt is still there, so nobody else goes near the store.
         let read = store.load(&key(), Prompting::Never).await;
-        assert!(matches!(read, Err(SecretStoreError::Locked)));
+        assert!(matches!(read, Err(SecretStoreError::Busy)));
         store.slots.answer();
         // As documented: answered late, it is stored after all.
         let read = store.load(&key(), Prompting::Allowed).await?;

@@ -183,7 +183,7 @@ impl ApplicationInterface {
         target: Option<String>,
         platform_data: PlatformData,
     ) -> Result<(), ServiceError> {
-        let key = target.and_then(|key| NotificationKey::new(key).ok());
+        let key = target.and_then(|key| NotificationKey::parse(key).ok());
         let Some(key) = key else {
             return Err(ServiceError::invalid_args(format!(
                 "{SHOW_NOTIFICATION} takes the key of a notification"

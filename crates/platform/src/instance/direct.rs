@@ -259,13 +259,18 @@ pub(super) trait Place: Sync {
     /// Reaches whoever has the name, checked to be Asya Connect; `None` when it cannot be reached at
     /// this moment.
     fn reach(&self) -> impl Future<Output = Result<Option<Self::Stream>, InstanceError>> + Send;
+
+    /// What it means that somebody had the name for the whole time `waited` and was never reached. Where
+    /// any program can take the name it may be any, which must not keep Asya Connect from starting
+    /// ([`InstanceError::NameHeldByOther`]); where the name is in our own folder it is an Asya Connect
+    /// that hangs ([`InstanceError::NotResponding`]), beside which no other may run.
+    fn never_reached(waited: Duration) -> InstanceError;
 }
 
 /// Takes the name, or hands `request` to whoever has it (`None`), within `limit`.
 ///
-/// Only an Asya Connect that was reached and recognised can be said to hang. Whoever has the name and
-/// was never reached (a pipe that always serves somebody else) may be any program, and that must not
-/// keep Asya Connect from starting: [`InstanceError::NameHeldByOther`].
+/// An Asya Connect that was reached and recognised and does not answer hangs. What to make of one that
+/// was never reached says [`Place::never_reached`].
 pub(super) async fn settle<P: Place>(
     place: &P,
     request: &ActivationRequest,
@@ -304,7 +309,7 @@ pub(super) async fn settle<P: Place>(
             } else if recognised {
                 InstanceError::NotResponding { waited: limit }
             } else {
-                InstanceError::NameHeldByOther
+                P::never_reached(limit)
             });
         }
         tokio::time::sleep(LOOK_AGAIN).await;
@@ -381,6 +386,10 @@ mod tests {
             };
             let (ours, theirs) = tokio::io::duplex(256);
             Ok(sender.send(theirs).await.ok().map(|()| ours))
+        }
+
+        fn never_reached(_waited: Duration) -> InstanceError {
+            InstanceError::Unsettled
         }
     }
 
@@ -482,10 +491,14 @@ mod tests {
         async fn reach(&self) -> Result<Option<DuplexStream>, InstanceError> {
             Ok(None)
         }
+
+        fn never_reached(_waited: Duration) -> InstanceError {
+            InstanceError::NameHeldByOther
+        }
     }
 
     #[tokio::test]
-    async fn one_that_was_never_recognised_is_not_asya_connect() -> TestResult {
+    async fn one_that_was_never_reached_is_what_the_place_says() -> TestResult {
         let result = settle(&Unreachable, &open(&["ssh://h"]), SHORT).await;
         assert!(matches!(result, Err(InstanceError::NameHeldByOther)));
         Ok(())

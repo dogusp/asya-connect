@@ -126,9 +126,12 @@ pub enum ValueProblem {
     /// handle of Windows that is none.
     #[error("is not a window")]
     BadWindow,
-    /// A notification key with other characters than ASCII letters, digits, `-`, `_` and `.`.
-    #[error("has characters a notification key does not take")]
+    /// A notification key that is not a word and a random part.
+    #[error("is not a notification key")]
     BadKey,
+    /// This computer gave no random numbers.
+    #[error("could not be made, as this computer gives no random numbers")]
+    NoRandomNumbers,
 }
 
 /// A value that was refused, and which one it was.
@@ -692,38 +695,76 @@ impl NotificationPriority {
     }
 }
 
-/// Names a notification so that a later one with the same key replaces it and it can be
-/// withdrawn: 1 to [`MAX_NOTIFICATION_KEY_LEN`] ASCII letters, digits, `-`, `_` and `.`.
+/// What a notification is about: the fixed word in its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NotificationTopic {
+    /// A session was lost, or given up.
+    SessionLost,
+    /// A transfer is finished.
+    Transfer,
+    /// A sign-in ends soon.
+    SignInEnds,
+    /// A connection waits for an answer of the user.
+    Waiting,
+}
+
+impl NotificationTopic {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::SessionLost => "session-lost",
+            Self::Transfer => "transfer",
+            Self::SignInEnds => "sign-in-ends",
+            Self::Waiting => "waiting",
+        }
+    }
+}
+
+/// Names a notification so that a later one with the same key replaces it, it can be withdrawn, and a
+/// click on it says which one it was. Whoever shows a notification keeps its key for that.
+///
+/// It is a fixed word and a random part (`transfer.0f3a…`), and nothing else can be put in: the desktop
+/// may keep it, and log it, after the notification is gone, so it must never hold a name, an address or
+/// a user. As the random part is made anew for each key, one of an earlier run never fits one of this.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NotificationKey(String);
 
+/// How many random bytes a key has.
+const KEY_RANDOM_BYTES: usize = 16;
+
 impl NotificationKey {
-    /// The key, if it follows the rule.
+    /// A new key.
     ///
     /// # Errors
     ///
-    /// [`ValueError`] naming what is wrong.
-    pub fn new(key: impl Into<String>) -> Result<Self, ValueError> {
-        const WHAT: &str = "notification key";
+    /// [`ValueProblem::NoRandomNumbers`].
+    pub fn new(topic: NotificationTopic) -> Result<Self, ValueError> {
+        let mut random = [0_u8; KEY_RANDOM_BYTES];
+        getrandom::fill(&mut random)
+            .map_err(|_| ValueError::new(Self::WHAT, ValueProblem::NoRandomNumbers))?;
+        let random = u128::from_le_bytes(random);
+        Ok(Self(format!("{}.{random:032x}", topic.word())))
+    }
+
+    const WHAT: &str = "notification key";
+
+    /// A key as it comes back from the desktop or from the other side of a helper's channel: of the form
+    /// that [`new`](Self::new) gives it. The word may be one of another version.
+    pub(crate) fn parse(key: impl Into<String>) -> Result<Self, ValueError> {
         let key = key.into();
-        if key.is_empty() {
-            return Err(ValueError::new(WHAT, ValueProblem::Empty));
+        let fits = key.len() <= MAX_NOTIFICATION_KEY_LEN
+            && key.split_once('.').is_some_and(|(word, random)| {
+                !word.is_empty()
+                    && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                    && random.len() == 2 * KEY_RANDOM_BYTES
+                    && random
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            });
+        if fits {
+            Ok(Self(key))
+        } else {
+            Err(ValueError::new(Self::WHAT, ValueProblem::BadKey))
         }
-        if key.len() > MAX_NOTIFICATION_KEY_LEN {
-            return Err(ValueError::new(
-                WHAT,
-                ValueProblem::TooLong {
-                    max: MAX_NOTIFICATION_KEY_LEN,
-                },
-            ));
-        }
-        if !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(ValueError::new(WHAT, ValueProblem::BadKey));
-        }
-        Ok(Self(key))
     }
 
     /// The key.
@@ -1213,7 +1254,7 @@ mod tests {
 
     #[test]
     fn notifications_are_plain_and_bounded() -> Result<(), ValueError> {
-        let key = NotificationKey::new("session-ended.42")?;
+        let key = NotificationKey::new(NotificationTopic::SessionLost)?;
         assert!(
             Notification::new(
                 key.clone(),
@@ -1256,14 +1297,46 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_notification_key_is_a_word_and_a_random_part() -> Result<(), ValueError> {
+        for topic in [
+            NotificationTopic::SessionLost,
+            NotificationTopic::Transfer,
+            NotificationTopic::SignInEnds,
+            NotificationTopic::Waiting,
+        ] {
+            let key = NotificationKey::new(topic)?;
+            let random = key.as_str().strip_prefix(topic.word());
+            assert!(random.is_some_and(|random| random.len() == 33), "{key:?}");
+            // Of two about the same neither replaces the other.
+            assert_ne!(key, NotificationKey::new(topic)?);
+            assert_eq!(NotificationKey::parse(key.as_str())?, key);
+        }
+        let random = "0123456789abcdef0123456789abcdef";
+        assert!(NotificationKey::parse(format!("another-version.{random}")).is_ok());
+        let long = "k".repeat(MAX_NOTIFICATION_KEY_LEN);
         for bad in [
             "",
-            "a b",
-            "a/b",
-            "ü",
-            &"k".repeat(MAX_NOTIFICATION_KEY_LEN + 1),
+            "transfer",
+            "transfer.",
+            random,
+            &format!(".{random}"),
+            &format!("transfer.{random}0"),
+            &format!("transfer.{}", random.to_uppercase()),
+            &format!("web-01.example.org.{random}"),
+            &format!("alice@web.{random}"),
+            &format!("a/b.{random}"),
+            &format!("\u{fc}.{random}"),
+            &format!("{long}.{random}"),
         ] {
-            assert!(NotificationKey::new(bad).is_err(), "{bad:?}");
+            assert_eq!(
+                NotificationKey::parse(bad).map_err(|e| e.problem),
+                Err(ValueProblem::BadKey),
+                "{bad:?}"
+            );
         }
         Ok(())
     }
@@ -1271,7 +1344,7 @@ mod tests {
     #[test]
     fn notification_text_carries_no_markup() -> Result<(), ValueError> {
         let notification = Notification::new(
-            NotificationKey::new("k")?,
+            NotificationKey::new(NotificationTopic::Transfer)?,
             "Tom & Jerry <b>x</b>",
             "<a href=\"https://example.org\">link</a> &amp; &lt;i&gt;",
             NotificationPriority::Normal,
@@ -1295,7 +1368,7 @@ mod tests {
         let full = "&".repeat(MAX_TITLE_LEN);
         assert!(
             Notification::new(
-                NotificationKey::new("k")?,
+                NotificationKey::new(NotificationTopic::Transfer)?,
                 full,
                 "",
                 NotificationPriority::Low

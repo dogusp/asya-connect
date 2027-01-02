@@ -181,7 +181,7 @@ impl Call {
         Ok(match call {
             WireCall::ChooseFiles(chooser) => Self::ChooseFiles(chooser.check()?),
             WireCall::Notify(notification) => Self::Notify(notification.check()?),
-            WireCall::Withdraw { key } => Self::Withdraw(NotificationKey::new(key.into_inner())?),
+            WireCall::Withdraw { key } => Self::Withdraw(NotificationKey::parse(key.into_inner())?),
             WireCall::OpenLink(link) => Self::OpenLink(link.check()?),
         })
     }
@@ -218,7 +218,7 @@ impl From<&Notification> for WireNotification {
 impl WireNotification {
     fn check(self) -> Result<Notification, ValueError> {
         Notification::new(
-            NotificationKey::new(self.key.into_inner())?,
+            NotificationKey::parse(self.key.into_inner())?,
             self.title.into_inner(),
             self.body.into_inner(),
             self.priority,
@@ -358,7 +358,7 @@ impl WireAppearance {
 mod tests {
     use super::*;
     use crate::portal::values::{
-        ActivationToken, FileFilter, FilterPattern, ParentWindow, WebLink,
+        ActivationToken, FileFilter, FilterPattern, NotificationTopic, ParentWindow, WebLink,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -384,7 +384,7 @@ mod tests {
             .with_suggested_name("export.csv")?
             .with_parent(ParentWindow::x11(42));
         let notification = Notification::new(
-            NotificationKey::new("k")?,
+            NotificationKey::new(NotificationTopic::Transfer)?,
             "Title",
             "Body\nline",
             NotificationPriority::High,
@@ -395,7 +395,7 @@ mod tests {
         for call in [
             Call::ChooseFiles(chooser),
             Call::Notify(notification),
-            Call::Withdraw(NotificationKey::new("k")?),
+            Call::Withdraw(NotificationKey::new(NotificationTopic::Transfer)?),
             Call::OpenLink(link),
         ] {
             let message = ToHelper::Call {

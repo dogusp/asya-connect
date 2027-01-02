@@ -31,8 +31,8 @@ use asya_connect_platform::appearance::ColorScheme;
 use asya_connect_platform::portal::{
     CallError, ChooserKind, ClientStartError, ClientTimeouts, FileChooserRequest, FileFilter,
     FilterPattern, FromHelper, HelperEnd, Notification, NotificationKey, NotificationPriority,
-    OpenLinkRequest, PROTOCOL_VERSION, PortalClient, PortalEvent, PortalEvents, PortalFailure,
-    Registration, ToHelper, WebLink, exit_code,
+    NotificationTopic, OpenLinkRequest, PROTOCOL_VERSION, PortalClient, PortalEvent, PortalEvents,
+    PortalFailure, Registration, ToHelper, WebLink, exit_code,
 };
 use common::{PrivateBus, TestResult};
 use fake_portal::{ChooserAnswer, FakePortal};
@@ -660,20 +660,18 @@ fn folders_need_file_chooser_version_3() -> TestResult {
 fn notifications_reach_the_portal() -> TestResult {
     runtime()?.block_on(async {
         let setup = setup(4).await?;
+        let key = NotificationKey::new(NotificationTopic::SessionLost)?;
         let notification = Notification::new(
-            NotificationKey::new("session-lost")?,
+            key.clone(),
             "Session ended: R&D <b>server</b>",
             "The connection to the server was lost.",
             NotificationPriority::High,
         )?;
         setup.client.notify(notification).await?;
-        setup
-            .client
-            .withdraw_notification(NotificationKey::new("session-lost")?)
-            .await?;
+        setup.client.withdraw_notification(key.clone()).await?;
         let recorded = setup.portal.recorded();
         let call = recorded.notifications.first().ok_or("no notification")?;
-        assert_eq!(call.id, "session-lost");
+        assert_eq!(call.id, key.as_str());
         // No markup character reaches the portal (`Notification`).
         assert_eq!(
             call.title.as_deref(),
@@ -689,8 +687,8 @@ fn notifications_reach_the_portal() -> TestResult {
             call.default_action.as_deref(),
             Some("app.show-notification")
         );
-        assert_eq!(call.default_action_target.as_deref(), Some("session-lost"));
-        assert_eq!(recorded.removed, ["session-lost"]);
+        assert_eq!(call.default_action_target.as_deref(), Some(key.as_str()));
+        assert_eq!(recorded.removed, [key.as_str()]);
         Ok(())
     })
 }
@@ -795,7 +793,7 @@ fn a_killed_helper_is_reported() -> TestResult {
         );
         assert!(!setup.client.is_running());
         let notification = Notification::new(
-            NotificationKey::new("k")?,
+            NotificationKey::new(NotificationTopic::Transfer)?,
             "t",
             "",
             NotificationPriority::Normal,

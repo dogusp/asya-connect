@@ -290,8 +290,9 @@ impl InstanceError {
     }
 
     /// Whether Asya Connect starts all the same, with a warning and without being the only one: on
-    /// Windows and macOS when the way to tell is blocked or broken. There any program of the user can
-    /// take the name of the pipe, which must not keep Asya Connect from starting.
+    /// Windows when the way to tell is blocked or broken. There any program of the user can take the name
+    /// of the pipe, which must not keep Asya Connect from starting. On Linux and macOS never: there
+    /// whoever has the name, or the lock in our own folder, counts as Asya Connect.
     #[must_use]
     pub fn may_run_alone(&self) -> bool {
         sys::MAY_RUN_ALONE

@@ -16,6 +16,7 @@
 use std::io;
 use std::os::windows::io::AsHandle as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
 use tokio::sync::mpsc;
@@ -120,6 +121,11 @@ impl Place for Pipe {
         let _ = raw::allow_foreground(id);
         Ok(Some(pipe))
     }
+
+    /// Any program can make a pipe of this name.
+    fn never_reached(_waited: Duration) -> InstanceError {
+        InstanceError::NameHeldByOther
+    }
 }
 
 impl Pipe {
@@ -166,8 +172,6 @@ impl Listener for Pipes {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::super::{InstanceEvent, PlatformData, Request};
     use super::*;
 

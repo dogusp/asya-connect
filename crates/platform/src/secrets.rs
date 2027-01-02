@@ -5,7 +5,7 @@
 //! | | Linux | Windows | macOS |
 //! | --- | --- | --- | --- |
 //! | Store | the Secret Service ([`crate::secret_service`]) | Credential Manager, generic credentials of this computer | the user's default keychain, a file of its own (the login keychain) |
-//! | Secrets under one key | several, in several collections | one | one |
+//! | Secrets under one key | several, in several collections | one | one; for a moment, after a crash, or when another program adds one, several |
 //! | Locked, or asks the user | yes | never | yes: asks for the keychain's password, and whether this program may read |
 //! | Largest secret | 64 KiB | [`MAX_SECRET_BYTES`], in two entries | 64 KiB |
 //! | Who can read it | programs of the user, as far as the keyring lets them | **every program of the user** | programs the user allowed |
@@ -17,7 +17,8 @@
 //! - **A deletion removes only what was chosen.** Each secret is read right before it is deleted, and
 //!   the caller decides by what it holds. Between that look and the deletion another program could
 //!   still replace it: Windows and macOS have no deletion that compares. No other call of this process
-//!   comes in between.
+//!   comes in between there, whichever [`SecretStore`] it is made with, also not one whose caller has
+//!   stopped waiting.
 //! - **Writes go to the user's default keyring and no other.**
 //! - **Nothing works around a store that is missing**: no secret is ever written to a file instead.
 //! - Secrets go in and out in wiped memory. Names and labels are stored in the clear by every store,
@@ -33,6 +34,8 @@ use crate::context::{Cause, PlatformContext};
 
 #[cfg(any(windows, target_os = "macos", test))]
 mod blocking;
+#[cfg(any(target_os = "macos", test))]
+mod numbered;
 #[cfg(any(windows, test, feature = "fuzzing"))]
 // The fuzz target needs only the two ends of it.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -85,6 +88,10 @@ impl SecretKey {
     }
 
     /// The key that unlocks the user's own vault with this identifier without a password.
+    ///
+    /// Another program of the user can put an entry of its own here. So when opening without a password
+    /// is switched on, the vault always makes a fresh key and that is stored; one that is found here
+    /// already is never taken into use, as whoever put it there knows it.
     #[must_use]
     pub fn vault_key(vault: &str) -> Self {
         Self {
@@ -153,6 +160,10 @@ pub enum SecretStoreError {
     /// The store did not answer, or the user did not answer it, in time.
     #[error("the keyring did not answer in time")]
     TimedOut,
+    /// Another call is still at the store, or others changed it again and again; nothing was done. In
+    /// particular, a deletion with this answer has deleted nothing.
+    #[error("the credential store is busy with another request; try again in a moment")]
+    Busy,
     /// The store did not answer in time while it was storing, and that cannot be called back: if it, or
     /// the user, answers later, the secret is stored after all. Whoever gives the secret up deletes it.
     #[error("the keyring did not answer in time; the secret may still be stored when it does")]
@@ -251,7 +262,7 @@ impl SecretStore {
     }
 
     /// The secret stored under `key`, if any. When there are several, the one in the default
-    /// keyring.
+    /// keyring; on macOS the one stored last.
     ///
     /// # Errors
     ///

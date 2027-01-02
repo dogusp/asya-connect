@@ -3,11 +3,16 @@
 //!
 //! Windows sends them to a window and not to a program. Qt destroys the window and makes another one when
 //! some of its properties change, and then nothing would come any more: the application calls
-//! [`SessionLockFeed::window_changed`] whenever the window has another number.
+//! [`SessionLockFeed::window_changed`] whenever the window has another number. What happened in between is
+//! asked for then. Only a session that was locked and unlocked again in between goes unnoticed.
 
+use std::io;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
@@ -39,6 +44,8 @@ impl Drop for Source {
 pub struct SessionLockFeed {
     news: News,
     window: Window,
+    /// Whether the session is locked now.
+    ask: fn() -> io::Result<bool>,
 }
 
 impl SessionLockFeed {
@@ -55,8 +62,10 @@ impl SessionLockFeed {
     ///
     /// # Errors
     ///
-    /// [`SessionLockError`] when Windows refuses, or `window` is not one of Windows. Nothing is heard
-    /// then until it is called with a window that Windows takes.
+    /// [`SessionLockError`] when Windows refuses, or `window` is not one of Windows: nothing is heard
+    /// then until it is called with a window that Windows takes. Also when Windows does not say whether
+    /// the session was locked meanwhile: later messages are heard, but that lock may have been missed.
+    /// Either way the caller says that only the vault's own time limit holds for now.
     pub fn window_changed(&self, window: &ParentWindow) -> Result<(), SessionLockError> {
         let window = window.windows_handle().ok_or(SessionLockError)?;
         let mut current = self.window.lock().unwrap_or_else(PoisonError::into_inner);
@@ -67,7 +76,30 @@ impl SessionLockFeed {
         let _ = raw::session_messages(old, false);
         raw::session_messages(window, true).map_err(|_| SessionLockError)?;
         *current = Some(window);
+        // After the registration, so that no lock falls between the two.
+        let locked = (self.ask)().map_err(|_| SessionLockError)?;
+        self.news.tell(locked);
         Ok(())
+    }
+}
+
+/// Whether the session is locked now.
+fn locked_now() -> io::Result<bool> {
+    let (state, flags) = raw::session_state()?;
+    means_locked(state, flags)
+        .ok_or_else(|| io::Error::other("Windows does not know whether the session is locked"))
+}
+
+/// What Windows' answer means: nobody sits at a session that is not active, as in [`locked`]. `None` when
+/// it does not know.
+fn means_locked(state: i32, flags: i32) -> Option<bool> {
+    if state != WTSActive {
+        return Some(true);
+    }
+    match flags.cast_unsigned() {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
     }
 }
 
@@ -102,6 +134,7 @@ impl SessionLockWatch {
         let feed = SessionLockFeed {
             news,
             window: Arc::clone(&window),
+            ask: locked_now,
         };
         Ok((feed, Self::new(state, Source(window))))
     }
@@ -109,6 +142,7 @@ impl SessionLockWatch {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SessionLockEvent;
     use super::*;
 
     #[test]
@@ -146,9 +180,40 @@ mod tests {
     }
 
     #[test]
+    fn what_windows_says_of_the_session_now() {
+        assert_eq!(means_locked(WTSActive, 0), Some(true));
+        assert_eq!(means_locked(WTSActive, 1), Some(false));
+        assert_eq!(means_locked(WTSActive, -1), None);
+        // Disconnected: nobody sits there, whatever else is said.
+        for flags in [0, 1, -1] {
+            assert_eq!(means_locked(4, flags), Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lock_between_two_windows_is_not_missed() {
+        let window = TestWindow::new();
+        let (mut feed, mut watch) = SessionLockWatch::at_window(&window.parent()).unwrap();
+        feed.ask = || Ok(true);
+        feed.window_changed(&window.parent()).unwrap();
+        assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
+
+        // If Windows does not say, the caller learns it, and later messages come all the same.
+        feed.ask = || Err(io::Error::other("unknown"));
+        assert!(feed.window_changed(&window.parent()).is_err());
+        assert_eq!(
+            *feed.window.lock().unwrap(),
+            window.parent().windows_handle()
+        );
+        feed.message(0x02b1, 7);
+        assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
+    }
+
+    #[test]
     fn the_watch_follows_the_window_that_replaces_the_first() {
         let first = TestWindow::new();
-        let (feed, watch) = SessionLockWatch::at_window(&first.parent()).unwrap();
+        let (mut feed, watch) = SessionLockWatch::at_window(&first.parent()).unwrap();
+        feed.ask = || Ok(false);
         // As Qt does it: the old one is gone by the time the new one is told.
         drop(first);
         let second = TestWindow::new();

@@ -93,32 +93,33 @@ impl From<SessionBus> for PlatformContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::values::{NotificationKey, ValueError};
+    use crate::values::{NotificationKey, NotificationTopic, ValueError};
 
-    fn click(key: &str) -> Result<NotificationClick, ValueError> {
-        NotificationKey::new(key).map(NotificationClick::from)
+    fn click() -> Result<NotificationClick, ValueError> {
+        NotificationKey::new(NotificationTopic::Transfer).map(NotificationClick::from)
     }
 
     #[test]
     fn clicks_go_to_whoever_listens_now() -> Result<(), ValueError> {
         let clicks = Clicks::default();
-        assert_eq!(clicks.send(click("a")?), Err(click("a")?));
+        let (early, one, two, three, late) = (click()?, click()?, click()?, click()?, click()?);
+        assert_eq!(clicks.send(early.clone()), Err(early));
         let (sender, mut first) = mpsc::channel(1);
         let listening = clicks.listen(sender);
-        assert_eq!(clicks.send(click("b")?), Ok(()));
+        assert_eq!(clicks.send(one.clone()), Ok(()));
         // No room for it, which is no error.
-        assert_eq!(clicks.send(click("c")?), Ok(()));
-        assert_eq!(first.try_recv().ok(), Some(click("b")?));
+        assert_eq!(clicks.send(two), Ok(()));
+        assert_eq!(first.try_recv().ok(), Some(one));
 
         let (sender, mut second) = mpsc::channel(1);
         let again = clicks.listen(sender);
         // The first one goes and leaves the second alone.
         drop(listening);
-        assert_eq!(clicks.send(click("d")?), Ok(()));
-        assert_eq!(second.try_recv().ok(), Some(click("d")?));
+        assert_eq!(clicks.send(three.clone()), Ok(()));
+        assert_eq!(second.try_recv().ok(), Some(three));
         assert!(first.try_recv().is_err());
         drop(again);
-        assert_eq!(clicks.send(click("e")?), Err(click("e")?));
+        assert_eq!(clicks.send(late.clone()), Err(late));
         Ok(())
     }
 }

@@ -6,11 +6,16 @@
 //! the socket too, and both ends ask the system who the other is. Another program of the user can
 //! take the lock or the socket's name all the same; that is outside the threat model (ARCHITECTURE
 //! 10.4).
+//!
+//! So whoever has the lock counts as Asya Connect, also when it cannot be reached, and no second one
+//! starts beside it: two would write to the same vault. Nor does one start when the lock or the socket
+//! cannot be made, as then nobody can tell.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use asya_connect_fs::{FileName, Folder, FsError, LockFile};
 use tokio::net::{UnixListener, UnixStream};
@@ -22,7 +27,7 @@ use super::{
 };
 use crate::context::Context;
 
-pub(super) const MAY_RUN_ALONE: bool = true;
+pub(super) const MAY_RUN_ALONE: bool = false;
 
 pub(super) type Server = Service;
 
@@ -116,11 +121,14 @@ impl Place for InFolder {
         let Ok(stream) = UnixStream::connect(self.socket_path()).await else {
             return Ok(None);
         };
-        match is_the_user(&stream) {
-            Ok(true) => Ok(Some(stream)),
-            Ok(false) => Err(InstanceError::NameHeldByOther),
-            Err(_) => Ok(None),
-        }
+        // Somebody else at a socket in our folder (root can) is told nothing. Who has the lock is the
+        // instance all the same.
+        Ok(is_the_user(&stream).unwrap_or(false).then_some(stream))
+    }
+
+    /// The lock is in our own folder.
+    fn never_reached(waited: Duration) -> InstanceError {
+        InstanceError::NotResponding { waited }
     }
 }
 
@@ -161,8 +169,6 @@ impl Listener for Socket {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::super::{InstanceEvent, PlatformData, Request};
     use super::*;
 
@@ -212,6 +218,9 @@ mod tests {
             async fn reach(&self) -> Result<Option<UnixStream>, InstanceError> {
                 self.0.reach().await
             }
+            fn never_reached(waited: Duration) -> InstanceError {
+                InFolder::never_reached(waited)
+            }
         }
         let later = Later(place.clone());
         let limit = Duration::from_secs(5);
@@ -222,6 +231,18 @@ mod tests {
         );
         service.release().await?;
         assert!(!place.socket_path().exists());
+
+        // It has the lock and no socket: it hangs, and no second one starts beside it.
+        let limit = Duration::from_millis(300);
+        let hanging = settle(&later, &activate(), limit).await;
+        assert!(matches!(hanging, Err(InstanceError::NotResponding { .. })));
+        for error in [
+            InstanceError::NotResponding { waited: limit },
+            InstanceError::NameHeldByOther,
+            InstanceError::system("no lock"),
+        ] {
+            assert!(!error.may_run_alone(), "{error}");
+        }
         Ok(())
     }
 

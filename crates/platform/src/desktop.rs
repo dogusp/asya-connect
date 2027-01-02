@@ -122,8 +122,8 @@ impl DesktopError {
 /// A click on a notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationClick {
-    /// Which one. It may be one of an earlier run, which means nothing any more; and on Linux any program
-    /// of the session can make a click up.
+    /// Which one. It may be one of an earlier run, or on Linux one that another program made up: a key
+    /// that is not among those shown only brings the window to the front, and is no error.
     pub key: NotificationKey,
     /// What lets the window come to the front; only Linux has something there.
     pub platform_data: PlatformData,
@@ -143,11 +143,17 @@ impl From<NotificationKey> for NotificationClick {
 pub struct NotificationClicks(mpsc::Receiver<NotificationClick>);
 
 impl NotificationClicks {
-    /// The next notification the user clicked: bring the window to the front and show what it was about.
-    /// A click never does anything else by itself. On Linux they come only to the process that is the
-    /// instance ([`crate::instance::claim`] with the same [`PlatformContext`]).
+    /// The next notification the user clicked: bring the window to the front and show what it was about,
+    /// if that is still there. A click never does anything else by itself. Clicks that wait already are
+    /// folded into the latest, so the window does not jump from one to the next. On Linux they come only
+    /// to the process that is the instance ([`crate::instance::claim`] with the same
+    /// [`PlatformContext`]). Cancel safe.
     pub async fn next(&mut self) -> Option<NotificationClick> {
-        self.0.recv().await
+        let mut click = self.0.recv().await?;
+        while let Ok(later) = self.0.try_recv() {
+            click = later;
+        }
+        Some(click)
     }
 }
 
@@ -176,6 +182,10 @@ impl DesktopServices {
     /// While it waits the application shows that it does, with a way to give up that drops the future:
     /// a dialog is another program's, and may hang. On Windows our window takes no clicks while a dialog
     /// is open, and takes them again when the dialog has not answered for ten seconds.
+    ///
+    /// The answer can come long after the question. Whoever gets it looks again at what it was for: the
+    /// connection, folder or session may be gone, and the vault locked. What is no longer there gets
+    /// nothing, and nothing from the vault is written while it is not open.
     ///
     /// # Errors
     ///
@@ -224,6 +234,24 @@ impl DesktopServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::values::{NotificationTopic, ValueError};
+
+    #[tokio::test]
+    async fn clicks_that_wait_are_folded_into_the_latest() -> Result<(), ValueError> {
+        let (sender, clicks) = mpsc::channel(CLICKS);
+        let mut clicks = NotificationClicks(clicks);
+        let click = || NotificationKey::new(NotificationTopic::Transfer).map(Into::into);
+        let (first, last): (NotificationClick, NotificationClick) = (click()?, click()?);
+        for click in [&first, &first, &last] {
+            assert!(sender.try_send(click.clone()).is_ok());
+        }
+        assert_eq!(clicks.next().await, Some(last));
+        assert!(sender.try_send(first.clone()).is_ok());
+        assert_eq!(clicks.next().await, Some(first));
+        drop(sender);
+        assert_eq!(clicks.next().await, None);
+        Ok(())
+    }
 
     #[test]
     fn an_error_says_what_happened_and_keeps_the_number_for_the_log() {
