@@ -182,6 +182,15 @@
       "file_hex": "4d59434d564c54000001000000112233445566778899aabbccddeeff00000000000000020101001d13000001000000000200000004a0a1a2a3a4a5a6a7a8a9aaabacadaeafd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e79b7ee7766f5f0d18c6f33ac28b0865b9ec5240bf47e9a43dd6b7bb2862b038d1410a2945736fe6ec5bb57d979b368b83e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000000838b40fb9bb24696ffb879c4a05e4fc6e59268d02c0c7babb0db8aabc27e4ead35f1c5e700704f1ef97ac7271529d1c2d120c58f6a68f37f975d7f569e752bc82d3da304994725584078dc7d4fc7f6d2bb6c14cfaa26a52745c188a8cf6455abf9bf272903014016c82c83f636de46f18a86770d9f05c7c2b446d34cfaa52756c6ea453799dc285350cc0a551d6af38a001a33a7d6e6e6c9bc61d181b2229d1efc337c75"
     },
     {
+      "name": "contents: an entry that says where it may be sent",
+      "change": {
+        "kind": "contents",
+        "change": "hosts"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
       "name": "contents: a direction override in a name",
       "change": {
         "kind": "contents",

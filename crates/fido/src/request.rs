@@ -1,5 +1,7 @@
 //! What a caller asks for, and what it is asked in return.
 
+use std::time::Duration;
+
 use sha2::{Digest, Sha256};
 
 use crate::error::FidoError;
@@ -42,6 +44,9 @@ pub struct Added {
     pub salt: [u8; SALT_LEN],
     /// What the key gives for this salt.
     pub secret: KeySecret,
+    /// The credential is stored on the key (a phone, or a Windows whose service is older than version 6) and
+    /// stays there until the user deletes it. Without the vault file it opens nothing.
+    pub stored: bool,
 }
 
 /// What a key gave for one of the credentials asked for.
@@ -88,23 +93,65 @@ pub enum PinProblem {
 }
 
 /// A question for the key's PIN.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinPrompt {
+    /// What the key calls itself, so that the user knows whose PIN to type: at most 64 printable ASCII
+    /// characters, whatever it said. `None` when it says nothing. It is the key's word and proves nothing.
+    pub key: Option<String>,
     /// How many wrong PINs the key still takes before it locks itself.
     pub tries_left: u32,
     /// Why this is asked again; `None` the first time.
     pub problem: Option<PinProblem>,
 }
 
-/// The user's side of a conversation with a key. Both are called on the thread that called
-/// [`add`](crate::add) or [`open`](crate::open).
+/// What has become of a question for the PIN.
+#[derive(Debug)]
+pub enum PinAnswer {
+    /// Nothing yet.
+    Waiting,
+    /// The PIN.
+    Given(Pin),
+    /// The user gave up: the operation ends with [`FidoError::Cancelled`].
+    GivenUp,
+}
+
+/// The user's side of a conversation with a key. All of it is called on the thread that called
+/// [`add`](crate::add) or [`open`](crate::open), which looks after the key while the user types: when it is
+/// taken out, or nobody answers for two minutes, the operation ends. Never asked for a PIN on Windows.
 pub trait Conversation {
     /// Tells what to do now. Must return at once.
     fn show(&mut self, step: Step);
 
-    /// Asks for the PIN, and may take as long as the user does. `None` ends the operation with
-    /// [`FidoError::Cancelled`]. Never called on Windows.
-    fn pin(&mut self, prompt: PinPrompt) -> Option<Pin>;
+    /// Asks for the PIN. Must return at once; a question asked before is over.
+    fn ask_pin(&mut self, prompt: PinPrompt);
+
+    /// Waits for the answer to the last question, no longer than `wait`.
+    fn pin_answer(&mut self, wait: Duration) -> PinAnswer;
+}
+
+/// What a key may call itself, in at most this many characters.
+const MAX_KEY_NAME: usize = 64;
+
+/// The name a key gives itself, made plain: printable ASCII, one space between words. The text is a
+/// device's, which anybody can build.
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "Windows' own window asks for the PIN")
+)]
+pub(crate) fn plain_name(said: &str) -> Option<String> {
+    let mut plain = String::new();
+    for character in said.chars() {
+        if character.is_ascii_graphic() {
+            plain.push(character);
+        } else if !plain.is_empty() && !plain.ends_with(' ') {
+            plain.push(' ');
+        }
+        if plain.len() == MAX_KEY_NAME {
+            break;
+        }
+    }
+    plain.truncate(plain.trim_end().len());
+    (!plain.is_empty()).then_some(plain)
 }
 
 /// Refuses what no key could take, before one is asked.
@@ -187,6 +234,23 @@ mod tests {
         }
         for name in ["", "a\0", &"a".repeat(65)] {
             check(&Application { id: "x", name }, &[]).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_keys_own_name_is_made_plain() {
+        let plain = |said: &str| plain_name(said);
+        assert_eq!(
+            plain("Yubico YubiKey OTP+FIDO").as_deref(),
+            Some("Yubico YubiKey OTP+FIDO")
+        );
+        assert_eq!(
+            plain("\n a\u{202e}b\u{7}\u{7} \u{e9}c \0").as_deref(),
+            Some("a b c")
+        );
+        assert_eq!(plain(&"x".repeat(5000)).unwrap().len(), MAX_KEY_NAME);
+        for nothing in ["", "  \n", "\u{202e}\u{200b}"] {
+            assert_eq!(plain(nothing), None);
         }
     }
 

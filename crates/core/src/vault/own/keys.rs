@@ -5,18 +5,20 @@
 //! has to say comes as a [`KeyEvent`]. Everything ends the moment either side goes away or something
 //! else ends it ([`Stop`]): a question waits for an answer, for its dialog to go, and for the stop.
 
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use asya_connect_fido::{
-    Application, Cancel, Conversation, Credential, FidoError, Pin, PinProblem, PinPrompt, Step,
-    Window,
+    Application, Cancel, Conversation, Credential, FidoError, Pin, PinAnswer, PinProblem,
+    PinPrompt, Step, Window,
 };
 use asya_connect_vault::{
-    SECURITY_KEY_RP_ID, SecretString, SecurityKeyId, SecurityKeySecret, SecurityKeySlot,
+    OldCopy, SECURITY_KEY_RP_ID, SecretString, SecurityKeyId, SecurityKeySecret, SecurityKeySlot,
 };
 use secrecy::ExposeSecret;
-use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::oneshot::{self, error::TryRecvError};
+use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
 use super::{Changed, OwnVaultError, OwnVaultOpened};
@@ -31,6 +33,8 @@ pub(super) struct Made {
     pub(super) credential_id: Vec<u8>,
     pub(super) salt: [u8; 32],
     pub(super) secret: SecurityKeySecret,
+    /// The key keeps the credential until the user deletes it there.
+    pub(super) stored: bool,
 }
 
 /// The security keys at this computer. The tests have some of their own.
@@ -75,6 +79,7 @@ impl SecurityKeys for PluggedIn {
             secret: SecurityKeySecret::copy_from(added.secret.expose()),
             credential_id: added.credential_id,
             salt: added.salt,
+            stored: added.stored,
         })
     }
 
@@ -111,7 +116,7 @@ pub(super) fn names(slots: &[SecurityKeySlot]) -> Arc<[String]> {
 }
 
 /// What the user should do now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyStep {
     /// No security key is there: put one in.
@@ -131,6 +136,20 @@ pub enum KeyStep {
     SystemWindow,
 }
 
+impl fmt::Debug for KeyStep {
+    /// Without the key's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PutIn => "PutIn",
+            Self::Choose => "Choose",
+            Self::Working => "Working",
+            Self::TouchToAdd => "TouchToAdd",
+            Self::Touch { .. } => "Touch",
+            Self::SystemWindow => "SystemWindow",
+        })
+    }
+}
+
 /// Why the PIN is asked for again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -143,9 +162,14 @@ pub enum PinTrouble {
     TooLong,
 }
 
-/// The key asks for its PIN. Dropped without an answer, it ends the conversation as Cancel does.
+/// The key asks for its PIN. Dropped without an answer, it ends the conversation as Cancel does. The key waits
+/// two minutes ([`SecurityKeyError::NoPinGiven`]).
 #[derive(Debug)]
 pub struct PinQuestion {
+    /// What the key calls itself, as its maker named it, when it says so: a user with several knows by it
+    /// whose PIN to type. At most 64 printable ASCII characters. Nobody vouches for it: show it as the
+    /// key's own word.
+    pub key: Option<String>,
     /// How many wrong PINs the key still takes before it locks itself.
     pub tries_left: u32,
     /// Why this is asked again; `None` the first time.
@@ -179,6 +203,8 @@ pub enum KeyDone {
     Added(Changed<SecurityKeyId>),
     /// The vault is open.
     Opened(Box<OwnVaultOpened>),
+    /// The vault has the new password. The older versions beside it open with the old one.
+    PasswordReset(Changed<Vec<OldCopy>>),
 }
 
 /// What comes from a conversation with a security key.
@@ -267,11 +293,6 @@ impl Stop {
         })
     }
 
-    async fn stopped(&self) {
-        // The sender is ours, so this ends only when it was stopped.
-        let _ = self.why.subscribe().wait_for(Option::is_some).await;
-    }
-
     pub(super) fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.why, &other.why)
     }
@@ -286,7 +307,8 @@ pub(super) struct Asker {
     pub(super) events: mpsc::UnboundedSender<KeyEvent>,
     pub(super) stop: Stop,
     pub(super) names: Arc<[String]>,
-    pub(super) runtime: Handle,
+    /// Where the answer to the question for the PIN comes.
+    pub(super) answer: Option<oneshot::Receiver<Pin>>,
 }
 
 impl Conversation for Asker {
@@ -305,9 +327,11 @@ impl Conversation for Asker {
         let _ = self.events.send(KeyEvent::Step(step));
     }
 
-    fn pin(&mut self, prompt: PinPrompt) -> Option<Pin> {
+    fn ask_pin(&mut self, prompt: PinPrompt) {
         let (answer, answered) = oneshot::channel();
+        self.answer = Some(answered);
         let question = PinQuestion {
+            key: prompt.key,
             tries_left: prompt.tries_left,
             trouble: prompt.problem.map(|problem| match problem {
                 PinProblem::TooShort(least) => PinTrouble::TooShort(least),
@@ -316,20 +340,35 @@ impl Conversation for Asker {
             }),
             answer,
         };
-        self.events.send(KeyEvent::Pin(question)).ok()?;
-        let stop = self.stop.clone();
-        self.runtime.block_on(async move {
-            tokio::select! {
-                biased;
-                () = stop.stopped() => None,
-                pin = answered => pin.ok(),
+        // Nobody listening drops the question, which gives it up.
+        let _ = self.events.send(KeyEvent::Pin(question));
+    }
+
+    fn pin_answer(&mut self, wait: Duration) -> PinAnswer {
+        let answer = match &mut self.answer {
+            Some(answer) if self.stop.error().is_none() => answer.try_recv(),
+            _ => Err(TryRecvError::Closed),
+        };
+        match answer {
+            Err(TryRecvError::Empty) => {
+                std::thread::sleep(wait);
+                PinAnswer::Waiting
             }
-        })
+            // The dialog goes at once.
+            Err(TryRecvError::Closed) => {
+                self.answer = None;
+                PinAnswer::GivenUp
+            }
+            Ok(pin) => {
+                self.answer = None;
+                PinAnswer::Given(pin)
+            }
+        }
     }
 }
 
 /// What is wrong with a security key, or with how it was used.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SecurityKeyError {
     /// None was put in in time.
@@ -362,6 +401,9 @@ pub enum SecurityKeyError {
     /// Nobody touched it in time.
     #[error("nobody touched the security key")]
     NotTouched,
+    /// Nobody typed its PIN in time.
+    #[error("the security key's PIN was not typed in time")]
+    NoPinGiven,
     /// It was taken out in the middle.
     #[error("the security key was taken out")]
     TakenOut,
@@ -388,12 +430,22 @@ pub enum SecurityKeyError {
     },
 }
 
+impl fmt::Debug for SecurityKeyError {
+    /// As it is shown, which is without the key's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SecurityKeyError({self})")
+    }
+}
+
 /// The error of a conversation that `stop` may have ended, about the keys called `names`.
 pub(super) fn trouble(error: FidoError, stop: &Stop, names: &[String]) -> OwnVaultError {
     use SecurityKeyError as E;
     let error = match error {
         // A PIN that was not given, and Cancel in Windows' window, stop nothing from outside.
         FidoError::Cancelled => return stop.error().unwrap_or(OwnVaultError::Cancelled),
+        FidoError::LeftBehind(error) => {
+            return OwnVaultError::LeftOnKey(Box::new(trouble(*error, stop, names)));
+        }
         FidoError::NoKey => E::NotFound,
         FidoError::NotThisKey => E::NotOfThisVault,
         FidoError::AlreadyAdded(at) => E::AddedAlready {
@@ -405,6 +457,7 @@ pub(super) fn trouble(error: FidoError, stop: &Stop, names: &[String]) -> OwnVau
         FidoError::TakeOut => E::TakeOut,
         FidoError::Locked => E::LockedItself,
         FidoError::NotTouched => E::NotTouched,
+        FidoError::NoPinGiven => E::NoPinGiven,
         FidoError::Removed => E::TakenOut,
         FidoError::NoAccess => E::NoAccess,
         FidoError::InUse => E::InUse,

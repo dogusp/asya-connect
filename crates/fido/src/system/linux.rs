@@ -22,7 +22,7 @@ use crate::channel::{Device, DeviceError, MAX_REPORT};
 use crate::client::{self, Keys, OpenError, Timing};
 use crate::descriptor::{ReportLengths, fido_reports};
 use crate::error::FidoError;
-use crate::request::{Added, Application, Conversation, Credential, Opened, Window};
+use crate::request::{Added, Application, Conversation, Credential, Opened, Window, plain_name};
 
 /// The longest report descriptor the kernel keeps (`HID_MAX_DESCRIPTOR_SIZE`).
 const MAX_DESCRIPTOR: u64 = 4096;
@@ -133,6 +133,16 @@ impl Keys for Hidraw {
         Ok(entries
             .filter_map(|entry| self.node(&entry.ok()?.file_name()))
             .collect())
+    }
+
+    /// The kernel keeps the name of USB's product string in the device's `uevent`, as `HID_NAME=…`.
+    fn name(&self, node: &Node) -> Option<String> {
+        let uevent = read(&self.sysfs.join(&node.name).join("device/uevent"))?;
+        let uevent = String::from_utf8_lossy(&uevent);
+        uevent
+            .lines()
+            .find_map(|line| line.strip_prefix("HID_NAME="))
+            .and_then(plain_name)
     }
 
     fn open(&mut self, node: &Node) -> Result<HidrawKey, OpenError> {
@@ -280,6 +290,27 @@ mod tests {
         // No hidraw at all.
         let (_dir, mut none) = desk(&[]);
         assert!(none.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_key_has_the_name_the_kernel_keeps() {
+        let (_dir, mut hidraw) = desk(&[("hidraw3", KEY, "240:3\n")]);
+        let node = hidraw.list().unwrap().remove(0);
+        assert_eq!(hidraw.name(&node), None);
+        let uevent = hidraw.sysfs.join("hidraw3/device/uevent");
+        for (text, name) in [
+            (
+                &b"DRIVER=hid-generic\nHID_NAME=Yubico YubiKey\x07 FIDO\nHID_UNIQ=\n"[..],
+                Some("Yubico YubiKey FIDO"),
+            ),
+            (b"HID_NAME=\xff\xfe\n", None),
+            (b"DRIVER=HID_NAME=x\n", None),
+        ] {
+            fs::write(&uevent, text).unwrap();
+            assert_eq!(hidraw.name(&node).as_deref(), name);
+        }
+        fs::write(&uevent, vec![b'H'; 5000]).unwrap();
+        assert_eq!(hidraw.name(&node), None);
     }
 
     #[test]

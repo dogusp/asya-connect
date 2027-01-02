@@ -7,9 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
+mod aside;
+mod costs;
+pub(crate) mod export;
+
 use crate::contents::{
-    self, Contents, Entry, EntryId, MAX_ENTRIES, MAX_HOSTS, Secret, SecurityKeyRecord,
-    validate_host, validate_name, validate_notes,
+    self, Contents, Entry, EntryId, MAX_ENTRIES, Secret, SecurityKeyRecord, validate_name,
+    validate_notes,
 };
 use crate::crypto::{self, NONCE_LEN};
 use crate::error::{BackupOutcome, Damage, EntryError, VaultError};
@@ -26,6 +30,13 @@ use crate::security_key::{
 use crate::store::{
     self, Aside, Backup, Before, Exposure, Folder, Found, Hook, KeptBackup, Lock, Mine, OldCopy,
     Outcome, Paths, Save, Saved, Standing, VaultFile,
+};
+use crate::strength::check_new_password;
+pub use aside::{Overwritten, Unsaved};
+pub use costs::{CostsToRaise, RaisedCosts};
+pub use export::{
+    EXPORT_FORMAT_VERSION, EXPORT_MAGIC, ExportError, Exported, Import, ImportItem, Imported, Take,
+    Taken,
 };
 
 /// The most a security key's record takes in the contents: a map of three fields, with an id of 16
@@ -75,8 +86,12 @@ pub struct Vault {
     /// removed or replaced, and the previous version still has it.
     retire_backup: bool,
     dirty: bool,
-    /// The last save put the new version in the vault file's place, or may have, also when it failed.
-    reached_disk: bool,
+    /// What became of the vault file in the last save.
+    outcome: Outcome,
+    /// The last save found another program's version in the vault file's place.
+    changed_on_disk: bool,
+    /// Higher costs for the password, which the next save writes ([`Vault::raise_costs`]).
+    raised: Option<RaisedCosts>,
     /// How sure the last save of this vault is ([`Vault::saved`]).
     saved: Saved,
     /// The keyring slot the vault file on disk has.
@@ -116,6 +131,23 @@ pub struct NotChanged<E> {
     /// the change, or may have it, and what comes after it failed; this vault keeps it, and the next
     /// [`Vault::save`] finishes it.
     pub kept: bool,
+}
+
+/// An entry that [`Vault::restore`] did not put back.
+pub struct NotRestored {
+    /// The entry, as it was given.
+    pub entry: Box<Entry>,
+    /// Why.
+    pub error: VaultError,
+}
+
+impl fmt::Debug for NotRestored {
+    /// Without the entry: its name says whom the user connects to.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotRestored")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A version that a save wrote, or may have written.
@@ -372,7 +404,7 @@ impl Vault {
     /// # Errors
     /// [`VaultError::AlreadyExists`] when a vault or its backup is already there (it is never
     /// overwritten), [`VaultError::SaveUnknown`] when the disk stopped answering as the file got its
-    /// name, [`VaultError::EmptyPassword`], [`VaultError::UnsafeFolder`],
+    /// name, [`VaultError::EmptyPassword`], [`VaultError::PasswordTooShort`], [`VaultError::UnsafeFolder`],
     /// [`VaultError::NoPrivateDisk`], [`VaultError::NotAFile`],
     /// [`VaultError::InUse`], [`VaultError::NotEnoughMemory`], [`VaultError::OutOfMemory`],
     /// [`VaultError::Random`], [`VaultError::Io`].
@@ -391,6 +423,7 @@ impl Vault {
         policy: Policy,
     ) -> Result<Self, VaultError> {
         params.check(policy)?;
+        check_new_password(password)?;
         let password = password_bytes(password)?;
         let paths = Paths::open(path, Folder::Create)?;
         let lock = store::lock(&paths)?;
@@ -433,7 +466,9 @@ impl Vault {
             kept_backup: None,
             retire_backup: false,
             dirty: false,
-            reached_disk: true,
+            outcome: Outcome::Saved,
+            changed_on_disk: false,
+            raised: None,
             saved,
             disk_keyring: None,
             keyring_key: None,
@@ -673,7 +708,9 @@ impl Vault {
             retire_backup: false,
             // A recovered vault is dirty, so the next save repairs the vault file.
             dirty: recovered.is_some(),
-            reached_disk: false,
+            outcome: Outcome::NotSaved,
+            changed_on_disk: false,
+            raised: None,
             recovered,
             pending: Vec::new(),
             kept_backup: None,
@@ -711,10 +748,8 @@ impl Vault {
         self.header.generation
     }
 
-    /// The password slot's Argon2id parameters. When they are weaker than what the machine can
-    /// afford now ([`KdfParams::is_weaker_than`]), raise them with [`Vault::change_password`]
-    /// (the same password twice) right after unlocking; like every password change, that also
-    /// replaces the vault key, so a keyring key it returns must be stored.
+    /// The password slot's Argon2id parameters. [`Vault::costs_to_raise`] raises them when they are weaker
+    /// than what the machine can afford now.
     #[must_use]
     pub const fn password_kdf_params(&self) -> KdfParams {
         self.header.password.params
@@ -850,7 +885,6 @@ impl Vault {
         let entry = Entry {
             id: EntryId::random()?,
             name: name.to_owned(),
-            hosts: Vec::new(),
             notes: notes.to_owned(),
             secret,
             created: now,
@@ -907,63 +941,6 @@ impl Vault {
         )
     }
 
-    /// Records that the user approved the entry called `name` for `host` (ARCHITECTURE section
-    /// 10.3). Approving a host twice changes nothing.
-    ///
-    /// # Errors
-    /// [`EntryError::NotFound`], the host's checks, [`EntryError::TooManyHosts`],
-    /// [`VaultError::TooLarge`].
-    pub fn approve_host(&mut self, name: &str, host: &str) -> Result<(), VaultError> {
-        validate_host(host)?;
-        let index = self.index(name)?;
-        let at = match self
-            .contents
-            .entries
-            .get(index)
-            .map(|entry| entry.hosts.binary_search_by(|h| h.as_str().cmp(host)))
-        {
-            Some(Ok(_)) => return Ok(()),
-            Some(Err(at)) => at,
-            None => return Err(EntryError::NotFound.into()),
-        };
-        self.change(
-            name,
-            |entry| {
-                if entry.hosts.len() >= MAX_HOSTS {
-                    return Err(EntryError::TooManyHosts { max: MAX_HOSTS }.into());
-                }
-                entry.hosts.insert(at, host.to_owned());
-                Ok(at)
-            },
-            |entry, at| {
-                entry.hosts.remove(at);
-            },
-        )
-    }
-
-    /// Withdraws the approval of `host` for the entry called `name`. Returns whether it was
-    /// approved.
-    ///
-    /// # Errors
-    /// [`EntryError::NotFound`].
-    pub fn revoke_host(&mut self, name: &str, host: &str) -> Result<bool, VaultError> {
-        let index = self.index(name)?;
-        let Some(Ok(at)) = self
-            .contents
-            .entries
-            .get(index)
-            .map(|entry| entry.hosts.binary_search_by(|h| h.as_str().cmp(host)))
-        else {
-            return Ok(false);
-        };
-        self.change(
-            name,
-            |entry| Ok(entry.hosts.remove(at)),
-            |entry, host| entry.hosts.insert(at, host),
-        )?;
-        Ok(true)
-    }
-
     /// Removes the entry called `name` and gives it back, so the interface can offer Undo with
     /// [`Vault::restore`]; dropping it wipes its secret.
     ///
@@ -980,14 +957,23 @@ impl Vault {
     ///
     /// # Errors
     /// [`EntryError::DuplicateName`] when an entry with its name or id is there now,
-    /// [`EntryError::TooManyEntries`], [`VaultError::TooLarge`]; the entry is dropped then.
-    pub fn restore(&mut self, entry: Entry) -> Result<(), VaultError> {
-        if self.contents.entries.iter().any(|e| e.id == entry.id) {
-            return Err(EntryError::DuplicateName.into());
+    /// [`EntryError::TooManyEntries`], [`VaultError::TooLarge`]; the entry comes back with the error.
+    pub fn restore(&mut self, entry: Entry) -> Result<(), NotRestored> {
+        let place = if self.contents.entries.iter().any(|e| e.id == entry.id) {
+            Err(EntryError::DuplicateName.into())
+        } else {
+            self.placement(&entry, self.entries_len)
+        };
+        match place {
+            Ok(place) => {
+                self.insert_at(place, entry);
+                Ok(())
+            }
+            Err(error) => Err(NotRestored {
+                entry: Box::new(entry),
+                error,
+            }),
         }
-        let place = self.placement(&entry, self.entries_len)?;
-        self.insert_at(place, entry);
-        Ok(())
     }
 
     // ----- Key slots -----
@@ -1037,8 +1023,7 @@ impl Vault {
         Ok(KeyringSlot { nonce, wrapped })
     }
 
-    /// Changes the master password, or raises the password slot's Argon2id parameters (give the
-    /// same password twice).
+    /// Changes the master password.
     ///
     /// The vault key is replaced too, and every slot rewrapped: the password's under the new
     /// password (with a new salt), the keyring's (if any) under a new random key, given to the
@@ -1061,7 +1046,7 @@ impl Vault {
     ///
     /// # Errors
     /// [`VaultError::WrongPassword`] when `current` is wrong (nothing changes),
-    /// [`VaultError::WeakerKdfParams`], [`VaultError::EmptyPassword`],
+    /// [`VaultError::WeakerKdfParams`], [`VaultError::EmptyPassword`], [`VaultError::PasswordTooShort`],
     /// [`VaultError::KdfParamsRejected`], [`VaultError::NotEnoughMemory`],
     /// [`VaultError::OutOfMemory`], [`VaultError::Random`], [`VaultError::Io`] when the folder cannot
     /// be listed (nothing changes).
@@ -1092,10 +1077,53 @@ impl Vault {
         params: KdfParams,
     ) -> Result<Vec<OldCopy>, VaultError> {
         params.check(self.policy)?;
-        let new = password_bytes(new)?;
+        check_new_password(new)?;
         self.verify_password(current)?;
+        self.set_password(new, params)
+    }
+
+    /// Gives the vault a new password when the present one is forgotten: a security key that opens the vault
+    /// stands in for it, `id` and `secret` as for [`Vault::open_with_security_key`]. Otherwise as
+    /// [`Vault::change_password`], with what that returns.
+    ///
+    /// That the vault is open is **not** enough, whoever sits at it: with a password of their own they would
+    /// keep a way in, and could take every other away. Whoever has the security key and its PIN opens the
+    /// vault alone already.
+    ///
+    /// # Errors
+    /// [`VaultError::NoSecurityKeySlot`], [`VaultError::WrongSecurityKey`] (nothing changes), and those
+    /// of [`Vault::change_password`] but [`VaultError::WrongPassword`].
+    pub fn reset_password(
+        &mut self,
+        id: SecurityKeyId,
+        secret: &SecurityKeySecret,
+        new: &SecretString,
+        params: KdfParams,
+    ) -> Result<Vec<OldCopy>, VaultError> {
+        if params.is_weaker_than(&self.header.password.params) {
+            return Err(VaultError::WeakerKdfParams);
+        }
+        params.check(self.policy)?;
+        check_new_password(new)?;
+        let at = self.security_key_position(id)?;
+        let SecuritySlot { slot, sealed } = self
+            .header
+            .security_keys
+            .get(at)
+            .ok_or(VaultError::NoSecurityKeySlot)?;
+        crypto::open_key(secret.key(), &self.header.security_key_info(slot)?, sealed)
+            .map_err(|_| VaultError::WrongSecurityKey)?;
+        self.set_password(new, params)
+    }
+
+    /// The caller has proved that it may.
+    fn set_password(
+        &mut self,
+        new: &SecretString,
+        params: KdfParams,
+    ) -> Result<Vec<OldCopy>, VaultError> {
         let salt = crypto::random()?;
-        let kek = kdf::derive_kek(new, &salt, &params)?;
+        let kek = kdf::derive_kek(password_bytes(new)?, &salt, &params)?;
         let copies = self.copies_aside()?;
         self.rekey(&kek, params, salt, KeyringPlan::Rewrap, None)?;
         Ok(copies)
@@ -1490,7 +1518,7 @@ impl Vault {
         };
         match self.save_with(hook) {
             Ok(saved) => Ok((made, saved)),
-            Err(error) if self.reached_disk => Err(NotChanged {
+            Err(error) if self.outcome != Outcome::NotSaved => Err(NotChanged {
                 error: error.into(),
                 kept: true,
             }),
@@ -1538,13 +1566,22 @@ impl Vault {
     }
 
     /// Whether an old copy of the vault ([`Vault::remove_security_key`] returns them) opens with the
-    /// security key that has or had the slot `id`: `Some(false)` when the copy has no such slot, `None`
-    /// when it cannot be read, as a damaged one. What a copy says of itself is not proved.
+    /// security key that had the slot `id`: `Some(true)` when the copy has that slot, `Some(false)` when it
+    /// has no slot but those the vault has now, and `None` when it may: it cannot be read, as a damaged
+    /// one, or it has a slot that the vault has no more. A key that was removed and added again has another
+    /// slot than before, and the older copies open with it all the same. What a copy says of itself is
+    /// not proved.
     #[must_use]
     pub fn copy_has_security_key(&self, copy: &OldCopy, id: SecurityKeyId) -> Option<bool> {
         let bytes = store::read_aside(&self.paths, &copy.path)?;
         let info = format::inspect_with(&bytes, self.policy).ok()?;
-        Some(info.security_keys.iter().any(|slot| slot.id == id))
+        let mut slots = info.security_keys.iter().map(SecurityKeySlot::id);
+        if slots.clone().any(|slot| slot == id) {
+            return Some(true);
+        }
+        slots
+            .all(|slot| self.security_key_position(slot).is_ok())
+            .then_some(false)
     }
 
     // ----- Saving and locking -----
@@ -1580,27 +1617,52 @@ impl Vault {
     }
 
     pub(crate) fn save_with(&mut self, hook: Hook<'_>) -> Result<Saved, VaultError> {
-        self.reached_disk = false;
+        let result = self.save_over_this(None, hook);
+        self.changed_on_disk = matches!(result, Err(VaultError::ChangedOnDisk));
+        result
+    }
+
+    /// The number of the next version: above one that may still appear too, so that no two versions have
+    /// one number.
+    fn next_generation(&self) -> u64 {
+        self.pending
+            .iter()
+            .map(|pending| pending.generation)
+            .fold(self.header.generation, u64::max)
+            .saturating_add(1)
+    }
+
+    /// The bytes of this vault as it is now, with `header`.
+    fn encoded(&self, header: &Header) -> Result<Vec<u8>, VaultError> {
+        let mut plaintext = contents::encode(&self.contents)?;
+        format::encode(header, &crypto::random()?, &self.vault_key, &mut plaintext)
+    }
+
+    /// Saves. `over` is what may be in the vault file's place, and nothing else, when it is not the
+    /// version this vault knows.
+    fn save_over_this(
+        &mut self,
+        over: Option<&Found>,
+        hook: Hook<'_>,
+    ) -> Result<Saved, VaultError> {
+        self.outcome = Outcome::NotSaved;
         if !self.dirty {
             return Ok(self.saved);
         }
         self.find_pending()?;
         let mut header = self.header.clone();
-        // Above a version that may still appear too, so that no two versions have one number.
-        header.generation = self
-            .pending
-            .iter()
-            .map(|pending| pending.generation)
-            .fold(header.generation, u64::max)
-            .saturating_add(1);
-        let mut plaintext = contents::encode(&self.contents)?;
-        let bytes = format::encode(&header, &crypto::random()?, &self.vault_key, &mut plaintext)?;
-        drop(plaintext);
+        header.generation = self.next_generation().max(self.above(over));
+        let raised = self.raised_slot()?;
+        if let Some(slot) = &raised {
+            header.password = slot.clone();
+        }
+        let bytes = self.encoded(&header)?;
         let plan = Save {
             new: &bytes,
-            before: match &self.recovered {
-                None => Before::Version(&self.on_disk),
-                Some(found) => Before::Damaged(found),
+            before: match (over, self.recovered.as_ref()) {
+                (Some(Found::Bytes(version)), _) => Before::Version(version),
+                (Some(found), _) | (None, Some(found)) => Before::Damaged(found),
+                (None, None) => Before::Version(&self.on_disk),
             },
             pending: self
                 .pending
@@ -1608,7 +1670,7 @@ impl Vault {
                 .map(|pending| pending.bytes.as_slice())
                 .collect(),
             mine: self.mine(),
-            backup: if self.retire_backup {
+            backup: if self.retire_backup || raised.is_some() {
                 Backup::New
             } else if self.recovered.is_some() {
                 Backup::Keep
@@ -1626,8 +1688,8 @@ impl Vault {
             Ok(_) => Outcome::Saved,
             Err(failed) => failed.outcome,
         };
-        self.reached_disk = outcome != Outcome::NotSaved;
-        if self.reached_disk {
+        self.outcome = outcome;
+        if outcome != Outcome::NotSaved {
             let written = Written {
                 generation: header.generation,
                 bytes,
@@ -1643,6 +1705,12 @@ impl Vault {
                 self.is_on_disk(written);
                 // Their temporary files are gone, so none of them comes any more.
                 self.pending.clear();
+                if let Some(slot) = raised {
+                    self.header.password = slot;
+                    self.retire_backup = true;
+                }
+                // Written, or for a password that was changed since.
+                self.raised = None;
             } else {
                 self.pending.push(written);
             }

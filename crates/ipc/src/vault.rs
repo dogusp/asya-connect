@@ -1265,6 +1265,12 @@ pub enum TlsProblem {
     /// Another problem.
     #[error("the TLS connection failed")]
     Other,
+    /// The server shows an authority's certificate as its own, and the CA file is not exactly that one.
+    #[error(
+        "the server uses a certificate authority's certificate as its own; choose exactly that \
+         certificate as the CA file, or give the server one made with CA:FALSE"
+    )]
+    AuthorityAsServer,
 }
 
 /// How a connection failed (the kind of `std::io::Error`; nothing else is kept).

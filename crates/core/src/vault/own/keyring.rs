@@ -1,6 +1,6 @@
 //! Where the key is that opens the vault without its password: the system's credential store.
 
-use std::future::Future;
+use std::future::{Future, ready};
 use std::pin::Pin;
 
 use asya_connect_platform::PlatformContext;
@@ -17,6 +17,10 @@ pub(super) type Answer<'a, T> =
 
 /// A store for the keys of vaults. The tests have one of their own.
 pub(super) trait Keyring: Send + Sync + 'static {
+    /// Whether this computer has one at all.
+    fn is_there(&self) -> bool {
+        true
+    }
     /// The key kept for `vault`.
     fn load(&self, vault: VaultId, prompting: Prompting) -> Answer<'_, Option<Zeroizing<Vec<u8>>>>;
     /// Makes sure that it can be stored into. The user is waiting for it.
@@ -61,6 +65,35 @@ impl Keyring for SystemKeyring {
                 .await
                 .map(drop)
         })
+    }
+}
+
+/// A computer without a credential store, as a Linux session without a bus. Every answer says so.
+pub(super) struct NoKeyring;
+
+fn unavailable<T: Send + 'static>() -> Answer<'static, T> {
+    Box::pin(ready(Err(SecretStoreError::Unavailable)))
+}
+
+impl Keyring for NoKeyring {
+    fn is_there(&self) -> bool {
+        false
+    }
+
+    fn load(&self, _: VaultId, _: Prompting) -> Answer<'_, Option<Zeroizing<Vec<u8>>>> {
+        unavailable()
+    }
+
+    fn unlock(&self) -> Answer<'_, ()> {
+        unavailable()
+    }
+
+    fn store(&self, _: VaultId, _: Zeroizing<Vec<u8>>) -> Answer<'_, ()> {
+        unavailable()
+    }
+
+    fn delete(&self, _: VaultId) -> Answer<'_, ()> {
+        unavailable()
     }
 }
 

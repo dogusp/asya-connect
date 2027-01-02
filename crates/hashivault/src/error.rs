@@ -192,6 +192,13 @@ pub enum TlsError {
     /// The server's certificate is not signed by a trusted authority.
     #[error("the server's certificate is not signed by an authority this computer trusts")]
     UnknownIssuer,
+    /// The server shows a certificate that says it is an authority's, as `openssl req -x509` makes them, and
+    /// that is not in the CA file. Chosen as the CA file, exactly this certificate is accepted.
+    #[error(
+        "the server uses a certificate authority's certificate as its own; choose exactly that \
+         certificate as the CA file, or give the server one made with CA:FALSE"
+    )]
+    AuthorityAsServer,
     /// The certificate is not for the host name in the address.
     #[error("the server's certificate is not valid for this host name")]
     WrongName,
@@ -223,10 +230,12 @@ pub enum TlsError {
 impl TlsError {
     /// Classifies a rustls error by its kind; the error's own text is not kept.
     pub(crate) fn from_rustls(error: &rustls::Error) -> Self {
+        use crate::tls::AuthorityAsServer;
         use rustls::CertificateError as C;
         match error {
             rustls::Error::InvalidCertificate(certificate) => match certificate {
                 C::UnknownIssuer => Self::UnknownIssuer,
+                C::Other(other) if other.0.is::<AuthorityAsServer>() => Self::AuthorityAsServer,
                 C::NotValidForName | C::NotValidForNameContext { .. } => Self::WrongName,
                 C::Expired | C::ExpiredContext { .. } => Self::Expired,
                 C::NotValidYet | C::NotValidYetContext { .. } => Self::NotValidYet,

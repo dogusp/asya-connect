@@ -870,6 +870,8 @@ pub enum ParentWindow { None, Wayland(String), X11(u32), Windows(isize), MacosMa
 
 Linux: sysfs and `/dev/hidraw*`. macOS: `IOHIDDevice`, opened for ourselves alone. Windows: `webauthn.dll` from API version 4, with raw salts; below version 6 the credential is stored on the key. Windows shows its own windows for the PIN and the touch.
 
+The PIN question names the key: Linux `HID_NAME` in the device's `uevent`, macOS `kIOHIDProductKey`; Windows asks in its own window.
+
 ## 7. The crates
 
 "Split" names the modules that get one file per system. All others stay as they are, apart from the names of types.

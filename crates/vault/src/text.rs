@@ -1,10 +1,10 @@
 //! The characters the vault's text fields may hold (docs/VAULT-FORMAT.md, "Limits").
 //!
-//! Entry names, user names, approved hosts and the other text fields are shown in the interface
+//! Entry names, user names and the other text fields are shown in the interface
 //! as plain text, and a name may have been typed by someone else (an import, a shared source
 //! asking for it). Two rules apply, one for writing and one for reading:
 //!
-//! - **Writing** (adding, renaming, approving a host, changing notes) uses the connection
+//! - **Writing** (adding, renaming, changing notes) uses the connection
 //!   model's rule for one-line text, [`asya_connect_model::is_plain_line`] (ARCHITECTURE section
 //!   10.2): no control characters, no direction controls ("Trojan Source", CVE-2021-42574), no
 //!   character that draws nothing (General Category Cf, Default_Ignorable_Code_Point) except where

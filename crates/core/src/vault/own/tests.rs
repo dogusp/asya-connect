@@ -5,7 +5,9 @@ use std::future::{pending, ready};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as blocking;
 
-use asya_connect_fido::{Cancel, Conversation, Credential, FidoError, PinProblem, PinPrompt, Step};
+use asya_connect_fido::{
+    Cancel, Conversation, Credential, FidoError, PinAnswer, PinProblem, PinPrompt, Step,
+};
 use asya_connect_vault::{SecretBytes, SecurityKeySecret};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -14,8 +16,12 @@ use super::keyring::Answer;
 use super::keys::Made;
 use super::*;
 
+mod ways_out;
+
 const PASSWORD: &str = "correct horse";
 const PIN: &str = "pin-8264";
+/// What the security key calls itself.
+const MAKER: &str = "Maker Key 5";
 
 /// A keyring that does what it is told.
 #[derive(Default)]
@@ -89,6 +95,10 @@ struct Desk {
     untouched: AtomicBool,
     /// It has its secret, and waits before it hands it over.
     gate: Mutex<Option<Gate>>,
+    /// Nobody types its PIN for so long that it gives up.
+    no_pin: AtomicBool,
+    /// It keeps the credentials it makes.
+    stores: AtomicBool,
     asked: AtomicUsize,
 }
 
@@ -121,12 +131,22 @@ impl Desk {
         }
         let mut problem = None;
         for tries_left in (1..=8).rev() {
-            let pin = ask.pin(PinPrompt {
+            ask.ask_pin(PinPrompt {
+                key: Some(MAKER.to_owned()),
                 tries_left,
                 problem,
             });
-            // What was typed cannot be read out of a `Pin`, so the first one counts as mistyped.
-            pin.ok_or(FidoError::Cancelled)?;
+            if self.no_pin.load(Ordering::SeqCst) {
+                return Err(FidoError::NoPinGiven);
+            }
+            loop {
+                match ask.pin_answer(Duration::from_millis(2)) {
+                    PinAnswer::Waiting => {}
+                    PinAnswer::GivenUp => return Err(FidoError::Cancelled),
+                    // What was typed cannot be read out of a `Pin`, so the first one counts as mistyped.
+                    PinAnswer::Given(_) => break,
+                }
+            }
             if problem.is_some() {
                 break;
             }
@@ -166,6 +186,7 @@ impl SecurityKeys for Arc<Desk> {
             credential_id: vec![key; 16],
             salt: [key; 32],
             secret: secret_of(key),
+            stored: self.stores.load(Ordering::SeqCst),
         })
     }
 
@@ -180,6 +201,15 @@ impl SecurityKeys for Arc<Desk> {
         let at = credentials.iter().position(|old| old.id == [key; 16]);
         Ok((at.ok_or(FidoError::NotThisKey)?, secret_of(key)))
     }
+}
+
+/// What [`OwnVaultEvent::Locked`] said.
+struct Ended {
+    reason: LockReason,
+    unsaved: Option<VaultError>,
+    copy: Option<PathBuf>,
+    kept_backup: Option<KeptBackup>,
+    keyring_lost: bool,
 }
 
 struct Room {
@@ -203,6 +233,10 @@ fn secret(text: &str) -> Secret {
 
 impl Room {
     fn new(policy: LockPolicy) -> Self {
+        Self::saving_with(policy, Vault::save_or_copy)
+    }
+
+    fn saving_with(policy: LockPolicy, save: LastSave) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (shelf, desk) = (Arc::<Shelf>::default(), Arc::<Desk>::default());
         desk.plug_in(1);
@@ -211,6 +245,7 @@ impl Room {
             Box::new(Arc::clone(&shelf)),
             Box::new(Arc::clone(&desk)),
             || KdfParams::MINIMUM,
+            save,
             policy,
             &Handle::current(),
         );
@@ -229,7 +264,11 @@ impl Room {
     }
 
     async fn open_with(policy: LockPolicy) -> Self {
-        let mut room = Self::new(policy);
+        Self::new(policy).with_a_vault().await
+    }
+
+    async fn with_a_vault(self) -> Self {
+        let mut room = self;
         room.vault.create(pw(PASSWORD)).await.unwrap();
         assert!(matches!(
             room.events.recv().await,
@@ -246,13 +285,50 @@ impl Room {
         self.dir.path().join("vault.asyc")
     }
 
-    async fn locked(&mut self) -> (LockReason, Option<VaultError>) {
+    fn backup(&self) -> PathBuf {
+        self.dir.path().join("vault.asyc.bak")
+    }
+
+    async fn ended(&mut self) -> Ended {
         loop {
-            match self.events.recv().await.unwrap() {
-                OwnVaultEvent::Locked { reason, unsaved } => return (reason, unsaved),
-                _ => {}
+            if let OwnVaultEvent::Locked {
+                reason,
+                unsaved,
+                copy,
+                kept_backup,
+                keyring_lost,
+            } = self.events.recv().await.unwrap()
+            {
+                return Ended {
+                    reason,
+                    unsaved,
+                    copy,
+                    kept_backup,
+                    keyring_lost,
+                };
             }
         }
+    }
+
+    async fn locked(&mut self) -> (LockReason, Option<VaultError>) {
+        let ended = self.ended().await;
+        (ended.reason, ended.unsaved)
+    }
+
+    /// Adds `typed`, which the vault file does not take, as another program has written it. Returns what was
+    /// in it.
+    async fn type_in_vain(&self) -> Vec<u8> {
+        let file = fs::read(self.path()).unwrap();
+        fs::write(self.path(), b"somebody else's").unwrap();
+        let added = self
+            .vault
+            .add("typed".to_owned(), secret("long"), String::new())
+            .await;
+        let Err(OwnVaultError::NotSaved(failed)) = added else {
+            panic!("{added:?}");
+        };
+        assert!(matches!(failed.error, VaultError::ChangedOnDisk));
+        file
     }
 
     async fn reopen(&self) {
@@ -353,10 +429,6 @@ async fn it_is_made_used_locked_and_closed() {
         ),
         VaultError::Entry(EntryError::DuplicateName)
     ));
-    vault
-        .approve_host("web".to_owned(), "host.example".to_owned())
-        .await
-        .unwrap();
 
     vault.lock();
     assert!(!vault.is_open());
@@ -377,7 +449,6 @@ async fn it_is_made_used_locked_and_closed() {
     ));
     room.reopen().await;
     let listed = vault.credentials().await.unwrap();
-    assert_eq!(listed[0].hosts, ["host.example"]);
     assert_eq!(listed[0].user.as_deref(), Some("deploy"));
     let taken = vault.with_credential("web", |entry| match entry.secret() {
         Secret::Password { password, .. } => password.expose_secret().to_vec(),
@@ -386,13 +457,13 @@ async fn it_is_made_used_locked_and_closed() {
     assert_eq!(taken.await.unwrap(), b"s3cret");
 
     vault
-        .change_password(pw(PASSWORD), pw("another"))
+        .change_password(pw(PASSWORD), pw("another one"))
         .await
         .unwrap();
     vault.close().await;
     assert!(matches!(room.locked().await, (LockReason::Closing, None)));
     assert!(matches!(
-        vault.open_with_password(pw("another")).await,
+        vault.open_with_password(pw("another one")).await,
         Err(OwnVaultError::Closed)
     ));
     let mut talk = vault.open_with_security_key(None);
@@ -400,7 +471,7 @@ async fn it_is_made_used_locked_and_closed() {
         to_its_end(&mut talk).await,
         Err(OwnVaultError::Closed)
     ));
-    drop(Vault::open_with_password(&room.path(), &pw("another")).unwrap());
+    drop(Vault::open_with_password(&room.path(), &pw("another one")).unwrap());
 }
 
 #[tokio::test]
@@ -468,6 +539,15 @@ async fn a_lock_during_a_change_waits_for_no_other_word() {
     arrived(arrived_at).await;
     room.vault.lock();
     assert!(!room.vault.is_open());
+    // It is said at once, and once.
+    assert!(matches!(
+        room.events.recv().await,
+        Some(OwnVaultEvent::Locking {
+            reason: LockReason::Asked
+        })
+    ));
+    room.vault.lock();
+    assert!(room.events.try_recv().is_err());
     assert!(matches!(
         room.vault.credentials().await,
         Err(OwnVaultError::Locked)
@@ -487,32 +567,29 @@ async fn a_lock_during_a_change_waits_for_no_other_word() {
 async fn what_could_not_be_saved_is_kept_and_saved_by_the_lock() {
     for mended in [true, false] {
         let mut room = Room::open().await;
-        let file = fs::read(room.path()).unwrap();
-        fs::write(room.path(), b"somebody else's").unwrap();
-        let added = room
-            .vault
-            .add("typed".to_owned(), secret("long"), String::new())
-            .await;
-        assert!(matches!(
-            added,
-            Err(OwnVaultError::NotSaved(VaultError::ChangedOnDisk))
-        ));
-        assert!(room.vault.details().await.unwrap().unsaved);
+        let file = room.type_in_vain().await;
+        let details = room.vault.details().await.unwrap();
+        assert!(details.unsaved && details.changed_on_disk);
         assert_eq!(room.names().await, ["typed", "web"]);
         if mended {
             fs::write(room.path(), &file).unwrap();
         }
         room.vault.lock();
         assert!(!room.vault.is_open());
-        let (reason, unsaved) = room.locked().await;
-        assert_eq!(reason, LockReason::Asked);
+        let ended = room.ended().await;
+        assert_eq!(ended.reason, LockReason::Asked);
         if mended {
-            assert!(unsaved.is_none(), "{unsaved:?}");
+            assert!(ended.unsaved.is_none(), "{:?}", ended.unsaved);
+            assert!(ended.copy.is_none());
             room.reopen().await;
             assert_eq!(room.names().await, ["typed", "web"]);
         } else {
-            assert!(matches!(unsaved, Some(VaultError::ChangedOnDisk)));
+            assert!(matches!(ended.unsaved, Some(VaultError::ChangedOnDisk)));
             assert_eq!(fs::read(room.path()).unwrap(), b"somebody else's");
+            // What was typed is beside it, and opens.
+            let copy = ended.copy.unwrap();
+            let copy = Vault::open_with_password(&copy, &pw(PASSWORD)).unwrap();
+            assert!(copy.vault.entry("typed").is_some());
         }
     }
 }
@@ -628,6 +705,7 @@ async fn a_security_key_is_added_opens_is_renamed_and_removed() {
         panic!("no question");
     };
     assert_eq!((question.tries_left, question.trouble), (8, None));
+    assert_eq!(question.key.as_deref(), Some(MAKER));
     assert!(question.answer(pw("mistyped")));
     let Some(KeyEvent::Pin(question)) = talk.next().await else {
         panic!("no second question");
@@ -1104,7 +1182,13 @@ async fn nothing_secret_and_no_name_is_printed() {
             KeyEvent::Step(_) => {}
         }
     }
+    let again = to_its_end(&mut room.adding("Again")).await.unwrap_err();
+    printed += &format!("{again:?}{again}");
     printed += &format!("{:?}", room.vault.credentials().await.unwrap());
+    printed += &format!("{:?}", room.vault.details().await.unwrap());
+    printed += &format!("{:?}", room.vault.ways_in().await.unwrap());
+    fs::copy(room.path(), room.dir.path().join("vault.asyc.kept-1")).unwrap();
+    printed += &format!("{:?}", room.vault.old_copies().await.unwrap());
     room.desk.plug_in(9);
     room.vault.lock();
     let mut talk = room.vault.open_with_security_key(None);
@@ -1124,6 +1208,7 @@ async fn nothing_secret_and_no_name_is_printed() {
         "wrong-pass",
         "deploy",
         "web",
+        "Blue key",
         folder,
     ] {
         assert!(!printed.contains(secret), "{secret} is in {printed}");

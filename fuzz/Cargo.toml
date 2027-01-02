@@ -254,3 +254,10 @@ path = "fuzz_targets/ssh_events.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vault_export"
+path = "fuzz_targets/vault_export.rs"
+test = false
+doc = false
+bench = false

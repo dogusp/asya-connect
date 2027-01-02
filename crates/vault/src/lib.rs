@@ -25,6 +25,9 @@
 //!   old contents. The security keys that stay open the new version without being plugged in for it.
 //!   A new keyring key is handed over after the save that writes it ([`Vault::keyring_update`]).
 //!
+//! - Credentials leave a vault only on purpose, in an encrypted file with a password of its own
+//!   ([`Vault::export`], [`Import`]); nothing here writes a secret in the clear.
+//!
 //! Secrets live only in wiped types ([`SecretBytes`], [`KeyringKey`], [`SecurityKeySecret`]) that
 //! print `[redacted]`;
 //! no error carries data from the vault ([`VaultError`]).
@@ -92,14 +95,15 @@ mod raw;
 mod secret;
 mod security_key;
 mod store;
+mod strength;
 mod text;
 mod vault;
 #[cfg(test)]
 mod vectors;
 
 pub use contents::{
-    Entry, EntryId, MAX_ENTRIES, MAX_HOST_BYTES, MAX_HOSTS, MAX_KEY_FILE_BYTES, MAX_NAME_CHARS,
-    MAX_NOTES_BYTES, MAX_PUBLIC_BYTES, MAX_SECRET_BYTES, MAX_USER_BYTES, Secret, SecretKind,
+    Entry, EntryId, MAX_ENTRIES, MAX_KEY_FILE_BYTES, MAX_NAME_CHARS, MAX_NOTES_BYTES,
+    MAX_PUBLIC_BYTES, MAX_SECRET_BYTES, MAX_USER_BYTES, Secret, SecretKind,
 };
 pub use crypto::{NONCE_LEN, TAG_LEN};
 pub use error::{BackupOutcome, Damage, EntryError, IoStep, VaultError};
@@ -114,4 +118,11 @@ pub use security_key::{
     SECURITY_KEY_RP_ID, SECURITY_KEY_SALT_LEN, SecurityKeyId, SecurityKeySecret, SecurityKeySlot,
 };
 pub use store::{ByOthers, Exposure, KeptBackup, KeptReason, OldCopy, Saved, VaultFile};
-pub use vault::{KeyringUpdate, NotChanged, Opened, Recovery, Vault};
+pub use strength::{
+    MIN_PASSWORD_CHARS, PasswordAdvice, PasswordHint, PasswordStrength, check_new_password,
+};
+pub use vault::{
+    CostsToRaise, EXPORT_FORMAT_VERSION, EXPORT_MAGIC, ExportError, Exported, Import, ImportItem,
+    Imported, KeyringUpdate, NotChanged, NotRestored, Opened, Overwritten, RaisedCosts, Recovery,
+    Take, Taken, Unsaved, Vault,
+};

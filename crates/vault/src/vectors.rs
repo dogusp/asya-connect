@@ -20,7 +20,7 @@ use crate::format::{self, Header, KeyringSlot, PasswordSlot, SecuritySlot, Vault
 use crate::kdf::{self, KdfParams, Policy};
 use crate::secret::{Key32, KeyringKey, SecretBytes};
 use crate::security_key::{SecurityKeyId, SecurityKeySecret, SecurityKeySlot};
-use crate::vault::{Unlock, unlock_bytes};
+use crate::vault::{ExportError, Unlock, export, unlock_bytes};
 use secrecy::SecretString;
 
 const VECTORS: [(&str, &str); 4] = [
@@ -125,12 +125,6 @@ fn contents_of(vector: &Value) -> Contents {
         .map(|e| Entry {
             id: EntryId::from_bytes(array(&e["id_hex"])),
             name: e["name"].as_str().unwrap().to_owned(),
-            hosts: e["hosts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|h| h.as_str().unwrap().to_owned())
-                .collect(),
             notes: e["notes"].as_str().unwrap().to_owned(),
             secret: secret(&e["secret"]),
             created: time(&e["created"]),
@@ -162,19 +156,21 @@ fn security_secret(value: &Value) -> SecurityKeySecret {
     SecurityKeySecret::copy_from(&array(&value["secret_hex"]))
 }
 
+fn params_of(vector: &Value) -> KdfParams {
+    let kdf = &vector["kdf"];
+    assert_eq!(kdf["argon2_version"], 19);
+    let number = |field: &str| u32::try_from(kdf[field].as_u64().unwrap()).unwrap();
+    let params = KdfParams::unchecked(number("memory_kib"), number("passes"), number("lanes"));
+    params.check(Policy::TestVectors).unwrap();
+    assert!(params.check(Policy::Production).is_err());
+    params
+}
+
 fn check(name: &str, json: &str) {
     let v: Value = serde_json::from_str(json).unwrap();
     assert_eq!(v["test_parameters"], Value::Bool(true), "{name}");
     let expected = &v["expected"];
-    let kdf_json = &v["kdf"];
-    assert_eq!(kdf_json["argon2_version"], 19, "{name}");
-    let params = KdfParams::unchecked(
-        u32::try_from(kdf_json["memory_kib"].as_u64().unwrap()).unwrap(),
-        u32::try_from(kdf_json["passes"].as_u64().unwrap()).unwrap(),
-        u32::try_from(kdf_json["lanes"].as_u64().unwrap()).unwrap(),
-    );
-    params.check(Policy::TestVectors).unwrap();
-    assert!(params.check(Policy::Production).is_err(), "{name}");
+    let params = params_of(&v);
 
     let password = v["password"].as_str().unwrap();
     let salt = array::<16>(&v["salt_hex"]);
@@ -324,17 +320,21 @@ fn reason<T>(result: &Result<T, VaultError>) -> &'static str {
         Err(VaultError::NoSecurityKeySlot) => "no_security_key_slot",
         Err(VaultError::UnsupportedVersion { .. }) => "unsupported_version",
         Err(VaultError::KdfParamsRejected { .. }) => "kdf_params_rejected",
-        Err(VaultError::Damaged { damage, .. }) => match damage {
-            Damage::Missing => "missing",
-            Damage::Truncated => "truncated",
-            Damage::NotAVault => "not_a_vault",
-            Damage::TooLarge => "too_large",
-            Damage::ChecksumMismatch => "checksum_mismatch",
-            Damage::Malformed(_) => "malformed",
-            Damage::AuthenticationFailed => "authentication_failed",
-            Damage::InvalidContents(_) => "invalid_contents",
-        },
+        Err(VaultError::Damaged { damage, .. }) => damage_reason(*damage),
         Err(_) => "other",
+    }
+}
+
+fn damage_reason(damage: Damage) -> &'static str {
+    match damage {
+        Damage::Missing => "missing",
+        Damage::Truncated => "truncated",
+        Damage::NotAVault => "not_a_vault",
+        Damage::TooLarge => "too_large",
+        Damage::ChecksumMismatch => "checksum_mismatch",
+        Damage::Malformed(_) => "malformed",
+        Damage::AuthenticationFailed => "authentication_failed",
+        Damage::InvalidContents(_) => "invalid_contents",
     }
 }
 
@@ -379,5 +379,75 @@ fn refuses(negative: &str, base: &str) {
             "{name}: {:?}",
             result.err()
         );
+    }
+}
+
+// ----- Exports (section 14) -----
+
+const EXPORT: &str = include_str!("../tests/vectors/export-v1.json");
+const EXPORT_NEGATIVE: &str = include_str!("../tests/vectors/export-v1-negative.json");
+
+#[test]
+fn an_export_matches_its_vector() {
+    let v: Value = serde_json::from_str(EXPORT).unwrap();
+    assert_eq!(v["test_parameters"], Value::Bool(true));
+    let expected = &v["expected"];
+    let header = export::ExportHeader {
+        params: params_of(&v),
+        salt: array(&v["salt_hex"]),
+        nonce: array(&v["nonce_hex"]),
+    };
+    let password = v["password"].as_str().unwrap();
+    let key = kdf::derive_kek(password.as_bytes(), &header.salt, &header.params).unwrap();
+    assert_eq!(hex(key.expose()), expected["key_hex"].as_str().unwrap());
+    let contents = contents_of(&v);
+    let entries: Vec<&Entry> = contents.entries.iter().collect();
+    let mut plaintext = contents::encode_entries(&entries).unwrap();
+    assert_eq!(
+        hex(plaintext.as_slice()),
+        expected["contents_cbor_hex"].as_str().unwrap()
+    );
+    let file = export::encode(password.as_bytes(), &header, &mut plaintext).unwrap();
+    let expected_file = expected["file_hex"].as_str().unwrap();
+    assert_eq!(hex(&file), expected_file);
+
+    let file = unhex(expected_file);
+    let password = SecretString::from(password);
+    let entries = export::open(&file, &password, Policy::TestVectors).unwrap();
+    let read = Contents {
+        entries,
+        security_keys: Vec::new(),
+    };
+    contents::tests::assert_same(&read, &contents);
+    // And the product refuses it, before any key derivation.
+    assert!(matches!(
+        export::open(&file, &password, Policy::Production),
+        Err(ExportError::Vault(VaultError::KdfParamsRejected { .. }))
+    ));
+}
+
+#[test]
+fn exports_are_refused_for_their_reasons() {
+    let v: Value = serde_json::from_str(EXPORT_NEGATIVE).unwrap();
+    let base: Value = serde_json::from_str(EXPORT).unwrap();
+    assert_eq!(v["base"], "export-v1.json");
+    let cases = v["cases"].as_array().unwrap();
+    assert!(cases.len() >= 20);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let password = case["password"].as_str().or(base["password"].as_str());
+        let password = SecretString::from(password.unwrap());
+        let file = unhex(case["file_hex"].as_str().unwrap());
+        let result = export::open(&file, &password, Policy::TestVectors);
+        let reason = match &result {
+            Ok(_) => "opened",
+            Err(ExportError::NotAnExport) => "not_an_export",
+            Err(ExportError::WrongPassword) => "wrong_password",
+            Err(ExportError::UnsupportedVersion { .. }) => "unsupported_version",
+            Err(ExportError::Damaged(damage)) => damage_reason(*damage),
+            Err(ExportError::Vault(VaultError::KdfParamsRejected { .. })) => "kdf_params_rejected",
+            Err(_) => "other",
+        };
+        assert_eq!(reason, case["reason"].as_str().unwrap(), "{name}");
     }
 }

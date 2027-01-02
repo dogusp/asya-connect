@@ -196,12 +196,17 @@ pub(crate) struct Parsed<'a> {
 }
 
 /// A cursor that never reads past the end and never panics.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
+    /// Reads `bytes` from `pos` on.
+    pub(crate) const fn after(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], VaultError> {
         let end = self
             .pos
@@ -215,21 +220,21 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], VaultError> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], VaultError> {
         self.take(N)?
             .try_into()
             .map_err(|_| VaultError::damaged(Damage::Truncated))
     }
 
-    fn u8(&mut self) -> Result<u8, VaultError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, VaultError> {
         self.array::<1>().map(|[b]| b)
     }
 
-    fn u16(&mut self) -> Result<u16, VaultError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, VaultError> {
         self.array().map(u16::from_be_bytes)
     }
 
-    fn u32(&mut self) -> Result<u32, VaultError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, VaultError> {
         self.array().map(u32::from_be_bytes)
     }
 
@@ -242,37 +247,38 @@ fn malformed(rule: &'static str) -> VaultError {
     VaultError::damaged(Damage::Malformed(rule))
 }
 
-/// Parses a vault file. Checks, in this order: magic, size, checksum, version, then the
-/// version-1 structure and the password slot's parameter bounds.
-pub(crate) fn parse(bytes: &[u8], policy: Policy) -> Result<Parsed<'_>, VaultError> {
-    if bytes.len() < MAGIC.len() {
-        return Err(if MAGIC.starts_with(bytes) {
+/// What the checksum of a file covers: everything before it. The envelope is the same in every version of the
+/// vault and of an export: `magic`, a 2-byte version, ..., a BLAKE2b-256 checksum of everything before it. A
+/// damaged version field is therefore reported as damage, never mistaken for a newer format.
+pub(crate) fn covered<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Result<&'a [u8], VaultError> {
+    if bytes.len() < magic.len() {
+        return Err(if magic.starts_with(bytes) {
             VaultError::damaged(Damage::Truncated)
         } else {
             VaultError::damaged(Damage::NotAVault)
         });
     }
-    if bytes.get(..MAGIC.len()) != Some(&MAGIC[..]) {
+    if !bytes.starts_with(magic) {
         return Err(VaultError::damaged(Damage::NotAVault));
     }
     if bytes.len() > MAX_FILE_BYTES {
         return Err(VaultError::damaged(Damage::TooLarge));
     }
-    // The envelope every version keeps: magic, a 2-byte version, ..., a BLAKE2b-256 checksum of
-    // everything before it. A damaged version field is therefore reported as damage, never
-    // mistaken for a newer format.
-    if bytes.len() < MAGIC.len() + 2 + CHECKSUM_LEN {
+    if bytes.len() < magic.len() + 2 + CHECKSUM_LEN {
         return Err(VaultError::damaged(Damage::Truncated));
     }
     let (covered, stored) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
     if crypto::checksum(covered) != stored {
         return Err(VaultError::damaged(Damage::ChecksumMismatch));
     }
+    Ok(covered)
+}
 
-    let mut r = Reader {
-        bytes: covered,
-        pos: MAGIC.len(),
-    };
+/// Parses a vault file. Checks, in this order: magic, size, checksum, version, then the
+/// version-1 structure and the password slot's parameter bounds.
+pub(crate) fn parse(bytes: &[u8], policy: Policy) -> Result<Parsed<'_>, VaultError> {
+    let covered = covered(bytes, &MAGIC)?;
+    let mut r = Reader::after(covered, MAGIC.len());
     let version = r.u16()?;
     if version == 0 {
         return Err(malformed("format version 0"));

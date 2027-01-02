@@ -5,13 +5,13 @@ use super::*;
 use crate::security_key::{MAX_SECURITY_KEY_NAME_CHARS, SECURITY_KEY_SALT_LEN};
 
 /// What a security key gave when it was added: enough to open the vault with it.
-struct Key {
-    id: SecurityKeyId,
-    secret: SecurityKeySecret,
+pub(super) struct Key {
+    pub(super) id: SecurityKeyId,
+    pub(super) secret: SecurityKeySecret,
 }
 
 /// Adds a security key whose answer, salt and credential are made of `byte`.
-fn add(vault: &mut Vault, name: &str, byte: u8) -> Result<Key, VaultError> {
+pub(super) fn add(vault: &mut Vault, name: &str, byte: u8) -> Result<Key, VaultError> {
     let secret = SecurityKeySecret::copy_from(&[byte; 32]);
     let id = vault.add_security_key(
         &pw(PASSWORD),
@@ -253,7 +253,7 @@ fn security_keys_outlive_every_change_of_the_vault_key() {
     let old_key = vault.vault_key_for_tests();
 
     vault
-        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .change_password(&pw(PASSWORD), &pw("a new one"), PARAMS)
         .unwrap();
     vault.save().unwrap();
     drop(stored_keyring_key(&mut vault));
@@ -277,10 +277,10 @@ fn security_keys_outlive_every_change_of_the_vault_key() {
         Err(VaultError::WrongPassword)
     ));
 
-    let mut vault = open(&path, "new one").unwrap().vault;
-    vault.rotate_vault_key(&pw("new one")).unwrap();
-    vault.replace_keyring_slot(&pw("new one")).unwrap();
-    assert!(vault.remove_keyring_slot(&pw("new one")).unwrap());
+    let mut vault = open(&path, "a new one").unwrap().vault;
+    vault.rotate_vault_key(&pw("a new one")).unwrap();
+    vault.replace_keyring_slot(&pw("a new one")).unwrap();
+    assert!(vault.remove_keyring_slot(&pw("a new one")).unwrap());
     vault.save().unwrap();
     drop(vault);
     drop(open_with(&path, &blue).unwrap());
@@ -733,7 +733,7 @@ fn a_change_of_the_ways_in_is_made_whole_or_not_at_all() {
         ("keyring", |vault, _| vault.add_keyring_slot()),
         ("password", |vault, _| {
             vault
-                .change_password(&pw(PASSWORD), &pw("another"), PARAMS)
+                .change_password(&pw(PASSWORD), &pw("another one"), PARAMS)
                 .map(drop)
         }),
     ];
@@ -834,7 +834,23 @@ fn an_old_copy_says_which_security_keys_it_has() {
             .collect()
     };
     assert_eq!(says(blue.id), [Some(true), None]);
-    assert_eq!(says(red.id), [Some(false), None]);
+    // It has a slot the vault has no more: whose key that is, nobody knows.
+    assert_eq!(says(red.id), [None, None]);
+    vault.save().unwrap();
+    fs::copy(&path, beside("kept-3")).unwrap();
+    let green = add(&mut vault, "Green key", 3).unwrap();
+    let copies = vault.remove_security_key(&pw(PASSWORD), green.id).unwrap();
+    let newest = copies.iter().find(|copy| copy.path == beside("kept-3"));
+    assert_eq!(
+        vault.copy_has_security_key(newest.unwrap(), green.id),
+        Some(false)
+    );
+    // The blue key again: it has another slot now, and the oldest copy opens with it as before.
+    let again = add(&mut vault, "Blue key", 1).unwrap();
+    assert_ne!(again.id, blue.id);
+    let copies = vault.remove_security_key(&pw(PASSWORD), again.id).unwrap();
+    let oldest = copies.iter().find(|copy| copy.path == beside("kept-1"));
+    assert_eq!(vault.copy_has_security_key(oldest.unwrap(), again.id), None);
     // The vault file is no old copy, and is not looked at.
     let other = OldCopy { path, size: 1 };
     assert_eq!(vault.copy_has_security_key(&other, red.id), None);

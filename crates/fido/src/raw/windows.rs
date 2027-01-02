@@ -26,11 +26,11 @@ use windows_sys::Win32::Networking::WindowsWebServices::{
     WEBAUTHN_COSE_CREDENTIAL_PARAMETERS, WEBAUTHN_CRED_PROTECT_EXTENSION_IN,
     WEBAUTHN_CRED_WITH_HMAC_SECRET_SALT, WEBAUTHN_CREDENTIAL, WEBAUTHN_CREDENTIAL_ATTESTATION,
     WEBAUTHN_CREDENTIAL_CURRENT_VERSION, WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY, WEBAUTHN_CREDENTIALS,
-    WEBAUTHN_EXTENSION, WEBAUTHN_EXTENSIONS, WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT,
-    WEBAUTHN_EXTENSIONS_IDENTIFIER_HMAC_SECRET, WEBAUTHN_HASH_ALGORITHM_SHA_256,
-    WEBAUTHN_HMAC_SECRET_SALT, WEBAUTHN_HMAC_SECRET_SALT_VALUES, WEBAUTHN_RP_ENTITY_INFORMATION,
-    WEBAUTHN_RP_ENTITY_INFORMATION_CURRENT_VERSION, WEBAUTHN_USER_ENTITY_INFORMATION,
-    WEBAUTHN_USER_ENTITY_INFORMATION_CURRENT_VERSION,
+    WEBAUTHN_CTAP_TRANSPORT_HYBRID, WEBAUTHN_EXTENSION, WEBAUTHN_EXTENSIONS,
+    WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT, WEBAUTHN_EXTENSIONS_IDENTIFIER_HMAC_SECRET,
+    WEBAUTHN_HASH_ALGORITHM_SHA_256, WEBAUTHN_HMAC_SECRET_SALT, WEBAUTHN_HMAC_SECRET_SALT_VALUES,
+    WEBAUTHN_RP_ENTITY_INFORMATION, WEBAUTHN_RP_ENTITY_INFORMATION_CURRENT_VERSION,
+    WEBAUTHN_USER_ENTITY_INFORMATION, WEBAUTHN_USER_ENTITY_INFORMATION_CURRENT_VERSION,
     WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -96,6 +96,8 @@ pub(crate) struct Made {
     pub(crate) credential_id: Vec<u8>,
     /// The key confirmed `hmac-secret` and the protection asked for.
     pub(crate) confirmed: bool,
+    /// The key or phone stores it, and it stays there.
+    pub(crate) stored: bool,
 }
 
 /// A secret Windows got.
@@ -365,8 +367,15 @@ impl Service {
                 WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT,
             );
             let credential_id = copy(attestation.pbCredentialId, attestation.cbCredentialId);
+            // The transport is in the structure from its version 3 on, the other from 4. A phone stores
+            // every credential, whatever it says.
+            let stored = !with_prf
+                || (attestation.dwVersion >= 4 && attestation.bResidentKey != 0)
+                || (attestation.dwVersion >= 3
+                    && attestation.dwUsedTransport & WEBAUTHN_CTAP_TRANSPORT_HYBRID != 0);
             (self.free_attestation)(made);
             Ok(Made {
+                stored,
                 credential_id,
                 confirmed: hmac_secret.is_some_and(|value| value != 0)
                     && protect == Some(PROTECT_LEVEL),

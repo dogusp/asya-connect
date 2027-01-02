@@ -853,6 +853,7 @@ fn tls_failure(error: &TlsError) -> VaultFailure {
         TlsError::Handshake => TlsProblem::Handshake,
         TlsError::CaFile => TlsProblem::CaFile,
         TlsError::NoSystemRoots => TlsProblem::NoSystemRoots,
+        TlsError::AuthorityAsServer => TlsProblem::AuthorityAsServer,
         _ => TlsProblem::Other,
     })
 }

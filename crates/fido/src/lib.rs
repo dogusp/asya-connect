@@ -31,7 +31,8 @@
 //! On Linux and macOS the key is spoken to by the small CTAP2 client in this crate, over USB. It is written
 //! for exactly this (one PIN, one credential, one secret) and holds no cryptography of its own: the
 //! protocol's steps are CTAP's, the primitives RustCrypto's. What a key answers is read as hostile: every
-//! length is bounded, every wait has an end, and nothing of it is shown.
+//! length is bounded, every wait has an end, and nothing of it is shown but the name the key gives itself,
+//! made plain and short ([`PinPrompt::key`]).
 //!
 //! PINs and secrets are in types that are wiped when dropped and never printed. Copies that the compiler
 //! leaves in registers and on the stack, and the inner state of the hash functions, are not.
@@ -68,7 +69,7 @@ pub use cancel::Cancel;
 pub use error::FidoError;
 pub use request::{
     Added, Application, Conversation, Credential, MAX_CREDENTIAL_ID_BYTES, MAX_CREDENTIALS, Opened,
-    PinProblem, PinPrompt, SALT_LEN, Step, Window,
+    PinAnswer, PinProblem, PinPrompt, SALT_LEN, Step, Window,
 };
 pub use secret::{KeySecret, Pin};
 
@@ -82,8 +83,9 @@ pub use secret::{KeySecret, Pin};
 /// happens in Windows' own windows, in front of `window`.
 ///
 /// # Errors
-/// Every trouble is its own [`FidoError`]. Nothing is left on the key when this fails, save on a Windows whose
-/// WebAuthn service is older than version 6: there the credential has to be stored on the key.
+/// Every trouble is its own [`FidoError`]. [`FidoError::LeftBehind`]: it failed after a credential was made
+/// that is stored on the key, where it stays. That happens with a phone, and on a Windows whose WebAuthn
+/// service is older than version 6; otherwise nothing is left on the key.
 pub fn add(
     application: &Application<'_>,
     existing: &[Credential<'_>],

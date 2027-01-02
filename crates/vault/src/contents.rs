@@ -38,10 +38,6 @@ pub const MAX_NOTES_BYTES: usize = 16 * 1024;
 pub const MAX_PUBLIC_BYTES: usize = 16 * 1024;
 /// The longest key file path, in bytes.
 pub const MAX_KEY_FILE_BYTES: usize = 4096;
-/// The most approved hosts per entry.
-pub const MAX_HOSTS: usize = 256;
-/// The longest approved host, in bytes.
-pub const MAX_HOST_BYTES: usize = 512;
 /// The longest entry name in bytes (four per character at most).
 const MAX_NAME_BYTES: usize = MAX_NAME_CHARS * 4;
 
@@ -289,22 +285,10 @@ fn check_notes(notes: &str, rule: Rule) -> Result<(), EntryError> {
     checked_text(notes, "notes", MAX_NOTES_BYTES, true, rule)
 }
 
-pub(crate) fn validate_host(host: &str) -> Result<(), EntryError> {
-    check_host(host, Rule::Write)
-}
-
-fn check_host(host: &str, rule: Rule) -> Result<(), EntryError> {
-    if host.is_empty() {
-        return Err(EntryError::Empty { field: "host" });
-    }
-    checked_text(host, "host", MAX_HOST_BYTES, false, rule)
-}
-
 /// One credential in the vault.
 pub struct Entry {
     pub(crate) id: EntryId,
     pub(crate) name: String,
-    pub(crate) hosts: Vec<String>,
     pub(crate) notes: String,
     pub(crate) secret: Secret,
     pub(crate) created: u64,
@@ -342,13 +326,6 @@ impl Entry {
         &self.notes
     }
 
-    /// The hosts the user approved this credential for (ARCHITECTURE section 10.3: a shared
-    /// connection that uses the credential with a host not in this list asks first), sorted.
-    #[must_use]
-    pub fn hosts(&self) -> &[String] {
-        &self.hosts
-    }
-
     /// When the entry was created, in seconds since the Unix epoch (UTC).
     #[must_use]
     pub const fn created(&self) -> u64 {
@@ -364,13 +341,12 @@ impl Entry {
     /// Checks the whole entry under `rule`.
     pub(crate) fn check(&self, rule: Rule) -> Result<(), EntryError> {
         check_name(&self.name, rule)?;
+        self.check_but_name(rule)
+    }
+
+    /// [`Entry::check`] for an entry that gets another name.
+    pub(crate) fn check_but_name(&self, rule: Rule) -> Result<(), EntryError> {
         check_notes(&self.notes, rule)?;
-        if self.hosts.len() > MAX_HOSTS {
-            return Err(EntryError::TooManyHosts { max: MAX_HOSTS });
-        }
-        for host in &self.hosts {
-            check_host(host, rule)?;
-        }
         self.secret.check(rule)
     }
 }
@@ -426,6 +402,28 @@ pub(crate) fn entry_len(entry: &Entry) -> Result<usize, VaultError> {
     Ok(counter.0)
 }
 
+/// [`entry_len`] as if the entry had this name, and `time` for both of its times.
+pub(crate) fn entry_len_as(entry: &Entry, name: &str, time: u64) -> Result<usize, VaultError> {
+    let mut counter = Counter(0);
+    encode_entry_as(&mut counter, entry, name, (time, time))?;
+    Ok(counter.0)
+}
+
+/// Whether two secrets are the same, with the facts that belong to them.
+pub(crate) fn is_same_secret(a: &Secret, b: &Secret) -> bool {
+    let encoded = Counter::of(a)
+        .and_then(SecretBuf::with_capacity)
+        .and_then(|mut buffer| encode_secret(&mut buffer, a).map(|()| buffer));
+    let Ok(encoded) = encoded else {
+        return false;
+    };
+    let mut compare = Compare {
+        rest: encoded.as_slice(),
+        same: true,
+    };
+    encode_secret(&mut compare, b).is_ok() && compare.same && compare.rest.is_empty()
+}
+
 // ----- Where encoded bytes go -----
 
 /// The destination of encoded bytes.
@@ -435,6 +433,14 @@ trait Sink {
 
 /// Counts bytes and keeps none of them.
 struct Counter(usize);
+
+impl Counter {
+    fn of(secret: &Secret) -> Result<usize, VaultError> {
+        let mut counter = Self(0);
+        encode_secret(&mut counter, secret)?;
+        Ok(counter.0)
+    }
+}
 
 impl Sink for Counter {
     fn put(&mut self, bytes: &[u8]) -> Result<(), VaultError> {
@@ -473,6 +479,11 @@ impl SecretBuf {
             .try_reserve_exact(capacity)
             .map_err(|_| VaultError::OutOfMemory)?;
         Ok(Self(Zeroizing::new(bytes)))
+    }
+
+    /// Adds bytes at the end.
+    pub(crate) fn extend(&mut self, bytes: &[u8]) -> Result<(), VaultError> {
+        self.put(bytes)
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -577,11 +588,7 @@ fn encode_contents(sink: &mut impl Sink, contents: &Contents) -> Result<(), Vaul
         security_keys,
     } = contents;
     put_len(sink, MAJOR_MAP, 1 + usize::from(!security_keys.is_empty()))?;
-    put_text(sink, "entries")?;
-    put_len(sink, MAJOR_ARRAY, entries.len())?;
-    entries
-        .iter()
-        .try_for_each(|entry| encode_entry(sink, entry))?;
+    put_entries(sink, entries.iter())?;
     if security_keys.is_empty() {
         return Ok(());
     }
@@ -590,6 +597,16 @@ fn encode_contents(sink: &mut impl Sink, contents: &Contents) -> Result<(), Vaul
     security_keys
         .iter()
         .try_for_each(|record| encode_security_key(sink, record))
+}
+
+/// The contents' key `entries` and its value.
+fn put_entries<'a>(
+    sink: &mut impl Sink,
+    mut entries: impl ExactSizeIterator<Item = &'a Entry>,
+) -> Result<(), VaultError> {
+    put_text(sink, "entries")?;
+    put_len(sink, MAJOR_ARRAY, entries.len())?;
+    entries.try_for_each(|entry| encode_entry(sink, entry))
 }
 
 /// One security key's record; keys in canonical order: id, added, public_key.
@@ -603,35 +620,32 @@ fn encode_security_key(sink: &mut impl Sink, record: &SecurityKeyRecord) -> Resu
     put_bytes(sink, &record.public_key)
 }
 
-/// One entry; keys in canonical order: id, name, hosts, notes, secret, created, modified.
+/// One entry; keys in canonical order: id, name, notes, secret, created, modified.
 fn encode_entry(sink: &mut impl Sink, entry: &Entry) -> Result<(), VaultError> {
-    let has_hosts = !entry.hosts.is_empty();
+    encode_entry_as(sink, entry, &entry.name, (entry.created, entry.modified))
+}
+
+/// [`encode_entry`] with another name, and other times: when it was created and modified.
+fn encode_entry_as(
+    sink: &mut impl Sink,
+    entry: &Entry,
+    name: &str,
+    (created, modified): (u64, u64),
+) -> Result<(), VaultError> {
     let has_notes = !entry.notes.is_empty();
-    put_len(
-        sink,
-        MAJOR_MAP,
-        5 + usize::from(has_hosts) + usize::from(has_notes),
-    )?;
+    put_len(sink, MAJOR_MAP, 5 + usize::from(has_notes))?;
     put_text(sink, "id")?;
     put_bytes(sink, &entry.id.0)?;
-    put_text_field(sink, "name", &entry.name)?;
-    if has_hosts {
-        put_text(sink, "hosts")?;
-        put_len(sink, MAJOR_ARRAY, entry.hosts.len())?;
-        entry
-            .hosts
-            .iter()
-            .try_for_each(|host| put_text(sink, host))?;
-    }
+    put_text_field(sink, "name", name)?;
     if has_notes {
         put_text_field(sink, "notes", &entry.notes)?;
     }
     put_text(sink, "secret")?;
     encode_secret(sink, &entry.secret)?;
     put_text(sink, "created")?;
-    put_head(sink, MAJOR_UNSIGNED, entry.created)?;
+    put_head(sink, MAJOR_UNSIGNED, created)?;
     put_text(sink, "modified")?;
-    put_head(sink, MAJOR_UNSIGNED, entry.modified)
+    put_head(sink, MAJOR_UNSIGNED, modified)
 }
 
 /// `{kind: {fields}}`; the fields of each kind in canonical order.
@@ -700,6 +714,19 @@ fn encode_secret(sink: &mut impl Sink, secret: &Secret) -> Result<(), VaultError
 pub(crate) fn encode(contents: &Contents) -> Result<SecretBuf, VaultError> {
     let mut buffer = SecretBuf::with_capacity(contents.encoded_len()?)?;
     encode_contents(&mut buffer, contents)?;
+    Ok(buffer)
+}
+
+/// Encodes these entries alone, sorted by name as they must be given: the contents of an export.
+pub(crate) fn encode_entries(entries: &[&Entry]) -> Result<SecretBuf, VaultError> {
+    fn put(sink: &mut impl Sink, entries: &[&Entry]) -> Result<(), VaultError> {
+        put_head(sink, MAJOR_MAP, 1)?;
+        put_entries(sink, entries.iter().copied())
+    }
+    let mut counter = Counter(0);
+    put(&mut counter, entries)?;
+    let mut buffer = SecretBuf::with_capacity(counter.0)?;
+    put(&mut buffer, entries)?;
     Ok(buffer)
 }
 
@@ -827,16 +854,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-const ENTRY_KEYS: [&str; 7] = [
-    "id", "name", "hosts", "notes", "secret", "created", "modified",
-];
+const ENTRY_KEYS: [&str; 6] = ["id", "name", "notes", "secret", "created", "modified"];
 /// The keys an entry must have: id, name, secret, created, modified.
-const ENTRY_REQUIRED: u32 = 0b111_0011;
+const ENTRY_REQUIRED: u32 = 0b11_1011;
 
 fn decode_entry(reader: &mut Reader<'_>) -> Result<Entry, Damage> {
     let mut id = None;
     let mut name = String::new();
-    let mut hosts = Vec::new();
     let mut notes = String::new();
     let mut secret = None;
     let mut created = 0;
@@ -851,20 +875,11 @@ fn decode_entry(reader: &mut Reader<'_>) -> Result<Entry, Damage> {
             }
             1 => name = reader.owned_text(MAX_NAME_BYTES)?,
             2 => {
-                let count = reader.len(MAJOR_ARRAY, MAX_HOSTS)?;
-                if count == 0 {
-                    return Err(invalid("an optional field present but empty"));
-                }
-                hosts = (0..count)
-                    .map(|_| reader.owned_text(MAX_HOST_BYTES))
-                    .collect::<Result<_, _>>()?;
-            }
-            3 => {
                 notes = reader.optional_text(MAX_NOTES_BYTES)?.unwrap_or_default();
             }
-            4 => secret = Some(decode_secret(reader)?),
-            5 => created = reader.integer()?,
-            6 => modified = reader.integer()?,
+            3 => secret = Some(decode_secret(reader)?),
+            4 => created = reader.integer()?,
+            5 => modified = reader.integer()?,
             _ => return Err(invalid("an unknown key")),
         }
         Ok(())
@@ -873,7 +888,6 @@ fn decode_entry(reader: &mut Reader<'_>) -> Result<Entry, Damage> {
         (Some(id), Some(secret)) if present & ENTRY_REQUIRED == ENTRY_REQUIRED => Ok(Entry {
             id,
             name,
-            hosts,
             notes,
             secret,
             created,
@@ -1039,9 +1053,6 @@ pub(crate) fn decode(plaintext: &[u8]) -> Result<Contents, Damage> {
         entry
             .check(Rule::Read)
             .map_err(|_| invalid("an entry outside its limits"))?;
-        if !entry.hosts.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(invalid("hosts not sorted, or a host repeated"));
-        }
     }
     let contents = Contents {
         entries,
@@ -1070,7 +1081,6 @@ pub(crate) mod tests {
             Entry {
                 id: EntryId([1; 16]),
                 name: "team-deploy".into(),
-                hosts: vec!["build-01.example.test".into(), "web-01.example.test".into()],
                 notes: "deploy key\nrotated yearly".into(),
                 secret: Secret::SshKey {
                     user: Some("deploy".into()),
@@ -1085,7 +1095,6 @@ pub(crate) mod tests {
             Entry {
                 id: EntryId([2; 16]),
                 name: "kiosk-vnc".into(),
-                hosts: vec![],
                 notes: String::new(),
                 secret: Secret::Password {
                     user: None,
@@ -1097,7 +1106,6 @@ pub(crate) mod tests {
             Entry {
                 id: EntryId([3; 16]),
                 name: "laptop-key".into(),
-                hosts: vec![],
                 notes: String::new(),
                 secret: Secret::KeyPassphrase {
                     user: None,
@@ -1110,7 +1118,6 @@ pub(crate) mod tests {
             Entry {
                 id: EntryId([4; 16]),
                 name: "api".into(),
-                hosts: vec![],
                 notes: String::new(),
                 secret: Secret::Token {
                     user: Some("bot".into()),
@@ -1141,7 +1148,6 @@ pub(crate) mod tests {
         for (x, y) in a.entries.iter().zip(&b.entries) {
             assert_eq!(x.id, y.id);
             assert_eq!(x.name, y.name);
-            assert_eq!(x.hosts, y.hosts);
             assert_eq!(x.notes, y.notes);
             assert_eq!(x.created, y.created);
             assert_eq!(x.modified, y.modified);
@@ -1510,9 +1516,6 @@ pub(crate) mod tests {
         refused(&one_entry(entry), "float created");
         // Optional fields present but empty (the encoder leaves them out).
         let mut entry = password_entry("a");
-        entry.insert(2, (text("hosts"), Value::Array(vec![])));
-        refused(&one_entry(entry), "empty hosts");
-        let mut entry = password_entry("a");
         entry.insert(2, (text("notes"), text("")));
         refused(&one_entry(entry), "empty notes");
         let mut entry = password_entry("a");
@@ -1524,11 +1527,24 @@ pub(crate) mod tests {
             ]),
         )]);
         refused(&one_entry(entry), "empty user");
-        // A byte string where the hosts array belongs is refused at its head, before any of it
-        // is read or copied.
-        let mut entry = password_entry("a");
-        entry.insert(2, (text("hosts"), Value::Bytes(vec![0x41; 100_000])));
-        refused(&one_entry(entry), "bytes for hosts");
+    }
+
+    /// Where a credential may be sent is not the vault's to say: an old copy would bring withdrawn
+    /// servers back. An entry that says it is refused, whatever it says.
+    #[test]
+    fn an_entry_with_hosts_is_refused() {
+        for hosts in [
+            Value::Array(vec![text("web-01.example.test")]),
+            Value::Array(vec![]),
+            Value::Bytes(vec![0x41; 100_000]),
+        ] {
+            let mut entry = password_entry("a");
+            entry.insert(2, (text("hosts"), hosts));
+            assert_eq!(
+                decode(&one_entry(entry)).err(),
+                Some(invalid("an unknown key"))
+            );
+        }
     }
 
     #[test]
@@ -1543,15 +1559,9 @@ pub(crate) mod tests {
         assert!(validate_notes("line\nline\ttab").is_ok());
         assert!(validate_notes("bell\u{7}").is_err());
         assert!(validate_notes(&"n".repeat(MAX_NOTES_BYTES + 1)).is_err());
-        assert!(validate_host("").is_err());
-        assert!(validate_host("a\nb").is_err());
         assert_eq!(validate_name("a\u{202E}b"), Err(EntryError::InvalidName));
         assert_eq!(validate_name("\u{FEFF}a"), Err(EntryError::InvalidName));
         assert!(validate_name("\u{645}\u{6CC}\u{200C}\u{62E}").is_ok());
-        assert_eq!(
-            validate_host("web\u{200B}01"),
-            Err(EntryError::InvisibleCharacter { field: "host" })
-        );
         assert_eq!(
             validate_notes("see \u{2066}this"),
             Err(EntryError::InvisibleCharacter { field: "notes" })
@@ -1692,7 +1702,6 @@ pub(crate) mod tests {
             let entry = (
                 secret(),
                 "[ -~\n\t\u{e4}]{0,80}",
-                proptest::collection::btree_set("[a-z0-9.:-]{1,30}", 0..4),
                 any::<u64>(),
                 any::<u64>(),
             );
@@ -1705,13 +1714,12 @@ pub(crate) mod tests {
                 let entries = map
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (name, (secret, notes, hosts, created, modified)))| {
+                    .map(|(i, (name, (secret, notes, created, modified)))| {
                         let mut id = [0u8; 16];
                         id[..8].copy_from_slice(&(i as u64).to_be_bytes());
                         Entry {
                             id: EntryId(id),
                             name,
-                            hosts: hosts.into_iter().collect(),
                             notes,
                             secret,
                             created,

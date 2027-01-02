@@ -644,6 +644,17 @@ with test vectors in M2; the decisions:
   under who needs them. A program that wants to keep the vault open this way could as well read the master
   password as it is typed. What a screen reader does through the accessibility interface, without a key or
   a click, does not count yet. While the settings cannot be read, the strict default holds.
+  The time limit is looked at before every use, not only by a timer, so whoever wakes the computer finds the
+  vault locked. If the vault file was changed by another program, a lock writes the open vault beside it as a
+  copy; the user can also save it over the other version, which is kept. A closing program waits four seconds
+  for the save.
+- **Passwords**: a new one has at least 8 characters (NIST SP 800-63B); how strong it is beyond that is
+  advice, by our own estimator, as `zxcvbn` leaves unwiped copies. When the computer can afford higher
+  Argon2id costs than the vault has, they are worked out after an unlock with the password and written by the
+  next save. A forgotten password is replaced only with a security key; an open vault alone is not enough.
+- **Exports**: a file format of its own with its own password (`docs/VAULT-FORMAT.md` 14), never in the
+  clear; the vault's password is asked for it.
+- **No credential store** (a Linux session without a bus): password and security keys work.
 - **One place** (`core/src/vault/own.rs`, 2027-01-02): the main process opens, changes, saves and locks
   the vault only through `OwnVault`, which the application keeps in `app/src/vault.rs` (`Keeper`). Changes come one after the other on a blocking thread. An entry
   whose save failed stays in memory; a change of the password, keyring or security keys whose save
@@ -1291,7 +1302,9 @@ own sockets and in-memory pipes), connected to what `VaultAddress::connect_targe
 `localhost` is never handed to the system resolver, which may fall through to DNS and its
 search domains when `/etc/hosts` lacks it: it is `127.0.0.1` then `::1` (RFC 6761 section 6.3,
 as browsers do), so a plain `http://localhost` address cannot send the token to whoever answers
-a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
+a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4. A server that shows an authority's
+certificate as its own (`openssl req -x509`) is accepted only when the CA file holds exactly that
+certificate, for the names and dates in it; otherwise the error says what the server needs.
 
 - **Requests**: KV version 2 (a secret or one version of it, its metadata, listings for the
   credential picker; deleted and destroyed versions are their own errors), the SSH secrets
@@ -2129,6 +2142,10 @@ nothing in `crates/` depends on the interface toolkit).
   forgotten host key is trusted again. The interface says so after such a change.
 - **Two programs that save one vault in the same moment**: the vault file is compared right before it
   is replaced, but no system replaces a file only if it has certain contents.
+- **Who sealed a security key's slot** can't be told: whoever once opened a copy of the vault and can write
+  the file can build a vault that the user's key opens without complaint. Only a touch at every change of the
+  vault key would close this. A phone, or a Windows whose WebAuthn service is older than version 6, keeps the
+  credential until the user deletes it there. `hpke` 0.15 leaves a copy of the derived private key unwiped.
 - **Security keys.** A key's attestation is not checked, so a counterfeit is not noticed. The names,
   credential ids and salts of the keys are readable in the vault file. On Windows, Windows' service
   handles the PIN and the secret before we do.
@@ -2341,3 +2358,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | SSH (docs/SSH.md D1 to D18): russh =0.67.1 and our own SFTP client; the main process decides every step and builds what it signs; one worker for each jump host, shared by tabs; a proxy command without a shell; each local file opened by the main process; a lost session keeps its worker unless the server behaved like an attacker | 2.2, 2.4, 2.5, 4.1, 10.5 |
 | 2027-01-02 | Announced host keys are remembered, and trusted only by the user; `ssh-rsa` host keys and full X11 access are powers of their own, off | 3.4, 4.1, `docs/source-format.md` |
 | 2027-01-02 | A server's own certificate vouches for nobody else | 4.5, `docs/PORT.md` 6.8 |
+| 2027-01-02 | Exports have a format of their own; new passwords have at least 8 characters, strength is advice; a security key may replace a forgotten password, the keyring may not; the vault works without a credential store | 3.2, `docs/VAULT-FORMAT.md` 14 |

@@ -1,0 +1,65 @@
+{
+  "name": "export-v1",
+  "kind": "export",
+  "description": "An export with one entry of every kind (docs/VAULT-FORMAT.md, section 14); expected values are filled in by check.mjs --write.",
+  "test_parameters": true,
+  "note": "The Argon2id parameters are far below the floor of docs/VAULT-FORMAT.md; Asya Connect refuses this file (KdfParamsRejected). Only the vector test accepts them.",
+  "password": "ein anderes Paßwort",
+  "kdf": {
+    "argon2_version": 19,
+    "memory_kib": 128,
+    "passes": 2,
+    "lanes": 4
+  },
+  "salt_hex": "404142434445464748494a4b4c4d4e4f",
+  "nonce_hex": "505152535455565758595a5b5c5d5e5f6061626364656667",
+  "entries": [
+    {
+      "id_hex": "11111111111141118111111111111111",
+      "name": "web-admin",
+      "notes": "",
+      "created": 1767225600,
+      "modified": 1767225600,
+      "secret": {
+        "kind": "password",
+        "user": "admin",
+        "password_hex": "68756e74657232"
+      }
+    },
+    {
+      "id_hex": "22222222222242228222222222222222",
+      "name": "build-key",
+      "notes": "deploy\nkey",
+      "created": 1767225601,
+      "modified": 1767312000,
+      "secret": {
+        "kind": "ssh_key",
+        "private_key_hex": "2d2d2d2d2d424547494e204e4f542041205245414c204b45592d2d2d2d2d0a"
+      }
+    },
+    {
+      "id_hex": "33333333333343338333333333333333",
+      "name": "café laptop",
+      "notes": "",
+      "created": 1767225602,
+      "modified": 1767225602,
+      "secret": {
+        "kind": "key_passphrase",
+        "key_file": "~/.ssh/id_ed25519",
+        "passphrase_hex": "6f70656e"
+      }
+    },
+    {
+      "id_hex": "44444444444444448444444444444444",
+      "name": "ci",
+      "notes": "",
+      "created": 1767225603,
+      "modified": 1767225603,
+      "secret": {
+        "kind": "token",
+        "token_hex": "6e6f742d612d746f6b656e"
+      }
+    }
+  ],
+  "expected": {}
+}

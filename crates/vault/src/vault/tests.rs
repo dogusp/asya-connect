@@ -21,6 +21,7 @@ use crate::store::KeptReason;
 mod security_keys;
 #[cfg(unix)]
 mod unix;
+mod ways_out;
 #[cfg(windows)]
 mod windows;
 
@@ -167,9 +168,6 @@ fn create_and_reopen_every_kind() {
             },
         };
         vault.add(entry.name(), secret, entry.notes()).unwrap();
-        for host in entry.hosts() {
-            vault.approve_host(entry.name(), host).unwrap();
-        }
     }
     assert!(vault.is_dirty());
     vault.save().unwrap();
@@ -185,7 +183,6 @@ fn create_and_reopen_every_kind() {
     for (got, want) in vault.entries().zip(&sample.entries) {
         assert_eq!(got.name(), want.name());
         assert_eq!(got.notes(), want.notes());
-        assert_eq!(got.hosts(), want.hosts());
         assert_eq!(got.kind(), want.kind());
         assert_same_secret(got.secret(), want.secret());
         assert!(got.created() > 0 && got.modified() >= got.created());
@@ -223,6 +220,16 @@ fn passwords_and_absent_vaults() {
         Vault::create_impl(&dir.path().join("e"), &pw(""), PARAMS, Policy::TestVectors),
         Err(VaultError::EmptyPassword)
     ));
+    assert!(matches!(
+        Vault::create_impl(
+            &dir.path().join("e"),
+            &pw("seven77"),
+            PARAMS,
+            Policy::TestVectors
+        ),
+        Err(VaultError::PasswordTooShort { min: 8 })
+    ));
+    assert!(!dir.path().join("e").exists());
     // Never overwritten.
     assert!(matches!(
         Vault::create_impl(&path, &pw(PASSWORD), PARAMS, Policy::TestVectors),
@@ -279,15 +286,6 @@ fn entry_operations() {
 
     vault.set_notes("c", "line one\nline two").unwrap();
     vault.replace_secret("c", password(b"new")).unwrap();
-    vault.approve_host("c", "web-02.example.test").unwrap();
-    vault.approve_host("c", "web-01.example.test").unwrap();
-    vault.approve_host("c", "web-01.example.test").unwrap();
-    assert_eq!(
-        vault.entry("c").unwrap().hosts(),
-        ["web-01.example.test", "web-02.example.test"]
-    );
-    assert!(vault.revoke_host("c", "web-02.example.test").unwrap());
-    assert!(!vault.revoke_host("c", "web-02.example.test").unwrap());
 
     let removed = vault.remove("a").unwrap();
     assert!(vault.entry("a").is_none());
@@ -295,10 +293,18 @@ fn entry_operations() {
     assert_eq!(vault.entry("a").unwrap().notes(), "note");
     let removed = vault.remove("a").unwrap();
     vault.add("a", password(b"other"), "").unwrap();
+    let refused = vault.restore(removed).unwrap_err();
     assert!(matches!(
-        vault.restore(removed),
-        Err(VaultError::Entry(EntryError::DuplicateName))
+        refused.error,
+        VaultError::Entry(EntryError::DuplicateName)
     ));
+    assert!(!format!("{refused:?}").contains("note"));
+    // It is not lost: with its name free it goes back.
+    assert_eq!(refused.entry.notes(), "note");
+    vault.remove("a").unwrap();
+    vault.restore(*refused.entry).unwrap();
+    assert_eq!(vault.entry("a").unwrap().notes(), "note");
+    vault.replace_secret("a", password(b"other")).unwrap();
 
     vault.save().unwrap();
     drop(vault);
@@ -306,7 +312,6 @@ fn entry_operations() {
     assert_eq!(passwords(&vault), model(&[("a", "other"), ("c", "new")]));
     let c = vault.entry("c").unwrap();
     assert_eq!(c.notes(), "line one\nline two");
-    assert_eq!(c.hosts(), ["web-01.example.test"]);
     assert_eq!(c.id(), id);
 }
 
@@ -563,19 +568,23 @@ fn change_password() {
     let key_before = vault.vault_key_for_tests();
 
     assert!(matches!(
-        vault.change_password(&pw("wrong"), &pw("new one"), PARAMS),
+        vault.change_password(&pw("wrong"), &pw("a new one"), PARAMS),
         Err(VaultError::WrongPassword)
     ));
     assert!(matches!(
         vault.change_password(&pw(PASSWORD), &pw(""), PARAMS),
         Err(VaultError::EmptyPassword)
     ));
+    assert!(matches!(
+        vault.change_password(&pw(PASSWORD), &pw("seven77"), PARAMS),
+        Err(VaultError::PasswordTooShort { .. })
+    ));
     assert!(!vault.is_dirty());
 
     let stronger = KdfParams::test(128, 2);
     assert!(vault.password_kdf_params().is_weaker_than(&stronger));
     vault
-        .change_password(&pw(PASSWORD), &pw("new one"), stronger)
+        .change_password(&pw(PASSWORD), &pw("a new one"), stronger)
         .unwrap();
     assert!(
         vault.keyring_update().is_none(),
@@ -593,7 +602,7 @@ fn change_password() {
         open(&path, PASSWORD),
         Err(VaultError::WrongPassword)
     ));
-    let vault = open(&path, "new one").unwrap().vault;
+    let vault = open(&path, "a new one").unwrap().vault;
     assert_eq!(vault.password_kdf_params(), stronger);
     assert_eq!(passwords(&vault), model(&[("a", "pa"), ("b", "pb")]));
     drop(vault);
@@ -604,26 +613,26 @@ fn change_password() {
         open(&path, PASSWORD),
         Err(VaultError::WrongPassword)
     ));
-    drop(open(&path, "new one").unwrap());
+    drop(open(&path, "a new one").unwrap());
 
     // Lowering the parameters is refused unless asked for explicitly.
-    let mut vault = open(&path, "new one").unwrap().vault;
+    let mut vault = open(&path, "a new one").unwrap().vault;
     for weaker in [KdfParams::test(64, 2), KdfParams::test(128, 1), PARAMS] {
         assert!(matches!(
-            vault.change_password(&pw("new one"), &pw("new one"), weaker),
+            vault.change_password(&pw("a new one"), &pw("a new one"), weaker),
             Err(VaultError::WeakerKdfParams)
         ));
     }
     assert!(!vault.is_dirty());
     assert_eq!(vault.password_kdf_params(), stronger);
     vault
-        .change_password_with_weaker_params(&pw("new one"), &pw("new one"), PARAMS)
+        .change_password_with_weaker_params(&pw("a new one"), &pw("a new one"), PARAMS)
         .unwrap();
     assert_eq!(vault.password_kdf_params(), PARAMS);
     vault.save().unwrap();
     // Equal parameters are not weaker.
     vault
-        .change_password(&pw("new one"), &pw("new one"), PARAMS)
+        .change_password(&pw("a new one"), &pw("a new one"), PARAMS)
         .unwrap();
     vault.save().unwrap();
 
@@ -632,7 +641,7 @@ fn change_password() {
     vault.save().unwrap();
     let old_keyring = stored_keyring_key(&mut vault);
     vault
-        .change_password(&pw("new one"), &pw("third"), PARAMS)
+        .change_password(&pw("a new one"), &pw("the third one"), PARAMS)
         .unwrap();
     assert!(vault.keyring_update().is_none());
     vault.save().unwrap();
@@ -733,7 +742,7 @@ fn after_a_recovery_and_a_password_change_no_copy_reveals_the_current_key() {
     let mut vault = opened.vault;
     assert!(vault.damaged_copies().unwrap().is_empty());
     vault
-        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .change_password(&pw(PASSWORD), &pw("a new one"), PARAMS)
         .unwrap();
     vault.save().unwrap();
     let current = vault.vault_key_for_tests();
@@ -755,7 +764,7 @@ fn after_a_recovery_and_a_password_change_no_copy_reveals_the_current_key() {
     assert!(path.exists() && backup(&path).exists());
     drop(vault);
     assert_eq!(
-        passwords(&open(&path, "new one").unwrap().vault),
+        passwords(&open(&path, "a new one").unwrap().vault),
         model(&[("a", "s1")])
     );
 }
@@ -797,9 +806,9 @@ fn crash_while_replacing(change: WayIn, recovered: bool) {
     let new_password = match change {
         WayIn::Password => {
             vault
-                .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+                .change_password(&pw(PASSWORD), &pw("a new one"), PARAMS)
                 .unwrap();
-            "new one"
+            "a new one"
         }
         WayIn::RotateKey => {
             vault.rotate_vault_key(&pw(PASSWORD)).unwrap();
@@ -1805,7 +1814,7 @@ fn a_wrong_password_says_that_the_backup_is_newer_and_opens_nothing() {
     vault.save().unwrap();
     let old = fs::read(&path).unwrap();
     vault
-        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .change_password(&pw(PASSWORD), &pw("a new one"), PARAMS)
         .unwrap();
     vault.save().unwrap();
     vault.add_keyring_slot().unwrap();
@@ -1818,7 +1827,7 @@ fn a_wrong_password_says_that_the_backup_is_newer_and_opens_nothing() {
     fs::write(&path, &old).unwrap();
 
     let cases: [(VaultError, fn(&VaultError) -> bool); 2] = [
-        (open(&path, "new one").unwrap_err(), |error| {
+        (open(&path, "a new one").unwrap_err(), |error| {
             matches!(error, VaultError::WrongPassword)
         }),
         (open_key(&path, &key).unwrap_err(), |error| {
@@ -1841,7 +1850,7 @@ fn a_wrong_password_says_that_the_backup_is_newer_and_opens_nothing() {
     assert_eq!(fs::read(backup(&path)).unwrap(), newer);
     // The way out that the message names.
     fs::rename(&path, dir.path().join("elsewhere")).unwrap();
-    let opened = open(&path, "new one").unwrap();
+    let opened = open(&path, "a new one").unwrap();
     assert!(opened.recovery.is_some());
     drop(opened);
 
@@ -2078,7 +2087,7 @@ fn a_wrong_password_looks_at_the_kept_copies_too() {
     let (path, mut vault) = create(dir.path());
     let old = fs::read(&path).unwrap();
     vault
-        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .change_password(&pw(PASSWORD), &pw("a new one"), PARAMS)
         .unwrap();
     vault.save().unwrap();
     vault.add("a", password(b"pa"), "").unwrap();
@@ -2091,7 +2100,7 @@ fn a_wrong_password_looks_at_the_kept_copies_too() {
     let (copy, _) = kept(&open(&path, PASSWORD).unwrap().vault, &newer);
     assert!(!backup(&path).exists());
 
-    match open(&path, "new one").unwrap_err() {
+    match open(&path, "a new one").unwrap_err() {
         VaultError::OlderThanBackup {
             error,
             vault_generation: 1,
@@ -2105,7 +2114,7 @@ fn a_wrong_password_looks_at_the_kept_copies_too() {
         other => panic!("{other:?}"),
     }
     // The way out that the message names.
-    let opened = open(&copy, "new one").unwrap();
+    let opened = open(&copy, "a new one").unwrap();
     assert_eq!(passwords(&opened.vault), model(&[("a", "pa")]));
     drop(opened);
     // The latest of all is named: here the backup beside the vault file.
@@ -2114,7 +2123,7 @@ fn a_wrong_password_looks_at_the_kept_copies_too() {
     reseal(&mut latest);
     fs::write(backup(&path), &latest).unwrap();
     assert!(matches!(
-        open(&path, "new one"),
+        open(&path, "a new one"),
         Err(VaultError::OlderThanBackup {
             backup_generation: 9,
             kept: None,
@@ -2157,7 +2166,7 @@ fn a_password_change_names_the_copies_that_keep_the_old_one() {
     let (path, _) = put_back(dir.path());
     let mut vault = open(&path, PASSWORD).unwrap().vault;
     let copies = vault
-        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .change_password(&pw(PASSWORD), &pw("a new one"), PARAMS)
         .unwrap();
     assert_eq!(copies, vault.kept_copies().unwrap());
     assert_eq!(copies.len(), 1);
@@ -2165,7 +2174,7 @@ fn a_password_change_names_the_copies_that_keep_the_old_one() {
     drop(open(&copies[0].path, PASSWORD).unwrap());
     assert!(vault.remove_kept_copy(&copies[0].path).unwrap());
     let none = vault
-        .change_password(&pw("new one"), &pw(PASSWORD), PARAMS)
+        .change_password(&pw("a new one"), &pw(PASSWORD), PARAMS)
         .unwrap();
     assert!(none.is_empty());
 }

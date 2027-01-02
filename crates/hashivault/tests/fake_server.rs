@@ -485,21 +485,24 @@ fn tls_server(ca: &TestCa, names: &[&str], expired: bool) -> DuplexStream {
     serve_tls(certificate.der().clone(), &key)
 }
 
-/// A TLS server that shows `certificate`, answering one lookup.
+/// A TLS server that shows `certificate` and signs with `key`, whose it need not be; answers one lookup.
 fn serve_tls(
     certificate: rustls_pki_types::CertificateDer<'static>,
     key: &rcgen::KeyPair,
 ) -> DuplexStream {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let signer = provider
+        .key_provider
+        .load_private_key(rustls_pki_types::PrivateKeyDer::Pkcs8(
+            key.serialize_der().into(),
+        ))
+        .unwrap();
+    let shown = rustls::sign::CertifiedKey::new(vec![certificate], signer);
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate],
-            rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .unwrap();
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(shown)));
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
     let (client, server) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {
@@ -668,6 +671,87 @@ async fn a_servers_own_certificate_counts_for_that_server_alone() {
     .await
     .unwrap();
     client.lookup_self(&token("t")).await.unwrap();
+}
+
+/// A certificate as `openssl req -x509` makes it: signed by itself, for a server, and an authority's by its
+/// own words.
+#[tokio::test]
+async fn an_authority_certificate_counts_for_the_server_that_shows_it() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["vault.test".to_owned()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "a small server");
+    let own = params.self_signed(&key).unwrap();
+    let config = |host: &str, pem: &str| ClientConfig {
+        trust: Trust::from_pem(pem.as_bytes()).unwrap(),
+        ..config_https(host)
+    };
+    let (_, ca) = test_ca();
+    let (alone, with_ca) = (own.pem(), own.pem() + &ca.pem);
+    for pem in [&alone, &with_ca] {
+        let mut client = Client::connect(
+            config("vault.test", pem),
+            serve_tls(own.der().clone(), &key),
+        )
+        .await
+        .unwrap();
+        client.lookup_self(&token("t")).await.unwrap();
+        // Not for a name that is not in it.
+        let error = Client::connect(
+            config("other.test", pem),
+            serve_tls(own.der().clone(), &key),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Tls(TlsError::WrongName)),
+            "{error:?}"
+        );
+    }
+    // Another one of the same name and with the same words is not the one that was chosen.
+    let other_key = rcgen::KeyPair::generate().unwrap();
+    let other = params.self_signed(&other_key).unwrap();
+    let error = Client::connect(
+        config("vault.test", &alone),
+        serve_tls(other.der().clone(), &other_key),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::Tls(TlsError::AuthorityAsServer)),
+        "{error:?}"
+    );
+    // The chosen one, shown by somebody who does not have its key.
+    let error = Client::connect(
+        config("vault.test", &alone),
+        serve_tls(own.der().clone(), &other_key),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::Tls(TlsError::BadCertificate)),
+        "{error:?}"
+    );
+    // Where it was not chosen, the error says what the server needs: with another CA file, and with the
+    // system's store.
+    let mut configs = vec![config("vault.test", &ca.pem)];
+    if let Ok(trust) = Trust::system() {
+        configs.push(ClientConfig {
+            trust,
+            ..config_https("vault.test")
+        });
+    }
+    for config in configs {
+        let error = Client::connect(config, serve_tls(own.der().clone(), &key))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Tls(TlsError::AuthorityAsServer)),
+            "{error:?}"
+        );
+    }
 }
 
 /// Set in the child process of [`the_system_store_ignores_ssl_cert_file_and_dir`].

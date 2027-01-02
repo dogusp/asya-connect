@@ -110,10 +110,19 @@ impl KdfParams {
 
     /// Whether these parameters cost less than `other` in memory or in passes: the vault's
     /// password slot should then be rewrapped with `other` (see
-    /// [`crate::Vault::change_password`]).
+    /// [`crate::Vault::costs_to_raise`]).
     #[must_use]
     pub const fn is_weaker_than(&self, other: &Self) -> bool {
         self.memory_kib < other.memory_kib || self.passes < other.passes
+    }
+
+    /// The higher of the two in memory and in passes.
+    pub(crate) fn highest(&self, other: &Self) -> Self {
+        Self {
+            memory_kib: self.memory_kib.max(other.memory_kib),
+            passes: self.passes.max(other.passes),
+            lanes: self.lanes,
+        }
     }
 
     /// Parameters for this crate's tests only; refused by every reader outside `cfg(test)`.

@@ -39,6 +39,16 @@ pub(crate) struct Plugged {
     id: u64,
 }
 
+impl Plugged {
+    /// What the key calls itself (`kIOHIDProductKey`), as it says it.
+    pub(crate) fn product(&self) -> Option<String> {
+        let product = self
+            .device
+            .property(&CFString::from_static_str("Product"))?;
+        Some(product.downcast_ref::<CFString>()?.to_string())
+    }
+}
+
 impl PartialEq for Plugged {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id

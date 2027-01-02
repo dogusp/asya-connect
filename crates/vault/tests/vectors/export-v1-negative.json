@@ -1,0 +1,253 @@
+{
+  "name": "export-v1-negative",
+  "description": "Exports a reader must refuse, each with the reason, built from export-v1.json by the named change (check.mjs, negativeFile). The reason is the first rule of docs/VAULT-FORMAT.md section 14.2 the file breaks.",
+  "base": "export-v1.json",
+  "cases": [
+    {
+      "name": "control: the first entry alone, canonical",
+      "change": {
+        "kind": "contents",
+        "change": "canonical"
+      },
+      "reason": "opened",
+      "file_hex": ""
+    },
+    {
+      "name": "wrong password",
+      "change": {
+        "kind": "none"
+      },
+      "password": "ein anderes Passwort",
+      "reason": "wrong_password",
+      "file_hex": ""
+    },
+    {
+      "name": "a vault's magic",
+      "change": {
+        "kind": "overwrite",
+        "offset": 0,
+        "bytes_hex": "41535943564c5400"
+      },
+      "reason": "not_an_export",
+      "file_hex": ""
+    },
+    {
+      "name": "cut inside the magic",
+      "change": {
+        "kind": "truncate",
+        "length": 5
+      },
+      "reason": "truncated",
+      "file_hex": ""
+    },
+    {
+      "name": "shorter than any export",
+      "change": {
+        "kind": "truncate",
+        "length": 41
+      },
+      "reason": "truncated",
+      "file_hex": ""
+    },
+    {
+      "name": "cut inside the body",
+      "change": {
+        "kind": "truncate",
+        "length": 120
+      },
+      "reason": "checksum_mismatch",
+      "file_hex": ""
+    },
+    {
+      "name": "a body byte damaged",
+      "change": {
+        "kind": "flip",
+        "offset": 80,
+        "reseal": false
+      },
+      "reason": "checksum_mismatch",
+      "file_hex": ""
+    },
+    {
+      "name": "format version 0",
+      "change": {
+        "kind": "version",
+        "version": 0
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "format version 2",
+      "change": {
+        "kind": "version",
+        "version": 2
+      },
+      "reason": "unsupported_version",
+      "file_hex": ""
+    },
+    {
+      "name": "a flag set",
+      "change": {
+        "kind": "flip",
+        "offset": 11,
+        "reseal": true
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "another Argon2 version",
+      "change": {
+        "kind": "flip",
+        "offset": 12,
+        "reseal": true
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "too little memory",
+      "change": {
+        "kind": "overwrite",
+        "offset": 13,
+        "bytes_hex": "00000010"
+      },
+      "reason": "kdf_params_rejected",
+      "file_hex": ""
+    },
+    {
+      "name": "no passes",
+      "change": {
+        "kind": "overwrite",
+        "offset": 17,
+        "bytes_hex": "00000000"
+      },
+      "reason": "kdf_params_rejected",
+      "file_hex": ""
+    },
+    {
+      "name": "one lane",
+      "change": {
+        "kind": "overwrite",
+        "offset": 21,
+        "bytes_hex": "00000001"
+      },
+      "reason": "kdf_params_rejected",
+      "file_hex": ""
+    },
+    {
+      "name": "fewer passes than it was made with",
+      "change": {
+        "kind": "overwrite",
+        "offset": 17,
+        "bytes_hex": "00000001"
+      },
+      "reason": "wrong_password",
+      "file_hex": ""
+    },
+    {
+      "name": "salt changed",
+      "change": {
+        "kind": "flip",
+        "offset": 25,
+        "reseal": true
+      },
+      "reason": "wrong_password",
+      "file_hex": ""
+    },
+    {
+      "name": "nonce changed",
+      "change": {
+        "kind": "flip",
+        "offset": 41,
+        "reseal": true
+      },
+      "reason": "wrong_password",
+      "file_hex": ""
+    },
+    {
+      "name": "body length changed",
+      "change": {
+        "kind": "flip",
+        "offset": 68,
+        "reseal": true
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "body changed",
+      "change": {
+        "kind": "flip",
+        "offset": 69,
+        "reseal": true
+      },
+      "reason": "wrong_password",
+      "file_hex": ""
+    },
+    {
+      "name": "keys out of order",
+      "change": {
+        "kind": "contents",
+        "change": "keys_out_of_order"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "the entries' length in a long head",
+      "change": {
+        "kind": "contents",
+        "change": "long_head"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "empty notes",
+      "change": {
+        "kind": "contents",
+        "change": "empty_notes"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "an entry with hosts",
+      "change": {
+        "kind": "contents",
+        "change": "hosts"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "a direction override in a name",
+      "change": {
+        "kind": "contents",
+        "change": "bidi_name"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "a byte after the contents",
+      "change": {
+        "kind": "contents",
+        "change": "trailing_byte"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "a security key's record",
+      "change": {
+        "kind": "contents",
+        "change": "a_security_key"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    }
+  ]
+}

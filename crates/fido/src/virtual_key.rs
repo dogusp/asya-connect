@@ -15,6 +15,7 @@ use crate::channel::{Device, DeviceError, MAX_REPORT};
 use crate::client::{Keys, OpenError};
 use crate::error::FidoError;
 use crate::pin::{Agreement, Protocol, point_of};
+use crate::request::plain_name;
 
 const INIT: u8 = 0x06;
 const CBOR: u8 = 0x10;
@@ -45,6 +46,7 @@ pub(crate) type Tamper = Box<dyn FnMut(u8, u32, Vec<u8>) -> Vec<u8>>;
 /// The key itself. What it is like may be changed before and between conversations.
 pub(crate) struct Key {
     pub(crate) pin: Option<&'static str>,
+    pub(crate) name: Option<&'static str>,
     pub(crate) tries: u32,
     /// Wrong PINs since it was plugged in.
     pub(crate) wrong_in_a_row: u32,
@@ -80,6 +82,7 @@ impl Key {
     pub(crate) fn new() -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             pin: Some("2468"),
+            name: None,
             tries: 8,
             wrong_in_a_row: 0,
             versions: vec!["U2F_V2", "FIDO_2_0", "FIDO_2_1"],
@@ -610,6 +613,10 @@ impl Keys for Desk {
         Ok((0..self.keys.len())
             .filter(|at| self.keys[*at].borrow().plugged_in)
             .collect())
+    }
+
+    fn name(&self, place: &usize) -> Option<String> {
+        self.keys[*place].borrow().name.and_then(plain_name)
     }
 
     fn open(&mut self, place: &usize) -> Result<Node, OpenError> {

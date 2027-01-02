@@ -5,7 +5,7 @@ use crate::cancel::Cancel;
 use crate::client::{self, Keys, OpenError, Timing};
 use crate::error::FidoError;
 use crate::raw::{self, HidKey, Plugged};
-use crate::request::{Added, Application, Conversation, Credential, Opened, Window};
+use crate::request::{Added, Application, Conversation, Credential, Opened, Window, plain_name};
 
 pub(crate) fn add(
     application: &Application<'_>,
@@ -39,6 +39,10 @@ impl Keys for IoKit {
 
     fn list(&mut self) -> Result<Vec<Plugged>, FidoError> {
         Ok(raw::plugged())
+    }
+
+    fn name(&self, place: &Plugged) -> Option<String> {
+        plain_name(&place.product()?)
     }
 
     fn open(&mut self, place: &Plugged) -> Result<HidKey, OpenError> {

@@ -25,6 +25,13 @@
 //! cannot say what it is: a system's is left out, and in a CA file it is the authority that the user
 //! chose it as.
 //!
+//! **An authority's certificate as a server's own.** `openssl req -x509` makes a certificate that says it
+//! is an authority's, and many small servers show such a one. `rustls` refuses it from every server. When
+//! it is in the CA file and the server shows exactly these bytes, it is taken all the same, for the names
+//! and the dates in it: whoever has its key could as well make a certificate for the same server with it,
+//! so nobody gets in who could not before. From a server whose certificate is not in the CA file it is an
+//! error of its own ([`TlsError::AuthorityAsServer`]), as the user can do something about it.
+//!
 //! There is no way to accept any certificate: every handshake is verified by `rustls`'s WebPKI
 //! verifier against one of these, for the host name of the address. TLS 1.3 and 1.2 (rustls's
 //! safe defaults: forward-secret key exchange, AEAD ciphers only), with the aws-lc-rs provider,
@@ -58,6 +65,7 @@ mod verify;
 
 pub use authority::is_authority;
 use authority::{Kind, kind};
+pub(crate) use verify::AuthorityAsServer;
 use verify::Verifier;
 
 /// The largest CA file accepted, in bytes.
@@ -78,6 +86,15 @@ pub const SYSTEM_BUNDLES: &[&str] = sys::BUNDLES;
 pub struct Trust {
     authorities: Arc<RootCertStore>,
     own: Arc<[CertificateDer<'static>]>,
+    /// The authorities of a CA file again, whole: a server may show one of them as its own.
+    shown: Arc<[CertificateDer<'static>]>,
+}
+
+/// Where trusted certificates come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    System,
+    CaFile,
 }
 
 impl Trust {
@@ -124,7 +141,7 @@ impl Trust {
             .filter_map(Result::ok)
             .take(MAX_SYSTEM_CERTIFICATES)
             .filter(|certificate| is_authority(certificate));
-        Self::from_certificates(certificates).map_err(|_| TlsError::NoSystemRoots)
+        Self::collect(certificates, Origin::System).map_err(|_| TlsError::NoSystemRoots)
     }
 
     /// Only the authorities and servers in a PEM file (`-----BEGIN CERTIFICATE-----` blocks; other blocks are
@@ -156,15 +173,28 @@ impl Trust {
     pub fn from_certificates(
         certificates: impl IntoIterator<Item = CertificateDer<'static>>,
     ) -> Result<Self, TlsError> {
+        Self::collect(certificates, Origin::CaFile)
+    }
+
+    fn collect(
+        certificates: impl IntoIterator<Item = CertificateDer<'static>>,
+        origin: Origin,
+    ) -> Result<Self, TlsError> {
         let now = SystemTime::now();
         let valid = certificates
             .into_iter()
             .filter(|certificate| dates::is_valid_at(certificate, now));
         let mut authorities = RootCertStore::empty();
         let mut own = Vec::new();
+        let mut shown = Vec::new();
         for certificate in valid {
             // One that the verifier cannot use is left out.
             match kind(&certificate) {
+                Some(Kind::Authority) if origin == Origin::CaFile => {
+                    if authorities.add(certificate.clone()).is_ok() {
+                        shown.push(certificate);
+                    }
+                }
                 Some(Kind::Authority | Kind::Unsaid) => {
                     let _ = authorities.add(certificate);
                 }
@@ -183,6 +213,7 @@ impl Trust {
         Ok(Self {
             authorities: Arc::new(authorities),
             own: own.into(),
+            shown: shown.into(),
         })
     }
 
@@ -204,16 +235,13 @@ impl Trust {
         let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|_| TlsError::Handshake)?;
-        let config = if self.own.is_empty() {
-            config.with_root_certificates(Arc::clone(&self.authorities))
-        } else {
-            let verifier = Verifier::new(&self.authorities, &self.own, &provider)?;
-            // "Dangerous" is what a verifier could do. This one asks rustls's own in every case.
-            config
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
-        };
-        let mut config = config.with_no_client_auth();
+        let verifier = Verifier::new(&self.authorities, &self.own, &self.shown, &provider)?;
+        // "Dangerous" is what a verifier could do. This one asks rustls's own in every case but the one it
+        // says.
+        let mut config = config
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }

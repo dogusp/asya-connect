@@ -31,22 +31,28 @@ pub(crate) fn add(
     let made = service
         .make(application, existing, &user_id, window, cancel)
         .map_err(|result| error_of(result, cancel))?;
-    if !made.confirmed {
-        return Err(FidoError::NotCapable);
-    }
-    if !is_credential_id(&made.credential_id) {
-        return Err(FidoError::Misbehaves("its new credential"));
-    }
-    let credential = Credential {
-        id: &made.credential_id,
-        salt: &salt,
+    let (id, stored) = (made.credential_id, made.stored);
+    let secret = if !made.confirmed {
+        Err(FidoError::NotCapable)
+    } else if !is_credential_id(&id) {
+        Err(FidoError::Misbehaves("its new credential"))
+    } else {
+        let credential = Credential {
+            id: &id,
+            salt: &salt,
+        };
+        open_with(&service, application, &[credential], window, cancel).map(|opened| opened.secret)
     };
-    let opened = open_with(&service, application, &[credential], window, cancel)?;
-    Ok(Added {
-        credential_id: made.credential_id,
-        salt,
-        secret: opened.secret,
-    })
+    match secret {
+        Ok(secret) => Ok(Added {
+            credential_id: id,
+            salt,
+            secret,
+            stored,
+        }),
+        Err(error) if stored => Err(FidoError::LeftBehind(Box::new(error))),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn open(

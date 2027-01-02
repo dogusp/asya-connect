@@ -21,10 +21,11 @@
 )]
 
 use std::process::Command;
+use std::time::Duration;
 
 use asya_connect_fido::{
-    Application, Cancel, Conversation, Credential, FidoError, KeySecret, Pin, PinPrompt, Step,
-    Window, add, key_present, open,
+    Application, Cancel, Conversation, Credential, FidoError, KeySecret, Pin, PinAnswer, PinPrompt,
+    Step, Window, add, key_present, open,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -56,7 +57,20 @@ impl Drop for Quiet {
 }
 
 struct Person {
-    asked: bool,
+    /// How often the PIN was asked for.
+    asked: u32,
+}
+
+impl Person {
+    fn typed() -> Option<Pin> {
+        let _quiet = Quiet::new();
+        // Room enough that the text is not moved while it is read.
+        let mut pin = Zeroizing::new(String::with_capacity(256));
+        std::io::stdin().read_line(&mut pin).ok()?;
+        let end = pin.trim_end_matches(['\r', '\n']).len();
+        pin.truncate(end);
+        Some(Pin::new(pin))
+    }
 }
 
 impl Conversation for Person {
@@ -75,28 +89,31 @@ impl Conversation for Person {
         );
     }
 
-    fn pin(&mut self, prompt: PinPrompt) -> Option<Pin> {
-        // Once only: a wrong one would use up the key's tries.
-        if std::mem::replace(&mut self.asked, true) {
+    fn ask_pin(&mut self, prompt: PinPrompt) {
+        self.asked += 1;
+        let key = prompt.key.as_deref().unwrap_or("a key without a name");
+        if self.asked == 1 {
+            eprintln!(">> {key}: type its PIN and press Enter");
+        } else {
             eprintln!(
-                ">> the PIN was not taken ({:?}); {} tries are left",
+                ">> {key}: the PIN was not taken ({:?}); {} tries are left",
                 prompt.problem, prompt.tries_left
             );
-            return None;
         }
-        eprintln!(">> type the key's PIN and press Enter");
-        let _quiet = Quiet::new();
-        // Room enough that the text is not moved while it is read.
-        let mut pin = Zeroizing::new(String::with_capacity(256));
-        std::io::stdin().read_line(&mut pin).ok()?;
-        let end = pin.trim_end_matches(['\r', '\n']).len();
-        pin.truncate(end);
-        Some(Pin::new(pin))
+    }
+
+    /// Waits for the line, however long: the terminal gives no other way.
+    fn pin_answer(&mut self, _wait: Duration) -> PinAnswer {
+        // Once only: a wrong one would use up the key's tries.
+        if self.asked > 1 {
+            return PinAnswer::GivenUp;
+        }
+        Self::typed().map_or(PinAnswer::GivenUp, PinAnswer::Given)
     }
 }
 
 fn person() -> Person {
-    Person { asked: false }
+    Person { asked: 0 }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -153,6 +170,7 @@ fn a_real_key_gives_the_same_secret_again() {
         &Cancel::new(),
     )
     .unwrap();
+    eprintln!(">> the key keeps the credential: {}", added.stored);
     let credential = Credential {
         id: &added.credential_id,
         salt: &added.salt,

@@ -72,6 +72,13 @@ pub enum VaultError {
     /// An empty password was given; a vault always has a non-empty password.
     #[error("the password is empty")]
     EmptyPassword,
+    /// A new password has fewer characters than are allowed ([`crate::check_new_password`]). Never an answer to
+    /// opening a vault.
+    #[error("a new password needs at least {min} characters")]
+    PasswordTooShort {
+        /// The fewest.
+        min: usize,
+    },
     /// A keyring key of the wrong length was given.
     #[error("a keyring key is 32 bytes long, this one is {0}")]
     KeyringKeyLength(usize),
@@ -89,7 +96,7 @@ pub enum VaultError {
     /// The password slot's Argon2id parameters are outside what Asya Connect accepts: weaker than
     /// RFC 9106's floor, or so costly that opening the file would exhaust the machine.
     #[error(
-        "the vault's key derivation parameters are not accepted ({memory_kib} KiB, {passes} passes, {lanes} lanes)"
+        "the file's key derivation parameters are not accepted ({memory_kib} KiB, {passes} passes, {lanes} lanes)"
     )]
     KdfParamsRejected {
         /// Memory in KiB.
@@ -343,12 +350,6 @@ pub enum EntryError {
         /// The limit.
         max: usize,
     },
-    /// The entry already has [`crate::MAX_HOSTS`] approved hosts.
-    #[error("the credential has the most approved hosts it can ({max})")]
-    TooManyHosts {
-        /// The limit.
-        max: usize,
-    },
 }
 
 /// The file system step an [`VaultError::Io`] happened in.
@@ -377,6 +378,8 @@ pub enum IoStep {
     MoveDamaged,
     /// Moving a backup aside that may hold what the vault file does not.
     MoveBackup,
+    /// Giving a copy of the vault that was written beside it its name.
+    NameCopy,
     /// Removing a temporary file left by an interrupted save.
     RemoveStale,
     /// Creating a temporary file.
@@ -423,6 +426,7 @@ impl fmt::Display for IoStep {
             Self::ReadBackup => "reading the vault's backup",
             Self::MoveDamaged => "moving the damaged vault aside",
             Self::MoveBackup => "moving the vault's backup aside",
+            Self::NameCopy => "keeping a copy beside the vault",
             Self::RemoveStale => "removing a leftover temporary file",
             Self::CreateTemp => "creating a temporary file",
             Self::WriteTemp => "writing a temporary file",

@@ -17,6 +17,7 @@ const APP: Application<'static> = Application {
 /// Short waits, so that a test of one that ends doesn't take a minute.
 const SHORT: Timing = Timing {
     touch: Duration::from_secs(1),
+    pin: Duration::from_secs(1),
     answer: Duration::from_secs(5),
     rescan: Duration::from_millis(10),
     patience: Duration::from_millis(60),
@@ -29,6 +30,10 @@ struct User {
     prompts: Vec<PinPrompt>,
     /// Pressed while the PIN is asked for.
     cancels: Option<Cancel>,
+    /// Takes this key out while the PIN is asked for.
+    takes_out: Option<Shared>,
+    /// Never answers.
+    silent: bool,
 }
 
 fn user(pins: &[&'static str]) -> User {
@@ -37,6 +42,8 @@ fn user(pins: &[&'static str]) -> User {
         steps: Vec::new(),
         prompts: Vec::new(),
         cancels: None,
+        takes_out: None,
+        silent: false,
     }
 }
 
@@ -45,13 +52,25 @@ impl Conversation for User {
         self.steps.push(step);
     }
 
-    fn pin(&mut self, prompt: PinPrompt) -> Option<Pin> {
+    fn ask_pin(&mut self, prompt: PinPrompt) {
         self.prompts.push(prompt);
         if let Some(cancel) = &self.cancels {
             cancel.cancel();
         }
-        let pin = self.pins.pop()?;
-        Some(Pin::new(Zeroizing::new(pin.to_owned())))
+        if let Some(key) = &self.takes_out {
+            key.borrow_mut().plugged_in = false;
+        }
+    }
+
+    fn pin_answer(&mut self, wait: Duration) -> PinAnswer {
+        if self.silent || self.takes_out.is_some() {
+            thread::sleep(wait.min(Duration::from_millis(5)));
+            return PinAnswer::Waiting;
+        }
+        match self.pins.pop() {
+            Some(pin) => PinAnswer::Given(Pin::new(Zeroizing::new(pin.to_owned()))),
+            None => PinAnswer::GivenUp,
+        }
     }
 }
 
@@ -97,6 +116,7 @@ fn a_key_gives_the_same_secret_again() {
         assert_eq!(
             adding.prompts,
             [PinPrompt {
+                key: None,
                 tries_left: 8,
                 problem: None
             }]
@@ -196,15 +216,18 @@ fn a_wrong_pin_is_asked_for_again() {
         user_.prompts,
         [
             PinPrompt {
+                key: None,
                 tries_left: 8,
                 problem: None
             },
             PinPrompt {
+                key: None,
                 tries_left: 7,
                 problem: Some(PinProblem::Wrong)
             },
             // Too short to be one: no try is lost on it.
             PinPrompt {
+                key: None,
                 tries_left: 7,
                 problem: Some(PinProblem::TooShort(4))
             },
@@ -228,6 +251,42 @@ fn a_wrong_pin_is_asked_for_again() {
         ]
     );
     assert_eq!(key.borrow().tries, 8);
+}
+
+/// Nobody types for ever, and a key that is taken out takes its question with it.
+#[test]
+fn a_question_for_the_pin_has_an_end() {
+    let (key, added) = enrolled(Key::new());
+    key.borrow_mut().name = Some("A\u{202e} key\n");
+    let mut silent = user(&["2468"]);
+    silent.silent = true;
+    let begun = Instant::now();
+    let result = open_key(&key, &mut silent, &[&added]);
+    assert_eq!(result.err(), Some(FidoError::NoPinGiven));
+    assert!(begun.elapsed() >= SHORT.pin);
+    assert_eq!(silent.prompts.len(), 1);
+    assert_eq!(silent.prompts[0].key.as_deref(), Some("A key"));
+    // No try was lost, and the key is free again.
+    assert_eq!(key.borrow().tries, 8);
+    open_key(&key, &mut user(&["2468"]), &[&added]).unwrap();
+
+    let long = Timing {
+        pin: Duration::from_secs(60),
+        ..SHORT
+    };
+    let mut leaving = user(&["2468"]);
+    leaving.takes_out = Some(Rc::clone(&key));
+    let begun = Instant::now();
+    let result = open(
+        Desk::with(&[&key]),
+        long,
+        &APP,
+        &[credential(&added)],
+        &mut leaving,
+        &Cancel::new(),
+    );
+    assert_eq!(result.err(), Some(FidoError::Removed));
+    assert!(begun.elapsed() < Duration::from_secs(10));
 }
 
 #[test]

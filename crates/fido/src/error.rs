@@ -35,6 +35,13 @@ pub enum FidoError {
     /// The key was taken out in the middle.
     #[error("the security key was taken out")]
     Removed,
+    /// The key asked for its PIN, and nobody gave it in two minutes.
+    #[error("nobody gave the security key's PIN")]
+    NoPinGiven,
+    /// A credential was made that the key or phone stores, and then something failed: why, and that the
+    /// credential is still there. It opens nothing.
+    #[error("{0}; an entry made for Asya Connect may be left on the security key or phone")]
+    LeftBehind(Box<FidoError>),
     /// The system doesn't let this user open the key (on Linux, a missing udev rule).
     #[error("no right to use the security key")]
     NoAccess,

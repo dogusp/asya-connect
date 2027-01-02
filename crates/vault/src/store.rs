@@ -405,6 +405,18 @@ pub(crate) fn backups(paths: &Paths) -> impl Iterator<Item = (Option<OldCopy>, V
         })
 }
 
+/// Whether `path` leads to one of the vault's own files or to a name they may get: nothing else may be
+/// written there.
+pub(crate) fn is_own_place(paths: &Paths, folder: &OpenFolder, name: &FileName) -> bool {
+    let same_folder = match (folder.id(), paths.dir.id()) {
+        (Ok(one), Ok(other)) => one == other,
+        // Not known: then the name alone decides.
+        _ => true,
+    };
+    let lower = |name: &FileName| name.as_os_str().to_string_lossy().to_lowercase();
+    same_folder && lower(name).starts_with(&lower(&paths.main_name))
+}
+
 /// Removes one of [`copies_aside`]. Returns whether `path` was one (nothing else is removed).
 pub(crate) fn remove_aside(paths: &Paths, aside: Aside, path: &Path) -> Result<bool, VaultError> {
     if path.parent() != Some(paths.dir.path()) {
@@ -428,12 +440,17 @@ pub(crate) fn remove_aside(paths: &Paths, aside: Aside, path: &Path) -> Result<b
 /// Moves one of the vault's files aside, to a name no file has, and returns that name; an earlier copy
 /// (from the same second, say) is never replaced.
 fn move_aside(paths: &Paths, file: VaultFile, aside: Aside) -> Result<FileName, FsError> {
+    name_aside(paths, paths.name(file), aside)
+}
+
+/// [`move_aside`] for any file in the vault's folder.
+fn name_aside(paths: &Paths, from: &FileName, aside: Aside) -> Result<FileName, FsError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
     for attempt in 0..1000 {
         let target = paths.aside(aside, seconds, attempt)?;
-        match paths.dir.rename_new(paths.name(file), &paths.dir, &target) {
+        match paths.dir.rename_new(from, &paths.dir, &target) {
             Err(FsError::AlreadyExists) => {}
             result => return result.map(|()| target),
         }
@@ -888,16 +905,48 @@ pub(crate) fn keep_backup(
 
 /// The kept copy with the backup's very bytes. A backup that cannot be read is like none.
 fn same_copy(paths: &Paths) -> Result<Option<FileName>, VaultError> {
-    let Ok(Found::Bytes(backup)) = read(paths, VaultFile::Backup) else {
-        return Ok(None);
+    match read(paths, VaultFile::Backup) {
+        Ok(Found::Bytes(backup)) => copy_of(paths, &backup),
+        _ => Ok(None),
+    }
+}
+
+/// Writes a version of the vault to a name of its own beside it, `<vault>.kept-<seconds>`, whole or not at
+/// all, and returns its path. No other file is touched. When a copy has these bytes already, that one is
+/// it.
+pub(crate) fn write_copy(
+    paths: &Paths,
+    bytes: &[u8],
+    hook: Hook<'_>,
+) -> Result<PathBuf, VaultError> {
+    let name = match copy_of(paths, bytes)? {
+        Some(name) => name,
+        None => {
+            let temp = new_name(&paths.main_name)?;
+            let named = write_new(paths, &temp, bytes, hook).and_then(|()| {
+                step(hook, IoStep::NameCopy, || {
+                    name_aside(paths, &temp, Aside::Kept)
+                })
+            });
+            if named.is_err() {
+                let _ = paths.dir.remove_file(&temp);
+            }
+            named?
+        }
     };
+    sync_folder(paths, hook)?;
+    Ok(paths.dir.path().join(name))
+}
+
+/// The kept copy with these bytes.
+fn copy_of(paths: &Paths, bytes: &[u8]) -> Result<Option<FileName>, VaultError> {
     let is_same = |name: &FileName| {
         let read = paths.dir.read(name, MAX_FILE_BYTES as u64);
-        matches!(read, Ok(Some((bytes, _))) if bytes == backup)
+        matches!(read, Ok(Some((copy, _))) if copy == bytes)
     };
     Ok(names_aside(paths, Aside::Kept)?
         .into_iter()
-        .find(|(name, size)| *size == backup.len() as u64 && is_same(name))
+        .find(|(name, size)| *size == bytes.len() as u64 && is_same(name))
         .map(|(name, _)| name))
 }
 

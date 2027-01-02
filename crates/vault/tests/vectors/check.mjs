@@ -12,6 +12,8 @@
 // written here (the opening order of docs/VAULT-FORMAT.md section 5, and a generic CBOR decoder
 // with the contents' schema and deterministic encoding checked) must refuse each for that reason.
 //
+// The exports (export-v1*.json, section 14) are computed, read and refused in the same way.
+//
 //   node check.mjs            check every vector's "expected" values (exit 1 on a mismatch)
 //   node check.mjs --write    fill in the "expected" values from the inputs
 //
@@ -307,7 +309,6 @@ function contents(entries, securityKeys) {
   return cbor({ entries: sorted.map((e) => ({
     id: new Bytes(unhex(e.id_hex)),
     name: e.name,
-    hosts: e.hosts.length ? e.hosts : undefined,
     notes: e.notes.length ? e.notes : undefined,
     secret: secretValue(e.secret),
     created: BigInt(e.created),
@@ -463,18 +464,11 @@ function checkContents(value) {
   const top = map(value, ["entries", "security_keys"], ["entries"]);
   if (!Array.isArray(top.entries) || top.entries.length > 10000) no();
   const entries = top.entries.map((raw) => {
-    const e = map(raw, ["id", "name", "hosts", "notes", "secret", "created", "modified"],
+    const e = map(raw, ["id", "name", "notes", "secret", "created", "modified"],
       ["id", "name", "secret", "created", "modified"]);
     if (!(e.id instanceof Bytes) || e.id.b.length !== 16) no();
     const chars = [...text(e.name, 512)].length;
     if (chars < 1 || chars > 128 || e.name.trim() !== e.name) no();
-    if (e.hosts !== undefined) {
-      if (!Array.isArray(e.hosts) || e.hosts.length < 1 || e.hosts.length > 256) no();
-      e.hosts.forEach((h) => { if (text(h, 512) === "") no(); });
-      for (let i = 1; i < e.hosts.length; i++) {
-        if (Buffer.compare(Buffer.from(e.hosts[i - 1]), Buffer.from(e.hosts[i])) >= 0) no();
-      }
-    }
     if (e.notes !== undefined && text(e.notes, 16384, true) === "") no();
     const kinds = map(e.secret, ["password", "ssh_key", "key_passphrase", "token"], []);
     if (Object.keys(kinds).length !== 1) no();
@@ -611,6 +605,63 @@ function read(file, password, securityKey) {
 /** One of a vector's security keys, as `read` takes it. */
 const securityKeyOf = (key) => ({ id: unhex(key.id_hex), secret: unhex(key.secret_hex) });
 
+// ----- The export format, version 1 (section 14) -----
+
+const EXPORT_MAGIC = Buffer.from("ASYCEXP\0", "latin1");
+/** Everything before the body, its length included. */
+const EXPORT_HEADER = 8 + 2 + 2 + 1 + 4 + 4 + 4 + 16 + 24 + 4;
+
+const exportKey = (v) => argon2Sync("argon2id", {
+  message: Buffer.from(v.password, "utf8"), nonce: unhex(v.salt_hex),
+  parallelism: v.kdf.lanes, tagLength: 32, memory: v.kdf.memory_kib, passes: v.kdf.passes,
+});
+
+/** An export's bytes with this plaintext, under the vector's key, salt and nonce. */
+function exportFile(v, plaintext) {
+  const aad = concat(EXPORT_MAGIC, u16(1), u16(0), [0x13], u32(v.kdf.memory_kib), u32(v.kdf.passes),
+    u32(v.kdf.lanes), unhex(v.salt_hex), unhex(v.nonce_hex), u32(plaintext.length + 16));
+  const covered = concat(aad, xseal(exportKey(v), unhex(v.nonce_hex), aad, plaintext));
+  return concat(covered, blake2b(covered, 32));
+}
+
+function computeExport(v) {
+  if (v.test_parameters !== true) throw new Error("vectors must be marked test_parameters");
+  const plaintext = contents(v.entries);
+  return {
+    key_hex: hex(exportKey(v)),
+    contents_cbor_hex: hex(plaintext),
+    file_hex: hex(exportFile(v, plaintext)),
+  };
+}
+
+/** Reads an export in the order of section 14.2; returns nothing or throws Refused(reason). */
+function readExport(file, password) {
+  if (file.length < 8) refuse(EXPORT_MAGIC.subarray(0, file.length).equals(file) ? "truncated" : "not_an_export");
+  if (!file.subarray(0, 8).equals(EXPORT_MAGIC)) refuse("not_an_export");
+  if (file.length > 64 * 1024 * 1024) refuse("too_large");
+  if (file.length < 8 + 2 + 32) refuse("truncated");
+  const covered = file.subarray(0, file.length - 32);
+  if (!blake2b(covered, 32).equals(file.subarray(file.length - 32))) refuse("checksum_mismatch");
+  const version = covered.readUInt16BE(8);
+  if (version === 0) refuse("malformed");
+  if (version > 1) refuse("unsupported_version");
+  if (covered.length < EXPORT_HEADER) refuse("truncated");
+  if (covered.readUInt16BE(10) !== 0 || covered[12] !== 0x13) refuse("malformed");
+  const [memory, passes, lanes] = [13, 17, 21].map((at) => covered.readUInt32BE(at));
+  const body = covered.subarray(EXPORT_HEADER);
+  if (covered.readUInt32BE(65) !== body.length || body.length < 16) refuse("malformed");
+  if (lanes !== 4 || memory < 32 || passes < 1) refuse("kdf_params_rejected");
+  const key = argon2Sync("argon2id", {
+    message: Buffer.from(password, "utf8"), nonce: covered.subarray(25, 41), parallelism: lanes,
+    tagLength: 32, memory, passes,
+  });
+  const plaintext = xopen(key, covered.subarray(41, 65), covered.subarray(0, EXPORT_HEADER), body);
+  if (plaintext === null) refuse("wrong_password");
+  const contents = checkContents(decodeCbor(plaintext));
+  if (!cbor(contents).equals(plaintext)) refuse("invalid_contents");
+  if (contents.security_keys !== undefined) refuse("invalid_contents");
+}
+
 // ----- The negative vectors -----
 
 /** `{"entries": [one entry]}` with the entry's fields encoded in the order given. */
@@ -643,6 +694,12 @@ const CONTENT_CHANGES = {
     fields.splice(2, 0, ["notes", ""]);
     return oneEntryInOrder(fields);
   },
+  // Where the credential may be sent, which an entry does not say.
+  hosts: (base) => {
+    const fields = entryFields(base.entries[0]);
+    fields.splice(2, 0, ["hosts", ["web-01.example.test"]]);
+    return oneEntryInOrder(fields);
+  },
   // A name with a direction override (Trojan Source).
   bidi_name: (base) => contents([{ ...base.entries[0], name: "web\u202eadmin" }]),
   // A byte after the contents.
@@ -655,6 +712,9 @@ const CONTENT_CHANGES = {
   security_key_less: (base) => contents(base.entries, base.security_keys.slice(1)),
   security_key_more: (base) => contents(base.entries,
     [...base.security_keys, { ...base.security_keys[0], id_hex: "ee".repeat(16) }]),
+  // A record in an export, which has no slots.
+  a_security_key: (base) => contents(base.entries,
+    [{ id_hex: "ee".repeat(16), added: 1, secret_hex: "77".repeat(32) }]),
   // The records in another order than the slots.
   security_keys_swapped: (base) => contents(base.entries, base.security_keys.slice().reverse()),
   // An empty list of records (an encoder leaves it out).
@@ -686,6 +746,7 @@ function negativeFile(base, change) {
     }
     case "contents": {
       const plaintext = CONTENT_CHANGES[change.change](base);
+      if (base.kind === "export") return exportFile(base, plaintext);
       const bodyNonce = unhex(base.body_nonce_hex);
       // Everything before the body, with the body length of the new plaintext.
       const headLength = good.length - 32 - 16 - unhex(base.expected.contents_cbor_hex).length - 4 - 24;
@@ -701,15 +762,16 @@ function negativeFile(base, change) {
 
 function checkNegative(path, vector, write) {
   const base = JSON.parse(readFileSync(join(dirname(path), vector.base), "utf8"));
+  const reader = base.kind === "export" ? readExport : read;
   // The base itself opens.
-  read(unhex(base.expected.file_hex), base.password);
+  reader(unhex(base.expected.file_hex), base.password);
   let ok = true;
   for (const c of vector.cases) {
     const file = negativeFile(base, c.change);
     let reason = "opened";
     const securityKey = c.security_key === undefined
       ? undefined : securityKeyOf(base.security_keys[c.security_key]);
-    try { read(file, c.password ?? base.password, securityKey); } catch (e) {
+    try { reader(file, c.password ?? base.password, securityKey); } catch (e) {
       if (!(e instanceof Refused)) throw e;
       reason = e.message;
     }
@@ -741,8 +803,9 @@ for (const { name, path, vector } of vectors) {
     failed ||= !ok;
     continue;
   }
-  const expected = compute(vector);
-  read(unhex(expected.file_hex), vector.password);
+  const isExport = vector.kind === "export";
+  const expected = isExport ? computeExport(vector) : compute(vector);
+  (isExport ? readExport : read)(unhex(expected.file_hex), vector.password);
   for (const key of vector.security_keys ?? []) {
     read(unhex(expected.file_hex), vector.password, securityKeyOf(key));
   }

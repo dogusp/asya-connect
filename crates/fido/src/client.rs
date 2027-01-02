@@ -3,7 +3,7 @@
 //! key in software.
 //!
 //! One thread does all of it. It never waits for long in one place, so a cancel, a key taken out and a
-//! deadline are noticed wherever it is; the one exception is the caller's own question for the PIN.
+//! deadline are noticed wherever it is, while the user types the PIN too.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +14,8 @@ use crate::ctap::{self, Info, Permission, Retries, status};
 use crate::error::FidoError;
 use crate::pin::{Agreement, PinHash, Protocol, Token};
 use crate::request::{
-    self, Added, Application, Conversation, Credential, Opened, PinProblem, PinPrompt, Step,
+    self, Added, Application, Conversation, Credential, Opened, PinAnswer, PinProblem, PinPrompt,
+    Step,
 };
 use crate::secret::{KeySecret, MAX_PIN_BYTES, Pin};
 
@@ -26,6 +27,9 @@ pub(crate) trait Keys {
 
     /// Every FIDO key that is plugged in now.
     fn list(&mut self) -> Result<Vec<Self::Place>, FidoError>;
+
+    /// What it calls itself, as [`request::plain_name`] gives it.
+    fn name(&self, place: &Self::Place) -> Option<String>;
 
     /// Opens one for ourselves alone.
     fn open(&mut self, place: &Self::Place) -> Result<Self::Device, OpenError>;
@@ -46,6 +50,8 @@ pub(crate) enum OpenError {
 pub(crate) struct Timing {
     /// For a key to be put in, and for each touch.
     pub(crate) touch: Duration,
+    /// For the user to type the PIN. The key is ours alone for that time, so it has an end.
+    pub(crate) pin: Duration,
     /// For an answer that needs no touch. Deriving a PIN's token takes some keys a second.
     pub(crate) answer: Duration,
     /// Between two looks at which keys are plugged in.
@@ -59,6 +65,7 @@ impl Timing {
     #[cfg_attr(windows, allow(dead_code, reason = "Windows' own service waits there"))]
     pub(crate) const USUAL: Self = Self {
         touch: Duration::from_secs(60),
+        pin: Duration::from_secs(120),
         answer: Duration::from_secs(10),
         rescan: Duration::from_millis(300),
         patience: Duration::from_secs(3),
@@ -98,6 +105,8 @@ pub(crate) fn add<K: Keys>(
         credential_id,
         salt,
         secret,
+        // `rk` is not asked for.
+        stored: false,
     })
 }
 
@@ -135,15 +144,17 @@ fn error_of(trouble: Trouble) -> FidoError {
 }
 
 /// One key that can do what is wanted, and the wait for it.
-struct Key<'a, D> {
-    channel: Channel<D>,
+struct Key<'a, K: Keys> {
+    keys: K,
+    place: K::Place,
+    channel: Channel<K::Device>,
     info: Info,
     protocol: Protocol,
     timing: Timing,
     cancel: &'a Cancel,
 }
 
-impl<D: Device> Key<'_, D> {
+impl<K: Keys> Key<'_, K> {
     /// Sends a request that needs no touch.
     fn call(&mut self, request: Vec<u8>) -> Result<Vec<u8>, FidoError> {
         let deadline = Instant::now() + self.timing.answer;
@@ -197,20 +208,18 @@ impl<D: Device> Key<'_, D> {
     /// Asks the caller for a PIN that is as long as the key wants it, so that no try is lost on one that
     /// can't be right.
     fn pin(
-        &self,
+        &mut self,
         tries_left: u32,
         mut problem: Option<PinProblem>,
         ask: &mut dyn Conversation,
     ) -> Result<Pin, FidoError> {
         loop {
-            let pin = ask.pin(PinPrompt {
+            ask.ask_pin(PinPrompt {
+                key: self.keys.name(&self.place),
                 tries_left,
                 problem,
             });
-            if self.cancel.is_cancelled() {
-                return Err(FidoError::Cancelled);
-            }
-            let pin = pin.ok_or(FidoError::Cancelled)?;
+            let pin = self.pin_answer(ask)?;
             problem = Some(if pin.chars() < self.info.min_pin_chars {
                 PinProblem::TooShort(self.info.min_pin_chars)
             } else if pin.as_bytes().len() > MAX_PIN_BYTES {
@@ -218,6 +227,35 @@ impl<D: Device> Key<'_, D> {
             } else {
                 return Ok(pin);
             });
+        }
+    }
+
+    /// Waits for the PIN, and looks after the key meanwhile.
+    fn pin_answer(&mut self, ask: &mut dyn Conversation) -> Result<Pin, FidoError> {
+        let deadline = Instant::now() + self.timing.pin;
+        let mut next_look = Instant::now() + self.timing.rescan;
+        loop {
+            let answer = ask.pin_answer(SLICE);
+            if self.cancel.is_cancelled() {
+                return Err(FidoError::Cancelled);
+            }
+            match answer {
+                PinAnswer::Given(pin) => return Ok(pin),
+                PinAnswer::GivenUp => return Err(FidoError::Cancelled),
+                PinAnswer::Waiting => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(FidoError::NoPinGiven);
+            }
+            if now >= next_look {
+                // A list that the system doesn't give says nothing about the key.
+                let places = self.keys.list();
+                if places.is_ok_and(|places| !places.contains(&self.place)) {
+                    return Err(FidoError::Removed);
+                }
+                next_look = now + self.timing.rescan;
+            }
         }
     }
 
@@ -430,7 +468,7 @@ fn choose<'a, K: Keys>(
     timing: Timing,
     ask: &mut dyn Conversation,
     cancel: &'a Cancel,
-) -> Result<Key<'a, K::Device>, FidoError> {
+) -> Result<Key<'a, K>, FidoError> {
     let deadline = Instant::now() + timing.touch;
     let mut found: Vec<Found<K::Place, K::Device>> = Vec::new();
     let mut next_look = Instant::now();
@@ -483,20 +521,23 @@ fn choose<'a, K: Keys>(
             });
         }
     };
-    let chosen = chosen.map(|at| found.swap_remove(at).state);
+    let chosen = chosen.map(|at| found.swap_remove(at));
     // The others stop asking for a touch.
     for other in &mut found {
         if let State::Usable { channel, .. } = &mut other.state {
             channel.cancel();
         }
     }
-    match chosen? {
+    let Found { place, state, .. } = chosen?;
+    match state {
         State::Usable {
             channel,
             info,
             protocol,
             ..
         } => Ok(Key {
+            keys,
+            place,
             channel,
             info,
             protocol,

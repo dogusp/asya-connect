@@ -7,7 +7,7 @@ use crate::error::VaultError;
 use crate::format::{self, VaultInfo};
 use crate::kdf::Policy;
 use crate::secret::KeyringKey;
-use crate::vault::{Unlock, unlock_bytes};
+use crate::vault::{Unlock, export, unlock_bytes};
 
 /// Decodes `bytes` as decrypted contents. Returns `false` only if a decoded value breaks an
 /// invariant: the decoder accepts the deterministic encoding only, so whatever it accepts must
@@ -36,6 +36,24 @@ pub fn open_with_keyring_key(bytes: &[u8], key: &KeyringKey) -> Result<usize, Va
 /// # Errors
 /// Whatever [`crate::inspect`] returns.
 pub fn inspect_resealed(bytes: &[u8]) -> Result<VaultInfo, VaultError> {
+    format::inspect_with(&resealed(bytes), Policy::Production)
+}
+
+/// Reads `bytes` as an export whose checksum is right, up to where its password would be needed, and as
+/// what an export encrypts. Returns `false` only if something that was read breaks an invariant: an export
+/// has no security keys, and encodes back to the same bytes.
+#[must_use]
+pub fn export_is_sound(bytes: &[u8]) -> bool {
+    // Nothing is derived: that takes as much memory as the file asks for, within the bounds.
+    let _ = export::read_header(&resealed(bytes), Policy::Production);
+    let Ok(entries) = export::read_contents(bytes) else {
+        return true;
+    };
+    let entries: Vec<_> = entries.iter().collect();
+    contents::encode_entries(&entries).is_ok_and(|encoded| encoded.as_slice() == bytes)
+}
+
+fn resealed(bytes: &[u8]) -> Vec<u8> {
     let mut bytes = bytes.to_vec();
     let covered = bytes.len().saturating_sub(crate::crypto::CHECKSUM_LEN);
     let (content, checksum) = bytes.split_at_mut(covered);
@@ -43,5 +61,5 @@ pub fn inspect_resealed(bytes: &[u8]) -> Result<VaultInfo, VaultError> {
     for (byte, right) in checksum.iter_mut().zip(right) {
         *byte = right;
     }
-    format::inspect_with(&bytes, Policy::Production)
+    bytes
 }

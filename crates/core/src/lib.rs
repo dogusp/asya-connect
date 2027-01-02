@@ -50,9 +50,10 @@ mod vault;
 pub use asya_connect_platform::secrets::SecretStoreError;
 /// What the own vault is made of ([`OwnVault`]).
 pub use asya_connect_vault::{
-    BackupOutcome, ByOthers, Damage, Entry, EntryError, EntryId, Exposure, IoStep, KeptBackup,
-    KeptReason, OldCopy, Recovery, Saved, Secret, SecretBytes, SecretKind, SecretString,
-    SecurityKeyId, VaultError as OwnVaultFailure, VaultFile,
+    BackupOutcome, ByOthers, Damage, Entry, EntryError, EntryId, ExportError, Exported, Exposure,
+    ImportItem, Imported, IoStep, KeptBackup, KeptReason, MIN_PASSWORD_CHARS, OldCopy,
+    PasswordAdvice, PasswordHint, PasswordStrength, Recovery, Saved, Secret, SecretBytes,
+    SecretKind, SecretString, SecurityKeyId, Take, Taken, VaultError as OwnVaultFailure, VaultFile,
 };
 #[cfg(target_os = "linux")]
 pub use desktop::{PortalHelper, PortalHelperConfig, PortalHelperError, PortalHelperEvent};
@@ -69,7 +70,7 @@ pub use session::{
 };
 pub use vault::own::{
     Changed, CredentialInfo, KeyConversation, KeyDone, KeyEvent, KeyStep, LockPolicy, LockReason,
-    OldCopies, OwnVault, OwnVaultDetails, OwnVaultError, OwnVaultEvent, OwnVaultOpened,
+    NotSaved, OldCopies, OwnVault, OwnVaultDetails, OwnVaultError, OwnVaultEvent, OwnVaultOpened,
     PinQuestion, PinTrouble, SecurityKeyError, SecurityKeyInfo, StillOpens, WaysIn,
 };
 pub use vault::{
