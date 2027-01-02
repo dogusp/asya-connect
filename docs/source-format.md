@@ -616,6 +616,10 @@ During those seconds the item is kept **in its own folder under a hidden name**,
 - when Asya Connect closes with an Undo still not done and the source can be written, the item is
   renamed to `.asya-connect-restore.<uuid v7>.<name>`, which no sweep removes, and is brought back
   at the next start;
+- if the server stops answering during the delete, the folder is read again. If the item is there under
+  its hidden name, it is deleted and Undo is offered. Otherwise it is not known: the item is held as a
+  deleted one, and Undo brings it back if it was deleted. Undo also looks for the
+  `.asya-connect-restore` name of an item, and the other way round;
 - when Undo is no longer offered, Asya Connect removes it for good (never following a link inside
   it);
 - if Asya Connect stopped before that (a crash), the leftover is removed later: Asya Connect removes
@@ -674,6 +678,10 @@ first).
   for a link is never watched where the link points.
 - If the system cannot watch (on Linux: no instances or watches left, no `/proc`), the source is polled
   instead. If it lost events, the whole source is refreshed.
+- The source's own folder is compared with the one that was there when watching began, at every refresh
+  and every 10 seconds. If another one is at its path (it, a folder above it or a link was changed),
+  watching begins anew.
+- A Linux file system we do not know by its number counts as of an unknown kind, and is polled.
 
 ## Offline and read-only sources
 
@@ -687,6 +695,12 @@ first).
   back. So every call into a source is made on a blocking thread, never on the window's or the
   async runtime's threads, and no second call is started on a source whose last one has not
   returned (a requirement `crates/sources` states for its caller, the core).
+
+A file or folder that is there but **cannot be read now** (another program holds it, or its rights
+forbid it) keeps what was read before, with its id, and is marked; no copy takes its place. It is read
+again at the next refresh, which comes after 10 seconds, as no system says when a file is let go of.
+All waiting for such files takes at most about a second per refresh. Nothing is kept when the source's
+folder was replaced.
 
 ## Compatibility
 

@@ -5,6 +5,9 @@
 //! swapped for a link to somewhere else is never watched (a path given to inotify would be
 //! followed through every link on the way). `asya-connect-fs` shows no descriptors, so the folders are
 //! opened here; nothing is read from them or written to them.
+//!
+//! A watch stays with its folder when that is moved, wherever it goes. So one that says it was moved is
+//! given up, with those below it, and the refresh that follows says what is there now.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -62,11 +65,7 @@ impl Watch {
             .cloned()
             .collect();
         for path in gone {
-            if let Some(wd) = self.by_path.remove(&path) {
-                self.by_wd.remove(&wd);
-                // Fails when the kernel already dropped it (the folder is gone); nothing to do.
-                let _ = inotify::remove_watch(self.fd.get_ref(), wd);
-            }
+            forget(self.fd.get_ref(), &path, &mut self.by_wd, &mut self.by_path);
         }
         let flags = WatchFlags::CREATE
             | WatchFlags::DELETE
@@ -143,6 +142,20 @@ fn open_below(root: &OwnedFd, path: &ItemPath) -> Result<OwnedFd, Errno> {
     Ok(dir)
 }
 
+/// Gives up the watch of one folder.
+fn forget(
+    fd: &OwnedFd,
+    path: &ItemPath,
+    by_wd: &mut HashMap<i32, ItemPath>,
+    by_path: &mut HashMap<ItemPath, i32>,
+) {
+    if let Some(wd) = by_path.remove(path) {
+        by_wd.remove(&wd);
+        // Fails when the kernel already dropped it (the folder is gone); nothing to do.
+        let _ = inotify::remove_watch(fd, wd);
+    }
+}
+
 /// Reads every queued event. Returns the notice they add up to, if any is relevant: events about
 /// hidden names (Asya Connect's own temporary files) are not, since the rename that ends a write
 /// is.
@@ -153,6 +166,7 @@ fn drain(
     by_path: &mut HashMap<ItemPath, i32>,
 ) -> io::Result<Option<Notice>> {
     let mut notice = None;
+    let mut moved = Vec::new();
     let mut reader = inotify::Reader::new(fd, buffer);
     loop {
         let event = match reader.next() {
@@ -167,19 +181,38 @@ fn drain(
             continue;
         }
         if flags.contains(ReadFlags::IGNORED) {
-            // The watch is gone (its folder was removed or moved away, or the file system was
-            // unmounted).
-            if let Some(path) = by_wd.remove(&event.wd()) {
-                by_path.remove(&path);
+            // The watch is gone: its folder was removed, or the file system was unmounted. One that
+            // was given up here is not known any more, and is no news.
+            if by_wd.remove(&event.wd()).is_some() {
+                by_path.retain(|_, wd| *wd != event.wd());
+                notice.get_or_insert(Notice::Changed);
             }
-            notice.get_or_insert(Notice::Changed);
             continue;
+        }
+        if flags.contains(ReadFlags::MOVE_SELF) {
+            moved.push(event.wd());
         }
         let hidden = event
             .file_name()
             .is_some_and(|name| is_hidden(&name.to_string_lossy()));
         if !hidden {
             notice.get_or_insert(Notice::Changed);
+        }
+    }
+    for wd in moved {
+        // By the number, as a folder that was moved within the source may be known by both its paths.
+        let tops: Vec<ItemPath> = by_path
+            .iter()
+            .filter(|&(_, known)| *known == wd)
+            .map(|(path, _)| path.clone())
+            .collect();
+        let below: Vec<ItemPath> = by_path
+            .keys()
+            .filter(|path| tops.iter().any(|top| path.starts_with(top)))
+            .cloned()
+            .collect();
+        for path in below {
+            forget(fd, &path, by_wd, by_path);
         }
     }
     Ok(notice)

@@ -465,6 +465,23 @@ fn certificate(server: &str, namespace: Option<&str>, mount: &str, role: &str) -
     })
 }
 
+/// The table takes what the types take.
+#[test]
+fn the_longest_vault_is_remembered() {
+    let text = |max: usize| "a".repeat(max);
+    let used = certificate(
+        &text(VaultAddress::MAX_CHARS),
+        Some(&text(VaultNamespace::MAX_CHARS)),
+        &text(VaultMount::MAX_CHARS),
+        &text(VaultRole::MAX_CHARS),
+    );
+    let sent = sent(&used, CredentialService::Ssh, "db.example.org", 22);
+    let store = store();
+    assert!(!store.is_credential_allowed(&sent).unwrap());
+    store.allow_credential(&sent, at(1)).unwrap();
+    assert!(store.is_credential_allowed(&sent).unwrap());
+}
+
 #[test]
 fn credentials_are_allowed_per_service_host_and_port() {
     let ssh = CredentialService::Ssh;

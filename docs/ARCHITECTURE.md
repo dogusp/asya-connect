@@ -760,8 +760,9 @@ event loop starts), never on the interface thread.
   about a connection is keyed by (the source's local id, the connection id), never by the id
   alone; a source's local id is `asya_connect_model::SourceId`. A certificate role is kept with
   who signs: the Vault server's address, its namespace and the mount of its SSH engine, so the same
-  role name on another server is asked about again. The schema is at version 2 (2027-01-02: the table
-  `certificate_targets`).
+  role name on another server is asked about again. The schema is at version 2 (2027-01-02: the
+  table `certificate_targets`). On Windows the local state is not opened from a share: what the user
+  allowed is believed because nobody else can change the file, and there nobody can say so.
 - **What it does not hold**, by this document: the list of sources with their local ids,
   folders and names is in the settings (3.1); pinned certificates stay in `pins.toml` beside the
   known hosts, because losing local state only asks again, while losing a pin would turn a
@@ -904,9 +905,13 @@ revocation too. Without the repair, typing the host's name saves the key for one
 revocation is in doubt. A revocation under the bare host name
 stops a connection to any port, whatever is saved with the port (OpenSSH looks there only when nothing
 is). Forget and Replace take only the host meant out of a line that names several. Every change says
-whether the disk confirmed it. On Windows the system's files are in `%ProgramData%\ssh` and are read only if nobody but the
-user and the administrators can change that folder, since any user may make it first; otherwise they
-are reported as unread. Writers hold a lock across read, change and rename (a first-come, first-served turn
+whether the disk confirmed it. On Windows the system's files are in
+`%ProgramData%\ssh`. Any user may make that folder first, also as a link to a server of theirs, so
+nothing in it is asked for by its path: `%ProgramData%` is opened, then each name in the one before,
+never through a link or a junction and only on a local disk, and who can change a folder or the file
+is asked of the handle it is read through. A file others could have written, or one behind a link, is
+reported as unread. Our own file is not used from a Windows share, where the server decides who can
+change it. Writers hold a lock across read, change and rename (a first-come, first-served turn
 among the threads of the process, then a blocking lock on a gate file and a lock file beside
 it, so a process that just released cannot overtake a waiter; one 10 s deadline for both,
 without polling), each with its own exclusive temporary file, and leftover temporary files of
@@ -985,7 +990,9 @@ drive letters, `~\` and `__PROGRAMDATA__` are known, network paths are refused, 
 capital and small letters apart, as there. The user's name is in small letters, `domain\user` for an
 account of a domain. `%i` is 1, as `getuid` always answers in that `ssh`: a number of our own would
 name another file than `ssh` does. Instead of owner and mode, the access list decides who could have
-written a file, and that of its folder too, which is stricter than `ssh`. An imported file is read by
+written a file, and that of its folder too, which is stricter than `ssh`. The system's file is opened
+as the system's known hosts are: a link on the way to it is an error and is not followed. Patterns are
+matched by bytes, and only `!` negates a `[…]`. Windows itself is known by its SID, not by its name. An imported file is read by
 one set of rules on every system. `IdentityAgent` and `SSH_AUTH_SOCK` are checked on every system: a
 pipe only as `\\.\pipe\` and parts that are neither empty nor `.` or `..`, any other path neither on
 the network nor a device; what is refused is dropped and reported. Otherwise Windows would sign in to

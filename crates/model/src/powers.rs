@@ -533,13 +533,18 @@ impl From<Protocol> for CredentialService {
 }
 
 /// Where this computer has its certificates signed: the user's own setting, never a file's.
+///
+/// Every part is the text of a value that `asya-connect-hashivault` parsed (`VaultAddress`,
+/// `Namespace`, `MountPath`), never what the user typed: that crate decides what an address is, and
+/// writes the same one always in the same way. Two ways of writing one server would otherwise be asked
+/// about twice, and what is allowed would not be what is connected to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VaultSigner {
-    /// The server's address, always written in the same way: what is allowed is kept by it.
+    /// The server's address (`hashivault::VaultAddress`, as it displays itself).
     pub server: VaultAddress,
-    /// Its namespace, when it has one (Vault Enterprise, OpenBao).
+    /// Its namespace, when it has one (Vault Enterprise, OpenBao; `hashivault::Namespace::as_str`).
     pub namespace: Option<VaultNamespace>,
-    /// Where its SSH secrets engine is.
+    /// Where its SSH secrets engine is (`hashivault::MountPath`, as it displays itself).
     pub mount: VaultMount,
 }
 

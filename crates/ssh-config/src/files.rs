@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -118,24 +119,24 @@ impl FileProvider for SystemFiles {
     }
 
     fn list(&self, path: &Path, limit: usize) -> Result<Option<Vec<OsString>>, ConfigError> {
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return Ok(None);
-        };
         let mut names = vec![OsString::from("."), OsString::from("..")];
-        for entry in entries.filter_map(Result::ok) {
-            if names.len() >= limit {
-                return Err(ConfigError::TooManyFiles);
+        let listed = sys::list(path, &mut |name| {
+            names.push(name);
+            if names.len() > limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-            names.push(entry.file_name());
+        })?;
+        match listed {
+            Some(()) if names.len() > limit => Err(ConfigError::TooManyFiles),
+            Some(()) => Ok(Some(names)),
+            None => Ok(None),
         }
-        if names.len() > limit {
-            return Err(ConfigError::TooManyFiles);
-        }
-        Ok(Some(names))
     }
 
     fn exists(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok()
+        sys::exists(path)
     }
 
     fn service_port(&self, name: &str) -> Option<u16> {
@@ -302,7 +303,8 @@ fn key(path: &Path) -> String {
 /// matched by a `.`, `\` quoting the next character where it does not divide ([`Paths`]), results
 /// sorted by bytes (OpenSSH leaves `LC_COLLATE` at "C"). A pattern tells capital and small letters
 /// apart on Windows too, as `glob.c` of OpenSSH for Windows does; a name without one is the disk's to
-/// find, in any case there. `**` is two `*`, as in `glob(3)`: never recursive. `~` and `~/` are `home`, the
+/// find, in any case there. Its `glob.c` is OpenBSD's: it goes by bytes, and only `!` turns a `[…]`
+/// round ([`Rules`]). `**` is two `*`, as in `glob(3)`: never recursive. `~` and `~/` are `home`, the
 /// context's include home (`$HOME`, as OpenSSH's own `glob` expands it), taken as it is written:
 /// nothing in it is a pattern; `~user` is refused, since looking up other users' homes is not
 /// something a connection manager needs (OpenSSH would use that user's home).
@@ -356,7 +358,7 @@ pub(crate) fn glob(
         }
         let mut next = Vec::new();
         if has_magic(component.as_bytes()) {
-            let compiled = Compiled::new(component);
+            let compiled = Compiled::new(component, Rules::of(paths));
             for directory in &candidates {
                 let limit = MAX_GLOB_ENTRIES.saturating_sub(looked_at);
                 let Some(mut names) = files.list(directory, limit)? else {
@@ -441,9 +443,29 @@ fn unescape(component: &str) -> String {
     out
 }
 
+/// Whose matching is followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    /// glibc's `fnmatch`: characters, and `!` or `^` turns a `[…]` round.
+    Glibc,
+    /// OpenSSH's own `glob.c`, which it uses on Windows (`g_Ctoc`, `match`): bytes, ASCII classes,
+    /// and only `!` turns a `[…]` round.
+    OpenSsh,
+}
+
+impl Rules {
+    fn of(paths: &Paths) -> Self {
+        match paths {
+            Paths::Windows { .. } => Self::OpenSsh,
+            Paths::Unix | Paths::AnySystem => Self::Glibc,
+        }
+    }
+}
+
 /// One component of a pattern, decoded once for every name it is matched against.
 struct Compiled<'a> {
     text: &'a str,
+    rules: Rules,
     /// The pattern as UTF-8 characters.
     chars: Vec<char>,
     /// The pattern a byte per character, for names that are not UTF-8.
@@ -451,9 +473,10 @@ struct Compiled<'a> {
 }
 
 impl<'a> Compiled<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, rules: Rules) -> Self {
         Self {
             text,
+            rules,
             chars: text.chars().collect(),
             raw: text.bytes().map(char::from).collect(),
         }
@@ -467,26 +490,26 @@ impl<'a> Compiled<'a> {
         if name.as_encoded_bytes().first() == Some(&b'.') && !dotted {
             return false;
         }
-        let Some(name) = name.to_str() else {
+        let Some(name) = name.to_str().filter(|_| self.rules == Rules::Glibc) else {
             let name: Vec<char> = name
                 .as_encoded_bytes()
                 .iter()
                 .map(|&b| char::from(b))
                 .collect();
-            return matches(&self.raw, &name);
+            return matches(&self.raw, &name, self.rules);
         };
         let chars: Vec<char> = name.chars().collect();
-        matches(&self.chars, &chars)
+        matches(&self.chars, &chars, self.rules)
     }
 }
 
 #[cfg(test)]
 fn fnmatch(pattern: &str, name: &str) -> bool {
-    Compiled::new(pattern).matches(OsStr::new(name))
+    Compiled::new(pattern, Rules::Glibc).matches(OsStr::new(name))
 }
 
 /// Wildcard matching with backtracking over the last `*` (linear in practice).
-fn matches(pattern: &[char], name: &[char]) -> bool {
+fn matches(pattern: &[char], name: &[char], rules: Rules) -> bool {
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
@@ -503,7 +526,7 @@ fn matches(pattern: &[char], name: &[char]) -> bool {
                     continue;
                 }
                 '[' => {
-                    if let Some((matched, end)) = bracket(pattern, p, name[n]) {
+                    if let Some((matched, end)) = bracket(pattern, p, name[n], rules) {
                         if matched {
                             p = end;
                             n += 1;
@@ -546,9 +569,13 @@ fn matches(pattern: &[char], name: &[char]) -> bool {
 
 /// A bracket expression at `pattern[start]` (`[`): whether `c` matches it, and where it ends;
 /// `None` when it is not closed.
-fn bracket(pattern: &[char], start: usize, c: char) -> Option<(bool, usize)> {
+fn bracket(pattern: &[char], start: usize, c: char, rules: Rules) -> Option<(bool, usize)> {
     let mut i = start + 1;
-    let negated = matches!(pattern.get(i), Some('!' | '^'));
+    let negated = match pattern.get(i) {
+        Some('!') => true,
+        Some('^') => rules == Rules::Glibc,
+        _ => false,
+    };
     if negated {
         i += 1;
     }
@@ -564,7 +591,8 @@ fn bracket(pattern: &[char], start: usize, c: char) -> Option<(bool, usize)> {
             let close = (i + 2..pattern.len().saturating_sub(1))
                 .find(|&j| pattern[j] == ':' && pattern[j + 1] == ']')?;
             let class: String = pattern[i + 2..close].iter().collect();
-            matched |= in_class(&class, c);
+            // A byte above ASCII is in none of OpenSSH's classes.
+            matched |= (rules == Rules::Glibc || c.is_ascii()) && in_class(&class, c);
             i = close + 2;
             continue;
         }
@@ -899,6 +927,35 @@ mod tests {
         ] {
             assert_eq!(fnmatch(pattern, name), expected, "{pattern} {name}");
         }
+    }
+
+    #[test]
+    fn patterns_on_windows_go_by_bytes() {
+        let fnmatch =
+            |pattern, name| Compiled::new(pattern, Rules::OpenSsh).matches(OsStr::new(name));
+        for (pattern, name, expected) in [
+            ("[!a]x", "bx", true),
+            ("[!a]x", "ax", false),
+            // `^` is a character like any other.
+            ("[^a]x", "bx", false),
+            ("[^a]x", "ax", true),
+            ("[^a]x", "^x", true),
+            // `\u{e9}` is two bytes.
+            ("?", "\u{e9}", false),
+            ("??", "\u{e9}", true),
+            ("*", "\u{e9}", true),
+            ("\u{e9}*", "\u{e9}a", true),
+            ("[[:alpha:]]*", "\u{e9}", false),
+            ("[[:alpha:]]", "a", true),
+            ("A*", "ab", false),
+        ] {
+            assert_eq!(fnmatch(pattern, name), expected, "{pattern} {name}");
+        }
+        let files = windows_tree();
+        let found = |pattern: &str| found(&files, &windows(), pattern, r"C:\Users\alice").len();
+        assert_eq!(found(r"~\.ssh\conf.d\[!2]0-*"), 1);
+        assert_eq!(found(r"~\.ssh\conf.d\[^2]0-*"), 1, "20-B.CONF alone");
+        assert_eq!(found(r"~\.ssh\conf.d\[^3]0-*"), 0);
     }
 
     #[test]

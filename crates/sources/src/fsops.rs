@@ -80,18 +80,27 @@ pub(crate) fn write(
     contents: &[u8],
     replace: Replace,
 ) -> Result<Written, FsError> {
-    dir.write_through(
+    #[cfg(test)]
+    lost::before(lost::Step::Write)?;
+    let written = dir.write_through(
         &FileName::new(temp_name(name))?,
         &FileName::new(name)?,
         contents,
         replace,
-    )
+    )?;
+    #[cfg(test)]
+    lost::after(lost::Step::Write)?;
+    Ok(written)
 }
 
 /// Renames `old` to `new` in the folder `into`, in the place of nothing. Says whether both folders'
 /// names are on the disk: once it is renamed, that is no error.
 pub(crate) fn rename(dir: &Folder, old: &str, into: &Folder, new: &str) -> Result<Synced, FsError> {
+    #[cfg(test)]
+    lost::before(lost::Step::Rename)?;
     dir.rename_new(&FileName::new(old)?, into, &FileName::new(new)?)?;
+    #[cfg(test)]
+    lost::after(lost::Step::Rename)?;
     let synced = sync(into);
     Ok(if std::ptr::eq(dir, into) {
         synced
@@ -188,6 +197,66 @@ pub(crate) fn each_name(
             .map_or(ControlFlow::Continue(()), |name| each(&name))
     })?;
     Ok((looked, more))
+}
+
+/// A server whose answer gets lost, for the tests: the next step of a kind fails, done or not.
+#[cfg(test)]
+pub(crate) mod lost {
+    use std::cell::RefCell;
+
+    use super::FsError;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Step {
+        Write,
+        Rename,
+    }
+
+    struct Lost {
+        step: Step,
+        done: bool,
+        error: FsError,
+        then: Box<dyn FnOnce()>,
+    }
+
+    thread_local! {
+        static NEXT: RefCell<Option<Lost>> = const { RefCell::new(None) };
+    }
+
+    /// The next `step` of this thread is done or not, then `then` happens, and it fails with `error`.
+    pub(crate) fn next(step: Step, done: bool, error: FsError, then: impl FnOnce() + 'static) {
+        NEXT.set(Some(Lost {
+            step,
+            done,
+            error,
+            then: Box::new(then),
+        }));
+    }
+
+    /// Whether what [`next`] asked for has not happened yet.
+    pub(crate) fn is_waiting() -> bool {
+        NEXT.with_borrow(Option::is_some)
+    }
+
+    pub(super) fn before(step: Step) -> Result<(), FsError> {
+        happen(step, false)
+    }
+
+    pub(super) fn after(step: Step) -> Result<(), FsError> {
+        happen(step, true)
+    }
+
+    fn happen(step: Step, done: bool) -> Result<(), FsError> {
+        let lost = NEXT
+            .with_borrow_mut(|next| next.take_if(|lost| lost.step == step && lost.done == done));
+        match lost {
+            Some(lost) => {
+                (lost.then)();
+                Err(lost.error)
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

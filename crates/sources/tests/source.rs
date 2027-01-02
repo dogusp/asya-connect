@@ -1935,6 +1935,128 @@ fn a_folder_left_out_for_its_id_is_replaced_only_under_another_id() {
     assert!(!unreadable(&source, "copy") && !unreadable(&source, "prod"));
 }
 
+/// Another program holds the file, or the user may not read it for a moment: it stays what it was, and a
+/// copy does not become the connection in its place.
+#[test]
+fn a_file_that_cannot_be_read_now_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = connection("web");
+    write_connection(dir.path(), "web.toml", &web);
+    let mut source = Source::open(dir.path());
+    assert!(source.is_readable_now(&path("web.toml")) && !source.looks_again());
+    // Another length, so that the file is read again whatever its times say.
+    let changed = Connection {
+        port: Some(Port::new(2222).unwrap()),
+        ..web.clone()
+    };
+    write_connection(dir.path(), "web.toml", &changed);
+    let held = sys::not_readable(&dir.path().join("web.toml"));
+    assert_eq!(source.refresh(), [Change::Changed(path("web.toml"))]);
+    write_connection(dir.path(), "a-copy.toml", &web);
+    for _ in 0..2 {
+        assert_eq!(source.refresh(), []);
+        assert_eq!(connections(&source), ["web.toml"]);
+        assert_eq!(source.connection(web.id).unwrap().connection, web);
+        assert!(!source.is_readable_now(&path("web.toml")) && source.looks_again());
+        assert!(!source.not_loaded().unknown, "its id is known");
+        let problems = problem_kinds(&source);
+        assert!(
+            problems
+                .iter()
+                .any(|(at, kind)| at == "web.toml" && matches!(kind, ProblemKind::Unreadable(_)))
+        );
+        assert!(problems.contains(&(
+            "a-copy.toml".into(),
+            ProblemKind::DuplicateId {
+                kept: path("web.toml")
+            }
+        )));
+    }
+    drop(held);
+    assert_eq!(source.refresh(), [Change::Changed(path("web.toml"))]);
+    assert_eq!(connections(&source), ["web.toml"]);
+    assert_eq!(source.connection(web.id).unwrap().connection, changed);
+    assert!(source.is_readable_now(&path("web.toml")) && !source.looks_again());
+}
+
+/// What a folder's own file says for its connections stays too, and what was not known stays unknown.
+#[test]
+fn a_folders_file_that_cannot_be_read_now_keeps_what_it_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let prod = dir.path().join("prod");
+    let defaults = FolderDefaults::default();
+    let settings = write_defaults(&prod, "Production", defaults);
+    write_connection(&prod, "db.toml", &connection("db"));
+    fs::create_dir(dir.path().join("lab")).unwrap();
+    let mut source = Source::open(dir.path());
+    let held = sys::not_readable(&prod.join("folder.toml"));
+    // It had no file before, and nobody knows what this one says.
+    write_defaults(&dir.path().join("lab"), "Lab", FolderDefaults::default());
+    let other = sys::not_readable(&dir.path().join("lab/folder.toml"));
+    source.refresh();
+    let Some(Item::Folder(item)) = source.item(&path("prod")) else {
+        panic!("no folder");
+    };
+    assert_eq!(item.folder.as_ref(), Some(&settings));
+    assert!(!source.is_readable_now(&path("prod")));
+    assert!(source.is_readable_now(&path("prod/db.toml")));
+    assert!(unreadable(&source, "lab"));
+    drop((held, other));
+    source.refresh();
+    assert!(source.is_readable_now(&path("prod")) && !unreadable(&source, "lab"));
+}
+
+/// Nothing of the old folder is taken for what the new one at its path holds.
+#[test]
+fn nothing_is_kept_where_the_sources_folder_was_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("share");
+    fs::create_dir(&root).unwrap();
+    write_connection(&root, "web.toml", &connection("web"));
+    let mut source = Source::open(&root);
+    fs::rename(&root, dir.path().join("old")).unwrap();
+    fs::create_dir(&root).unwrap();
+    write_connection(&root, "web.toml", &connection("another"));
+    let _held = sys::not_readable(&root.join("web.toml"));
+    assert_eq!(
+        source.refresh(),
+        [Change::SourceReplaced, Change::Removed(path("web.toml"))]
+    );
+    assert_eq!(source.items().count(), 0);
+    assert!(source.not_loaded().unknown);
+}
+
+/// The user is asked before something goes that nobody could read.
+#[test]
+fn a_folder_with_a_file_that_cannot_be_read_is_deleted_when_the_user_agrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let prod = dir.path().join("prod");
+    fs::create_dir(&prod).unwrap();
+    write_connection(&prod, "db.toml", &connection("db"));
+    let mut source = Source::open(dir.path());
+    let held = sys::not_readable(&prod.join("db.toml"));
+    for refreshed in [false, true] {
+        if refreshed {
+            source.refresh();
+        }
+        let error = source.delete_folder(&path("prod"), None).unwrap_err();
+        let WriteError::Conflict(Conflict::UnshownEntries(unshown)) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(unshown.entries(), ["prod/db.toml"]);
+        if refreshed {
+            let deleted = source.delete_folder(&path("prod"), Some(&unshown));
+            // Windows renames no folder while anything in it is open.
+            assert_eq!(deleted.is_ok(), cfg!(unix), "{deleted:?}");
+            assert_eq!(source.item(&path("prod")).is_some(), cfg!(windows));
+            if let Ok(deleted) = deleted {
+                source.undo_delete(&deleted).unwrap();
+            }
+        }
+    }
+    drop(held);
+}
+
 #[test]
 fn a_new_folder_has_nothing_of_the_one_that_was_at_its_path() {
     let dir = tempfile::tempdir().unwrap();

@@ -111,6 +111,11 @@ fn could(mode: RawMode, list: Given) -> Others {
     }
 }
 
+/// As [`others`]: what a mount shows is what this computer goes by, whoever keeps it.
+pub(crate) fn others_by_list(dir: &Dir, name: &FileName, path: &Path) -> Result<Others, FsError> {
+    others(dir, name, path)
+}
+
 /// Makes the file `name`, which was just looked at, the user's alone, and sees that the user can read
 /// and write it. It is **not opened** ([`Dir::look`]).
 pub(crate) fn secure(

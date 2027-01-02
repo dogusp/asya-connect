@@ -1,5 +1,5 @@
 //! What only the inside of a source can show: somebody else acting between the two steps of a move
-//! under a new name ([`Source::move_item_as`]).
+//! under a new name ([`Source::move_item_as`]), and a server whose answer to a change gets lost.
 
 use std::cell::RefCell;
 use std::fs;
@@ -7,6 +7,7 @@ use std::fs;
 use asya_connect_model::{Host, Protocol};
 
 use super::*;
+use crate::fsops::lost::{self, Step};
 
 thread_local! {
     /// What happens between the two steps, once.
@@ -226,4 +227,205 @@ fn another_spelling_is_not_free() {
     fs::remove_dir(dir.path().join("LAB")).unwrap();
     source.forget(&path("LAB"));
     assert!(source.is_free(&root, &top, "lab").unwrap());
+}
+
+fn no_answer() -> FsError {
+    FsError::Unreachable(io::Error::other("no answer"))
+}
+
+/// A source with `web.toml` and `lab`, the revision of the first, and its folder.
+fn source_with_web(dir: &tempfile::TempDir) -> (Source, Revision, PathBuf) {
+    let root = dir.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let text = render_connection(&connection("Web"), None);
+    fs::write(root.join("web.toml"), &text).unwrap();
+    fs::create_dir(root.join("lab")).unwrap();
+    (Source::open(&root), Revision::of(text.as_bytes()), root)
+}
+
+/// The answer to creating something gets lost, whether it was done or not: the error says so, the
+/// source shows what is there, and nothing is there twice.
+#[test]
+fn a_lost_answer_while_creating_is_told_and_looked_after() {
+    for done in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut source, _, _) = source_with_web(&dir);
+        let top = ItemPath::root();
+        let db = connection("Db");
+        lost::next(Step::Write, done, no_answer(), || {});
+        let error = source.create_connection(&top, &db).unwrap_err();
+        assert!(matches!(error, WriteError::NotKnown(_)), "{error:?}");
+        assert!(!lost::is_waiting());
+        assert_eq!(source.connection(db.id).is_some(), done);
+
+        // A folder gets its file first, then its name.
+        for step in [Step::Write, Step::Rename] {
+            let folder = Folder::new(name(if step == Step::Write { "One" } else { "Two" }));
+            lost::next(step, done, no_answer(), || {});
+            let error = source.create_folder(&top, &folder).unwrap_err();
+            assert!(matches!(error, WriteError::NotKnown(_)), "{error:?}");
+            assert!(!lost::is_waiting());
+            let made = done && step == Step::Rename;
+            assert_eq!(source.entries.folder(folder.id).is_some(), made);
+        }
+    }
+}
+
+#[test]
+fn a_lost_answer_while_saving_is_told_and_looked_after() {
+    for done in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut source, revision, _) = source_with_web(&dir);
+        let Some(Item::Connection(item)) = source.item(&path("web.toml")) else {
+            panic!("no connection");
+        };
+        let mut edited = item.connection.clone();
+        edited.host = Host::parse("web-02.example.org").unwrap();
+        lost::next(Step::Write, done, no_answer(), || {});
+        let error = source
+            .save_connection(&path("web.toml"), &revision, &edited)
+            .unwrap_err();
+        assert!(matches!(error, WriteError::NotKnown(_)), "{error:?}");
+        let shown = &source.connection(edited.id).unwrap().connection;
+        assert_eq!(*shown == edited, done);
+
+        let folder = Folder::new(name("Lab"));
+        lost::next(Step::Write, done, no_answer(), || {});
+        let error = source.save_folder(&path("lab"), None, &folder).unwrap_err();
+        assert!(matches!(error, WriteError::NotKnown(_)), "{error:?}");
+        assert_eq!(source.entries.folder(folder.id).is_some(), done);
+    }
+}
+
+#[test]
+fn a_lost_answer_while_moving_is_told_and_looked_after() {
+    for (done, as_moved) in [(true, false), (false, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut source, revision, _) = source_with_web(&dir);
+        lost::next(Step::Rename, done, no_answer(), || {});
+        let (from, lab) = (path("web.toml"), path("lab"));
+        let (error, to) = if as_moved {
+            let moved = source.move_item_as(&from, Some(&revision), &lab, &name("Moved"));
+            (moved.unwrap_err(), path("lab/moved.toml"))
+        } else {
+            let moved = source.move_item(&from, &lab);
+            (moved.unwrap_err(), path("lab/web.toml"))
+        };
+        assert!(matches!(error, WriteError::NotKnown(_)), "{error:?}");
+        assert!(!lost::is_waiting());
+        let (here, gone) = if done { (to, from) } else { (from, to) };
+        // Whole, in one of the two places.
+        assert!(source.item(&here).is_some() && source.item(&gone).is_none());
+        let shown = source.item(&here).unwrap().name();
+        assert_eq!(shown, if as_moved { "Moved" } else { "Web" });
+    }
+}
+
+/// Without what a delete returns nobody could undo it, and the sweep would take the item.
+#[test]
+fn a_lost_answer_while_deleting_leaves_an_undo() {
+    for (at, is_folder) in [("web.toml", false), ("lab", true)] {
+        let at = path(at);
+        let delete = |source: &mut Source, revision: &Revision| {
+            if is_folder {
+                source.delete_folder(&at, None)
+            } else {
+                source.delete_connection(&at, revision)
+            }
+        };
+        // It was done, and the server answers again.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut source, revision, _) = source_with_web(&dir);
+        lost::next(Step::Rename, true, no_answer(), || {});
+        let deleted = delete(&mut source, &revision).unwrap();
+        assert!(!lost::is_waiting());
+        assert!(source.item(&at).is_none());
+        assert_eq!(source.undo_delete(&deleted).unwrap().path, at);
+        assert!(source.item(&at).is_some());
+
+        // It was not: the item is there, and there is nothing to undo.
+        lost::next(Step::Rename, false, no_answer(), || {});
+        let error = delete(&mut source, &revision).unwrap_err();
+        let WriteError::DeletedNotKnown { deleted, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert!(source.item(&at).is_some());
+        assert!(matches!(
+            source.undo_delete(&deleted),
+            Err(WriteError::NotFound)
+        ));
+
+        // It was, and the server stays away: what is given back undoes it later.
+        let (root, away) = (dir.path().join("share"), dir.path().join("away"));
+        let (from, to) = (root.clone(), away.clone());
+        lost::next(Step::Rename, true, no_answer(), move || {
+            fs::rename(from, to).unwrap();
+        });
+        let error = delete(&mut source, &revision).unwrap_err();
+        assert!(error.may_have_happened());
+        let WriteError::DeletedNotKnown { deleted, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(source.state(), SourceState::Offline { .. }));
+        fs::rename(&away, &root).unwrap();
+        source.refresh();
+        assert!(source.item(&at).is_none());
+        let (parent, hidden) = deleted.hidden();
+        assert_eq!(source.undo_hidden(parent, hidden).unwrap().path, at);
+        assert!(source.item(&at).is_some());
+    }
+}
+
+/// A disk that renames by giving a second name and taking the first away stopped in between. The item
+/// can still be seen, so it is not deleted; and it does not come back as two.
+#[test]
+fn a_delete_that_stopped_half_way_is_undone_to_one_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut source, revision, root) = source_with_web(&dir);
+    let at = root.clone();
+    let two = FsError::TwoNames(io::Error::other("no answer"));
+    lost::next(Step::Rename, true, two, move || {
+        let hidden = names(&at).into_iter().find(|n| n.starts_with('.')).unwrap();
+        fs::hard_link(at.join(hidden), at.join("web.toml")).unwrap();
+    });
+    let error = source
+        .delete_connection(&path("web.toml"), &revision)
+        .unwrap_err();
+    let WriteError::DeletedNotKnown { deleted, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert!(source.item(&path("web.toml")).is_some());
+    let placed = source.undo_delete(&deleted).unwrap();
+    assert_eq!(placed.path, path("web.toml"));
+    assert_eq!(names(&root), ["lab", "web.toml"]);
+    assert!(source.item(&path("web.toml")).is_some());
+}
+
+/// The item is under one of its two hidden names, and an Undo finds it under either.
+#[test]
+fn a_lost_answer_while_keeping_for_undo_loses_nothing() {
+    for done in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut source, revision, root) = source_with_web(&dir);
+        let at = path("web.toml");
+        let deleted = source.delete_connection(&at, &revision).unwrap();
+        lost::next(Step::Rename, done, no_answer(), || {});
+        let kept = match source.keep_for_restore(&deleted) {
+            Ok(kept) => {
+                assert!(done);
+                kept
+            }
+            Err(WriteError::DeletedNotKnown { deleted, .. }) => {
+                assert!(!done);
+                *deleted
+            }
+            Err(error) => panic!("{error:?}"),
+        };
+        assert!(!lost::is_waiting());
+        assert_ne!(kept.hidden(), deleted.hidden());
+        // By the name that is not the one it has.
+        let other = if done { &deleted } else { &kept };
+        assert_eq!(source.undo_delete(other).unwrap().path, at);
+        assert_eq!(names(&root), ["lab", "web.toml"]);
+    }
 }

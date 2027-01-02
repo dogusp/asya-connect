@@ -36,6 +36,84 @@ pub(crate) fn not_removable(dir: &Path, _name: &str) -> Mode700 {
     read_only(dir)
 }
 
+/// A file or folder whose mode is given back when this is dropped.
+pub(crate) struct Held(PathBuf, u32);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1)).unwrap();
+    }
+}
+
+/// The file at `at` is there and cannot be read until what this returns is dropped.
+pub(crate) fn not_readable(at: &Path) -> Held {
+    let mode = fs::metadata(at).unwrap().permissions().mode();
+    fs::set_permissions(at, fs::Permissions::from_mode(0)).unwrap();
+    Held(at.to_owned(), mode)
+}
+
+/// A whole folder, as well as what is in it: with its settings, its jump host for one, and every id.
+#[test]
+fn a_folder_that_cannot_be_opened_now_keeps_what_is_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let prod = dir.path().join("prod");
+    let defaults = FolderDefaults::default();
+    let settings = write_defaults(&prod, "Production", defaults);
+    fs::create_dir(prod.join("inner")).unwrap();
+    let db = connection("db");
+    write_connection(&prod.join("inner"), "db.toml", &db);
+    fs::write(prod.join("bad.toml"), "format = \n").unwrap();
+    let mut source = Source::open(dir.path());
+    let directories = source.directories().to_vec();
+    let held = not_readable(&prod);
+    // A copy of what cannot be read takes no place.
+    write_connection(dir.path(), "a-copy.toml", &db);
+    source.refresh();
+    assert_eq!(connections(&source), ["prod/inner/db.toml"]);
+    assert_eq!(source.directories(), directories);
+    let stale: Vec<_> = source.not_readable_now().cloned().collect();
+    assert_eq!(
+        stale,
+        [path("prod"), path("prod/inner"), path("prod/inner/db.toml")]
+    );
+    let Some(Item::Folder(item)) = source.item(&path("prod")) else {
+        panic!("no folder");
+    };
+    assert_eq!(item.folder.as_ref(), Some(&settings));
+    assert!(source.not_loaded().unknown, "something new may be in it");
+    drop(held);
+    source.refresh();
+    assert_eq!(source.not_readable_now().count(), 0);
+    assert!(!source.looks_again());
+    assert_eq!(connections(&source), ["prod/inner/db.toml"]);
+}
+
+/// Linux tells the two apart, and so do some macOS disks: when one goes, the other still is in the way
+/// of a name that Windows and macOS would take for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_of_two_spellings_that_goes_leaves_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    write_connection(dir.path(), "Web.toml", &connection("one"));
+    write_connection(dir.path(), "WEB.toml", &connection("two"));
+    let mut source = Source::open(dir.path());
+    for (gone, free) in [("Web.toml", "web-2.toml"), ("WEB.toml", "web.toml")] {
+        let Some(Item::Connection(item)) = source.item(&path(gone)) else {
+            panic!("no connection");
+        };
+        let revision = item.revision;
+        let deleted = source.delete_connection(&path(gone), &revision).unwrap();
+        source.finish_delete(deleted).unwrap();
+        let web = connection("web");
+        let saved = source.create_connection(&ItemPath::root(), &web).unwrap();
+        assert_eq!(saved.path, path(free));
+        let deleted = source
+            .delete_connection(&saved.path, &saved.revision)
+            .unwrap();
+        source.finish_delete(deleted).unwrap();
+    }
+}
+
 /// Makes folders one inside the other. Each is made in the one above it, since the whole path may be
 /// longer than the system takes in one call.
 pub(crate) fn make_nested(dir: &Path, names: &[String]) {

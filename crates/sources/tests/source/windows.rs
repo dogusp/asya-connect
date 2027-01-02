@@ -3,6 +3,9 @@
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use asya_connect_sources::NameProblem;
 
 use super::*;
 
@@ -49,6 +52,39 @@ pub(crate) fn not_removable(dir: &Path, name: &str) -> fs::File {
         .share_mode(0)
         .open(dir.join(name))
         .unwrap()
+}
+
+/// The file at `at` is there and cannot be read until what this returns is dropped.
+pub(crate) fn not_readable(at: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(at)
+        .unwrap()
+}
+
+/// A program that holds many files for good does not hold up a refresh for each of them.
+#[test]
+fn many_files_in_use_cost_one_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..40 {
+        let name = format!("c{n}");
+        write_connection(dir.path(), &format!("{name}.toml"), &connection(&name));
+    }
+    let mut source = Source::open(dir.path());
+    let held: Vec<fs::File> = (0..40)
+        .map(|n| not_readable(&dir.path().join(format!("c{n}.toml"))))
+        .collect();
+    let started = Instant::now();
+    source.refresh();
+    // 200 ms for each would be eight seconds.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(source.not_readable_now().count(), 40);
+    drop(held);
+    source.refresh();
+    assert_eq!(source.not_readable_now().count(), 0);
+    assert_eq!(connections(&source).len(), 40);
 }
 
 /// Makes folders one inside the other, also where the whole path is longer than 260 characters.
@@ -118,17 +154,44 @@ fn a_folder_in_use_keeps_its_file_name_and_gets_its_new_name() {
     drop(held);
 }
 
-/// What another system put on a share under a name this one does not have cannot be made here, so
-/// it is asked for by its item path alone.
+/// What Linux put on a share under a name that Windows' older calls take for a device, which is opened
+/// here only inside its folder: it is an ordinary file, is read, and is told.
 #[test]
 fn a_reserved_name_is_never_taken_for_a_device() {
     let dir = tempfile::tempdir().unwrap();
+    // `\\?\C:\…`, by which such names are ordinary ones.
+    let long = fs::canonicalize(dir.path()).unwrap();
+    let con = long.join("con");
+    let (file, other) = (connection("file"), connection("other"));
+    fs::create_dir(&con).unwrap();
+    write_connection(&con, "x.toml", &other);
+    write_connection(&long, "nul.toml", &file);
     let mut source = Source::open(dir.path());
-    for at in ["con", "nul", "com1"] {
-        let error = source
-            .create_connection(&path(at), &connection("x"))
-            .unwrap_err();
-        assert!(!error.may_have_happened(), "{at}: {error:?}");
-    }
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(connections(&source), ["con/x.toml", "nul.toml"]);
+    assert_eq!(
+        problem_kinds(&source),
+        ["con", "nul.toml"].map(|at| (
+            at.to_owned(),
+            ProblemKind::NotOnWindows(NameProblem::Reserved)
+        ))
+    );
+    assert_eq!(source.connection(file.id).unwrap().connection, file);
+    // Written into the folder, not to the console.
+    let saved = source
+        .create_connection(&path("con"), &connection("new"))
+        .unwrap();
+    assert_eq!(saved.path, path("con/new.toml"));
+    assert!(
+        fs::read(con.join("new.toml"))
+            .unwrap()
+            .starts_with(b"format")
+    );
+    // Another device's name is that of a folder that is not there.
+    let error = source
+        .create_connection(&path("com1"), &connection("nowhere"))
+        .unwrap_err();
+    assert!(matches!(error, WriteError::NotFound), "{error:?}");
+    // By the long path, as whatever removes the folder afterwards may not use it.
+    fs::remove_dir_all(&con).unwrap();
+    fs::remove_file(long.join("nul.toml")).unwrap();
 }

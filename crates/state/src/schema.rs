@@ -123,9 +123,9 @@ CREATE TABLE credential_targets (
 /// namespace's name) and the mount of its SSH secrets engine.
 const V2: &str = r"
 CREATE TABLE certificate_targets (
-    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 1024),
-    namespace TEXT NOT NULL CHECK (length(namespace) <= 1024),
-    mount TEXT NOT NULL CHECK (length(mount) BETWEEN 1 AND 1024),
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 2064),
+    namespace TEXT NOT NULL CHECK (length(namespace) <= 4097),
+    mount TEXT NOT NULL CHECK (length(mount) BETWEEN 1 AND 4096),
     role TEXT NOT NULL CHECK (length(role) BETWEEN 1 AND 128),
     service TEXT NOT NULL CHECK (service IN ('ssh', 'rdp', 'vnc', 'rdp-gateway')),
     host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),

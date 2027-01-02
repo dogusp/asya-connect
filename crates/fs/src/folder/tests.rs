@@ -344,3 +344,24 @@ fn removal_stops_at_its_limits() {
         Err(FsError::TooMuch)
     ));
 }
+
+/// Nothing is believed for lying in a folder that nobody checked.
+#[test]
+fn only_a_folder_that_was_checked_is_trusted() {
+    let root = tempfile::tempdir().unwrap();
+    let open = |privacy| Folder::open(root.path(), privacy).unwrap();
+    let name = FileName::new("below").unwrap();
+    let private = open(Privacy::Private).trusted().unwrap();
+    private.make(&name).unwrap();
+    private.sub(&name).unwrap().trusted().unwrap();
+    assert!(matches!(
+        open(Privacy::AsTheFolder).trusted(),
+        Err(FsError::Io(_))
+    ));
+    // As one on a Windows share is.
+    let unchecked = Folder {
+        checked: false,
+        ..open(Privacy::Private)
+    };
+    assert!(matches!(unchecked.trusted(), Err(FsError::ServerDecides)));
+}

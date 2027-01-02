@@ -1,7 +1,9 @@
 //! What each system does in its own way: who the user is, where OpenSSH keeps its files, and how it
 //! is told who could have written one. One file per kind of system.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
 
@@ -10,6 +12,17 @@ use crate::paths::Paths;
 mod here;
 
 pub(crate) use here::*;
+
+/// The names in the folder at `path`, without `.` and `..`, until `each` says to stop; `None` when it
+/// cannot be listed.
+fn list_by_path(path: &Path, each: &mut dyn FnMut(OsString) -> ControlFlow<()>) -> Option<()> {
+    for entry in std::fs::read_dir(path).ok()?.filter_map(Result::ok) {
+        if each(entry.file_name()).is_break() {
+            break;
+        }
+    }
+    Some(())
+}
 
 /// This computer and its user, as the `ssh` of the system takes them.
 #[derive(Debug)]

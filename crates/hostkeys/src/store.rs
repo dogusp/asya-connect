@@ -702,7 +702,8 @@ impl KnownHosts {
 }
 
 /// Asya Connect's own file: its folder, open and checked, and its name there. Everything read and
-/// written of it goes through that folder.
+/// written of it goes through that folder. A folder whose server decides who can change it (a share, on
+/// Windows) is refused: a key in there would count as one the user accepted.
 struct OwnFile {
     folder: Folder,
     name: FileName,
@@ -714,7 +715,7 @@ impl OwnFile {
     /// Finds the file to read it; `None` when its folder is missing.
     fn find(own: &Path) -> Result<Option<Self>, KnownHostsError> {
         let place = own_place(own)?;
-        match Folder::open(&place.folder, Privacy::Private) {
+        match Folder::open(&place.folder, Privacy::Private).and_then(Folder::trusted) {
             Ok(folder) => Ok(Some(Self::in_folder(folder, place.name))),
             Err(FsError::NotFound) => Ok(None),
             Err(error) => Err(not_opened(own, error, |path, source| {
@@ -726,7 +727,7 @@ impl OwnFile {
     /// Finds the file to write it, and makes its folder, for the user alone, if it is missing.
     fn make(own: &Path) -> Result<Self, KnownHostsError> {
         let place = own_place(own)?;
-        match Folder::create(&place.folder, Privacy::Private) {
+        match Folder::create(&place.folder, Privacy::Private).and_then(Folder::trusted) {
             Ok(folder) => Ok(Self::in_folder(folder, place.name)),
             Err(error) => Err(not_opened(own, error, |path, source| {
                 KnownHostsError::Write { path, source }

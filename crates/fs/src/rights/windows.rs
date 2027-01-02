@@ -88,11 +88,21 @@ pub(crate) fn check_path(path: &Path, role: Role) -> Result<(), FsError> {
     check_handle(open_to_look(path)?.as_handle(), path, role)
 }
 
-fn check_handle(handle: BorrowedHandle<'_>, path: &Path, role: Role) -> Result<(), FsError> {
+pub(crate) fn check_handle(
+    handle: BorrowedHandle<'_>,
+    path: &Path,
+    role: Role,
+) -> Result<(), FsError> {
     match judge(&security_of(handle)?, &Sid::me()?, role)? {
         None => Ok(()),
         Some(why) => Err(Unsafe::error(path, why)),
     }
+}
+
+/// Whether this process runs as Windows itself (`SYSTEM`, `S-1-5-18`), whatever that account is called
+/// in the system's language.
+pub(crate) fn runs_as_system() -> Result<bool, FsError> {
+    Ok(Sid::me()?.is_system())
 }
 
 /// What is wrong with a file or folder with this owner and list, if anything.
@@ -157,8 +167,13 @@ pub(crate) fn tighten(dir: &Dir, path: &Path) -> Result<(), FsError> {
 pub(crate) fn others(dir: &Dir, name: &FileName, path: &Path) -> Result<Others, FsError> {
     if say(dir)? == Say::Nothing {
         // The server's users are not this computer's.
-        return Ok(Others::Nothing);
+        return Err(FsError::ServerDecides);
     }
+    others_by_list(dir, name, path)
+}
+
+/// [`others`], believing the list whoever keeps it.
+pub(crate) fn others_by_list(dir: &Dir, name: &FileName, path: &Path) -> Result<Others, FsError> {
     could(
         &security_of(dir.entry(name, 0)?.as_handle())?,
         &Sid::me()?,
@@ -283,6 +298,10 @@ impl Sid {
         Self::new(3, &[0])
     }
 
+    fn is_system(&self) -> bool {
+        *self == Self::new(5, &[18])
+    }
+
     /// Whether it is the system or those who administer the computer, who can do everything anyway:
     /// `SYSTEM`, `Administrators`, `TrustedInstaller` (the system's own files and `C:\` belong to it);
     /// or `OWNER RIGHTS`, which is the owner, who is checked.
@@ -296,7 +315,7 @@ impl Sid {
             1_853_292_631,
             2_271_478_464,
         ];
-        *self == Self::new(NT, &[18])
+        self.is_system()
             || *self == Self::new(NT, &[32, 544])
             || *self == Self::new(NT, &trusted_installer)
             || *self == Self::new(3, &[4])
@@ -463,6 +482,21 @@ mod tests {
             list: Some(list(entries)),
             protected: false,
         }
+    }
+
+    #[test]
+    fn the_system_is_known_by_its_number() {
+        assert!(system().is_system() && system().administers());
+        for other in [
+            me(),
+            users(),
+            Sid::new(5, &[32, 544]),
+            Sid::new(5, &[18, 1]),
+        ] {
+            assert!(!other.is_system(), "{}", other.to_text());
+        }
+        // No test runs as Windows itself.
+        assert!(!runs_as_system().unwrap());
     }
 
     #[test]

@@ -13,8 +13,8 @@ use crate::file::{Dir, Doing, Links, entry_of, from_io};
 use crate::flush::{self, Synced};
 use crate::lock::LockFile;
 use crate::name::{FileName, RawName};
-use crate::retry::retry;
-use crate::rights::Held;
+use crate::retry::{Patience, retry};
+use crate::rights::{Held, Say};
 use crate::{folders, replace, rights, volume};
 
 #[cfg(test)]
@@ -84,6 +84,11 @@ pub struct Folder {
     dir: Dir,
     path: PathBuf,
     privacy: Privacy,
+    /// Whether who can change it was checked: not for one that is not private, and not for one whose
+    /// server decides that.
+    checked: bool,
+    /// How long all reading in it may wait for other programs, when that is not for each call.
+    patience: Option<Patience>,
 }
 
 impl fmt::Debug for Folder {
@@ -107,7 +112,9 @@ impl Folder {
     ///   user's home folder, or to the top when it is not in there;
     /// - its disk does not keep rights ([`FsError::NoRights`]).
     ///
-    /// On a Windows share the access lists are the server's and are not checked.
+    /// On a Windows share the access lists are the server's and are **not checked**: the folder is
+    /// opened all the same. Whoever believes what is in it for being the user's asks for more, with
+    /// [`Folder::trusted`].
     pub fn open(path: &Path, privacy: Privacy) -> Result<Self, FsError> {
         Self::open_with(path, privacy, false)
     }
@@ -142,6 +149,8 @@ impl Folder {
                 dir: Dir::open(&path, Links::Followed)?,
                 path,
                 privacy,
+                checked: false,
+                patience: None,
             });
         }
         // Checked is the path without links, and a link that is there when it is opened was put
@@ -150,12 +159,48 @@ impl Folder {
         let dir = Dir::open(&path, Links::Refused)?;
         if tighten {
             // Says first if the disk keeps no rights, where there is nothing to take away.
-            rights::say(&dir)?;
+            let _ = rights::say(&dir)?;
             rights::tighten(&dir, &path)?;
         }
         let home = folders::home().and_then(|home| home.canonicalize().ok());
-        rights::check_private(&dir, &path, home.as_deref())?;
-        Ok(Self { dir, path, privacy })
+        let checked = rights::check_private(&dir, &path, home.as_deref())? == Say::Checked;
+        Ok(Self {
+            dir,
+            path,
+            privacy,
+            checked,
+            patience: None,
+        })
+    }
+
+    /// This folder, if it was found that nobody else can change what is in it: for what is believed
+    /// because it lies here (keys of known servers, what the user allowed).
+    /// [`FsError::ServerDecides`] for one on a Windows share, where nobody can say so, and for one
+    /// opened [`Privacy::AsTheFolder`] an error as well.
+    pub fn trusted(self) -> Result<Self, FsError> {
+        match (self.privacy, self.checked) {
+            (Privacy::Private, true) => Ok(self),
+            (Privacy::Private, false) => Err(FsError::ServerDecides),
+            (Privacy::AsTheFolder, _) => Err(FsError::invalid(
+                "only a private folder is checked for who can change it",
+            )),
+        }
+    }
+
+    /// This folder, and every one opened in it, with one patience for all that is read: a folder with
+    /// many files that other programs hold then costs no more waiting than one. Changes keep their own.
+    #[must_use]
+    pub fn with_patience(mut self, patience: Patience) -> Self {
+        self.patience = Some(patience);
+        self
+    }
+
+    /// Reads something, waiting for a program that is in the way.
+    fn reading<T>(&self, action: impl FnMut() -> Result<T, FsError>) -> Result<T, FsError> {
+        match &self.patience {
+            Some(patience) => patience.retry(action),
+            None => retry(Doing::Reading, action),
+        }
     }
 
     /// Where the folder was when it was opened. Of a private one without links; on Windows that is
@@ -182,23 +227,24 @@ impl Folder {
 
     /// Opens the folder `name` in this one, with the same privacy.
     pub fn sub(&self, name: &FileName) -> Result<Self, FsError> {
-        let dir = retry(Doing::Reading, || self.dir.sub(name))?;
+        let dir = self.reading(|| self.dir.sub(name))?;
         let path = self.path.join(name);
-        if self.privacy == Privacy::Private {
-            // What is above it was checked when this one was opened.
-            rights::check_private(&dir, &path, Some(&path))?;
-        }
+        // What is above it was checked when this one was opened.
+        let checked = self.privacy == Privacy::Private
+            && rights::check_private(&dir, &path, Some(&path))? == Say::Checked;
         Ok(Self {
             dir,
             path,
             privacy: self.privacy,
+            checked,
+            patience: self.patience.clone(),
         })
     }
 
     /// What `name` is; `None` when there is nothing. On Linux and macOS it is not opened for that, so
     /// this is safe for a file SQLite has locked; on Windows it is, which has no effect there.
     pub fn look(&self, name: &FileName) -> Result<Option<Entry>, FsError> {
-        retry(Doing::Reading, || self.dir.look(name))
+        self.reading(|| self.dir.look(name))
     }
 
     /// Calls `each` with every name until it says to stop, in no order. Links, temporary files and
@@ -217,7 +263,7 @@ impl Folder {
     /// program changes in place can be read half changed; its signature, taken before, then differs
     /// from what is there.
     pub fn read(&self, name: &FileName, max: u64) -> Result<Option<(Vec<u8>, Signature)>, FsError> {
-        retry(Doing::Reading, || self.dir.read(name, max))
+        self.reading(|| self.dir.read(name, max))
     }
 
     /// Writes the file `name`, whole or not at all: into a new file beside it, which is flushed to the
@@ -436,8 +482,23 @@ impl Folder {
     /// Refused are a link and anything but an ordinary file, and ([`FsError::Unsafe`]) a file of
     /// another user, who can give themselves every right. In a folder opened
     /// [`Privacy::AsTheFolder`] every call is refused, as [`Folder::secure`] is. On a Windows share
-    /// the answer is [`Others::Nothing`]: the lists there name the server's users and are not read.
+    /// there is no answer ([`FsError::ServerDecides`]): the lists there name the server's users.
     pub fn others(&self, name: &FileName) -> Result<Option<Others>, FsError> {
+        self.ask_others(name, rights::others)
+    }
+
+    /// [`Folder::others`] by what the file's owner and list say, also on a Windows share, where the
+    /// server could say anything: for the rules of another program that believes it. An account of
+    /// the server's own is another user here.
+    pub fn others_by_list(&self, name: &FileName) -> Result<Option<Others>, FsError> {
+        self.ask_others(name, rights::others_by_list)
+    }
+
+    fn ask_others(
+        &self,
+        name: &FileName,
+        ask: impl Fn(&Dir, &FileName, &Path) -> Result<Others, FsError>,
+    ) -> Result<Option<Others>, FsError> {
         if self.privacy != Privacy::Private {
             return Err(FsError::invalid(
                 "who can open a file is only asked in a private folder",
@@ -450,7 +511,7 @@ impl Folder {
             Some(EntryKind::Folder | EntryKind::Other) => return Err(FsError::NotAFile),
         }
         let path = self.path.join(name);
-        match retry(Doing::Reading, || rights::others(&self.dir, name, &path)) {
+        match self.reading(|| ask(&self.dir, name, &path)) {
             Ok(others) => Ok(Some(others)),
             Err(FsError::NotFound) => Ok(None),
             Err(error) => Err(error),

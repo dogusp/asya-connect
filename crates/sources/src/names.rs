@@ -254,6 +254,14 @@ pub(crate) fn restore_name(hidden: &str) -> Option<String> {
     Some(format!("{RESTORE_PREFIX}{rest}"))
 }
 
+/// The other one of the two names a deleted item can have: [`trash_name`] and [`restore_name`].
+pub(crate) fn other_hidden_name(hidden: &str) -> Option<String> {
+    restore_name(hidden).or_else(|| {
+        let rest = hidden.strip_prefix(RESTORE_PREFIX)?;
+        Some(format!("{TRASH_PREFIX}{rest}"))
+    })
+}
+
 /// The original name of an item kept to be brought back ([`restore_name`]); `None` for any
 /// other name, or one cut short.
 pub(crate) fn restore_original(name: &str) -> Option<&str> {

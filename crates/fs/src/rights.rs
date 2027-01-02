@@ -1,7 +1,7 @@
 //! Who besides the user can read, change or replace a file or folder.
 //!
 //! One file per system: `check` (one folder or program), `tighten` (a folder), `others` (what they can
-//! do with a file, by name), `secure` (that file), `check_lock_file`, `keep` (a replaced file's rights,
+//! do with a file, by name; `others_by_list` also where a server keeps the list), `secure` (that file), `check_lock_file`, `keep` (a replaced file's rights,
 //! for the new one) and `Held` (a new file whose rights keep even us from removing it).
 
 use std::path::Path;
@@ -15,9 +15,9 @@ use crate::volume;
 #[cfg_attr(windows, path = "rights/windows.rs")]
 mod sys;
 
+pub(crate) use sys::{Held, check_path, keep, others, others_by_list, secure, tighten};
 #[cfg(windows)]
-pub(crate) use sys::private_list;
-pub(crate) use sys::{Held, check_path, keep, others, secure, tighten};
+pub(crate) use sys::{check_handle, private_list, runs_as_system};
 
 /// What is being checked, which decides what others may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +32,10 @@ pub(crate) enum Role {
     Program,
 }
 
-/// What this computer can say about who opens the files of a disk.
+/// What this computer can say about who opens the files of a disk. Whoever goes on after `Nothing` has
+/// checked nothing, and passes that on: a decision of trust needs `Checked`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a folder nobody checked is not one that was found to be private"]
 pub(crate) enum Say {
     /// Everything: it is checked.
     Checked,
@@ -53,14 +55,15 @@ pub(crate) fn say(dir: &Dir) -> Result<Say, FsError> {
 }
 
 /// Checks a private folder that is open, and everything above its path: up to the user's home folder
-/// if it is in there, otherwise up to the top. `path` has no links in it.
-pub(crate) fn check_private(dir: &Dir, path: &Path, home: Option<&Path>) -> Result<(), FsError> {
+/// if it is in there, otherwise up to the top. `path` has no links in it. Says whether there was
+/// anything to check.
+pub(crate) fn check_private(dir: &Dir, path: &Path, home: Option<&Path>) -> Result<Say, FsError> {
     if say(dir)? == Say::Nothing {
-        return Ok(());
+        return Ok(Say::Nothing);
     }
     sys::check(dir, path)?;
     if home == Some(path) {
-        return Ok(());
+        return Ok(Say::Checked);
     }
     sys::is_there(dir, path)?;
     for above in path.ancestors().skip(1) {
@@ -69,7 +72,7 @@ pub(crate) fn check_private(dir: &Dir, path: &Path, home: Option<&Path>) -> Resu
             break;
         }
     }
-    Ok(())
+    Ok(Say::Checked)
 }
 
 /// Checks the nearest folder that is there, open, before private ones are made below it: as a folder

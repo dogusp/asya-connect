@@ -4,7 +4,8 @@
 //! report what happened just before the stream was made; that brings a refresh more than is needed.
 //! When it lost track (`MustScanSubDirs`, or events were dropped) that is an overflow. When the
 //! folder itself is renamed, removed or replaced (`RootChanged`) the stream goes on for the path, and a
-//! new one is made once the source is read again.
+//! new one is made once the source is read again. A link on the way to it that leads elsewhere now is
+//! not reported, as the stream goes by the path without links: the timer finds that (`super`).
 
 use std::io;
 use std::os::unix::ffi::OsStrExt;

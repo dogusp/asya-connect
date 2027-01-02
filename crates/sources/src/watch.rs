@@ -20,6 +20,12 @@
 //! notice is sent once the folder has been quiet for 200 ms, or after one second of continuous
 //! changes at most.
 //!
+//! Only some systems say that the source's own folder was renamed, or that another one is at its path
+//! now: because a folder above it was renamed, or a link on the way leads elsewhere. What is watched
+//! then is the old one. So the folder at the path is compared with the one that was there when watching
+//! began, each time the caller says what to watch and every ten seconds; for another one everything
+//! is begun anew.
+//!
 //! # Each system's part
 //!
 //! `sys::Watch` is the only thing that differs:
@@ -32,13 +38,15 @@
 //!   Dropped before it is ready, it loses nothing.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use asya_connect_fs::VolumeKind;
+use asya_connect_fs::{FileId, VolumeKind};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::error::WatchError;
+use crate::fsops::open_root;
 use crate::names::ItemPath;
 
 // Linux waits on inotify itself and needs none; it has the tests, which run on every system.
@@ -50,7 +58,8 @@ mod signal;
 #[cfg_attr(windows, path = "watch/windows.rs")]
 mod sys;
 
-/// How often a source that cannot be watched is checked.
+/// How often a source that cannot be watched is checked, and whether the folder of a watched one is
+/// still the same.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the folder must be quiet before a notice.
 const QUIET: Duration = Duration::from_millis(200);
@@ -96,7 +105,7 @@ pub enum Notice {
     Changed,
     /// More changes than the system could keep: some were lost, so refresh everything.
     Overflow,
-    /// The timer of a polled source, or of a watched source whose folder went away.
+    /// The timer of a polled source, or of a watched source whose folder went away or was replaced.
     Tick,
 }
 
@@ -116,9 +125,14 @@ enum Kind {
 #[derive(Debug)]
 struct Watched {
     watch: sys::Watch,
-    /// Ticks while the source's own folder is not watched (it went away), so the caller
-    /// refreshes and sees it come back.
-    retry: Interval,
+    root: PathBuf,
+    /// The folder that was at `root` when watching it began; `None` when none was.
+    id: Option<FileId>,
+    /// While the source's own folder is not watched (it went away), each tick is a notice, so that
+    /// the caller refreshes and sees it come back. Otherwise it is looked whether it is the same.
+    timer: Interval,
+    /// That look, which goes on when the caller stops waiting.
+    looking: Option<JoinHandle<Option<FileId>>>,
     /// Changes already taken from the system whose notice is not given yet (the burst is not over),
     /// and when it is given at the latest. Kept here, not in [`Watched::changed`]'s locals, so a
     /// caller that stops waiting (a `select!` taking another branch) loses nothing: the next call
@@ -145,11 +159,9 @@ impl Watcher {
         let kind = match method {
             WatchMethod::Poll(period) if period.is_zero() => return Err(WatchError::ZeroPeriod),
             WatchMethod::Poll(period) => Kind::Poll(interval(period), period),
-            WatchMethod::System => Kind::System(Box::new(Watched {
-                watch: sys::Watch::new(root).map_err(WatchError::NotOffered)?,
-                retry: interval(POLL_INTERVAL),
-                burst: None,
-            })),
+            WatchMethod::System => Kind::System(Box::new(
+                Watched::new(root, POLL_INTERVAL).map_err(WatchError::NotOffered)?,
+            )),
         };
         Ok(Self { kind })
     }
@@ -171,7 +183,7 @@ impl Watcher {
     /// This opens folders, so it may wait for the disk for a moment; it is only ever a local one.
     pub fn watch(&mut self, dirs: &[ItemPath]) -> Result<bool, WatchError> {
         match &mut self.kind {
-            Kind::System(watched) => watched.watch.set(dirs).map_err(WatchError::NotOffered),
+            Kind::System(watched) => watched.set(dirs).map_err(WatchError::NotOffered),
             Kind::Poll(..) => Ok(false),
         }
     }
@@ -192,7 +204,42 @@ impl Watcher {
     }
 }
 
+/// Which folder is at `root` now.
+fn id_at(root: &Path) -> Option<FileId> {
+    open_root(root).and_then(|folder| folder.id()).ok()
+}
+
 impl Watched {
+    fn new(root: &Path, check: Duration) -> io::Result<Self> {
+        Ok(Self {
+            watch: sys::Watch::new(root)?,
+            root: root.to_path_buf(),
+            id: None,
+            timer: interval(check),
+            looking: None,
+            burst: None,
+        })
+    }
+
+    fn set(&mut self, dirs: &[ItemPath]) -> io::Result<bool> {
+        // Asked before anything is watched: if another folder comes in between, the next look finds it.
+        let now = id_at(&self.root);
+        if now.is_none() || now != self.id {
+            self.watch = sys::Watch::new(&self.root)?;
+            self.id = None;
+        }
+        let added = self.watch.set(dirs)?;
+        if self.watch.sees_root() {
+            self.id = now;
+        }
+        Ok(added)
+    }
+
+    /// Whether the folder being watched is the one at the source's path, as far as is known.
+    fn sees_root(&self) -> bool {
+        self.id.is_some() && self.watch.sees_root()
+    }
+
     async fn changed(&mut self) -> io::Result<Notice> {
         // Every `.await` below is a point where the caller may stop waiting; whatever was read
         // before it is already in `self.burst`.
@@ -217,14 +264,40 @@ impl Watched {
                 }
                 continue;
             }
-            let root_watched = self.watch.sees_root();
+            if let Some(looking) = &mut self.looking {
+                tokio::select! {
+                    biased;
+                    found = self.watch.next() => {
+                        if let Some(notice) = found? {
+                            self.burst = Some((notice, Instant::now() + MAX_DELAY));
+                        }
+                    }
+                    found = looking => {
+                        self.looking = None;
+                        // A look that was broken off says nothing.
+                        if found.is_ok_and(|now| now != self.id) {
+                            // Another folder, or none: until the caller says what to watch, the timer
+                            // alone goes on.
+                            self.id = None;
+                            return Ok(Notice::Tick);
+                        }
+                    }
+                }
+                continue;
+            }
             tokio::select! {
                 found = self.watch.next() => {
                     if let Some(notice) = found? {
                         self.burst = Some((notice, Instant::now() + MAX_DELAY));
                     }
                 }
-                _ = self.retry.tick(), if !root_watched => return Ok(Notice::Tick),
+                _ = self.timer.tick() => {
+                    if !self.sees_root() {
+                        return Ok(Notice::Tick);
+                    }
+                    let root = self.root.clone();
+                    self.looking = Some(tokio::task::spawn_blocking(move || id_at(&root)));
+                }
             }
         }
     }
@@ -232,7 +305,139 @@ impl Watched {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+    /// Long enough for what the system still tells about before.
+    const QUIET_FOR: Duration = Duration::from_secs(2);
+
+    /// Waits until nothing more comes.
+    async fn settle(watched: &mut Watched) {
+        while tokio::time::timeout(QUIET_FOR, watched.changed())
+            .await
+            .is_ok()
+        {}
+    }
+
+    async fn notice(watched: &mut Watched) -> Notice {
+        tokio::time::timeout(PATIENCE, watched.changed())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Watches `root`, lets `replace` put another folder there, and sees that what happens in the new
+    /// one is noticed from then on, and in the old one, which is `old` by then, no more.
+    async fn watches_the_new_one(root: &Path, old: &Path, replace: impl FnOnce()) {
+        let mut watched = Watched::new(root, Duration::from_millis(100)).unwrap();
+        let dirs = [ItemPath::root()];
+        assert!(watched.set(&dirs).unwrap());
+        assert!(watched.sees_root());
+        settle(&mut watched).await;
+
+        replace();
+        // Told by the system or by the timer, and by the timer again until the caller has looked.
+        loop {
+            notice(&mut watched).await;
+            if !watched.sees_root() {
+                break;
+            }
+        }
+        assert!(watched.set(&dirs).unwrap(), "watched anew");
+        assert!(watched.sees_root());
+        settle(&mut watched).await;
+        fs::write(old.join("old.toml"), "x").unwrap();
+        let quiet = tokio::time::timeout(QUIET_FOR, watched.changed()).await;
+        assert!(quiet.is_err(), "the old folder gave a notice: {quiet:?}");
+        fs::write(root.join("new.toml"), "x").unwrap();
+        assert_eq!(notice(&mut watched).await, Notice::Changed);
+        assert!(!watched.set(&dirs).unwrap(), "the same one is kept");
+    }
+
+    #[tokio::test]
+    async fn another_folder_at_the_same_path_is_watched_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, moved) = (dir.path().join("source"), dir.path().join("moved"));
+        fs::create_dir(&root).unwrap();
+        watches_the_new_one(&root, &moved, || {
+            fs::rename(&root, &moved).unwrap();
+            fs::create_dir(&root).unwrap();
+        })
+        .await;
+    }
+
+    /// Nothing tells the folder that is watched. Windows does not let it happen while one below is
+    /// open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_above_that_was_replaced_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (above, moved) = (dir.path().join("above"), dir.path().join("moved"));
+        let root = above.join("source");
+        fs::create_dir_all(&root).unwrap();
+        watches_the_new_one(&root, &moved.join("source"), || {
+            fs::rename(&above, &moved).unwrap();
+            fs::create_dir_all(&root).unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_that_leads_elsewhere_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        let root = dir.path().join("source");
+        fs::create_dir(&one).unwrap();
+        fs::create_dir(&two).unwrap();
+        std::os::unix::fs::symlink(&one, &root).unwrap();
+        watches_the_new_one(&root, &one, || {
+            fs::remove_file(&root).unwrap();
+            std::os::unix::fs::symlink(&two, &root).unwrap();
+        })
+        .await;
+    }
+
+    /// The caller comes before the timer.
+    #[tokio::test]
+    async fn another_folder_is_seen_when_the_caller_says_what_to_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let mut watched = Watched::new(&root, Duration::from_secs(3600)).unwrap();
+        let dirs = [ItemPath::root()];
+        assert!(watched.set(&dirs).unwrap());
+        fs::rename(&root, dir.path().join("moved")).unwrap();
+        // None there: nothing is watched, and no error.
+        assert!(!watched.set(&dirs).unwrap());
+        assert!(!watched.sees_root());
+        fs::create_dir(&root).unwrap();
+        assert!(watched.set(&dirs).unwrap());
+        assert!(watched.sees_root());
+    }
+
+    /// A look goes on when the caller stops waiting for a notice.
+    #[tokio::test]
+    async fn a_look_is_not_lost_with_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let mut watched = Watched::new(&root, Duration::from_secs(3600)).unwrap();
+        assert!(watched.set(&[ItemPath::root()]).unwrap());
+        let other = tempfile::tempdir().unwrap();
+        let other = id_at(other.path());
+        watched.looking = Some(tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other
+        }));
+        let given_up = tokio::time::timeout(Duration::from_millis(50), watched.changed()).await;
+        assert!(given_up.is_err() || watched.looking.is_some());
+        while watched.sees_root() {
+            notice(&mut watched).await;
+        }
+    }
 
     #[test]
     fn only_a_local_disk_is_left_to_the_system() {

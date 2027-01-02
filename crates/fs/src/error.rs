@@ -48,6 +48,11 @@ pub enum FsError {
     /// The disk does not keep who may read a file (FAT, exFAT), so nothing on it can be private.
     #[error("this disk does not keep who may open a file, so nothing on it can be kept private")]
     NoRights,
+    /// Who can open the file is decided by a server, in terms of users this computer does not know
+    /// (a share, on Windows). It may be as private as it should be, but nobody here can say so: what
+    /// is in it is not to be believed for being the user's.
+    #[error("its server decides who may change it, which this computer cannot check")]
+    ServerDecides,
     /// This process has the lock file open already ([`crate::Folder::lock`]).
     #[error("this program holds that lock file already")]
     HeldHere,
@@ -106,7 +111,9 @@ impl From<FsError> for io::Error {
             FsError::NotAFolder => io::ErrorKind::NotADirectory,
             FsError::NotEmpty => io::ErrorKind::DirectoryNotEmpty,
             FsError::TooLarge { .. } => io::ErrorKind::FileTooLarge,
-            FsError::Unsafe(_) | FsError::NoRights => io::ErrorKind::PermissionDenied,
+            FsError::Unsafe(_) | FsError::NoRights | FsError::ServerDecides => {
+                io::ErrorKind::PermissionDenied
+            }
             FsError::HeldHere => io::ErrorKind::ResourceBusy,
             FsError::Link | FsError::NotAFile | FsError::BadName(_) => io::ErrorKind::InvalidInput,
             FsError::TooMuch | FsError::TwoNames(_) => io::ErrorKind::Other,

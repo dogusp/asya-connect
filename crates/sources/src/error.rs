@@ -3,8 +3,9 @@
 //! ([`WatchError`]).
 //!
 //! A write can also end without anybody knowing how ([`WriteError::NotKnown`],
-//! [`WriteError::TwoNames`]): a server that stopped answering may have done what it was asked. That is
-//! neither a success nor "nothing was changed", and has variants of its own.
+//! [`WriteError::DeletedNotKnown`], [`WriteError::TwoNames`]): a server that stopped answering may have
+//! done what it was asked. That is neither a success nor "nothing was changed", and has variants of its
+//! own.
 //!
 //! Every message is a sentence the interface can show. Text taken from a file (a key path, a
 //! name) is never put into a message except as a known key name of the format; values from the
@@ -315,7 +316,8 @@ pub enum Conflict {
 }
 
 /// Why a write did not happen, or is not known to have happened. Nothing was changed on disk when one
-/// of these is returned, except with [`WriteError::NotKnown`] and [`WriteError::TwoNames`].
+/// of these is returned, except with [`WriteError::NotKnown`], [`WriteError::DeletedNotKnown`] and
+/// [`WriteError::TwoNames`].
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     /// The source cannot be reached.
@@ -390,6 +392,20 @@ pub enum WriteError {
          change was made. Look again when it answers."
     )]
     NotKnown(#[source] io::Error),
+    /// As [`WriteError::NotKnown`], for an item that was being deleted, or kept for its Undo
+    /// ([`crate::Source::keep_for_restore`]): it is in its place, **or hidden, and then a sweep removes it
+    /// one day**. So hold what is given here like any other deleted item: [`crate::Source::undo_delete`]
+    /// brings it back if it was deleted, and says [`WriteError::NotFound`] if it was not.
+    #[error(
+        "The folder stopped answering while it was being changed, so it is not known whether this was \
+         deleted. Look again when it answers."
+    )]
+    DeletedNotKnown {
+        /// The item, if it was deleted.
+        deleted: Box<crate::source::Deleted>,
+        /// The system's error.
+        source: io::Error,
+    },
     /// A rename stopped half-way, on a disk that has no better way than giving a file its new name
     /// and then taking the old one away: **the file may be there under both names**, complete under
     /// each. The source was read again, or is offline until it can be.
@@ -416,7 +432,10 @@ impl WriteError {
 
     /// Whether the change may have been made all the same.
     pub fn may_have_happened(&self) -> bool {
-        matches!(self, Self::NotKnown(_) | Self::TwoNames(_))
+        matches!(
+            self,
+            Self::NotKnown(_) | Self::DeletedNotKnown { .. } | Self::TwoNames(_)
+        )
     }
 }
 

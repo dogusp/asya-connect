@@ -19,16 +19,17 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH,
-    ERROR_CANT_ACCESS_FILE, ERROR_CANT_RESOLVE_FILENAME, ERROR_CONNECTION_ABORTED,
-    ERROR_CONNECTION_REFUSED, ERROR_DELETE_PENDING, ERROR_DEV_NOT_EXIST,
+    ERROR_ACCESS_DENIED, ERROR_ADAP_HDW_ERR, ERROR_ALREADY_EXISTS, ERROR_BAD_NET_NAME,
+    ERROR_BAD_NET_RESP, ERROR_BAD_NETPATH, ERROR_CANT_ACCESS_FILE, ERROR_CANT_RESOLVE_FILENAME,
+    ERROR_CONNECTION_ABORTED, ERROR_CONNECTION_REFUSED, ERROR_DELETE_PENDING, ERROR_DEV_NOT_EXIST,
     ERROR_DEVICE_NOT_CONNECTED, ERROR_DIR_NOT_EMPTY, ERROR_DIRECTORY, ERROR_FILE_EXISTS,
-    ERROR_FILE_NOT_FOUND, ERROR_HOST_UNREACHABLE, ERROR_IO_DEVICE, ERROR_LOCK_VIOLATION,
-    ERROR_NETNAME_DELETED, ERROR_NETWORK_UNREACHABLE, ERROR_NO_NET_OR_BAD_PATH, ERROR_NO_NETWORK,
-    ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_REM_NOT_LIST, ERROR_SEM_TIMEOUT, ERROR_SHARING_VIOLATION, ERROR_STOPPED_ON_SYMLINK,
-    ERROR_UNEXP_NET_ERR, ERROR_USER_MAPPED_FILE, ERROR_WRITE_PROTECT, GENERIC_READ, GENERIC_WRITE,
-    OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY,
+    ERROR_FILE_NOT_FOUND, ERROR_GRACEFUL_DISCONNECT, ERROR_HOST_UNREACHABLE, ERROR_IO_DEVICE,
+    ERROR_LOCK_VIOLATION, ERROR_NETNAME_DELETED, ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE,
+    ERROR_NO_NET_OR_BAD_PATH, ERROR_NO_NETWORK, ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY,
+    ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_REM_NOT_LIST, ERROR_SEM_TIMEOUT,
+    ERROR_SHARING_VIOLATION, ERROR_STOPPED_ON_SYMLINK, ERROR_UNEXP_NET_ERR, ERROR_USER_MAPPED_FILE,
+    ERROR_VC_DISCONNECTED, ERROR_WRITE_PROTECT, GENERIC_READ, GENERIC_WRITE, OBJ_CASE_INSENSITIVE,
+    OBJ_DONT_REPARSE, STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_NOT_A_DIRECTORY, STATUS_REPARSE_POINT_ENCOUNTERED,
     STATUS_STOPPED_ON_SYMLINK,
 };
@@ -167,12 +168,8 @@ impl Dir {
         }
     }
 
-    /// Reads the ordinary file `name`; `None` when there is none.
-    pub(crate) fn read(
-        &self,
-        name: &FileName,
-        max: u64,
-    ) -> Result<Option<(Vec<u8>, Signature)>, FsError> {
+    /// Opens the ordinary file `name` to read it; `None` when there is none.
+    pub(crate) fn open_to_read(&self, name: &FileName) -> Result<Option<(File, Entry)>, FsError> {
         let access = GENERIC_READ | SYNCHRONIZE;
         let file = match self.use_entry(name, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, None) {
             Ok(handle) => File::from(handle),
@@ -183,6 +180,18 @@ impl Dir {
         if found.kind != EntryKind::File {
             return Err(FsError::NotAFile);
         }
+        Ok(Some((file, found)))
+    }
+
+    /// Reads the ordinary file `name`; `None` when there is none.
+    pub(crate) fn read(
+        &self,
+        name: &FileName,
+        max: u64,
+    ) -> Result<Option<(Vec<u8>, Signature)>, FsError> {
+        let Some((file, found)) = self.open_to_read(name)? else {
+            return Ok(None);
+        };
         let bytes = read_to_end(&file, found.signature.len, max)?;
         Ok(Some((bytes, found.signature)))
     }
@@ -500,7 +509,13 @@ pub(crate) fn from_io(error: io::Error) -> FsError {
         | ERROR_CONNECTION_REFUSED
         | ERROR_NETWORK_UNREACHABLE
         | ERROR_HOST_UNREACHABLE
-        | ERROR_CONNECTION_ABORTED => FsError::Unreachable(error),
+        | ERROR_CONNECTION_ABORTED
+        // What an SMB server's answer that got lost is called besides.
+        | ERROR_NETWORK_BUSY
+        | ERROR_ADAP_HDW_ERR
+        | ERROR_BAD_NET_RESP
+        | ERROR_VC_DISCONNECTED
+        | ERROR_GRACEFUL_DISCONNECT => FsError::Unreachable(error),
         _ => FsError::Io(error),
     }
 }
@@ -565,6 +580,22 @@ mod tests {
             EntryKind::Folder
         );
         assert_eq!(kind(REPARSE, IO_REPARSE_TAG_AF_UNIX), EntryKind::Other);
+    }
+
+    /// The numbers as Microsoft lists them: after each of these a change may have been made.
+    #[test]
+    fn a_server_that_went_away_is_out_of_reach() {
+        for code in [
+            21, 51, 53, 54, 55, 57, 58, 59, 64, 67, 121, 240, 433, 1117, 1167, 1203, 1222, 1225,
+            1226, 1231, 1232, 1236,
+        ] {
+            let error = from_io(io::Error::from_raw_os_error(code));
+            assert!(error.is_unreachable(), "{code}: {error:?}");
+        }
+        for code in [2, 5, 32, 87, 112] {
+            let error = from_io(io::Error::from_raw_os_error(code));
+            assert!(!error.is_unreachable(), "{code}: {error:?}");
+        }
     }
 
     #[test]

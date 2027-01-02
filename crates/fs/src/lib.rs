@@ -48,7 +48,8 @@
 //!
 //! **Network disks** (NFS, SMB, and what FUSE mounts): the server keeps the promises, or does not.
 //! - Private: who can read a file is decided there. On Linux and macOS what the mount shows is
-//!   checked; on Windows nothing is, as the server's users are not this computer's.
+//!   checked; on Windows nothing is, as the server's users are not this computer's. [`Folder::trusted`]
+//!   and [`Folder::others`] say so ([`FsError::ServerDecides`]), and nothing is believed for lying there.
 //! - Replacing is one step on NFS and on SMB servers that can rename over a file. Another computer may
 //!   see the old file for some seconds more (NFS keeps what it knows, `acregmin`), or "stale" for one
 //!   it had open. A rename whose answer got lost is looked at, and is no error if it was done.
@@ -79,6 +80,8 @@ mod folders;
 mod lock;
 mod name;
 mod path;
+#[cfg(windows)]
+mod program_data;
 #[cfg(any(windows, target_os = "macos"))]
 mod raw;
 mod replace;
@@ -96,3 +99,8 @@ pub use folders::{Folders, home};
 pub use lock::{LockFile, Mode};
 pub use name::{FileName, NameProblem, RawName};
 pub use path::{Place, check_program, place_of, read_file};
+#[cfg(windows)]
+pub use program_data::{SystemFile, SystemPath};
+pub use retry::Patience;
+#[cfg(windows)]
+pub use rights::runs_as_system;

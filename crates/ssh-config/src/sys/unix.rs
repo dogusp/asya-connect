@@ -1,7 +1,9 @@
 //! Linux and macOS: the password database, `/etc/ssh`, and the owner and mode of each file.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{FileType, Mode, OFlags};
@@ -33,6 +35,24 @@ pub(crate) fn computer() -> Result<Computer, ConfigError> {
         follows_home: uid == rustix::process::geteuid(),
         paths: Paths::Unix,
     })
+}
+
+/// The names in a folder, without `.` and `..`, until `each` says to stop; `None` when it cannot be
+/// listed.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "on Windows a link in the way of the system's own folder is an error"
+)]
+pub(crate) fn list(
+    path: &Path,
+    each: &mut dyn FnMut(OsString) -> ControlFlow<()>,
+) -> Result<Option<()>, ConfigError> {
+    Ok(super::list_by_path(path, each))
+}
+
+/// Whether anything is at `path`, a link that leads nowhere too.
+pub(crate) fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// Reads a file within `max` bytes: opened without blocking (a FIFO or a device is never

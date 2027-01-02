@@ -207,6 +207,39 @@ fn a_watcher_needs_a_runtime_and_a_period() {
     });
 }
 
+/// A folder of the source is moved away, with one below it, and another is put in its place before
+/// anything was refreshed. A watch on Linux goes along with its folder.
+#[tokio::test]
+async fn a_folder_that_was_replaced_is_watched_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let away = tempfile::tempdir().unwrap();
+    let prod = dir.path().join("prod");
+    fs::create_dir_all(prod.join("web")).unwrap();
+    let mut source = Source::open(dir.path());
+    let mut watcher = watch(dir.path(), &source).await;
+    fs::rename(&prod, away.path().join("prod")).unwrap();
+    fs::create_dir_all(prod.join("web")).unwrap();
+    let mut settle = async |source: &mut Source| {
+        while let Ok(notice) = tokio::time::timeout(QUIET, watcher.changed()).await {
+            notice.unwrap();
+            source.refresh();
+            watcher.watch(source.directories()).unwrap();
+        }
+    };
+    settle(&mut source).await;
+    write_connection(&prod.join("web"), "new.toml", "new");
+    let notice = tokio::time::timeout(PATIENCE, watcher.changed()).await;
+    assert_eq!(notice.unwrap().unwrap(), Notice::Changed);
+    assert_eq!(
+        source.refresh(),
+        [Change::Added(ItemPath::parse("prod/web/new.toml").unwrap())]
+    );
+    // What happens in the folder that went away is none of the source's.
+    fs::write(away.path().join("prod/web/activity"), b"x").unwrap();
+    let quiet = tokio::time::timeout(QUIET, watcher.changed()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+}
+
 /// Linux watches every folder by itself, so it must not be led to one outside. Windows and macOS are
 /// asked for what is below the source's folder, and follow no link there.
 #[cfg(target_os = "linux")]

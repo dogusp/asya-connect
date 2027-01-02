@@ -4,8 +4,9 @@
 //! path from there. Junctions in it are not followed. Windows keeps what happens between two calls
 //! with the open folder, so nothing is lost from the first call on.
 //!
-//! What it does not report is that the folder itself is renamed, or another one put at its path. So
-//! every ten seconds the thread looks whether the path still leads to the folder it has open.
+//! What it does not report is that the folder itself is renamed, or another one put at its path. The
+//! timer finds that (`super`). The thread looks as well, when nothing was reported for ten seconds, so
+//! that it does not keep a folder open that is no source any more when nobody asks.
 //!
 //! A folder in which a hidden file is made is itself reported as changed. That brings a refresh more
 //! than is needed, which costs a look at each file.
@@ -114,11 +115,22 @@ fn id_of(root: &Path) -> Result<FileId, FsError> {
     open_root(root)?.id()
 }
 
+/// Why the folder that was `before` cannot be watched. One that went away just now is not there,
+/// whatever the system calls the error: it is no reason to stop watching for good.
+fn why(root: &Path, before: FileId, error: io::Error) -> Failed {
+    match id_of(root) {
+        Ok(now) if now == before => Failed::Io(error),
+        // `InUse`: it is being removed.
+        Ok(_) | Err(FsError::NotFound | FsError::NotAFolder | FsError::InUse(_)) => Failed::Gone,
+        Err(_) => Failed::Io(error),
+    }
+}
+
 /// Starts the thread, and returns when Windows notes changes from then on.
 fn start(root: &Path) -> Result<Running, Failed> {
     let id = |root: &Path| {
         id_of(root).map_err(|error| match error {
-            FsError::NotFound | FsError::NotAFolder => Failed::Gone,
+            FsError::NotFound | FsError::NotAFolder | FsError::InUse(_) => Failed::Gone,
             error => Failed::Io(error.into()),
         })
     };
@@ -128,7 +140,8 @@ fn start(root: &Path) -> Result<Running, Failed> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
         .security_qos_flags(SECURITY_IDENTIFICATION)
-        .open(root)?
+        .open(root)
+        .map_err(|error| why(root, before, error))?
         .into();
     if id(root)? != before {
         return Err(Failed::Gone);
@@ -148,7 +161,7 @@ fn start(root: &Path) -> Result<Running, Failed> {
         .spawn(move || listener.run(started))?;
     let running = Running { signal, stop };
     match has_started.recv() {
-        Ok(result) => result?,
+        Ok(result) => result.map_err(|error| why(root, before, error))?,
         Err(_) => return Err(io::Error::other("the thread that watches did not start").into()),
     }
     Ok(running)
@@ -280,6 +293,26 @@ mod tests {
             .map(|unit| u32::from_ne_bytes([unit[0], unit[1], unit[2], unit[3]]))
             .collect();
         (units, length)
+    }
+
+    /// Whatever step finds it, and whatever Windows calls it.
+    #[test]
+    fn a_folder_that_goes_away_while_watching_begins_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        assert!(matches!(start(&root), Err(Failed::Gone)));
+        std::fs::create_dir(&root).unwrap();
+        let before = id_of(&root).unwrap();
+        for code in [2, 3, 5, 59, 303] {
+            let error = || io::Error::from_raw_os_error(code);
+            assert!(matches!(why(&root, before, error()), Failed::Io(_)));
+            std::fs::rename(&root, dir.path().join("moved")).unwrap();
+            assert!(matches!(why(&root, before, error()), Failed::Gone));
+            std::fs::create_dir(&root).unwrap();
+            assert!(matches!(why(&root, before, error()), Failed::Gone));
+            std::fs::remove_dir(&root).unwrap();
+            std::fs::rename(dir.path().join("moved"), &root).unwrap();
+        }
     }
 
     #[test]

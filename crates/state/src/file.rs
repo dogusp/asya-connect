@@ -123,7 +123,11 @@ impl Place {
         // Refused first if others can write to it, and only then made narrower, where others can
         // read it.
         drop(Folder::create(parent, Privacy::Private).map_err(not_opened(IoStep::CreateFolder))?);
-        let folder = Folder::claim(parent).map_err(not_opened(IoStep::CheckFolder))?;
+        // What the user allowed is believed for lying in this folder, so it must have been checked: one
+        // on a Windows share is not.
+        let folder = Folder::claim(parent)
+            .and_then(Folder::trusted)
+            .map_err(not_opened(IoStep::CheckFolder))?;
         let beside = |suffix| sibling(&name, suffix, IoStep::CheckFolder);
         let [log, index, journal] = SIDECARS;
         Ok(Self {

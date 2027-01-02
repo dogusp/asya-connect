@@ -350,22 +350,25 @@ text_type!(
 text_type!(
     /// The address of the HashiCorp Vault / OpenBao server this computer is set up with
     /// (`https://vault.example.org:8200`), to name it in what the user allows. It is not read here:
-    /// what to connect to is the setting itself.
+    /// what to connect to is the setting itself. Written as the client of
+    /// these servers writes an address it parsed, see [`crate::VaultSigner`]; as long as one can be
+    /// (2,048 bytes, a port it adds, and an IPv6 address written in full).
     VaultAddress,
-    Rule::line(1024)
+    Rule::line(2064)
 );
 
 text_type!(
-    /// The namespace on that server (`team/prod`), to name it in what the user allows.
+    /// The namespace on that server (`team/prod`), to name it in what the user allows: as
+    /// long as the client of these servers takes one (4,096 bytes, and the `/` it ends it with).
     VaultNamespace,
-    Rule::line(1024)
+    Rule::line(4097)
 );
 
 text_type!(
     /// Where the secrets engine that signs is mounted there (`ssh`), to name it in what the user
-    /// allows.
+    /// allows: as long as the client of these servers takes one (4,096 bytes).
     VaultMount,
-    Rule::line(1024)
+    Rule::line(4096)
 );
 
 text_type!(
@@ -941,6 +944,18 @@ mod tests {
                 "{bad:?}"
             );
         }
+        // As many as the client of HashiCorp Vault takes (`hashivault/src/address.rs`:
+        // `MAX_ADDRESS_LEN`, `MAX_PATH_LEN`), and what it adds when it writes them.
+        let longest = format!("https://vault.example.org/{}", "p/".repeat(1011));
+        assert_eq!(longest.len(), 2048);
+        let written = longest.replacen(".org/", ".org:443/", 1);
+        assert!(VaultAddress::new(written).is_ok());
+        assert!(VaultAddress::new("a".repeat(VaultAddress::MAX_CHARS + 1)).is_err());
+        let path = "a/".repeat(2048);
+        assert!(VaultMount::new(path.trim_end_matches('/')).is_ok());
+        assert!(VaultNamespace::new(format!("{path}/")).is_ok());
+        assert!(VaultMount::new("a".repeat(4097)).is_err());
+        assert!(VaultNamespace::new("a".repeat(4098)).is_err());
         // The longest one is within the 1,024 bytes the host-key store takes.
         assert!(HostKeyAlias::MAX_CHARS * 4 <= 1024);
     }

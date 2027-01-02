@@ -108,6 +108,8 @@ fn includes_are_found_where_ssh_finds_them() {
     write(&parts.join("10-port.conf"), "Port 2201\r\n");
     write(&parts.join("20-user.conf"), "User from-include\r\n");
     write(&parts.join("x[1].conf"), "HostKeyAlias bracket\r\n");
+    write(&parts.join("Case.Conf"), "ServerAliveCountMax 7\r\n");
+    write(&parts.join("n\u{e9}.conf"), "ServerAliveInterval 8\r\n");
     let folder = dir.path().display().to_string();
     let slashes = folder.replace('\\', "/");
     for include in [
@@ -118,6 +120,15 @@ fn includes_are_found_where_ssh_finds_them() {
         format!(r"{folder}\conf.d\x\[1\].conf"),
         format!(r"{folder}\conf.d\x[[]1].conf"),
         format!(r"{folder}\conf.d\missing*"),
+        // A pattern tells capital and small letters apart; a name without one is the disk's to find.
+        format!(r"{folder}\conf.d\case*.conf"),
+        format!(r"{folder}\conf.d\Case*.Conf"),
+        format!(r"{folder}\conf.d\case.conf"),
+        // Only `!` turns brackets round, and matching goes by bytes.
+        format!(r"{folder}\conf.d\[!2]0-*.conf"),
+        format!(r"{folder}\conf.d\[^2]0-*.conf"),
+        format!(r"{folder}\conf.d\n?.conf"),
+        format!(r"{folder}\conf.d\n??.conf"),
     ] {
         let config = write(
             &dir.path().join("config"),
@@ -129,6 +140,17 @@ fn includes_are_found_where_ssh_finds_them() {
         assert_eq!(
             ours.host_key_alias.as_ref(),
             theirs.get("hostkeyalias"),
+            "{include}"
+        );
+        let (interval, count) = (ours.server_alive_interval, ours.server_alive_count_max);
+        assert_eq!(
+            count.unwrap_or(3).to_string(),
+            theirs["serveralivecountmax"],
+            "{include}"
+        );
+        assert_eq!(
+            interval.unwrap_or(0).to_string(),
+            theirs["serveraliveinterval"],
             "{include}"
         );
     }

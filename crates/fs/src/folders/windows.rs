@@ -22,8 +22,8 @@ impl Folders {
     /// what there is of it elsewhere has a fixed place (`/etc`).
     ///
     /// The system is asked, and not the variable `ProgramData`, which whoever starts the program can
-    /// set. Every user may add to this folder, so what is found in it is to be checked:
-    /// [`crate::Folder::open`] with [`crate::Privacy::Private`].
+    /// set. Every user may add to this folder, a link to somebody's server too: what is in it is
+    /// only looked at with [`crate::SystemPath`].
     pub fn program_data() -> Option<PathBuf> {
         raw::known_folder(&FOLDERID_ProgramData).filter(|folder| folder.is_absolute())
     }
