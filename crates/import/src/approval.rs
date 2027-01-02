@@ -127,7 +127,7 @@ mod tests {
             protocol,
         );
         change(&mut connection);
-        ImportedConnection::new(connection, None, Vec::new(), Vec::new())
+        ImportedConnection::new(connection, None, Vec::new(), Vec::new(), false)
     }
 
     #[test]

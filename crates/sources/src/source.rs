@@ -44,7 +44,7 @@ use std::time::{Duration, SystemTime};
 
 use asya_connect_model::{
     Connection, ConnectionId, Effective, Folder, FolderAbove, FolderId, Name, NameSet, NotLoaded,
-    SourceConnections, same_name, to_nfc,
+    SourceConnections, TypedChange, same_name, to_nfc,
 };
 use blake2::{Blake2b256, Digest};
 use rustix::fs::{Access, FileType, StatVfsMountFlags};
@@ -1165,6 +1165,19 @@ impl Source {
         )))
     }
 
+    /// [`Source::create_connection`] for one the user made in the editor. What it also returns says
+    /// what saving it allowed ([`TypedChange::allowed`]). Everything else that makes a connection
+    /// (an import, a copy) uses the other call, as nobody typed what is in it.
+    pub fn create_typed_connection(
+        &mut self,
+        folder: &ItemPath,
+        connection: &Connection,
+    ) -> Result<(Saved, TypedChange), WriteError> {
+        let saved = self.create_connection(folder, connection)?;
+        let change = TypedChange::made(connection.clone(), self.folders_now(folder));
+        Ok((saved, change))
+    }
+
     /// Saves an edited connection over the version `base` it was read as.
     ///
     /// If the file changed or went away since (someone else saved it), nothing is written and
@@ -1183,6 +1196,62 @@ impl Source {
         base: &Revision,
         connection: &Connection,
     ) -> Result<Saved, WriteError> {
+        self.save_over(path, base, connection)
+            .map(|(saved, _)| saved)
+    }
+
+    /// [`Source::save_connection`] for what the user changed in the editor. What it also returns
+    /// says what saving it allowed ([`TypedChange::allowed`]): it has what the file said when it
+    /// was written over, and what the folders above it say now, which may be something else than
+    /// when the editor was opened.
+    pub fn save_typed_connection(
+        &mut self,
+        path: &ItemPath,
+        base: &Revision,
+        connection: &Connection,
+    ) -> Result<(Saved, TypedChange), WriteError> {
+        let (saved, before) = self.save_over(path, base, connection)?;
+        let folders = self.folders_now(&saved.path.parent());
+        Ok((
+            saved,
+            TypedChange::edited(before, connection.clone(), folders),
+        ))
+    }
+
+    /// The folders above an item of `folder` as their files are now, the nearest first: `None` for
+    /// one whose file is there, or may be, and could not be used. One without a file is left out.
+    fn folders_now(&self, folder: &ItemPath) -> Vec<Option<Folder>> {
+        let root = open_root(&self.root).ok();
+        let max = self.limits.max_file_bytes;
+        let mut folders = Vec::new();
+        let mut at = folder.clone();
+        while !at.is_root() {
+            // A copy's file can be read, and still says nothing (`remove_duplicate_ids`).
+            let left_out = matches!(self.item(&at), Some(Item::Folder(f)) if f.unreadable);
+            let dir = match &root {
+                Some(root) if !left_out => open_path(root.as_fd(), &at).ok(),
+                _ => None,
+            };
+            match dir.map(|dir| self.read_folder_file(dir.as_fd())) {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(bytes))) => {
+                    let parsed = parse_folder(&bytes, max, at.file_name());
+                    folders.push(parsed.ok().map(|parsed| parsed.value));
+                }
+                Some(Err(_)) | None => folders.push(None),
+            }
+            at = at.parent();
+        }
+        folders
+    }
+
+    /// Saves a connection, and returns what the file said before, if it could be read as one.
+    fn save_over(
+        &mut self,
+        path: &ItemPath,
+        base: &Revision,
+        connection: &Connection,
+    ) -> Result<(Saved, Option<Connection>), WriteError> {
         if !matches!(self.item(path), Some(Item::Connection(_))) {
             return Err(WriteError::NotFound);
         }
@@ -1232,11 +1301,12 @@ impl Source {
         if let Ok(theirs) = &theirs
             && theirs.value == *connection
         {
-            return Ok(Saved {
+            let saved = Saved {
                 path: path.clone(),
                 revision: current,
                 synced: true,
-            });
+            };
+            return Ok((saved, Some(theirs.value.clone())));
         }
         let old_name = old_name.map(|name| name.to_nfc());
         if !old_name
@@ -1283,11 +1353,12 @@ impl Source {
         }
         self.entries.remove(path);
         self.remember_connection(dir.as_fd(), final_path.clone(), &text);
-        Ok(Saved {
+        let saved = Saved {
             path: final_path,
             revision: Revision::of(text.as_bytes()),
             synced,
-        })
+        };
+        Ok((saved, theirs.ok().map(|theirs| theirs.value)))
     }
 
     /// Makes a folder in `parent` with a `folder.toml`, atomically: it is built under a hidden
@@ -1355,6 +1426,17 @@ impl Source {
         Ok(path)
     }
 
+    /// Takes out everything that was read at `path` and under it.
+    fn forget(&mut self, path: &ItemPath) {
+        for gone in self.entries.under(path) {
+            self.entries.remove(&gone);
+        }
+        self.failed.retain(|p, _| !p.starts_with(path));
+        self.dropped.retain(|p, _| !p.starts_with(path));
+        self.dirs.retain(|p| !p.starts_with(path));
+        self.note_not_loaded();
+    }
+
     /// Records a folder just made, as if it had been read.
     fn remember_folder(&mut self, parent: BorrowedFd<'_>, path: &ItemPath, text: &str) {
         let Ok(parsed) = parse_folder(
@@ -1377,6 +1459,8 @@ impl Source {
             unknown_keys: parsed.unknown_keys,
             warnings: parsed.warnings,
         });
+        // What was last read at this path is not in the folder just made.
+        self.forget(path);
         // As for a connection: the next refresh reads it once more.
         let entry = Entry {
             item,
@@ -1394,15 +1478,56 @@ impl Source {
     /// after the file is written; if that rename fails, the folder keeps its directory name and
     /// the new name is still saved. A new name that another item beside it has is refused
     /// ([`WriteError::NameTaken`]), as for [`Source::save_connection`]. Returns where the folder is.
+    ///
+    /// A folder whose file could not be used ([`FolderItem::unreadable`]) is refused, with what is
+    /// wrong with it: what the file gives the connections in the folder is not known, so the caller
+    /// did not show it, and the save would take it away without a word.
+    /// [`Source::replace_unreadable_folder_file`] does that when the user wants it.
     pub fn save_folder(
         &mut self,
         path: &ItemPath,
         base: Option<&Revision>,
         folder: &Folder,
     ) -> Result<ItemPath, WriteError> {
+        self.write_folder(path, base, folder, false)
+    }
+
+    /// [`Source::save_folder`] also over a `folder.toml` that could not be used: for when the user
+    /// was told that what it says for the connections in the folder (their jump host, their
+    /// sign-in) is lost, and wants `folder` in its place. Its id is one no other folder of the
+    /// source has.
+    ///
+    /// What is not even TOML of this format is not written over by this call either
+    /// ([`WriteError::Unreadable`]): a newer version may have written it.
+    pub fn replace_unreadable_folder_file(
+        &mut self,
+        path: &ItemPath,
+        base: Option<&Revision>,
+        folder: &Folder,
+    ) -> Result<ItemPath, WriteError> {
+        let loaded = self.entries.folder(folder.id);
+        let id_taken = loaded.is_some_and(|holder| holder != path)
+            || self
+                .dropped
+                .iter()
+                .any(|(p, dropped)| dropped.id == DroppedId::Folder(folder.id) && p != path);
+        if id_taken {
+            return Err(WriteError::DuplicateId);
+        }
+        self.write_folder(path, base, folder, true)
+    }
+
+    fn write_folder(
+        &mut self,
+        path: &ItemPath,
+        base: Option<&Revision>,
+        folder: &Folder,
+        replace_unreadable: bool,
+    ) -> Result<ItemPath, WriteError> {
         let Some(Item::Folder(item)) = self.item(path) else {
             return Err(WriteError::NotFound);
         };
+        let unreadable = item.unreadable;
         let old_name = item.name().to_owned();
         let root = self.root_for_write()?;
         let dir = open_path(root.as_fd(), path).map_err(|error| match error.kind() {
@@ -1417,7 +1542,15 @@ impl Source {
             }));
         }
         if let Some(bytes) = &current {
-            check_rewritable(bytes, self.limits.max_file_bytes).map_err(WriteError::Unreadable)?;
+            let max = self.limits.max_file_bytes;
+            check_rewritable(bytes, max).map_err(WriteError::Unreadable)?;
+            if !replace_unreadable {
+                parse_folder(bytes, max, path.file_name()).map_err(WriteError::Unreadable)?;
+                // It can be read, and is left out for its id, which another folder holds.
+                if unreadable {
+                    return Err(WriteError::DuplicateId);
+                }
+            }
         }
         if !same_name(&old_name, folder.name.as_str()) {
             self.check_name(&path.parent(), folder.name.as_str(), Some(path))?;
@@ -1591,7 +1724,9 @@ impl Source {
     ///
     /// The new name is written first, then the item is moved: a crash in between leaves it where
     /// it was under its new name, never twice and never half. If the move itself fails, the file
-    /// is put back as it was.
+    /// is put back as it was, but only when it still is the one just written: when somebody
+    /// deleted, moved or changed it in between, nothing more is written and the conflict is
+    /// returned.
     pub fn move_item_as(
         &mut self,
         path: &ItemPath,
@@ -1701,6 +1836,8 @@ impl Source {
             }
             Err(error) => return Err(write_error(error)),
         };
+        #[cfg(test)]
+        tests::between_the_steps();
         let moved = if here {
             Ok(rename_here(old_dir.as_fd(), path, &names))
         } else {
@@ -1709,18 +1846,19 @@ impl Source {
         let (new_path, move_synced) = match moved {
             Ok(moved) => moved,
             Err(error) => {
-                let back = match &current {
-                    Some((bytes, _)) => {
-                        fsops::write_atomic(file_dir, file, bytes, Replace::Existing).map(|_| ())
-                    }
-                    None => fsops::remove(file_dir, file),
-                };
-                if back.is_err() {
-                    // Still whole, and in its old place: only its name is the new one.
-                    tracing::info!("an item that could not be moved kept its new name");
-                }
+                let old = current.as_ref().map(|(bytes, _)| bytes.as_slice());
+                let max = self.limits.max_file_bytes;
+                let conflict = put_back(file_dir, file, max, text.as_bytes(), old, is_folder);
                 self.refresh();
-                return Err(error);
+                return Err(match (error, conflict) {
+                    // The whole folder is gone, which says more than that its file is.
+                    (
+                        error @ WriteError::Conflict(Conflict::Deleted),
+                        Err(WriteError::Conflict(Conflict::FolderChanged { revision: None })),
+                    )
+                    | (error, Ok(())) => error,
+                    (_, Err(conflict)) => conflict,
+                });
             }
         };
         self.rekey(path, &new_path);
@@ -1936,13 +2074,7 @@ impl Source {
             io::ErrorKind::NotFound => WriteError::Conflict(Conflict::Deleted),
             _ => write_error(error),
         })?;
-        for gone in self.entries.under(path) {
-            self.entries.remove(&gone);
-        }
-        self.failed.retain(|p, _| !p.starts_with(path));
-        self.dropped.retain(|p, _| !p.starts_with(path));
-        self.dirs.retain(|p| !p.starts_with(path));
-        self.note_not_loaded();
+        self.forget(path);
         Ok(Deleted {
             parent: path.parent(),
             original: name.to_owned(),
@@ -2511,6 +2643,65 @@ fn move_to_free_name(
     )))
 }
 
+/// Undoes the first step of a move under a new name whose second step failed: `file` of `dir` gets
+/// the bytes it had (`old`; `None`: a folder's file that was not there), if it still is what the
+/// first step wrote. In the time between, somebody else may have deleted it, moved it or saved it:
+/// then nothing is written, and the conflict is returned. A failure to put it back is none: the
+/// item is whole and in its old place, only its name is the new one.
+fn put_back(
+    dir: BorrowedFd<'_>,
+    file: &str,
+    max_bytes: u64,
+    written: &[u8],
+    old: Option<&[u8]>,
+    is_folder: bool,
+) -> Result<(), WriteError> {
+    let gone = || {
+        WriteError::Conflict(if is_folder {
+            Conflict::FolderChanged { revision: None }
+        } else {
+            Conflict::Deleted
+        })
+    };
+    let (bytes, signature) = match read_bounded(dir, file, max_bytes) {
+        Ok(read) => read,
+        Err(ReadError::NotFound | ReadError::NotRegular) => return Err(gone()),
+        // Nothing this large was written here.
+        Err(ReadError::TooLarge) => {
+            return Err(WriteError::Unreadable(FileError::TooLarge {
+                max: max_bytes,
+            }));
+        }
+        Err(ReadError::Io(_)) => {
+            tracing::info!("an item that could not be moved kept its new name");
+            return Ok(());
+        }
+    };
+    if bytes != written {
+        let revision = Revision::of(&bytes);
+        return Err(WriteError::Conflict(if is_folder {
+            Conflict::FolderChanged {
+                revision: Some(revision),
+            }
+        } else {
+            let theirs = parse_connection(&bytes, max_bytes).map(|parsed| parsed.value);
+            Conflict::Changed {
+                theirs: Box::new(theirs),
+                revision,
+                modified: signature.modified(),
+            }
+        }));
+    }
+    let back = match old {
+        Some(old) => fsops::write_atomic(dir, file, old, Replace::Existing).map(drop),
+        None => fsops::remove(dir, file),
+    };
+    if back.is_err() {
+        tracing::info!("an item that could not be moved kept its new name");
+    }
+    Ok(())
+}
+
 /// Gives the item at `path` a file name made from its new name, in the folder it is in, when one
 /// is free; otherwise it keeps the one it has, which is only a convenience.
 fn rename_here(dir: BorrowedFd<'_>, path: &ItemPath, names: &[String]) -> (ItemPath, bool) {
@@ -2630,3 +2821,6 @@ fn write_error(error: io::Error) -> WriteError {
         _ => WriteError::Io(error),
     }
 }
+
+#[cfg(test)]
+mod tests;

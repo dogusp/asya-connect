@@ -21,9 +21,14 @@
 //! **Every connection with a power needs the user's approval, whatever source it is in**
 //! (2027-01-02). A route crosses sources, an import writes into the user's own one, and so can any
 //! other program of the user's: where a file lies does not say who wrote it. What the user typed is
-//! not asked about: saving it in Asya Connect's own editor approves it
-//! ([`Powers::approved_by_saving`]). Everything that arrives in another way has no approval, and so
-//! is asked about; nothing else has to remember that it was imported.
+//! not asked about: saving it in Asya Connect's own editor approves it, but never what a folder
+//! gave ([`crate::TypedChange`]). Everything that arrives in another way has no approval, and so is
+//! asked about; nothing else has to remember that it was imported.
+//!
+//! **Losing a power is asked about too.** A connection that no longer goes through its jump host or
+//! its proxy command goes directly, and one without its list of revoked keys trusts more than it
+//! did. So where an approval is kept, only the powers it was given for are approved by it, and "no
+//! powers any more" is not ([`Powers::approved_by`]).
 //!
 //! Powers are given to a server: the same powers mean something else for another one. So
 //! [`Powers`] also carries whom they go to ([`Recipient`]: protocol, host, effective port and
@@ -44,13 +49,18 @@
 //! tunnels) is a power of the hop's own, approved for the hop under its own (source, id): a
 //! connection is opened only when it and every hop of its route are approved or need no approval.
 //!
-//! **[`Effective::approvals`] is how the core asks.** It gives every (connection, digest) one
-//! connect needs, the target's and each hop's, with the powers to show for each, and an error where
-//! there is no usable route. The core opens a connection only when [`ConnectApprovals::missing`]
-//! finds none in local state, where approvals are kept by (source, connection id, [`PowersDigest`]), never
-//! in a source; it asks for the missing ones, and so again whenever a digest changes. Until then
-//! the connection's tunnels start by hand only. [`Effective::powers`] alone is for showing what one
-//! connection may do, in its editor.
+//! **Credentials are allowed for a server.** A connection names a credential, or takes the one its
+//! folder names, and whoever writes either file says where it is sent. So a connect also needs the
+//! user to have allowed each credential for the service, the host and the port it goes to, on every
+//! hop and for the Remote Desktop Gateway ([`CredentialSend`]).
+//!
+//! **[`Effective::approvals`] is how the core asks.** It gives every connection of the route, the
+//! target's and each hop's, with its powers and their digest, and every credential the route sends;
+//! or an error where there is no usable route. The core opens a connection only when
+//! [`ConnectApprovals::missing`] finds nothing. Local state keeps the approvals by (source,
+//! connection id) with their [`PowersDigest`], and the allowed credentials by [`SentCredential`],
+//! never in a source. Until then the connection's tunnels start by hand only. [`Effective::powers`]
+//! alone is for showing what one connection may do, in its editor.
 //!
 //! # The digest
 //!
@@ -104,7 +114,7 @@ use crate::host::{Endpoint, Host, Port};
 use crate::host_keys::HostKeySettings;
 use crate::id::{ConnectionId, SourceId, TunnelId};
 use crate::jump::{ConnectionIndex, ConnectionRef, JumpError};
-use crate::text::{CertificateFile, HostKeyFile, KeyPath, ProxyCommand, UserName};
+use crate::text::{CertificateFile, CredentialName, HostKeyFile, KeyPath, ProxyCommand, UserName};
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
 const DOMAIN: &[u8] = b"asya-connect-powers-v3";
@@ -294,8 +304,8 @@ impl TunnelPower {
 }
 
 impl Powers {
-    /// Whether the connection has no power at all, and so needs no approval (whom it connects
-    /// to does not count).
+    /// Whether the connection has no power at all (whom it connects to does not count). It needs no
+    /// approval then, unless it had powers that were approved ([`Powers::approved_by`]).
     pub fn is_empty(&self) -> bool {
         self.jump.is_none()
             && !self.forward_agent
@@ -312,19 +322,15 @@ impl Powers {
             && self.vnc_ca_file.is_none()
     }
 
-    /// Whether saving these powers in Asya Connect's own editor approves them, so that nobody is
-    /// asked about what they typed. `before` are the powers the connection had when the editor
-    /// opened it and whether they were approved on this computer; `None` for a connection made in
-    /// the editor.
-    ///
-    /// It does, unless there were powers the user had not approved: those came from somewhere
-    /// else, and saving a new name must not approve the command of an import. Then the editor's
-    /// card asks. The caller records the digest of the powers the editor showed, never of ones
-    /// read again afterwards, and only for what was typed in the editor: not for a duplicate, a
-    /// move to another source or an import, which begin with none.
+    /// Whether these powers are approved, where `stored` is the digest the connection's approval on
+    /// this computer was given for, if it has one: exactly these powers, or none at all and never
+    /// any before.
     #[must_use]
-    pub fn approved_by_saving(&self, before: Option<(&Self, bool)>) -> bool {
-        !self.is_empty() && before.is_none_or(|(before, approved)| approved || before.is_empty())
+    pub fn approved_by(&self, stored: Option<&PowersDigest>) -> bool {
+        match stored {
+            Some(stored) => *stored == self.digest(),
+            None => self.is_empty(),
+        }
     }
 
     /// The digest of these powers (the module's documentation): equal for powers that mean the
@@ -471,48 +477,141 @@ impl fmt::Debug for PowersDigest {
     }
 }
 
+/// What a credential is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredentialService {
+    /// An SSH server: a connection, or a jump host.
+    Ssh,
+    /// An RDP server.
+    Rdp,
+    /// A VNC server.
+    Vnc,
+    /// A Remote Desktop Gateway, which signs the user in by itself.
+    RdpGateway,
+}
+
+impl From<Protocol> for CredentialService {
+    fn from(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Ssh => Self::Ssh,
+            Protocol::Rdp => Self::Rdp,
+            Protocol::Vnc => Self::Vnc,
+        }
+    }
+}
+
+/// A credential and where it is sent: what the user allows, and what local state keeps. The port is
+/// part of it, as another port of the same host may be another person's server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentCredential {
+    /// The credential's name (never the credential).
+    pub credential: CredentialName,
+    /// The service.
+    pub service: CredentialService,
+    /// The host. Names are compared without case.
+    pub host: Host,
+    /// The port, the service's own when the file names none.
+    pub port: Port,
+}
+
+/// A credential a connect sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialSend<'a> {
+    /// The connection it signs in for: the one that is opened, or a jump host.
+    pub connection: ConnectionRef,
+    /// The credential, and where it is sent.
+    pub sent: SentCredential,
+    /// Who names the credential: the connection, or the folder it takes it from.
+    pub from: Origin<'a>,
+}
+
 /// The powers of one connection a connect uses, to ask about and to look up in local state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionPowers {
     /// Whose they are: the connection itself, or one of its jump hosts.
     pub connection: ConnectionRef,
-    /// What to show. Never empty.
+    /// What to show. Empty when it has none (any more).
     pub powers: Powers,
     /// What to keep and compare.
     pub digest: PowersDigest,
 }
 
-/// Every approval one connect needs ([`Effective::approvals`]).
+/// Everything one connect needs the user to have allowed ([`Effective::approvals`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectApprovals {
-    needed: Vec<ConnectionPowers>,
+pub struct ConnectApprovals<'a> {
+    powers: Vec<ConnectionPowers>,
+    credentials: Vec<CredentialSend<'a>>,
 }
 
-impl ConnectApprovals {
-    /// What has to be approved, the outermost jump host first and the connection itself last. A
-    /// connection without powers is not listed.
-    #[must_use]
-    pub fn needed(&self) -> &[ConnectionPowers] {
-        &self.needed
+/// What one connect needs and the user has not allowed. The connection is opened only when it is
+/// empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct MissingApprovals<'c, 'a> {
+    /// The connections whose powers are to be approved. One with no powers is here because it had
+    /// other ones when it was approved: what it lost is what to say.
+    pub powers: Vec<&'c ConnectionPowers>,
+    /// The credentials to be allowed.
+    pub credentials: Vec<&'c CredentialSend<'a>>,
+}
+
+impl MissingApprovals<'_, '_> {
+    /// Whether nothing is missing.
+    pub fn is_empty(&self) -> bool {
+        self.powers.is_empty() && self.credentials.is_empty()
+    }
+}
+
+impl<'a> ConnectApprovals<'a> {
+    /// Every connection on the way with its powers, the outermost jump host first and the
+    /// connection itself last; also those without powers, which may have had some.
+    pub fn powers(&self) -> &[ConnectionPowers] {
+        &self.powers
     }
 
-    /// What is not approved yet; `approved` says whether local state has an approval of exactly
-    /// this digest for this connection. The connection is opened only when this is empty.
-    #[must_use]
-    pub fn missing(
+    /// Every credential that is sent on the way, in the same order; an RDP connection's gateway
+    /// comes before the connection.
+    pub fn credentials(&self) -> &[CredentialSend<'a>] {
+        &self.credentials
+    }
+
+    /// What is not allowed yet. `stored` gives the digest a connection's approval was given for,
+    /// whatever its powers are now, and `None` only when there is no approval of it; `allowed` says
+    /// whether the user allowed this credential for this service, host and port.
+    ///
+    /// # Errors
+    /// What `stored` or `allowed` could not find out. It is never taken for "no": an approval
+    /// that could not be read may be the one that says a connection lost its jump host.
+    pub fn missing<E>(
         &self,
-        approved: impl Fn(ConnectionRef, &PowersDigest) -> bool,
-    ) -> Vec<&ConnectionPowers> {
-        self.needed
-            .iter()
-            .filter(|needed| !approved(needed.connection, &needed.digest))
-            .collect()
+        stored: impl Fn(ConnectionRef) -> Result<Option<PowersDigest>, E>,
+        allowed: impl Fn(&SentCredential) -> Result<bool, E>,
+    ) -> Result<MissingApprovals<'_, 'a>, E> {
+        let mut missing = MissingApprovals {
+            powers: Vec::new(),
+            credentials: Vec::new(),
+        };
+        for needed in &self.powers {
+            if !needed
+                .powers
+                .approved_by(stored(needed.connection)?.as_ref())
+            {
+                missing.powers.push(needed);
+            }
+        }
+        for send in &self.credentials {
+            if !allowed(&send.sent)? {
+                missing.credentials.push(send);
+            }
+        }
+        Ok(missing)
     }
 }
 
-impl Effective<'_> {
-    /// Every approval that opening this connection of `source` needs: its own, and that of every
-    /// jump host on its way that has powers. `index` holds the connections of every open source.
+impl<'a> Effective<'a> {
+    /// Everything that opening this connection of `source` needs the user to have allowed: the
+    /// powers of it and of every jump host on its way, and the credentials they send. `index` holds
+    /// the connections of every open source.
     ///
     /// # Errors
     /// [`JumpError`] when there is no usable way: the connection is not opened then, so there is
@@ -520,28 +619,83 @@ impl Effective<'_> {
     pub fn approvals(
         &self,
         source: SourceId,
-        index: &ConnectionIndex<'_>,
-    ) -> Result<ConnectApprovals, JumpError> {
-        let route = index.route(source, self)?;
-        let of = |at: ConnectionRef, connection: &Effective<'_>| {
-            let powers = connection.powers(at.source, index);
-            (!powers.is_empty()).then(|| ConnectionPowers {
-                connection: at,
-                digest: powers.digest(),
-                powers,
-            })
-        };
-        let own = ConnectionRef {
-            source,
-            id: self.saved().id,
-        };
+        index: &ConnectionIndex<'a>,
+    ) -> Result<ConnectApprovals<'a>, JumpError> {
+        let mut way: Vec<(SourceId, Self)> = index
+            .route(source, self)?
+            .into_iter()
+            .map(|hop| (hop.at.source, hop.connection))
+            .collect();
+        way.push((source, *self));
         Ok(ConnectApprovals {
-            needed: route
+            powers: way
                 .iter()
-                .filter_map(|hop| of(hop.at, &hop.connection))
-                .chain(of(own, self))
+                .map(|(source, connection)| {
+                    let powers = connection.powers(*source, index);
+                    ConnectionPowers {
+                        connection: connection.at(*source),
+                        digest: powers.digest(),
+                        powers,
+                    }
+                })
+                .collect(),
+            credentials: way
+                .iter()
+                .flat_map(|(source, connection)| connection.credentials(*source))
                 .collect(),
         })
+    }
+
+    fn at(&self, source: SourceId) -> ConnectionRef {
+        ConnectionRef {
+            source,
+            id: self.saved().id,
+        }
+    }
+
+    /// The credentials this connection of `source` sends, its jump hosts' not among them: to the
+    /// Remote Desktop Gateway it goes through, if it has one, and to its server. One it is asked
+    /// for at every connection has no name and is not listed.
+    pub fn credentials(&self, source: SourceId) -> Vec<CredentialSend<'a>> {
+        let saved = self.saved();
+        let sign_in = self.sign_in();
+        let own = match sign_in.value {
+            SignIn::Credential(name) => Some((name, sign_in.from)),
+            _ => None,
+        };
+        let send = |(name, from): (&CredentialName, Origin<'a>), service, host: &Host, port| {
+            CredentialSend {
+                connection: self.at(source),
+                sent: SentCredential {
+                    credential: name.clone(),
+                    service,
+                    host: host.clone(),
+                    port,
+                },
+                from,
+            }
+        };
+        let gateway = match &saved.settings {
+            Settings::Rdp(rdp) => rdp.gateway.as_ref(),
+            Settings::Ssh(_) | Settings::Vnc(_) => None,
+        };
+        let to_gateway = gateway.and_then(|gateway| {
+            // Without one of its own it gets the connection's, its folder's too.
+            let named = gateway.credential.as_ref();
+            let named = named.map(|name| (name, Origin::Connection)).or(own)?;
+            let port = gateway.effective_port();
+            Some(send(
+                named,
+                CredentialService::RdpGateway,
+                &gateway.host,
+                port,
+            ))
+        });
+        let to_server = own.map(|own| {
+            let service = saved.protocol().into();
+            send(own, service, &saved.host, saved.effective_port())
+        });
+        to_gateway.into_iter().chain(to_server).collect()
     }
 
     /// The settings of this connection of `source` that act on the user's computer (the module's
@@ -620,8 +774,10 @@ impl Effective<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
-    use crate::connection::{Connection, RdpSettings, SshSignIn};
+    use crate::connection::{Connection, RdpGateway, RdpSettings, SshSignIn};
     use crate::effective::{FolderAbove, FolderDefaults, OrFolder};
     use crate::folder::Folder;
     use crate::jump::SourceConnections;
@@ -945,7 +1101,7 @@ mod tests {
         }
         // One hop less, and a route that cannot be used.
         let mut direct = bastion.clone();
-        direct.jump = None;
+        direct.jump = OrFolder::Own(None);
         differs(digest(&[(other, &direct)]), "one hop less");
         differs(digest(&[(other, &bastion)]), "the outer hop is missing");
         // Why it cannot be used is for the user to read, not a power.
@@ -1120,6 +1276,39 @@ mod tests {
         c.effective(&[]).powers(source(1), index).digest()
     }
 
+    fn approvals<'a>(
+        c: &'a Connection,
+        above: &[FolderAbove<'a>],
+        others: &[(SourceId, &'a Connection)],
+    ) -> ConnectApprovals<'a> {
+        c.effective(above)
+            .approvals(source(1), &index_of(others))
+            .unwrap()
+    }
+
+    /// The connections `now` needs an approval of, when local state has `kept`.
+    fn asked(
+        now: &ConnectApprovals<'_>,
+        kept: &[(ConnectionRef, PowersDigest)],
+    ) -> Vec<ConnectionRef> {
+        let stored = |at| {
+            let found = kept.iter().find(|(of, _)| *of == at);
+            Ok::<_, Infallible>(found.map(|(_, digest)| *digest))
+        };
+        let missing = now.missing(stored, |_| Ok(true)).unwrap();
+        missing.powers.iter().map(|n| n.connection).collect()
+    }
+
+    /// What local state keeps after the user approved everything of `first`.
+    fn approve_all(first: &ConnectApprovals<'_>) -> Vec<(ConnectionRef, PowersDigest)> {
+        first
+            .powers()
+            .iter()
+            .filter(|n| !n.powers.is_empty())
+            .map(|n| (n.connection, n.digest))
+            .collect()
+    }
+
     #[test]
     fn one_connect_needs_the_approval_of_every_connection_on_its_way() {
         let (mine, team) = (source(1), source(2));
@@ -1128,27 +1317,18 @@ mod tests {
         bastion.jump = OrFolder::some(outer.id);
         let mut web = ssh();
         web.jump = OrFolder::some(bastion.id);
-        let approvals = |outer: &Connection, bastion: &Connection| {
-            let index = index_of(&[(team, outer), (team, bastion)]);
-            web.effective(&[]).approvals(mine, &index).unwrap()
-        };
         let at = |source, c: &Connection| ConnectionRef { source, id: c.id };
+        let first = approvals(&web, &[], &[(team, &outer), (team, &bastion)]);
+        let whose: Vec<_> = first.powers().iter().map(|n| n.connection).collect();
+        assert_eq!(
+            whose,
+            [at(team, &outer), at(team, &bastion), at(mine, &web)],
+            "also the one without powers, which may have had some"
+        );
         // The outer one has no powers; the bastion goes through it, which is one.
-        let first = approvals(&outer, &bastion);
-        let whose: Vec<_> = first.needed().iter().map(|n| n.connection).collect();
-        assert_eq!(whose, [at(team, &bastion), at(mine, &web)]);
-        let allowed: Vec<_> = first
-            .needed()
-            .iter()
-            .map(|n| (n.connection, n.digest))
-            .collect();
-        let missing = |now: &ConnectApprovals| -> Vec<ConnectionRef> {
-            now.missing(|at, digest| allowed.contains(&(at, *digest)))
-                .iter()
-                .map(|n| n.connection)
-                .collect()
-        };
-        assert!(missing(&first).is_empty());
+        assert_eq!(asked(&first, &[]), [at(team, &bastion), at(mine, &web)]);
+        let kept = approve_all(&first);
+        assert!(asked(&first, &kept).is_empty());
 
         // A hop that gains a power on this computer makes the whole connect unapproved, though
         // nothing of the connection itself changed.
@@ -1169,18 +1349,23 @@ mod tests {
         for (what, edit) in edits {
             let mut changed = outer.clone();
             edit(&mut changed);
-            let now = approvals(&changed, &bastion);
-            assert_eq!(missing(&now), [at(team, &outer)], "{what}");
+            let now = approvals(&web, &[], &[(team, &changed), (team, &bastion)]);
+            assert_eq!(asked(&now, &kept), [at(team, &outer)], "{what}");
             // And the card has what to show for it.
-            assert!(!now.needed()[0].powers.is_empty(), "{what}");
+            assert!(!now.powers()[0].powers.is_empty(), "{what}");
             let mut changed = bastion.clone();
             edit(&mut changed);
-            let now = approvals(&outer, &changed);
-            assert!(missing(&now).contains(&at(team, &bastion)), "{what}");
+            let now = approvals(&web, &[], &[(team, &outer), (team, &changed)]);
+            assert!(asked(&now, &kept).contains(&at(team, &bastion)), "{what}");
         }
 
         // An approval is for one connection: the same digest under another id is none.
-        assert_eq!(first.missing(|of, _| of == at(mine, &web)).len(), 1);
+        let only_web: Vec<_> = kept
+            .iter()
+            .copied()
+            .filter(|(of, _)| *of == at(mine, &web))
+            .collect();
+        assert_eq!(asked(&first, &only_web), [at(team, &bastion)]);
         // No way, nothing to approve, and nothing to open.
         assert_eq!(
             web.effective(&[]).approvals(mine, &index_of(&[])),
@@ -1188,27 +1373,197 @@ mod tests {
         );
         // Without powers and hops there is nothing to ask.
         let plain = ssh();
-        let none = plain.effective(&[]).approvals(mine, &index_of(&[]));
-        assert!(none.unwrap().needed().is_empty());
+        assert!(asked(&approvals(&plain, &[], &[]), &[]).is_empty());
     }
 
     #[test]
-    fn saving_approves_what_was_typed_and_nothing_that_came_along() {
-        let mut c = ssh();
-        let plain = alone(&c);
-        ssh_mut(&mut c).forward_agent = true;
-        let agent = alone(&c);
-        ssh_mut(&mut c).proxy_command = Some(ProxyCommand::new("nc %h %p").unwrap());
-        let command = alone(&c);
-        assert!(command.approved_by_saving(None), "made in the editor");
-        assert!(command.approved_by_saving(Some((&plain, false))));
-        assert!(command.approved_by_saving(Some((&agent, true))));
-        // The agent forwarding was there, and nobody had allowed it.
-        assert!(!command.approved_by_saving(Some((&agent, false))));
-        assert!(!agent.approved_by_saving(Some((&agent, false))));
-        assert!(
-            !plain.approved_by_saving(None),
-            "without powers there is nothing to approve"
+    fn losing_the_last_power_is_asked_about() {
+        let mine = source(1);
+        let bastion = ssh();
+        let gives = Folder {
+            defaults: FolderDefaults {
+                jump: OrFolder::some(bastion.id),
+                ..FolderDefaults::default()
+            },
+            ..Folder::new(Name::new("Production").unwrap())
+        };
+        let plain = ssh();
+        let mut with_jump = plain.clone();
+        with_jump.jump = OrFolder::some(bastion.id);
+        let mut with_command = plain.clone();
+        ssh_mut(&mut with_command).proxy_command = Some(ProxyCommand::new("nc %h %p").unwrap());
+        let mut with_revoked = plain.clone();
+        ssh_mut(&mut with_revoked).host_keys.revoked = files(&["~/.ssh/revoked"]);
+        let in_folder = [FolderAbove::Read(&gives)];
+        let cases: [(&str, &Connection, &[FolderAbove<'_>]); 4] = [
+            ("jump host", &with_jump, &[]),
+            ("proxy command", &with_command, &[]),
+            ("revoked keys", &with_revoked, &[]),
+            ("the folder's file", &plain, &in_folder),
+        ];
+        let others = [(mine, &bastion)];
+        for (what, before, above) in cases {
+            let first = approvals(before, above, &others);
+            let kept = approve_all(&first);
+            assert!(asked(&first, &kept).is_empty(), "{what}");
+            // The power is gone, and with it the folder's file.
+            let now = approvals(&plain, &[], &others);
+            assert!(now.powers().iter().all(|n| n.powers.is_empty()), "{what}");
+            let web = ConnectionRef {
+                source: mine,
+                id: plain.id,
+            };
+            assert_eq!(asked(&now, &kept), [web], "{what}");
+            // Once the user has allowed it, it is not asked about again.
+            let none = [(web, now.powers()[0].digest)];
+            assert!(asked(&now, &none).is_empty(), "{what}");
+            // And the power that comes back is.
+            assert_eq!(asked(&first, &none), [web], "{what}");
+        }
+
+        // A jump host that lost its own way in is asked about as well.
+        let mut inner = bastion.clone();
+        ssh_mut(&mut inner).proxy_command = Some(ProxyCommand::new("nc %h %p").unwrap());
+        let kept = approve_all(&approvals(&with_jump, &[], &[(mine, &inner)]));
+        let now = approvals(&with_jump, &[], &others);
+        let hop = ConnectionRef {
+            source: mine,
+            id: bastion.id,
+        };
+        assert_eq!(asked(&now, &kept), [hop]);
+    }
+
+    #[test]
+    fn what_local_state_cannot_say_is_not_taken_for_no() {
+        let plain = ssh();
+        let now = approvals(&plain, &[], &[]);
+        let result = now.missing(|_| Err("the disk failed"), |_| Ok(true));
+        assert_eq!(result, Err("the disk failed"));
+    }
+
+    fn sign_in(name: &str) -> OrFolder<SshSignIn> {
+        OrFolder::Own(SshSignIn::Credential(CredentialName::new(name).unwrap()))
+    }
+
+    #[test]
+    fn every_credential_of_the_way_is_listed_with_where_it_goes_and_who_names_it() {
+        let (mine, team) = (source(1), source(2));
+        // The bastion takes its credential from its folder in the shared source.
+        let shared = Folder {
+            defaults: FolderDefaults {
+                sign_in: sign_in("admin"),
+                ..FolderDefaults::default()
+            },
+            ..Folder::new(Name::new("Shared").unwrap())
+        };
+        let mut bastion = ssh();
+        bastion.host = Host::parse("bastion.example.org").unwrap();
+        bastion.port = Some(Port::new(2222).unwrap());
+        let mut web = ssh();
+        web.jump = OrFolder::some(bastion.id);
+        ssh_mut(&mut web).sign_in = sign_in("web");
+        let hop = bastion.effective(&[FolderAbove::Read(&shared)]);
+        let index = ConnectionIndex::new([(team, SourceConnections::from_iter([hop]))]);
+        let now = web.effective(&[]).approvals(mine, &index).unwrap();
+        let sent = |name: &str, service, host: &str, port| SentCredential {
+            credential: CredentialName::new(name).unwrap(),
+            service,
+            host: Host::parse(host).unwrap(),
+            port: Port::new(port).unwrap(),
+        };
+        let to_bastion = sent("admin", CredentialService::Ssh, "bastion.example.org", 2222);
+        let to_web = sent("web", CredentialService::Ssh, "web-01.example.org", 22);
+        assert_eq!(
+            now.credentials(),
+            [
+                CredentialSend {
+                    connection: ConnectionRef {
+                        source: team,
+                        id: bastion.id
+                    },
+                    sent: to_bastion.clone(),
+                    from: Origin::Folder(&shared),
+                },
+                CredentialSend {
+                    connection: ConnectionRef {
+                        source: mine,
+                        id: web.id
+                    },
+                    sent: to_web.clone(),
+                    from: Origin::Connection,
+                },
+            ]
+        );
+        // The powers allowed are not enough: the folder's credential for the hop is missing.
+        let kept = approve_all(&now);
+        let stored = |at| {
+            let found = kept.iter().find(|(of, _)| *of == at);
+            Ok::<_, Infallible>(found.map(|(_, digest)| *digest))
+        };
+        let missing = now.missing(stored, |s| Ok(*s == to_web)).unwrap();
+        assert!(missing.powers.is_empty() && !missing.is_empty());
+        let names: Vec<_> = missing.credentials.iter().map(|c| &c.sent).collect();
+        assert_eq!(names, [&to_bastion]);
+        let all = now.missing(stored, |_| Ok(true)).unwrap();
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn a_gateway_gets_its_own_credential_or_the_connection_s() {
+        let sends = |own: Option<&str>, gateway: Option<&str>, folder: Option<&Folder>| {
+            let name = |name: &str| CredentialName::new(name).unwrap();
+            let mut c = Connection::new(
+                Name::new("desk").unwrap(),
+                Host::parse("192.0.2.10").unwrap(),
+                Protocol::Rdp,
+            );
+            if let Settings::Rdp(rdp) = &mut c.settings {
+                rdp.credential = match folder {
+                    Some(_) => OrFolder::Folder,
+                    None => OrFolder::Own(own.map(name)),
+                };
+                rdp.gateway = Some(RdpGateway {
+                    host: Host::parse("gw.example.org").unwrap(),
+                    port: None,
+                    credential: gateway.map(name),
+                });
+            }
+            let above: Vec<_> = folder.into_iter().map(FolderAbove::Read).collect();
+            c.effective(&above)
+                .credentials(source(1))
+                .into_iter()
+                .map(|send| {
+                    (
+                        send.sent.credential.as_str().to_owned(),
+                        send.sent.service,
+                        send.sent.port.get(),
+                        send.from == Origin::Connection,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let to = |name: &str, service, port, own| (name.to_owned(), service, port, own);
+        let (gw, rdp) = (CredentialService::RdpGateway, CredentialService::Rdp);
+        assert_eq!(
+            sends(Some("office"), None, None),
+            [to("office", gw, 443, true), to("office", rdp, 3389, true)]
+        );
+        assert_eq!(
+            sends(Some("office"), Some("edge"), None),
+            [to("edge", gw, 443, true), to("office", rdp, 3389, true)]
+        );
+        assert_eq!(sends(None, Some("edge"), None), [to("edge", gw, 443, true)]);
+        assert!(sends(None, None, None).is_empty());
+        let team = Folder {
+            defaults: FolderDefaults {
+                sign_in: sign_in("team"),
+                ..FolderDefaults::default()
+            },
+            ..Folder::new(Name::new("Team").unwrap())
+        };
+        assert_eq!(
+            sends(None, None, Some(&team)),
+            [to("team", gw, 443, false), to("team", rdp, 3389, false)]
         );
     }
 

@@ -453,10 +453,12 @@ interface code follows them now. The decisions they carry, with their reasons:
   (source, connection id, digest); afterwards the card is one line, "Allowed on this computer on
   22 December", with Withdraw. Every source asks, My connections too, since a route can go through a
   shared one (2027-01-02). What the user typed in the editor is allowed by saving it
-  (`Powers::approved_by_saving`), so nobody is asked about their own typing; but when the connection
+  (`TypedChange`), so nobody is asked about their own typing. What a folder gives is never approved
+  by saving. The card also appears when an approved power is gone, and says what was lost. And when the connection
   already had powers that were not allowed, saving allows nothing: a change that came from the share
   or an import would otherwise be approved by saving an unrelated field. The card also lists the
-  powers of every jump host on the way, by connection. Not drawn yet
+  powers of every jump host on the way, by connection, and every credential the connect will send,
+  with the host it goes to and what names it. Not drawn yet
   (2026-12-22): that "Allowed on … · Withdraw" state of the card, and the approval question
   asked when connecting; both are drawn and shown to the owner in M2, with the credential
   questions asked at connect time, before they are built (ROADMAP M2).

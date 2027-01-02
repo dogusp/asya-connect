@@ -631,6 +631,7 @@ mod tests {
                 method == "3",
                 "the system's own gateway is not in the file"
             );
+            assert_eq!(import.connections[0].route_may_be_missing, method == "3");
         }
         let import = with_gateway(host);
         assert_eq!(rdp(&import).gateway, None);

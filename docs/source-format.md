@@ -217,6 +217,15 @@ A path that starts with two separators in any mix (`\\server\share`, `//server/s
 `\\.\…`), or with `~/` and another separator, is **invalid on every system**: to open such a path
 Windows signs in to the server it names with the user's own account.
 
+A path with a `..` part is **invalid on every system** too, below the home folder and in a full path:
+the user approves a path as it is shown, and `~/keys/../../bob/id` is not below the home folder it
+seems to be in. Where it leads even depends on the system when a part of it is a link. Write the path
+without it.
+
+On Windows a path is also refused, when it is about to be used, if a part of it is a name Windows
+keeps for a device (`CON`, `PRN`, `AUX`, `NUL`, `COM1`, `LPT1`…, with any extension) or ends in a dot
+or a space, which Windows drops.
+
 ### Hosts
 
 - A **DNS name**: ASCII only (an internationalised name in its `xn--` form), at most 253
@@ -369,7 +378,9 @@ connection in the folder and in the folders below it:
 - **A `folder.toml` that cannot be used** leaves its folder's defaults unknown. A connection below
   it that would have asked that folder has no user name and asks for its sign-in, and is not
   opened while its jump host is unknown: it never connects directly because of a mistake in a file.
-  A directory without a `folder.toml` says nothing, which is no mistake.
+  A directory without a `folder.toml` says nothing, which is no mistake. Saving the folder's
+  properties does not write over such a file, as what it says would be lost without a word;
+  replacing it is a step of its own.
 
 Asya Connect shows where a value comes from ("deploy, from Production"). Editing a folder's
 defaults changes every connection that takes them, and asks for approval again where a power is
@@ -391,26 +402,41 @@ folder's defaults. **A connection uses its powers only after the user approved t
 computer, whatever source it is in**, My connections too: a file there may come from an import or
 from another program, and a route crosses sources. What the user typed is not asked about again:
 saving it in Asya Connect's own editor approves it, unless the connection had powers the user had
-not approved before. Anything that arrives in another way (an import, a shared source, a file
-written by hand, a copy, a move to another source) has no approval, and is asked about. So nothing
-in the format, and nothing else, has to remember that a command was not typed by the user.
+not approved before, or takes one from a folder. What a folder gives was not typed: a new connection
+in a folder with a default jump host is asked about when it is first opened. Both are judged by the
+files as they are at the moment of saving, so a folder that somebody changes while the editor is
+open is not approved with it. Anything that arrives in another way (an import, a shared source, a
+file written by hand, a copy, a move to another source) has no approval, and is asked about. So
+nothing in the format, and nothing else, has to remember that a command was not typed by the user.
 
 To open a connection, its own powers and those of every jump host on its way must be approved, each
-under its own id. The
-approval is local state, kept by (source, connection id, digest of exactly those settings and of
-whom they go to), never written to a source. Powers are given to a server, so the digest covers the
-connection's protocol, host, effective port (the protocol's default when `port` is absent) and user
-(its folder's when it has none of its own) too, whenever there is at least one power. For `jump` it covers the whole route as it is found now
-(see Jump hosts): of each hop the source and the id, its host, port and user, and its host-key
-keys; what else a hop may do here is approved for the hop itself. When any power changes, the same
-powers point at another server or user, or a jump host is now another connection or elsewhere, Asya
-Connect asks again. The digest covers what the values come to, not where they come from: a folder's
-new jump host asks again for every connection that takes it, and for no other. Until a connection's powers are approved its tunnels start only by hand, and
-nothing else of the list is used. The digest is BLAKE2b-256 over a canonical encoding, specified in
-`crates/model/src/powers.rs`: it does not change with key order, comments, tunnel order, ids or
-descriptions, or the case of a host name or an alias, and changes with any change to a power or to
-whom they go. A host name's final dot counts (`db` and `db.` are different names under search
-domains).
+under its own id. The approval is local state, kept by (source, connection id, digest of exactly
+those settings and of whom they go to), never written to a source. Powers are given to a server, so
+the digest covers the connection's protocol, host, effective port (the protocol's default when
+`port` is absent) and user (its folder's when it has none of its own) too, whenever there is at
+least one power. For `jump` it covers the whole route as it is found now (see Jump hosts): of each
+hop the source and the id, its host, port and user, and its host-key keys; what else a hop may do
+here is approved for the hop itself. When any power changes, the same powers point at another server
+or user, or a jump host is now another connection or elsewhere, Asya Connect asks again.
+
+**It also asks when an approved power is gone**, the last one too. A connection that loses its jump
+host or its proxy command goes directly to its server, and one that loses its list of revoked keys
+trusts more than it did; deleting a line, or a folder's `folder.toml`, is enough for that.
+
+The digest covers what the values come to, not where they come from: a folder's new jump host asks
+again for every connection that takes it, and for no other. Until a connection's powers are approved
+its tunnels start only by hand, and nothing else of the list is used. The digest is BLAKE2b-256 over
+a canonical encoding, specified in `crates/model/src/powers.rs`: it does not change with key order,
+comments, tunnel order, ids or descriptions, or the case of a host name or an alias, and changes
+with any change to a power or to whom they go. A host name's final dot counts (`db` and `db.` are
+different names under search domains).
+
+**A credential is sent only where the user allowed it.** A file names a credential and the server it
+goes to, and its writer may be somebody else. So before a connection is opened, each credential on
+its way (the connection's, every jump host's, the Remote Desktop Gateway's), named by the connection
+or by a folder, must have been allowed for that service, host and port. One the user chose in the
+editor for the connection is allowed by saving it; one a folder gives is not. This too is local
+state.
 
 When a `proxy_command` is run (M3), an expanded value can never become shell syntax
 (CVE-2023-51385): the command is split into words and run without a shell, each `%h`, `%p`,
@@ -540,7 +566,8 @@ instead of writing.
 - **Moving under a new name**, when the target folder has the old one, is one step for the user:
   everything that could refuse it is checked first, then the new name is written, then the item is
   moved. A crash in between leaves it where it was under its new name; if the move fails, the file
-  is put back as it was. It is never there twice.
+  is put back as it was, unless somebody deleted, moved or changed it in between: then nothing more
+  is written and the conflict is told. It is never there twice.
 - **A name the folder has already** is refused before anything is written (see Names). The check
   is against what was last read, so it cannot see a name another computer takes in the same
   moment; both items then stay, marked.

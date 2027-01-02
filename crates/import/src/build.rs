@@ -214,6 +214,9 @@ pub(crate) struct Draft {
     credentials: Vec<CredentialUse>,
     /// The jump host.
     pub(crate) jump: Option<JumpRef>,
+    /// The file may say it goes through something the import did not see
+    /// ([`ImportedConnection::route_may_be_missing`]).
+    pub(crate) route_may_be_missing: bool,
 }
 
 impl Draft {
@@ -257,8 +260,10 @@ impl Draft {
         self.notes.push(note);
     }
 
-    /// Notes a setting that is not carried.
+    /// Notes a setting that is not carried. One that only names a place where more is kept may have
+    /// kept the way to the server there.
     pub(crate) fn not_carried(&mut self, setting: &str, reason: NotCarriedReason) {
+        self.route_may_be_missing |= reason == NotCarriedReason::KeptElsewhere;
         self.note(Note::NotCarried {
             setting: Label::new(setting),
             reason,
@@ -689,6 +694,7 @@ impl Builder {
             secrets: Vec::new(),
             credentials: Vec::new(),
             jump: None,
+            route_may_be_missing: false,
         })
     }
 
@@ -756,12 +762,15 @@ impl Builder {
             file_notes: self.file_notes,
         };
         let ids: Vec<ConnectionId> = self.drafts.iter().map(|d| d.id).collect();
+        let missing_routes = missing_routes(&self.drafts);
         let mut secrets = Secrets {
             pool: self.secrets.into_secrets(),
             placed: HashMap::new(),
             names: NameSet::new(),
         };
-        for (mut draft, dropped) in self.drafts.into_iter().zip(dropped) {
+        for ((mut draft, dropped), route_may_be_missing) in
+            self.drafts.into_iter().zip(dropped).zip(missing_routes)
+        {
             let (name, name_notes) = clean_name(&draft.label, &draft.fallback_name);
             let taken = self.taken.entry(draft.folder).or_default();
             let placed = match dropped {
@@ -822,6 +831,7 @@ impl Builder {
                 draft.folder,
                 credentials,
                 draft.notes.into_notes(),
+                route_may_be_missing,
             ));
         }
         import
@@ -927,6 +937,24 @@ impl Builder {
         }
         dropped
     }
+}
+
+/// For each draft, whether a part of its way may be missing: its own, or that of a jump host it
+/// goes through, which is taken along without being ticked.
+fn missing_routes(drafts: &[Draft]) -> Vec<bool> {
+    let jump_of = |draft: &Draft| match &draft.jump {
+        Some(JumpRef::Draft(target)) => drafts.get(*target),
+        _ => None,
+    };
+    drafts
+        .iter()
+        .map(|draft| {
+            // The bound ends a loop of jump hosts; none of them is imported.
+            std::iter::successors(Some(draft), |draft| jump_of(draft))
+                .take(MAX_JUMP_HOPS + 1)
+                .any(|draft| draft.route_may_be_missing)
+        })
+        .collect()
 }
 
 /// The pool's secrets on their way into the import: each is placed when the first connection that

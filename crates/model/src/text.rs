@@ -349,8 +349,9 @@ text_type!(
 
 text_type!(
     /// The path of an SSH private key file the connection signs in with, as `IdentityFile` names
-    /// it: absolute, or starting with `~/`, 1 to 1,024 characters on one line. Asya Connect keeps
-    /// only the path; the key stays where it is and is read by the main process when it signs.
+    /// it: absolute, or starting with `~/`, without a `..` part, 1 to 1,024 characters on one line.
+    /// The path to open comes from [`KeyPath::to_open`] alone. Asya Connect keeps only the path;
+    /// the key stays where it is and is read by the main process when it signs.
     ///
     /// A key path is a power ([`crate::Powers`]): a shared source could point it at any file of
     /// the user's. Whoever reads the file it names (M3) must therefore: use it only after the
@@ -398,7 +399,8 @@ text_type!(
     /// The path of a file of trusted or revoked host keys (`UserKnownHostsFile`,
     /// `GlobalKnownHostsFile`, `RevokedHostKeys`): a full path as Linux, macOS (`/…`) or Windows
     /// (`C:\…`, `C:/…`) writes it, or one starting with `~/`, 1 to 1,024 characters on one line.
-    /// Never one of another computer (`\\server\…`).
+    /// Never one of another computer (`\\server\…`), nor one with a `..` part. The path to open
+    /// comes from [`HostKeyFile::to_open`] alone.
     ///
     /// As with a [`KeyPath`], a shared source could name any file of the user's: whoever reads it
     /// does so only after the user approved the connection's powers ([`crate::Powers`]), opens it
@@ -446,7 +448,7 @@ text_type!(
 
 text_type!(
     /// The path of a file of certificate authorities (PEM) on this computer, written as that of a
-    /// [`HostKeyFile`].
+    /// [`HostKeyFile`]; the path to open comes from [`CertificateFile::to_open`] alone.
     ///
     /// The authorities in it vouch for the server, so it is a power ([`crate::Powers`]) as the
     /// files of host keys are, and read under the same conditions as a [`HostKeyFile`].

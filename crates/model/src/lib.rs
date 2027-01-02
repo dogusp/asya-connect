@@ -46,6 +46,7 @@ mod powers;
 #[cfg(feature = "proptest")]
 pub mod strategies;
 mod text;
+mod typed;
 mod unicode_tables;
 
 pub use connection::{
@@ -65,13 +66,13 @@ pub use jump::{
 };
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
-pub use path::PathSystem;
 pub use powers::{
-    ConnectApprovals, ConnectionPowers, HopPower, JumpPower, Powers, PowersDigest, Recipient,
-    TunnelPower, TunnelReach,
+    ConnectApprovals, ConnectionPowers, CredentialSend, CredentialService, HopPower, JumpPower,
+    MissingApprovals, Powers, PowersDigest, Recipient, SentCredential, TunnelPower, TunnelReach,
 };
 pub use text::{
     CertificateFile, CredentialName, Description, Domain, HostKeyAlias, HostKeyFile, KeyPath,
     LoadBalanceInfo, Name, Notes, ProxyCommand, ServerFolder, TerminalType, UserName, VaultRole,
     is_plain_line, looks_like_secret, sanitize_line,
 };
+pub use typed::{AllowedBySaving, TypedChange};

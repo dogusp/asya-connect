@@ -1245,6 +1245,9 @@ What these screens need and the code or the documents do not have (read 2027-01-
 
 17. Undo of an import as one step (connections, folders, vault entries), and taking only ticked items when a ticked one goes
     through an unticked jump host: the jump host is then ticked with it, and the row says so.
+  - A connection whose route may be missing (an `Include` that was not read, a gateway kept in the
+    system's own settings; `ImportedConnection::route_may_be_missing`) starts unticked, and its row says why
+    (2027-01-02).
 18. `NotCarried` per connection is grouped by setting for A3; nothing does that yet.
 
 **Sessions**

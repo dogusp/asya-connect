@@ -612,6 +612,8 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
                 "include" | "canonicalizehostname"
             )
         });
+    // What was not read or looked up may hold a `ProxyJump` or a `ProxyCommand` for this host.
+    draft.route_may_be_missing |= !decide.is_empty();
     draft.note_all(Weight::Decide, &decide, unevaluated);
     draft.note_all(Weight::Explained, &explained, unevaluated);
     for expansion in &resolved.expansions {
@@ -950,6 +952,25 @@ mod tests {
         let import = import_text("Include config.d/*\n");
         assert!(import.connections.is_empty());
         assert_eq!(import.file_notes, [FileNote::IncludesNotRead { count: 1 }]);
+    }
+
+    #[test]
+    fn a_host_whose_route_may_be_missing_says_so() {
+        let missing = |text: &str, name: &str| {
+            let import = import_text(text);
+            named(&import, name).route_may_be_missing
+        };
+        let host = "Host k\n  HostName 192.0.2.3\n";
+        assert!(!missing(host, "k"));
+        assert!(missing(&format!("{host}  Include more.conf\n"), "k"));
+        assert!(missing(&format!("Include more.conf\n{host}"), "k"));
+        assert!(missing(&format!("{host}  CanonicalizeHostname yes\n"), "k"));
+        // What cannot hide a route is only noted.
+        assert!(!missing(&format!("{host}  Ciphers aes256-ctr\n"), "k"));
+        // Another host's does not count, but that of a jump host does, which comes along unasked.
+        let bastion = "Host b\n  HostName 192.0.2.4\n  Include more.conf\n";
+        assert!(!missing(&format!("{host}{bastion}"), "k"));
+        assert!(missing(&format!("{host}  ProxyJump b\n{bastion}"), "k"));
     }
 
     #[test]

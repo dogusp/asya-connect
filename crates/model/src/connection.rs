@@ -331,6 +331,13 @@ pub struct RdpGateway {
     pub credential: Option<CredentialName>,
 }
 
+impl RdpGateway {
+    /// The port to connect to: the one set, or 443.
+    pub fn effective_port(&self) -> Port {
+        self.port.unwrap_or(Port::HTTPS)
+    }
+}
+
 /// The size of an RDP session's screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RdpScreen {

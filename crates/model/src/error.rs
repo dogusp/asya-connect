@@ -255,10 +255,23 @@ pub enum FieldProblem {
     /// on Windows signs in to that computer.
     #[error("Enter the path of a file on this computer: it cannot start with \\\\ or //.")]
     NetworkPath,
-    /// A full path of Windows, about to be used on Linux or macOS ([`crate::PathSystem`]).
+    /// A path with a `..` part: where it leads is not what it shows.
+    #[error("Write the path without .. in it.")]
+    ParentFolder,
+    /// A path with a part Windows does not take as the name of a file, about to be used there:
+    /// `NUL`, `COM1.pem`, or one that ends in a dot or a space.
+    #[error(
+        "Windows cannot open this path: a part of it is a name Windows keeps for a device (such \
+         as NUL), or ends in a dot or a space."
+    )]
+    WindowsName,
+    /// A path below the home folder, about to be used where the home folder is not known.
+    #[error("Your home folder could not be found on this computer.")]
+    NoHomeFolder,
+    /// A full path of Windows, about to be used on Linux or macOS.
     #[error("This is a path on a Windows computer; it means nothing on this one.")]
     WindowsPath,
-    /// A path of Linux or macOS, about to be used on Windows ([`crate::PathSystem`]).
+    /// A path of Linux or macOS, about to be used on Windows.
     #[error("This is a path on a Linux or macOS computer; it means nothing on this one.")]
     UnixPath,
     /// A screen side outside what the protocol allows.

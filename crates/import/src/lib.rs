@@ -112,6 +112,13 @@ pub struct ImportedConnection {
     /// What the import says about it: at most [`limits::MAX_NOTES_PER_ITEM`], what matters most
     /// first.
     pub notes: Vec<Note>,
+    /// Whether the file may have said that it, or a jump host on its way, goes through something
+    /// (a jump host, a proxy, a gateway) that the import could not see: an `Include` whose file did
+    /// not come along, a name to be looked up before its settings are known
+    /// (`CanonicalizeHostname`), a PuTTY session or the system's own gateway settings. The notes
+    /// say which. It can be imported, but would perhaps go directly where it must not: **the import
+    /// screen leaves it unticked until the user ticks it**.
+    pub route_may_be_missing: bool,
     /// The roles whose credential the user chose ([`Import::assign_credential`]). Never set from
     /// outside: an import that crossed a process boundary starts with none, and every
     /// credential it names is asked about.
@@ -126,12 +133,14 @@ impl ImportedConnection {
         folder: Option<usize>,
         credentials: Vec<CredentialUse>,
         notes: Vec<Note>,
+        route_may_be_missing: bool,
     ) -> Self {
         Self {
             connection,
             folder,
             credentials,
             notes,
+            route_may_be_missing,
             named_by_user: Vec::new(),
         }
     }

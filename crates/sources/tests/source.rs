@@ -12,8 +12,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use asya_connect_model::{
-    Connection, ConnectionIndex, Folder, FolderDefaults, Host, JumpError, Name, NotLoaded,
-    OrFolder, Origin, Port, Protocol, SourceId, UserName,
+    Connection, ConnectionIndex, ConnectionRef, Folder, FolderDefaults, Host, JumpError, Name,
+    NotLoaded, OrFolder, Origin, Port, PowersDigest, Protocol, Settings, SourceId, TypedChange,
+    UserName,
 };
 use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
@@ -759,7 +760,6 @@ fn a_duplicate_on_a_share_is_loaded_marked_and_can_be_edited() {
 
 #[test]
 fn a_jump_host_is_found_across_sources() {
-    use asya_connect_model::ConnectionRef;
     let (mine_dir, team_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let bastion = connection("bastion-01");
     write_connection(team_dir.path(), "bastion.toml", &bastion);
@@ -1882,4 +1882,229 @@ fn a_read_only_folder_is_read_but_never_written() {
         .unwrap_err();
     assert!(matches!(error, WriteError::ReadOnly), "{error:?}");
     restore();
+}
+
+/// A folder file whose value, not its form, is wrong.
+const MISTAKEN_FOLDER: &str = "format = 1\nid = \"not an id\"\nname = \"Production\"\n";
+
+fn folder_revision(source: &Source, at: &str) -> Option<asya_connect_sources::Revision> {
+    match source.item(&path(at)) {
+        Some(Item::Folder(folder)) => folder.revision,
+        _ => panic!("no folder {at}"),
+    }
+}
+
+#[test]
+fn a_folder_file_that_could_not_be_used_is_replaced_only_by_the_call_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prod/folder.toml");
+    fs::create_dir(dir.path().join("prod")).unwrap();
+    fs::write(&file, MISTAKEN_FOLDER).unwrap();
+    let mut source = Source::open(dir.path());
+    assert!(unreadable(&source, "prod"));
+    let revision = folder_revision(&source, "prod");
+    let folder = folder("Production");
+    assert!(matches!(
+        source.save_folder(&path("prod"), revision.as_ref(), &folder),
+        Err(WriteError::Unreadable(_))
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), MISTAKEN_FOLDER);
+    let at = source
+        .replace_unreadable_folder_file(&path("prod"), revision.as_ref(), &folder)
+        .unwrap();
+    assert!(!unreadable(&source, at.as_str()));
+
+    // What may be a newer version's is not written over by either.
+    fs::create_dir(dir.path().join("newer")).unwrap();
+    let file = dir.path().join("newer/folder.toml");
+    fs::write(&file, "format = 2\n").unwrap();
+    source.refresh();
+    let revision = folder_revision(&source, "newer");
+    let other = Folder::new(Name::new("Newer").unwrap());
+    assert!(matches!(
+        source.replace_unreadable_folder_file(&path("newer"), revision.as_ref(), &other),
+        Err(WriteError::Unreadable(FileError::UnsupportedFormat {
+            found: 2
+        }))
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "format = 2\n");
+}
+
+#[test]
+fn a_folder_left_out_for_its_id_is_replaced_only_under_another_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = asya_connect_sources::render_folder(&folder("Production"), None);
+    for name in ["copy", "prod"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+        fs::write(dir.path().join(name).join("folder.toml"), &text).unwrap();
+    }
+    let mut source = Source::open(dir.path());
+    assert!(unreadable(&source, "copy") && unreadable(&source, "prod"));
+    let same = asya_connect_sources::parse_folder(text.as_bytes(), 64 * 1024, "copy")
+        .unwrap()
+        .value;
+    let revision = folder_revision(&source, "copy");
+    assert!(matches!(
+        source.save_folder(&path("copy"), revision.as_ref(), &same),
+        Err(WriteError::DuplicateId)
+    ));
+    assert!(matches!(
+        source.replace_unreadable_folder_file(&path("copy"), revision.as_ref(), &same),
+        Err(WriteError::DuplicateId)
+    ));
+    let renewed = folder("Copy");
+    source
+        .replace_unreadable_folder_file(&path("copy"), revision.as_ref(), &renewed)
+        .unwrap();
+    assert!(!unreadable(&source, "copy") && !unreadable(&source, "prod"));
+}
+
+#[test]
+fn a_new_folder_has_nothing_of_the_one_that_was_at_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("lab-a/inner")).unwrap();
+    let old = connection("old");
+    write_connection(&dir.path().join("lab-a"), "old.toml", &old);
+    fs::write(dir.path().join("lab-a/inner/bad.toml"), "format = \n").unwrap();
+    let mut source = Source::open(dir.path());
+    assert!(source.connection(old.id).is_some());
+    assert!(source.not_loaded().unknown);
+    // Somebody deletes it, and the same directory name is made again before the next refresh.
+    fs::remove_dir_all(dir.path().join("lab-a")).unwrap();
+    let made = source
+        .create_folder(&ItemPath::root(), &folder("Lab A"))
+        .unwrap();
+    assert_eq!(made, path("lab-a"));
+    assert!(source.connection(old.id).is_none());
+    assert_eq!(source.not_loaded(), &NotLoaded::default());
+    assert_eq!(source.directories(), [path(""), path("lab-a")]);
+}
+
+fn this_source() -> SourceId {
+    SourceId::parse("0193b2c4-0000-7000-8000-000000000001").unwrap()
+}
+
+/// The digests of the powers one connect of `connection` uses that `kept` does not approve.
+fn not_approved(
+    source: &Source,
+    connection: &Connection,
+    kept: &[(ConnectionRef, PowersDigest)],
+) -> Vec<(ConnectionRef, PowersDigest)> {
+    let index = ConnectionIndex::new([(this_source(), source.connections())]);
+    let stored = |at| {
+        let found = kept.iter().find(|(of, _)| *of == at);
+        Ok::<_, std::convert::Infallible>(found.map(|(_, digest)| *digest))
+    };
+    let now = source
+        .effective(connection.id)
+        .unwrap()
+        .approvals(this_source(), &index)
+        .unwrap();
+    let missing = now.missing(stored, |_| Ok(true)).unwrap();
+    missing
+        .powers
+        .iter()
+        .map(|needed| (needed.connection, needed.digest))
+        .collect()
+}
+
+#[test]
+fn a_connection_whose_folder_file_is_deleted_is_asked_about_before_it_goes_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let bastion = connection("bastion");
+    write_connection(dir.path(), "bastion.toml", &bastion);
+    write_defaults(
+        &dir.path().join("prod"),
+        "Production",
+        FolderDefaults {
+            jump: OrFolder::some(bastion.id),
+            ..FolderDefaults::default()
+        },
+    );
+    let web = connection("web");
+    write_connection(&dir.path().join("prod"), "web.toml", &web);
+    let mut source = Source::open(dir.path());
+    let kept = not_approved(&source, &web, &[]);
+    assert_eq!(kept.len(), 1, "the folder's jump host");
+    assert!(not_approved(&source, &web, &kept).is_empty());
+
+    fs::remove_file(dir.path().join("prod/folder.toml")).unwrap();
+    source.refresh();
+    assert_eq!(source.effective(web.id).unwrap().jump().value, None);
+    let asked = not_approved(&source, &web, &kept);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, kept[0].0);
+}
+
+/// The digest saving approved, when `stored` was approved before.
+fn approved_by_saving(
+    source: &Source,
+    change: &TypedChange,
+    stored: Option<PowersDigest>,
+) -> Option<PowersDigest> {
+    let index = ConnectionIndex::new([(this_source(), source.connections())]);
+    change
+        .allowed(this_source(), &index, stored.as_ref(), |_| {
+            Ok::<_, std::convert::Infallible>(false)
+        })
+        .unwrap()
+        .powers
+}
+
+#[test]
+fn saving_sees_the_folders_as_they_are_then_and_not_as_they_were_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bastion, other) = (connection("bastion"), connection("other"));
+    write_connection(dir.path(), "bastion.toml", &bastion);
+    write_connection(dir.path(), "other.toml", &other);
+    let prod = dir.path().join("prod");
+    let through = |jump: &Connection| FolderDefaults {
+        jump: OrFolder::some(jump.id),
+        ..FolderDefaults::default()
+    };
+    write_defaults(&prod, "Production", through(&bastion));
+    let mut source = Source::open(dir.path());
+
+    // Made in the folder: its jump host was not typed.
+    let mut web = connection("web");
+    if let Settings::Ssh(ssh) = &mut web.settings {
+        ssh.forward_agent = true;
+    }
+    let (saved, change) = source.create_typed_connection(&path("prod"), &web).unwrap();
+    assert_eq!(approved_by_saving(&source, &change, None), None);
+    let asked = not_approved(&source, &web, &[]);
+    let approved = Some(asked[0].1);
+
+    // Edited with the folder as it was approved: what was typed is approved with it.
+    if let Settings::Ssh(ssh) = &mut web.settings {
+        ssh.forward_x11 = true;
+    }
+    let (saved, change) = source
+        .save_typed_connection(&saved.path, &saved.revision, &web)
+        .unwrap();
+    let now = approved_by_saving(&source, &change, approved);
+    assert_eq!(now, Some(not_approved(&source, &web, &[])[0].1));
+
+    // The folder changes while the editor is open; the source has not read it again yet.
+    write_defaults(&prod, "Production", through(&other));
+    if let Settings::Ssh(ssh) = &mut web.settings {
+        ssh.forward_x11 = false;
+    }
+    let (saved, change) = source
+        .save_typed_connection(&saved.path, &saved.revision, &web)
+        .unwrap();
+    assert_eq!(approved_by_saving(&source, &change, now), None);
+
+    // And so for a file somebody wrote over the user's: kept over it, nothing of it is approved.
+    write_defaults(&prod, "Production", FolderDefaults::default());
+    let mut direct = connection("web");
+    direct.id = web.id;
+    let (_, change) = source
+        .save_typed_connection(&saved.path, &saved.revision, &direct)
+        .unwrap();
+    assert_eq!(
+        approved_by_saving(&source, &change, now),
+        None,
+        "what was there was not what had been approved"
+    );
 }

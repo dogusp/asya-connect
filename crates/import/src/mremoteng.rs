@@ -1175,6 +1175,7 @@ mod tests {
                 setting: Label::new(setting),
                 reason: NotCarriedReason::KeptElsewhere
             }));
+            assert!(import.connections[0].route_may_be_missing, "{setting}");
         }
     }
 
