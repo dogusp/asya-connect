@@ -17,20 +17,22 @@ pub fn is_bidi_control(c: char) -> bool {
 /// non-joiner (U+200D, U+200C), the characters of property Variation_Selector (PropList.txt), and
 /// the direction controls, which [`is_bidi_control`] answers for. Sorted ranges, both ends
 /// included. The property covers reserved code points too, so that it holds for characters
-/// assigned later.
-const INVISIBLE: [(char, char); 16] = [
+/// assigned later. Added to it: the line and paragraph separators and the interlinear annotation
+/// characters (U+2028, U+2029, U+FFF9 to U+FFFB), which terminals draw as nothing too.
+const INVISIBLE: [(char, char); 17] = [
     ('\u{00AD}', '\u{00AD}'),   // soft hyphen
     ('\u{034F}', '\u{034F}'),   // combining grapheme joiner
     ('\u{115F}', '\u{1160}'),   // Hangul choseong and jungseong fillers
     ('\u{17B4}', '\u{17B5}'),   // Khmer inherent vowels
     ('\u{180E}', '\u{180E}'),   // Mongolian vowel separator
     ('\u{200B}', '\u{200B}'),   // zero width space
+    ('\u{2028}', '\u{2029}'),   // line and paragraph separator
     ('\u{2060}', '\u{2065}'),   // word joiner, invisible operators
     ('\u{206A}', '\u{206F}'),   // deprecated format characters
     ('\u{3164}', '\u{3164}'),   // Hangul filler
     ('\u{FEFF}', '\u{FEFF}'),   // zero width no-break space, byte order mark
     ('\u{FFA0}', '\u{FFA0}'),   // halfwidth Hangul filler
-    ('\u{FFF0}', '\u{FFF8}'),   // reserved
+    ('\u{FFF0}', '\u{FFFB}'),   // reserved, interlinear annotation
     ('\u{1BCA0}', '\u{1BCA3}'), // shorthand format controls
     ('\u{1D173}', '\u{1D17A}'), // musical format controls
     ('\u{E0000}', '\u{E00FF}'), // tags
@@ -38,13 +40,44 @@ const INVISIBLE: [(char, char); 16] = [
 ];
 
 /// Whether `c` draws nothing, so text holding it is not what it looks like: a character of
-/// Unicode's Default_Ignorable_Code_Point, except the zero-width joiner and non-joiner and the
-/// variation selectors, which scripts and emoji need, and the direction controls, which
-/// [`is_bidi_control`] tells apart.
+/// Unicode's Default_Ignorable_Code_Point, a line or paragraph separator or an annotation
+/// character. Not the zero-width joiner and non-joiner and the variation selectors, which scripts
+/// and emoji need ([`hides_where_it_stands`] judges them by their place), nor the direction
+/// controls, which [`is_bidi_control`] tells apart.
 pub fn is_invisible(c: char) -> bool {
     INVISIBLE
         .iter()
         .any(|&(first, last)| (first..=last).contains(&c))
+}
+
+/// The zero-width non-joiner and joiner.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// A character of Unicode's property Variation_Selector (PropList.txt, Unicode 18.0.0).
+fn is_variation_selector(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Whether `c` is a joiner or a variation selector in a place where no script and no emoji needs
+/// it, so that it only hides: at the start, after an ASCII character (`rm` and a joiner looks like
+/// `rm`), or after another one of its kind (a run of selectors can carry any data unseen).
+/// `previous` and `next` are its neighbours in the text. A selector between a digit, `#` or `*`
+/// and U+20E3 makes a keycap emoji and is fine; so is a joiner after a selector (❤️‍🔥).
+pub fn hides_where_it_stands(previous: Option<char>, c: char, next: Option<char>) -> bool {
+    let joiner = is_joiner(c);
+    if !joiner && !is_variation_selector(c) {
+        return false;
+    }
+    match previous {
+        None => true,
+        Some('0'..='9' | '#' | '*') if c == '\u{FE0F}' => next != Some('\u{20E3}'),
+        Some(p) => p.is_ascii() || is_joiner(p) || (!joiner && is_variation_selector(p)),
+    }
 }
 
 /// `c` as something visible if it is a control character: C0 controls and DEL become their
@@ -116,7 +149,10 @@ mod tests {
         // Default_Ignorable_Code_Point has 4,174 code points in Unicode 18.0.0, among them the
         // 260 variation selectors, the two joiners and the 12 direction controls.
         assert_eq!(count(is_bidi_control), 12);
-        assert_eq!(count(is_invisible), 4174 - 260 - 2 - 12);
+        // Two separators and three annotation characters are added to it.
+        assert_eq!(count(is_invisible), 4174 - 260 - 2 - 12 + 5);
+        assert_eq!(count(is_variation_selector), 260);
+        assert_eq!(count(is_joiner), 2);
         assert!(INVISIBLE.iter().all(|(first, last)| first <= last));
         assert!(INVISIBLE.windows(2).all(|pair| pair[0].1 < pair[1].0));
         for c in [
@@ -131,6 +167,10 @@ mod tests {
             '\u{3164}',
             '\u{FEFF}',
             '\u{FFA0}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{FFF9}',
+            '\u{FFFB}',
             '\u{E0001}',
             '\u{E0041}',
             '\u{E007F}',

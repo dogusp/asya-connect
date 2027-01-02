@@ -977,8 +977,9 @@ before `vte` does:
   16 MiB are refused and sent in 32 KiB chunks.
 - **Paste** follows xterm's `allowPasteControls=false`, bracketed by the mode when it starts.
   It is always shown for review above 5 KiB, when it holds control characters (removed), a
-  direction control or another invisible character (Default_Ignorable_Code_Point except ZWJ,
-  ZWNJ and the variation selectors), or when it was copied with hidden cells (concealed or in
+  direction control or another invisible character (Default_Ignorable_Code_Point, U+2028, U+2029
+  and U+FFF9 to U+FFFB; ZWJ, ZWNJ and the variation selectors only where no script needs them: at the
+  start, after ASCII or in a run, 2027-01-02), or when it was copied with hidden cells (concealed or in
   the background colour, 10.5); no setting turns these off, since pastejacking works through
   them. A line break that would run at once (bracketed paste off) also asks by default; that
   one question each user can switch off, for one connection or for all, kept in local state so

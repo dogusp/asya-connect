@@ -29,8 +29,9 @@ pub const SEARCH_CONTEXT_LINES: usize = 100;
 pub const SEARCH_SLICE_LINES: usize = 512;
 
 /// The least work a single parser step may do, in cells; a step may always do one screen's
-/// cells, about the most a single sequence costs (a mode list that clears both screens does two,
-/// and freeing the scrollback, RIS or `CSI 3 J`, takes as long as the scrollback is). Some sequences touch many cells for few bytes
+/// cells, about the most a single sequence costs (a mode list may ask for a clear
+/// with each of its 32 entries, `CSI ? 3 ; 3 ; … h`, but clearing a clean row again costs one step a
+/// row; and freeing the scrollback, RIS or `CSI 3 J`, takes as long as the scrollback is). Some sequences touch many cells for few bytes
 /// (`ESC # 8` fills the screen for three bytes, `CSI n b` repeats a character `n` times, every
 /// character printed in insert mode shifts its line, a line feed moves a scroll region), so a step ends once its budget is used
 /// up, a repeat larger than the budget is split across steps, and [`crate::Terminal::feed`]

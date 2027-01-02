@@ -26,7 +26,7 @@
 //! then, so a server cannot switch bracketing off between the review and the paste.
 
 use crate::limits::LARGE_PASTE_BYTES;
-use crate::text::{is_bidi_control, is_invisible};
+use crate::text::{hides_where_it_stands, is_bidi_control, is_invisible};
 
 /// Start of a bracketed paste.
 pub const BRACKET_START: &[u8] = b"\x1b[200~";
@@ -51,8 +51,9 @@ pub struct PasteWarnings {
     pub removed_controls: usize,
     /// Bidirectional control characters (kept: right-to-left text needs some of them).
     pub bidi_controls: usize,
-    /// Invisible characters other than those ([`is_invisible`]; kept, as the program may need
-    /// them).
+    /// Invisible characters other than those ([`is_invisible`]), and joiners and variation
+    /// selectors where no script needs them ([`hides_where_it_stands`]). Kept, as the program may
+    /// need them.
     pub invisible: usize,
     /// The text was copied from a terminal selection holding hidden cells: concealed text
     /// (SGR 8) or text drawn in its own background colour.
@@ -143,16 +144,21 @@ pub fn inspect_paste(text: &str, bracketed: bool, concealed_source: bool) -> Pas
         ..PasteReview::default()
     };
     let mut previous_cr = false;
-    for c in text.chars() {
+    let mut previous = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\r' => review.line_breaks += 1,
             '\n' if !previous_cr => review.line_breaks += 1,
             c if removed(c) => review.warnings.removed_controls += 1,
             c if is_bidi_control(c) => review.warnings.bidi_controls += 1,
-            c if is_invisible(c) => review.warnings.invisible += 1,
+            c if is_invisible(c) || hides_where_it_stands(previous, c, chars.peek().copied()) => {
+                review.warnings.invisible += 1;
+            }
             _ => {}
         }
         previous_cr = c == '\r';
+        previous = Some(c);
     }
     review.ends_with_line_break = text.ends_with(['\r', '\n']);
     review
@@ -381,8 +387,25 @@ mod tests {
             "❤\u{FE0F}",
             "葛\u{E0100}",
             "ᠠ\u{180B}",
+            "1\u{FE0F}\u{20E3} #\u{FE0F}\u{20E3}",
+            "❤\u{FE0F}\u{200D}🔥",
         ] {
             assert_eq!(asked(text, true), PasteConfirmation::NotNeeded, "{text:?}");
+        }
+        // The same characters where they only hide: after ASCII, at the start, in a run.
+        for (text, count) in [
+            ("rm\u{200C} x", 1),
+            ("rm\u{200D}\u{200D} x", 2),
+            ("r\u{FE00}m\u{E0101}", 2),
+            ("\u{200D}ls", 1),
+            ("\n\u{FE0F}ls", 1),
+            ("1\u{FE0F} x", 1),
+            ("❤\u{FE0F}\u{FE01}\u{E0100}", 2),
+            ("👩\u{200D}\u{FE0F}", 1),
+            ("a\u{2028}b\u{FFF9}", 2),
+        ] {
+            let review = inspect_paste(text, true, false);
+            assert_eq!(review.warnings.invisible, count, "{text:?}");
         }
         // The user saw them in the review: they are sent as given.
         assert_eq!(paste(&["r\u{200B}m"], false), "r\u{200B}m".as_bytes());
@@ -455,7 +478,8 @@ mod tests {
         ) {
             let review = inspect_paste(&text, bracketed, concealed);
             let hidden = concealed
-                || text.contains(['\x1b', '\u{200B}', '\u{202E}', '\u{FEFF}']);
+                // No character of this alphabet needs a joiner.
+                || text.contains(['\x1b', '\u{200B}', '\u{200D}', '\u{202E}', '\u{FEFF}']);
             let runs = !bracketed && text.contains(['\n', '\r']);
             let got = review.confirmation(ask);
             if hidden {

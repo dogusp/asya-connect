@@ -170,6 +170,13 @@ fn main() {
         ),
         ("DECCOLM", filled(b"", b"\x1b[41m\x1b[?3h\x1b[m\x1b[?3h")),
         (
+            "DECCOLM, lists of 32",
+            filled(
+                b"",
+                format!("\x1b[41m\x1b[?{0}h\x1b[m\x1b[?{0}h", ["3"; 32].join(";")).as_bytes(),
+            ),
+        ),
+        (
             "alternate screen",
             filled(
                 b"",
