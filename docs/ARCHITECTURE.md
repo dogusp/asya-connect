@@ -131,16 +131,22 @@ It is confined **before it reads a single byte from the network**:
   UTS, cgroup and network namespaces (no interfaces) and an empty root, as a second wall.
 
 A worker **opens no connections of its own**. The broker in the main process resolves the name,
-connects (directly, through an HTTP/SOCKS proxy, or to the RD Gateway) and hands the connected
-socket over (`SCM_RIGHTS`). Jump hosts run inside the same worker over the first SSH connection.
-Listening sockets for local tunnels are opened by the broker and passed in; connections a remote
+connects (to the server itself, to an HTTP or SOCKS proxy, or to the RD Gateway) and hands the
+connection over: on Linux and macOS the socket (`SCM_RIGHTS`), on Windows two pipes, with a relay in
+the main process that carries the bytes and never looks at one (docs/PORT.md 3.1). What a proxy or
+a gateway says is read by the worker alone, which speaks that protocol too (2027-01-02): the main
+process parses nothing that came from outside, a proxy's answer included. Jump hosts run inside the same worker over the first SSH connection.
+Listening sockets for local tunnels are opened by the broker and stay in the main process, which
+accepts a bounded number of connections and hands each over (2027-01-02); connections a remote
 tunnel needs to make on this computer are opened by the broker on request, only to the targets
 the user configured for that connection.
 
 **The broker** (`crates/broker`, 2026-12-22) connects by Happy Eyeballs v2 (RFC 8305): AAAA and
 A looked up in parallel through the system resolver (`getaddrinfo`, so `/etc/hosts`, nsswitch and
-systemd-resolved apply), each family in its own short-lived resolver helper process (section 2.3),
-at most 16 lookups at a time, the helper killed when the lookup is cancelled or times out (no
+systemd-resolved apply), on Linux each family in its own short-lived resolver helper process
+(section 2.3), killed when the lookup is cancelled or times out; on Windows (`GetAddrInfoExW`) and
+macOS (`getaddrinfo`) a service of the system reads the DNS replies, so no helper stands between
+(docs/PORT.md 6.1). At most 16 lookups at a time (no
 `AI_ADDRCONFIG`, which breaks `localhost` on machines without a global
 address), a 50 ms resolution delay, IPv6 first with the families interleaved, a 250 ms delay
 between attempts. Timeouts: 10 s to resolve, 15 s to connect (the DESIGN's "timed out after
@@ -155,7 +161,8 @@ IPv4-compatible form refused, names by RFC 1035/1123 (compared case-insensitivel
 dot), internationalised
 names in their `xn--` form. The socket handed over is close-on-exec, blocking, `TCP_NODELAY`,
 IPv6 sockets `IPV6_V6ONLY`, with keep-alive (60 s idle, 15 s interval, 4 probes) and `TCP_USER_TIMEOUT` 120 s, so a vanished
-server is noticed in two minutes whether the session is idle or sending. The broker's socket type
+server is noticed in two minutes whether the session is idle or sending (Windows and macOS by their
+own options, measured in N1). The broker's socket type
 cannot be read or written: the main process never touches server data. The error says what
 was tried, per address: refused, timed out, no route, name not found, and how long it waited.
 
@@ -288,7 +295,7 @@ Short-lived confined processes with the same sandbox, for the other untrusted pa
   exports, CSV (file fds from the file chooser portal), returns validated connection records;
   secrets found in them go straight to the vault through the main process (section 3.3: the
   library, its bounds, the handling of secrets and the planned messages);
-- **resolver** (2026-12-22): turns a host name into addresses with the system resolver
+- **resolver** (2026-12-22; Linux only): turns a host name into addresses with the system resolver
   (`getaddrinfo`), so DNS replies and the NSS modules of `nsswitch.conf` are parsed and loaded
   outside the main process; glibc's resolver has had exploitable bugs (CVE-2015-7547). It needs
   the network for DNS, so it gets no namespaces; instead it loads the NSS modules named on the
@@ -314,7 +321,8 @@ Short-lived confined processes with the same sandbox, for the other untrusted pa
   in the helper), parses its JSON. It receives the Vault token for one request through a one-shot
   fd and returns the one secret or certificate asked for; it keeps nothing between requests and
   is started for each one. No file opens in it (every `open` answers `EACCES`), it makes no
-  socket of its own, and only accepts on the OIDC listeners the broker hands it. Its library is
+  socket of its own, and during an OIDC sign-in it is given each of the browser's connections by the
+  main process, which listens and accepts. Its library is
   `crates/hashivault`; the role, its messages and the main process's checks are in section 4.5.
 
 ### 2.4 Inter-process messages
@@ -1224,7 +1232,7 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   requires back at the callback, so an intercepted code is useless to anyone else; checks that
   the authorisation URL is `https` (or `http` to this computer), carries exactly one `state` and
   one `redirect_uri`, and that the redirect URI is ours; and answers the browser on listeners on
-  the loopback address (the broker will open them), by default
+  the loopback address (the broker opens them), by default
   `http://localhost:8250/oidc/callback` as Vault's documentation and CLI use. For `localhost`
   they are `127.0.0.1` and `::1` both, since browsers often try `::1` first: a program holding
   `::1` would otherwise receive the callback. The broker leaves `::1` out only when the
@@ -1267,7 +1275,7 @@ parses nothing the server sent:
 - **The role** (`crates/worker/src/worker/vault_client.rs`): the handshake, then the system's CA
   store read from its fixed paths (the only files it ever reads; a failure is reported only to a
   request that needs that store), then confinement: seccomp with no `socket`, `connect`, `bind`
-  or `listen` (`accept4` for the OIDC listeners it is handed), Landlock with no folder at all, so
+  or `listen`, Landlock with no folder at all, so
   every `open` answers `EACCES`, the namespace walls (it needs no file and no network of its own:
   every socket comes from the broker), non-dumpable, no core dumps; reduced isolation only when
   the user allowed it for sessions. Then `Ready` with the facts, one request, its answer, exit. A
@@ -1289,7 +1297,7 @@ parses nothing the server sent:
   message.
 - **The broker** connects to exactly `VaultAddress::connect_target`: an IP literal, or for
   `localhost` both loopback addresses, raced without the resolver (`Broker::open_addresses`), so
-  an `http://localhost` token never goes to DNS; any other name through the resolver helper (it
+  an `http://localhost` token never goes to DNS; any other name through the system's resolver (it
   is always `https`). For OIDC it opens the redirect URI's listeners (`listen_loopback`:
   `127.0.0.1`, and `::1` with `IPV6_V6ONLY` for `localhost`, left out only when the computer has
   no IPv6 loopback); a port another program holds stops the sign-in before any helper starts.
@@ -1630,7 +1638,7 @@ crates/
   import/       other managers' formats (helper)
   hashivault/   HashiCorp Vault / OpenBao client (helper)
   platform/     Secret Service, portals, single instance, screen lock
-  worker/       the asya-connect-worker executable (sessions and the resolver helper); its library is
+  worker/       the asya-connect-worker executable (sessions and the helpers); its library is
                 only the launch contract the main process needs
 app/            the Asya Connect executable: interface and bridge
 tools/          test-server containers, scripts

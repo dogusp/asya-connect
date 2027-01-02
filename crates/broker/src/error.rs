@@ -7,9 +7,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use rustix::io::Errno;
 use thiserror::Error;
 
+use crate::sys;
 use crate::target::{HostName, InterfaceName, Target};
 
 /// An IP address family.
@@ -41,7 +41,8 @@ impl fmt::Display for Family {
 }
 
 /// Why the system resolver could not answer (other than "no such name", which is
-/// [`ConnectError::NameNotFound`]). From `getaddrinfo(3)`'s `EAI_*` codes.
+/// [`ConnectError::NameNotFound`]). From `getaddrinfo`'s `EAI_*` codes; Windows has the same ones
+/// under Winsock's names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ResolveFailure {
     /// `EAI_AGAIN`: the name server could not be reached or answered with a temporary failure;
@@ -54,10 +55,11 @@ pub enum ResolveFailure {
     /// `EAI_MEMORY`: the resolver ran out of memory.
     #[error("the system resolver ran out of memory")]
     OutOfMemory,
-    /// `EAI_SYSTEM`: a system call inside the resolver failed with this `errno`.
+    /// `EAI_SYSTEM`: a system call inside the resolver failed with this `errno`; on Windows, any
+    /// other error code.
     #[error("the system resolver failed: {}", io::Error::from_raw_os_error(*.errno))]
     System {
-        /// The `errno`.
+        /// The `errno`, or Windows' error code.
         errno: i32,
     },
     /// Another `EAI_*` code.
@@ -66,10 +68,10 @@ pub enum ResolveFailure {
         /// The `getaddrinfo` return value.
         code: i32,
     },
-    /// The lookup was interrupted (the runtime is shutting down).
+    /// The lookup was interrupted (the runtime is shutting down, or nobody waits any more).
     #[error("the lookup was interrupted")]
     Interrupted,
-    /// The resolver helper process could not be started.
+    /// The resolver helper process (Linux) could not be started.
     #[error("the name resolver process could not be started")]
     HelperUnavailable,
     /// The resolver helper process ended without an answer (it crashed, or its sandbox stopped
@@ -81,7 +83,8 @@ pub enum ResolveFailure {
     HelperInvalidAnswer,
 }
 
-/// What one connection attempt to one address ended with.
+/// What one connection attempt to one address ended with. Named here by the `errno` of Linux and
+/// macOS; Windows' `WSAE…` codes mean the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AttemptFailure {
     /// `ECONNREFUSED`: the host answered, but nothing listens on that port (or a firewall
@@ -100,8 +103,8 @@ pub enum AttemptFailure {
     /// `EACCES` or `EPERM`: a local firewall or security policy did not allow the connection.
     #[error("blocked by a firewall or policy on this computer")]
     Blocked,
-    /// `EINVAL` for a link-local IPv6 address without a zone (a name resolved to one): it names
-    /// no interface to leave by.
+    /// A link-local IPv6 address without a zone (a name resolved to one): it names no interface to
+    /// leave by. Linux says `EINVAL`, others that there is no way to it.
     #[error("a link-local address without its network interface")]
     MissingZone,
     /// `EADDRNOTAVAIL`: this computer has no address that can reach it.
@@ -120,10 +123,10 @@ pub enum AttemptFailure {
     /// broadcast), as DNS blockers answer for names they block. Not tried.
     #[error("not the address of a single host, not tried")]
     NotAHostAddress,
-    /// Any other `errno`.
+    /// Any other error.
     #[error("{}", io::Error::from_raw_os_error(*.errno))]
     Other {
-        /// The `errno`.
+        /// The `errno`, or Windows' error code.
         errno: i32,
     },
 }
@@ -131,35 +134,30 @@ pub enum AttemptFailure {
 impl AttemptFailure {
     /// Classifies an error from creating, connecting or setting up a socket for `addr`.
     pub(crate) fn from_io(error: &io::Error, addr: &SocketAddr) -> Self {
-        let family = Family::of(addr);
-        let Some(errno) = error.raw_os_error() else {
+        let Some(code) = error.raw_os_error() else {
             return if error.kind() == io::ErrorKind::TimedOut {
                 AttemptFailure::TimedOut
             } else {
                 AttemptFailure::Other {
-                    errno: Errno::IO.raw_os_error(),
+                    errno: sys::NO_CODE,
                 }
             };
         };
-        match Errno::from_raw_os_error(errno) {
-            Errno::CONNREFUSED => AttemptFailure::Refused,
-            Errno::TIMEDOUT => AttemptFailure::TimedOut,
-            Errno::NETUNREACH => AttemptFailure::NetworkUnreachable,
-            Errno::HOSTUNREACH | Errno::HOSTDOWN => AttemptFailure::HostUnreachable,
-            Errno::ACCESS | Errno::PERM => AttemptFailure::Blocked,
-            Errno::ADDRNOTAVAIL => AttemptFailure::NoLocalAddress,
-            Errno::AFNOSUPPORT => AttemptFailure::FamilyUnavailable(family),
-            Errno::CONNRESET => AttemptFailure::Reset,
-            Errno::INVAL
-                if matches!(addr, SocketAddr::V6(v6)
-                    if v6.ip().is_unicast_link_local() && v6.scope_id() == 0) =>
-            {
-                AttemptFailure::MissingZone
-            }
-            Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM => {
-                AttemptFailure::LocalResources
-            }
-            _ => AttemptFailure::Other { errno },
+        let failure = sys::failure(code, Family::of(addr));
+        let without_zone = matches!(addr, SocketAddr::V6(v6)
+            if v6.ip().is_unicast_link_local() && v6.scope_id() == 0);
+        // No system can connect to such an address, whichever way it puts it.
+        let no_way = code == sys::INVALID
+            || matches!(
+                failure,
+                AttemptFailure::NetworkUnreachable
+                    | AttemptFailure::HostUnreachable
+                    | AttemptFailure::NoLocalAddress
+            );
+        if without_zone && no_way {
+            AttemptFailure::MissingZone
+        } else {
+            failure
         }
     }
 }
@@ -322,7 +320,7 @@ pub enum ConnectError {
     InterfaceLookupFailed {
         /// The interface name.
         name: InterfaceName,
-        /// The `errno`.
+        /// The `errno`, or Windows' error code.
         errno: i32,
     },
     /// Addresses were found but none could be connected to (boxed: it carries every attempt).
@@ -335,51 +333,36 @@ mod tests {
     use super::*;
     use crate::target::Target;
 
-    fn io(errno: Errno) -> io::Error {
-        io::Error::from_raw_os_error(errno.raw_os_error())
-    }
+    // What each code means is tested with the system's own (`sys/`).
 
     #[test]
-    fn errno_classification() {
-        let v6: SocketAddr = "[2001:db8::1]:22".parse().unwrap();
-        let f = |e| AttemptFailure::from_io(&io(e), &v6);
-        assert_eq!(f(Errno::CONNREFUSED), AttemptFailure::Refused);
-        assert_eq!(f(Errno::TIMEDOUT), AttemptFailure::TimedOut);
-        assert_eq!(f(Errno::NETUNREACH), AttemptFailure::NetworkUnreachable);
-        assert_eq!(f(Errno::HOSTUNREACH), AttemptFailure::HostUnreachable);
-        assert_eq!(f(Errno::HOSTDOWN), AttemptFailure::HostUnreachable);
-        assert_eq!(f(Errno::PERM), AttemptFailure::Blocked);
-        assert_eq!(f(Errno::ACCESS), AttemptFailure::Blocked);
-        assert_eq!(f(Errno::ADDRNOTAVAIL), AttemptFailure::NoLocalAddress);
-        assert_eq!(
-            f(Errno::AFNOSUPPORT),
-            AttemptFailure::FamilyUnavailable(Family::Ipv6)
-        );
-        assert_eq!(f(Errno::CONNRESET), AttemptFailure::Reset);
-        assert_eq!(f(Errno::MFILE), AttemptFailure::LocalResources);
-        assert_eq!(
-            f(Errno::PROTO),
-            AttemptFailure::Other {
-                errno: Errno::PROTO.raw_os_error()
-            }
-        );
+    fn an_error_without_a_code() {
         let v4: SocketAddr = "192.0.2.1:22".parse().unwrap();
         assert_eq!(
             AttemptFailure::from_io(&io::ErrorKind::TimedOut.into(), &v4),
             AttemptFailure::TimedOut
         );
-        // EINVAL means a missing zone only for a link-local address without one.
-        let ll: SocketAddr = "[fe80::1]:22".parse().unwrap();
         assert_eq!(
-            AttemptFailure::from_io(&io(Errno::INVAL), &ll),
-            AttemptFailure::MissingZone
-        );
-        assert_eq!(
-            AttemptFailure::from_io(&io(Errno::INVAL), &v4),
+            AttemptFailure::from_io(&io::ErrorKind::InvalidData.into(), &v4),
             AttemptFailure::Other {
-                errno: Errno::INVAL.raw_os_error()
+                errno: sys::NO_CODE
             }
         );
+    }
+
+    #[test]
+    fn a_missing_zone_is_told_only_of_a_link_local_address_without_one() {
+        let of = |address: &str| {
+            let address: SocketAddr = address.parse().unwrap();
+            AttemptFailure::from_io(&io::Error::from_raw_os_error(sys::INVALID), &address)
+        };
+        let invalid = AttemptFailure::Other {
+            errno: sys::INVALID,
+        };
+        assert_eq!(of("[fe80::1]:22"), AttemptFailure::MissingZone);
+        assert_eq!(of("[fe80::1%2]:22"), invalid);
+        assert_eq!(of("[2001:db8::1]:22"), invalid);
+        assert_eq!(of("192.0.2.1:22"), invalid);
     }
 
     #[test]

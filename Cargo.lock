@@ -185,12 +185,14 @@ dependencies = [
  "asya-connect-ipc",
  "asya-connect-sandbox",
  "futures-util",
+ "getrandom 0.4.4",
  "libc",
  "proptest",
  "rustix",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

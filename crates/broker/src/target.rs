@@ -18,7 +18,7 @@
 //!   (`%eth0`). URL percent-encoding of the `%` (RFC 6874) is the URL handler's business, not
 //!   this parser's. A zone is accepted only where it means something, on an address of link-local
 //!   scope (`fe80::/10`, and the loopback, RFC 4291 section 2.5.3), and a link-local address
-//!   without one is refused: it names no interface, and Linux refuses to connect it (`EINVAL`).
+//!   without one is refused: it names no interface, and no system can connect to it.
 //!   An IPv4-mapped address (`::ffff:192.0.2.1`, RFC 4291 section 2.5.5.2) is taken as the IPv4
 //!   address it maps, and every check applies to that address; the deprecated IPv4-compatible
 //!   form (`::192.0.2.1`, section 2.5.5.1) is refused.
@@ -44,7 +44,8 @@ pub const MAX_NAME_LEN: usize = 253;
 /// The longest label of a host name, in characters (RFC 1035 section 2.3.4).
 pub const MAX_LABEL_LEN: usize = 63;
 
-/// The longest network interface name, in bytes (Linux `IFNAMSIZ` less its terminating NUL).
+/// The longest network interface name, in bytes (`IFNAMSIZ` of Linux and macOS less its terminating
+/// NUL). Windows' own names (`ethernet_32769`) fit too; people there write the number.
 pub const MAX_INTERFACE_NAME_LEN: usize = 15;
 
 /// Why a host, a zone or a port was refused.
@@ -387,7 +388,7 @@ pub enum HostKind<'a> {
         /// The zone (`%eth0`, `%2`).
         zone: Option<&'a Zone>,
     },
-    /// A name, looked up through the resolver helper when connecting.
+    /// A name, looked up when connecting.
     Name(&'a HostName),
 }
 

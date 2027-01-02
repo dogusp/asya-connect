@@ -20,35 +20,59 @@ fuzzing = []
 # The connection attempts of one connect race in one future (Happy Eyeballs), so dropping that
 # future closes every socket still connecting; no spawned task outlives a cancelled connect.
 futures-util = { workspace = true, features = ["alloc"] }
-# `getaddrinfo(3)`, the system resolver (nsswitch, /etc/hosts, systemd-resolved), called once per
-# address family in the resolver helper; rustix does not wrap NSS.
-libc.workspace = true
-# Starts the resolver helper: clone3 with a pidfd, a cleared environment, only the given
-# descriptors; kills and reaps it when its handle is dropped.
-asya-connect-sandbox = { path = "../sandbox" }
-# Socket options (TCP_NODELAY, keep-alive, TCP_USER_TIMEOUT, IPV6_V6ONLY), errno classification,
-# the interface-name lookup of IPv6 zone ids, the helper's socket pair and its hardening
-# (no_new_privs, non-dumpable, resource limits), without unsafe code of our own.
-rustix = { workspace = true, features = ["std", "net", "process", "thread"] }
+# What a worker is handed (`StreamHandles`), and why a connection ended (`StreamEnd`).
+asya-connect-ipc = { path = "../ipc" }
 thiserror.workspace = true
-# Non-blocking connects on the reactor, timers, the blocking pool for starting helpers, and the
-# semaphore that bounds how many run at once.
-tokio = { workspace = true, features = ["net", "rt", "time", "macros", "sync"] }
+# Non-blocking connects on the reactor, timers, the blocking pool for starting helpers, the
+# semaphore that bounds how many lookups run at once, and the relay's copying (`io-util`).
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time", "macros", "sync"] }
 # One debug line per connect for the session's log (ARCHITECTURE section 7).
 tracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `getaddrinfo(3)`, the system resolver, called once per address family (Linux: in the resolver
+# helper), which rustix does not wrap; on macOS also `if_nametoindex` and one socket option.
+libc.workspace = true
+# Socket options (keep-alive, TCP_USER_TIMEOUT, IPV6_V6ONLY) and errno classification; on Linux also
+# the interface-name lookup of IPv6 zone ids, the helper's socket pair and its hardening
+# (no_new_privs, non-dumpable, resource limits), without unsafe code of our own.
+rustix = { workspace = true, features = ["std", "net", "process", "thread"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Starts the resolver helper: clone3 with a pidfd, a cleared environment, only the given
+# descriptors; kills and reaps it when its handle is dropped.
+asya-connect-sandbox = { path = "../sandbox" }
+
+[target.'cfg(windows)'.dependencies]
+# The random names of a relay's pipes.
+getrandom = { workspace = true, features = ["std"] }
+# Winsock's options and `GetAddrInfoExW`, interface names, and pipes only this user can open.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
-asya-connect-ipc = { path = "../ipc" }
 proptest = { workspace = true, features = ["std"] }
-rustix = { workspace = true, features = ["std", "net", "fs"] }
 # `signal`: the tests run with Tokio's signal driver, as any build together with a crate that
 # turns on tokio's `signal` or `process` feature does (Asya Connect's interface: `signal`; zbus's
 # `tokio` feature: `process`); the descriptor count of the handover test must hold with it.
 tokio = { workspace = true, features = ["net", "rt", "time", "macros", "test-util", "io-util", "signal"] }
 
-# Both re-execute their own binary as the resolver helper (and `handover` also as a session
-# worker), which the libtest harness cannot do, so they have their own `main` (as crates/ipc's
-# `child_process`).
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["std", "net", "fs", "pipe"] }
+
+# Both re-execute their own binary (Linux: as the resolver helper; `handover`, on every system, as a
+# session worker), which the libtest harness cannot do, so they have their own `main` (as
+# crates/ipc's `child_process`).
 [[test]]
 name = "connect"
 harness = false

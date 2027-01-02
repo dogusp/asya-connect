@@ -1,23 +1,25 @@
 //! The broker of Asya Connect's main process: it resolves host names and opens the TCP connections
 //! that session workers are handed (ARCHITECTURE section 2.2).
 //!
-//! A worker is confined before it reads a byte from the network and may not create or connect a
-//! socket of its own (its seccomp filter and Landlock rules forbid it). The core decides from a
-//! connection's configuration where to connect, asks the broker with [`Broker::open`], and hands
-//! the connected socket to the session's worker with `asya_connect_ipc`'s `send_socket`:
+//! A worker is confined before it reads a byte from the network and may make no connection of its
+//! own (its lock forbids it on every system). The core decides from a connection's configuration
+//! where to connect, asks the broker with [`Broker::open`], and hands the connection to the
+//! session's worker with [`hand_over`] and `asya_connect_ipc`:
 //!
 //! ```no_run
-//! # async fn example(endpoint: &mut asya_connect_ipc::AsyncMainEndpoint) -> Result<(), Box<dyn std::error::Error>> {
-//! use asya_connect_broker::{Broker, BrokerConfig, ResolverHelper, SessionId, Target};
+//! # async fn example(
+//! #     endpoint: &mut asya_connect_ipc::AsyncMainEndpoint,
+//! #     resolver: asya_connect_broker::SystemResolver,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
+//! use asya_connect_broker::{Broker, BrokerConfig, SessionId, Target, hand_over};
 //!
-//! // Opened and checked once at start-up; every helper runs this very file.
-//! let worker = asya_connect_sandbox::WorkerProgram::open("/usr/libexec/asya-connect/asya-connect-worker")?;
-//! let resolver = ResolverHelper::new(worker, ["--resolver"]);
 //! let broker = Broker::new(BrokerConfig::default(), resolver)?;
 //! let target = Target::parse("server.example", 22)?;
 //! let connection = broker.open(SessionId(1), &target).await?;
-//! // Show `connection.peer()` in the connecting screen, then hand the socket over and drop it.
-//! endpoint.send_socket(asya_connect_ipc::SocketId(1), connection.socket())?;
+//! // Show `connection.peer()` in the connecting screen, then hand the connection over.
+//! let handover = hand_over(connection.into_socket())?;
+//! endpoint.send_stream(asya_connect_ipc::SocketId(1), handover.handles)?;
+//! // `handover.relay`, where there is one, now has to run: see `hand_over`.
 //! # Ok(()) }
 //! ```
 //!
@@ -28,11 +30,11 @@
 //!   limits, ports 1 to 65535; see [`target`](Host::parse) for the rules. A [`Host`] is built only
 //!   through these checks, so it never holds an address that is not a single host, and the
 //!   connect checks every address again (literal or resolved) before it is tried.
-//! - **Names** are looked up through the system resolver (`getaddrinfo(3)`, so nsswitch,
-//!   `/etc/hosts` and systemd-resolved apply), each address family separately, with a timeout,
-//!   and never in the main process: each lookup runs in a short-lived resolver helper process
-//!   ([`helper`] has its design and confinement), killed when the connect is cancelled or
-//!   times out.
+//! - **Names** are looked up through the system's resolver ([`SystemResolver`]), so that the
+//!   user's `hosts` file, name servers and search domains apply, each address family separately,
+//!   with a timeout. On Linux each lookup runs in a short-lived confined process
+//!   (`helper` has its design), killed when the connect is cancelled or times out; on Windows and
+//!   macOS a service of the system reads the DNS answer, and it is asked from a thread here.
 //! - **Happy Eyeballs v2** (RFC 8305): IPv6 and IPv4 addresses interleaved, attempts started
 //!   250 ms apart (or at once when the previous one failed), a 50 ms Resolution Delay, a timeout
 //!   per attempt and one for the whole connect; the first connection made wins and the others are
@@ -44,36 +46,55 @@
 //!   its own fixes, such as `localhost` in a Vault address (`127.0.0.1` and `::1`, RFC 6761
 //!   section 6.3), is raced the same way without any lookup.
 //! - **Loopback listeners** ([`listen_loopback`]) for a browser to come back to at the end of an
-//!   OIDC sign-in, which the vault-client helper serves but may not open itself.
-//! - **The socket** ([`BrokeredSocket`]) is close-on-exec, blocking, with `TCP_NODELAY` and
-//!   keep-alive set for interactive sessions, and offers no way to read or write: the main
-//!   process parses nothing a server wrote.
+//!   OIDC sign-in. They stay in this process, which accepts a bounded number of connections and
+//!   hands each to the vault-client helper.
+//! - **The socket** ([`BrokeredSocket`]) is inherited by nobody, has `TCP_NODELAY` and keep-alive
+//!   set for interactive sessions, and offers no way to read or write: the main process parses
+//!   nothing a server wrote.
+//! - **The handover** ([`hand_over`]): on Linux and macOS the worker gets the socket; on Windows,
+//!   where that would be a hole in its lock, it gets two pipes, and a [`Relay`] here copies between
+//!   them and the socket without looking at a byte.
 //!
-//! # Not in M1
+//! What a system does in its own way is in one file per system: `sys/` (socket options, error
+//! codes, interface numbers), `resolve/`, `handover/`, and `raw/`, the only place with `unsafe`
+//! code apart from the helper's registration of descriptors with the runtime.
+//!
+//! # Not here yet
 //!
 //! - **Proxies** (HTTP `CONNECT`, SOCKS5) and the **RD Gateway**: ARCHITECTURE section 2.2 puts
 //!   them in the broker; they come with the milestones that need them, as their own connect
 //!   paths. Nothing here pretends to support them.
-//! - **Tunnels (M4)**. Local tunnels need listening sockets, which the broker will open and pass
-//!   in. A remote tunnel needs connections on this computer that the *worker* asks for; that
-//!   request will name a tunnel of the connection's configuration (by its index), never an
-//!   address: the core looks the tunnel's target up in the configuration it holds and calls
+//! - **Tunnels (M4)**. Local tunnels need listeners of their own, which will stay in this process
+//!   as the sign-in's do. A remote tunnel needs connections on this computer that the *worker* asks
+//!   for; that request will name a tunnel of the connection's configuration (by its index), never
+//!   an address: the core looks the tunnel's target up in the configuration it holds and calls
 //!   [`Broker::open`] itself, so a compromised worker still cannot reach anything the user did
 //!   not configure for that connection. The broker will not gain a "connect where the worker
 //!   says" call.
+//! - **The folders of a session on Windows** (docs/PORT.md 3.3).
 //! - Internationalised host names are refused until written in their `xn--` form.
 
 mod broker;
 mod config;
 mod error;
 mod eyeballs;
-#[cfg(feature = "fuzzing")]
+#[cfg(all(feature = "fuzzing", target_os = "linux"))]
 #[doc(hidden)]
 pub mod fuzzing;
+mod handover;
+#[cfg(target_os = "linux")]
 pub mod helper;
 mod listen;
+#[cfg_attr(unix, path = "raw/unix.rs")]
+#[cfg_attr(windows, path = "raw/windows.rs")]
+mod raw;
+mod relay;
 mod resolve;
 mod socket;
+#[cfg_attr(target_os = "linux", path = "sys/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "sys/macos.rs")]
+#[cfg_attr(windows, path = "sys/windows.rs")]
+mod sys;
 mod target;
 
 pub use broker::{Broker, Connection, SessionId};
@@ -84,9 +105,12 @@ pub use config::{
 pub use error::{
     AttemptFailure, ConnectError, FailedAttempt, Family, GaveUp, ResolveFailure, Unreachable,
 };
-pub use helper::{MAX_CONCURRENT_LOOKUPS, RESOLVER_HELPER_FD, ResolverHelper, run_resolver_helper};
+pub use handover::{Handover, hand_over};
+#[cfg(target_os = "linux")]
+pub use helper::{RESOLVER_HELPER_FD, ResolverHelper, run_resolver_helper};
 pub use listen::{ListenError, LoopbackHost, LoopbackListeners, listen_loopback};
-pub use resolve::MAX_ADDRESSES_PER_FAMILY;
+pub use relay::Relay;
+pub use resolve::{MAX_ADDRESSES_PER_FAMILY, MAX_CONCURRENT_LOOKUPS, SystemResolver};
 pub use socket::BrokeredSocket;
 pub use target::{
     Host, HostKind, HostName, InterfaceName, MAX_INTERFACE_NAME_LEN, MAX_LABEL_LEN, MAX_NAME_LEN,

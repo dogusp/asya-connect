@@ -2,61 +2,63 @@
 
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::net::{SocketAddr, TcpStream};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use tokio::net::TcpSocket;
 
 use crate::config::KeepAlive;
 use crate::error::{AttemptFailure, Family};
+use crate::sys;
 
-/// A connected TCP socket the broker opened, ready to be handed to a worker
-/// (`asya_connect_ipc::MainEndpoint::send_socket`).
+/// A connected TCP socket of the main process, made by the broker or accepted by its listener, and
+/// ready to go to a worker with [`hand_over`](crate::hand_over).
 ///
 /// What it is:
 ///
-/// - **close-on-exec** (`SOCK_CLOEXEC`), so no other process the main process starts inherits it;
-/// - **blocking** (`O_NONBLOCK` clear), the mode a descriptor has by default: a worker does its
-///   first steps blocking, before it starts a runtime. The flag belongs to the open file
-///   description the worker's copy shares, so the worker still sets the mode it needs itself
-///   (`asya_connect_ipc::ConnectedSocket` says so); the broker never changes it after the handover;
+/// - **inherited by nobody**, so no other process the main process starts gets it;
+/// - **blocking**, the mode a socket has by default. On Linux and macOS the mode belongs to the
+///   socket that the worker's descriptor shares, so the worker sets the one it needs itself;
 /// - **`TCP_NODELAY`** on: interactive sessions send small writes (a key press, a mouse move)
 ///   that must leave at once, not wait for an acknowledgement under Nagle's algorithm (RFC 896);
 ///   SSH and RDP frame and batch their own data, and OpenSSH and FreeRDP set it too;
-/// - **TCP keep-alive** and **`TCP_USER_TIMEOUT`** from [`KeepAlive`], so a peer that vanished
-///   ends the session in about two minutes instead of hours.
-///
-/// - an IPv6 socket is **`IPV6_V6ONLY`**, so it can never reach an IPv4 host through a mapped
+/// - **TCP keep-alive** and **a limit for data nobody acknowledges**, both from [`KeepAlive`], so
+///   a peer that vanished ends the session in about two minutes instead of hours;
+/// - an IPv6 socket reaches **IPv6 alone** (`IPV6_V6ONLY`), so never an IPv4 host through a mapped
 ///   address (`::ffff:a.b.c.d`) that slipped past the checks.
 ///
-/// It offers no way to read, write or take out its descriptor: the main process parses nothing a
-/// server wrote (ARCHITECTURE section 2.1). Its only use is to be handed over (it implements
-/// `AsFd` for `send_socket`), then dropped: the descriptor the worker receives shares this one's
-/// open file description, so the main process keeps no copy once the worker has it.
+/// It offers no way to read or write: the main process parses nothing a server wrote
+/// (ARCHITECTURE section 2.1). Its only use is to be handed over.
 pub struct BrokeredSocket {
-    fd: OwnedFd,
+    pub(crate) stream: TcpStream,
     peer: SocketAddr,
 }
 
 impl BrokeredSocket {
-    /// The address the connection reached.
+    /// Sets a connected socket up as described above.
+    pub(crate) fn new(
+        stream: tokio::net::TcpStream,
+        peer: SocketAddr,
+        keepalive: &KeepAlive,
+    ) -> io::Result<Self> {
+        stream.set_nodelay(true)?;
+        let stream = stream.into_std()?;
+        stream.set_nonblocking(false)?;
+        sys::configure(&stream, keepalive)?;
+        Ok(Self { stream, peer })
+    }
+
+    /// The address of the other end.
     pub fn peer(&self) -> SocketAddr {
         self.peer
-    }
-}
-
-impl AsFd for BrokeredSocket {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
     }
 }
 
 impl fmt::Debug for BrokeredSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrokeredSocket")
-            .field("fd", &self.fd)
             .field("peer", &self.peer)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -88,42 +90,62 @@ impl Connect for TcpConnector {
     ) -> impl Future<Output = Result<BrokeredSocket, AttemptFailure>> + Send + 'static {
         let keepalive = self.keepalive;
         async move {
-            let family = Family::of(&addr);
-            let fail = |e: std::io::Error| AttemptFailure::from_io(&e, &addr);
-            // Tokio creates it with SOCK_CLOEXEC and SOCK_NONBLOCK, connects without blocking
-            // and reads the result from SO_ERROR.
-            let socket = match family {
-                Family::Ipv4 => TcpSocket::new_v4(),
-                Family::Ipv6 => TcpSocket::new_v6(),
-            }
-            .map_err(fail)?;
-            if family == Family::Ipv6 {
-                rustix::net::sockopt::set_ipv6_v6only(&socket, true).map_err(|e| fail(e.into()))?;
-            }
+            let fail = |e: io::Error| AttemptFailure::from_io(&e, &addr);
+            let socket = new_socket(Family::of(&addr)).map_err(fail)?;
             let stream = socket.connect(addr).await.map_err(fail)?;
-            let stream = stream.into_std().map_err(fail)?;
-            stream.set_nonblocking(false).map_err(fail)?;
-            configure(&stream, &keepalive).map_err(fail)?;
-            Ok(BrokeredSocket {
-                fd: stream.into(),
-                peer: addr,
-            })
+            // Only now, so that the limit for unacknowledged data does not shorten the tries to
+            // connect, which the attempt's timeout already bounds.
+            BrokeredSocket::new(stream, addr, &keepalive).map_err(fail)
         }
     }
 }
 
-/// Sets the options of an interactive session's socket (see [`BrokeredSocket`]). Set after the
-/// connection is established, so `TCP_USER_TIMEOUT` does not shorten the SYN retries the attempt
-/// timeout already bounds.
-fn configure(stream: &TcpStream, keepalive: &KeepAlive) -> std::io::Result<()> {
-    use rustix::net::sockopt;
-    sockopt::set_tcp_nodelay(stream, true)?;
-    sockopt::set_socket_keepalive(stream, true)?;
-    sockopt::set_tcp_keepidle(stream, keepalive.idle)?;
-    sockopt::set_tcp_keepintvl(stream, keepalive.interval)?;
-    sockopt::set_tcp_keepcnt(stream, keepalive.count)?;
-    // `BrokerConfig::validate` bounds the sum well below u32::MAX milliseconds.
-    let user_timeout = u32::try_from(keepalive.user_timeout().as_millis()).unwrap_or(u32::MAX);
-    sockopt::set_tcp_user_timeout(stream, user_timeout)?;
-    Ok(())
+/// A socket of one family that no child process inherits and that does not block. An IPv6 one is
+/// for IPv6 alone.
+pub(crate) fn new_socket(family: Family) -> io::Result<TcpSocket> {
+    match family {
+        Family::Ipv4 => TcpSocket::new_v4(),
+        Family::Ipv6 => {
+            let socket = TcpSocket::new_v6()?;
+            sys::only_ipv6(&socket)?;
+            Ok(socket)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// What `sys/` sets is tested there; this is what every system shares.
+    #[tokio::test]
+    async fn a_connection_sends_small_writes_at_once_and_knows_its_peer() {
+        let connector = TcpConnector {
+            keepalive: KeepAlive::default(),
+        };
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        // Left out where there is no IPv6.
+        let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.ok();
+        for listener in [Some(v4), v6].into_iter().flatten() {
+            let address = listener.local_addr().unwrap();
+            let socket = connector.connect(address).await.unwrap();
+            assert!(socket.stream.nodelay().unwrap());
+            assert_eq!(socket.peer(), address);
+            assert_eq!(socket.stream.peer_addr().unwrap(), address);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_socket_does_not_reach_ipv4_through_a_mapped_address() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port));
+        if let Ok(socket) = new_socket(Family::Ipv6) {
+            assert!(socket.connect(mapped).await.is_err());
+        }
+    }
 }

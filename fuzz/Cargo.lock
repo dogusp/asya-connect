@@ -114,13 +114,16 @@ dependencies = [
 name = "asya-connect-broker"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-ipc",
  "asya-connect-sandbox",
  "futures-util",
+ "getrandom 0.4.4",
  "libc",
  "rustix",
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

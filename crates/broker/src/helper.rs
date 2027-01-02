@@ -1,4 +1,5 @@
-//! Name resolution outside the main process: the resolver helper.
+//! Name resolution outside the main process: the resolver helper, on Linux alone (docs/PORT.md
+//! section 6.1, decision D9: on Windows and macOS a service of the system reads the DNS answer).
 //!
 //! The main process parses nothing a server wrote (ARCHITECTURE section 2.1), and a DNS answer is
 //! written by a server. `getaddrinfo(3)` parses DNS answers in glibc's resolver (which has had
@@ -12,7 +13,7 @@
 //! 1. The main side takes one of [`MAX_CONCURRENT_LOOKUPS`] permits, so a burst of connects
 //!    cannot start an unbounded number of processes.
 //! 2. It creates a `SOCK_SEQPACKET` socket pair and starts the helper with
-//!    `asya_connect_sandbox::WorkerCommand`: an absolute program path, a cleared environment (so
+//!    `asya_connect_sandbox::linux::WorkerCommand`: an absolute program path, a cleared environment (so
 //!    `RES_OPTIONS`, `LOCALDOMAIN` and `HOSTALIASES` of the main process never reach it), no
 //!    descriptors but `/dev/null` on 0 to 2 and its end of the pair on [`RESOLVER_HELPER_FD`].
 //!    It gets no namespaces (its sandbox policy creates none): it needs the host's network to
@@ -47,7 +48,7 @@
 //! `no_new_privs`, and lowers its limits: no core file (`RLIMIT_CORE` 0), no file written
 //! (`RLIMIT_FSIZE` 0), 10 s of CPU time (`RLIMIT_CPU`) and 64 descriptors (`RLIMIT_NOFILE`),
 //! or less where the hard limit is already lower. Then it confines itself with
-//! `asya_connect_sandbox::confine` and the sandbox's name-resolution policy
+//! `asya_connect_sandbox::linux::confine` and the sandbox's name-resolution policy
 //! (`Policy::for_name_resolution`, whose documentation lists what it allows), keeping only its
 //! channel:
 //!
@@ -73,22 +74,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use asya_connect_sandbox::{Worker, WorkerExit, WorkerProgram};
+use asya_connect_sandbox::WorkerExit;
+use asya_connect_sandbox::linux::{Policy, Worker, WorkerCommand, WorkerProgram};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{Family, ResolveFailure};
-use crate::resolve::{LookupError, MAX_ADDRESSES_PER_FAMILY, Resolve, getaddrinfo};
+use crate::resolve::{
+    LookupError, MAX_ADDRESSES_PER_FAMILY, MAX_CONCURRENT_LOOKUPS, Resolve, getaddrinfo,
+};
 use crate::target::{HostName, MAX_NAME_LEN, is_link_scoped};
 
 /// The descriptor number the helper finds its channel on.
 pub const RESOLVER_HELPER_FD: RawFd = 3;
-
-/// The most resolver helpers running at once; further lookups wait for one to end (the wait
-/// counts against their resolve timeout).
-pub const MAX_CONCURRENT_LOOKUPS: usize = 16;
 
 /// How to start the resolver helper: the worker executable, opened and checked once
 /// ([`asya_connect_sandbox::WorkerProgram`]), and the arguments that select its resolver role.
@@ -285,15 +285,17 @@ fn decode_record(record: &[u8; RECORD_LEN], family: Family) -> Option<SocketAddr
 
 // --- The main side ---------------------------------------------------------------------------
 
-/// Resolves through helper processes.
+/// Asks this system for names, in helper processes: [`MAX_CONCURRENT_LOOKUPS`] at most, counted
+/// until each is reaped. Its clones share that limit.
 #[derive(Debug, Clone)]
-pub(crate) struct HelperResolver {
+pub struct SystemResolver {
     helper: Arc<ResolverHelper>,
     permits: Arc<Semaphore>,
 }
 
-impl HelperResolver {
-    pub(crate) fn new(helper: ResolverHelper) -> Self {
+impl SystemResolver {
+    /// A resolver that starts `helper` for each lookup.
+    pub fn new(helper: ResolverHelper) -> Self {
         Self {
             helper: Arc::new(helper),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
@@ -301,7 +303,7 @@ impl HelperResolver {
     }
 }
 
-impl Resolve for HelperResolver {
+impl Resolve for SystemResolver {
     fn lookup(
         &self,
         name: &HostName,
@@ -450,12 +452,12 @@ async fn lookup_in_helper(
     // The helper reads blocking; the flag belongs to its end's open file description only.
     rustix::io::ioctl_fionbio(&theirs, false).map_err(|_| ResolveFailure::HelperUnavailable)?;
 
-    let mut command = asya_connect_sandbox::WorkerCommand::with_program(&helper.program);
+    let mut command = WorkerCommand::with_program(&helper.program);
     for arg in &helper.args {
         command.arg(arg);
     }
-    // Namespaces are a worker's own doing (`asya_connect_sandbox::confine`); the helper does not
-    // confine itself that way, so it keeps the host's network, which it needs.
+    // Namespaces are a worker's own doing (`asya_connect_sandbox::linux::confine`); the helper does
+    // not confine itself that way, so it keeps the host's network, which it needs.
     command.fd(RESOLVER_HELPER_FD, theirs);
     // Spawning blocks for as long as starting a process takes, so it runs on a blocking thread,
     // and the permit goes with it: if this future is dropped meanwhile, the `Running` the thread
@@ -591,12 +593,12 @@ fn lower_limit(resource: rustix::process::Resource, limit: u64) -> io::Result<()
 
 /// Confines the helper with the sandbox's name-resolution policy (module documentation,
 /// Confinement), keeping only its channel.
-fn confine(channel: std::os::fd::BorrowedFd<'_>) -> Result<(), asya_connect_sandbox::Error> {
-    let policy = asya_connect_sandbox::Policy::new()
+fn confine(channel: std::os::fd::BorrowedFd<'_>) -> Result<(), asya_connect_sandbox::linux::Error> {
+    let policy = Policy::new()
         .for_name_resolution()
         .keep_fd(channel)
         .max_open_files(HELPER_MAX_OPEN_FILES);
-    asya_connect_sandbox::confine(&policy).map(|_| ())
+    asya_connect_sandbox::linux::confine(&policy).map(|_| ())
 }
 
 #[cfg(test)]
@@ -710,7 +712,7 @@ mod tests {
     }
 
     fn start(program: &str, args: &[&str]) -> Worker {
-        let mut command = asya_connect_sandbox::WorkerCommand::new(program);
+        let mut command = WorkerCommand::new(program);
         for arg in args {
             command.arg(arg);
         }
@@ -829,7 +831,7 @@ mod tests {
     fn a_helper_that_ends_without_an_answer_is_logged_with_its_exit() {
         // `true` exits at once without reading or answering.
         let program = WorkerProgram::open("/usr/bin/true").unwrap();
-        let resolver = HelperResolver::new(ResolverHelper::new(program, ["--resolver"]));
+        let resolver = SystemResolver::new(ResolverHelper::new(program, ["--resolver"]));
         let name = HostName::new("private-host.example").unwrap();
         let capture = Capture::default();
         let result = tracing::subscriber::with_default(capture.clone(), || {
@@ -888,8 +890,7 @@ mod tests {
         // and a `clone3` child copied in that moment by another test would inherit it held.
         use std::io::Read;
         let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
-        let mut command =
-            asya_connect_sandbox::WorkerCommand::new(std::env::current_exe().unwrap());
+        let mut command = WorkerCommand::new(std::env::current_exe().unwrap());
         command
             .arg("--exact")
             .arg("helper::tests::harden_in_a_child")

@@ -4,8 +4,8 @@
 //!
 //! The whole race is one future: the lookups, the attempts (a `FuturesUnordered`) and the timers
 //! live inside it, so dropping it cancels everything at once and closes every socket still
-//! connecting. Only the lookups themselves run elsewhere, in resolver helper processes
-//! (`helper.rs`), which a dropped lookup kills.
+//! connecting. Only the lookups themselves run elsewhere, where the system needs it
+//! (`resolve.rs`), and a dropped lookup gives them up.
 //!
 //! Generic over the resolver and the connector, so the unit tests below drive it with fakes on
 //! Tokio's paused clock: every timing is exact and every run the same.

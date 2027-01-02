@@ -1,29 +1,38 @@
-//! Listening sockets on this computer's loopback address, for a browser to come back to: the
-//! redirect URI of an OIDC sign-in (`http://localhost:<port>/oidc/callback`, RFC 8252 section
-//! 7.3), which the vault-client helper serves but may not open itself (its seccomp filter
-//! forbids `socket`, `bind` and `listen`).
+//! Listening on this computer's loopback address, for a browser to come back to: the redirect URI
+//! of an OIDC sign-in (`http://localhost:<port>/oidc/callback`, RFC 8252 section 7.3). The
+//! vault-client helper serves it, but neither listens nor accepts: the listener stays in the main
+//! process, and each connection it accepts is handed over like any other (docs/PORT.md 6.1, D8).
 //!
 //! - For `localhost` both loopback addresses are bound, `127.0.0.1` and `::1`: a browser may
 //!   resolve `localhost` to either (RFC 6761 section 6.3), and an address left unbound could be
 //!   taken by another program on this computer, which would then receive the sign-in's code.
-//!   `::1` is left out only when this computer has no IPv6 loopback at all (`EAFNOSUPPORT`, or
-//!   `EADDRNOTAVAIL` with IPv6 switched off); when another program already holds it, opening
-//!   fails ([`ListenError::InUse`]).
+//!   `::1` is left out only when this computer has no IPv6 loopback at all; when another program
+//!   already holds it, opening fails ([`ListenError::InUse`]).
 //! - For `127.0.0.1`, only that address.
-//! - The sockets are close-on-exec, blocking (the helper sets the mode it needs), with
-//!   `SO_REUSEADDR` so a port in `TIME_WAIT` from the last sign-in can be bound again, which on
-//!   Linux never lets two sockets listen on one port; never `SO_REUSEPORT`, which would. The IPv6
-//!   one is `IPV6_V6ONLY`.
+//! - Nobody else can listen on the same port meanwhile, and no child process inherits a listener.
+//! - Any program on this computer can connect, not only the browser, so what connects is as
+//!   untrusted as a server, and only so many connections are accepted in all.
 
 use std::fmt;
+use std::future::poll_fn;
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use rustix::io::Errno;
-use rustix::net::{AddressFamily, SocketFlags, SocketType, ipproto, sockopt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::config::KeepAlive;
+use crate::error::Family;
+use crate::socket::{BrokeredSocket, new_socket};
+use crate::sys;
 
 /// The most connections waiting to be accepted on one listener.
-const BACKLOG: i32 = 16;
+const BACKLOG: u32 = 16;
+
+/// How long to wait after the system could not give a connection, before asking it again: it may
+/// have run out of descriptors, and would say so again at once.
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// The host a redirect URI names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,25 +57,59 @@ pub enum ListenError {
         /// The address.
         address: SocketAddr,
     },
-    /// The kernel refused for another reason.
+    /// The system refused for another reason.
     #[error("{address} could not be opened for the sign-in (error {errno})")]
     Failed {
         /// The address.
         address: SocketAddr,
-        /// The `errno`.
+        /// The `errno`, or Windows' error code.
         errno: i32,
     },
 }
 
 /// The listeners of one sign-in: `127.0.0.1` first, then `::1` if it was opened.
 pub struct LoopbackListeners {
-    listeners: Vec<(SocketAddr, OwnedFd)>,
+    listeners: Vec<(SocketAddr, TcpListener)>,
+    /// How many more connections are accepted.
+    left: usize,
 }
 
 impl LoopbackListeners {
-    /// The listening sockets, to hand to the helper.
-    pub fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
-        self.listeners.iter().map(|(_, fd)| fd.as_fd())
+    /// The next connection, ready for [`hand_over`](crate::hand_over); `None` once as many as were
+    /// allowed have been given. The listeners stay open then, and until they are dropped: a port
+    /// given up during a sign-in could be taken by another program.
+    ///
+    /// Cancel safe: no connection is lost when this is dropped. A connection that ended before it
+    /// was accepted is passed over, and when the system has no room for one this waits.
+    pub async fn accept(&mut self) -> Option<BrokeredSocket> {
+        while self.left > 0 {
+            let accepted = poll_fn(|cx| self.poll_accept(cx)).await;
+            let socket = accepted.and_then(|(stream, peer)| {
+                // Fails for a connection that is over already.
+                BrokeredSocket::new(stream, peer, &KeepAlive::default())
+            });
+            match socket {
+                Ok(socket) => {
+                    self.left -= 1;
+                    return Some(socket);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "a connection to the sign-in's port was not accepted");
+                    tokio::time::sleep(PAUSE).await;
+                }
+            }
+        }
+        None
+    }
+
+    /// The first connection that waits on any listener.
+    fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>> {
+        for (_, listener) in &self.listeners {
+            if let Poll::Ready(accepted) = listener.poll_accept(cx) {
+                return Poll::Ready(accepted);
+            }
+        }
+        Poll::Pending
     }
 
     /// The addresses listened on.
@@ -87,19 +130,26 @@ impl LoopbackListeners {
 
 impl fmt::Debug for LoopbackListeners {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(self.listeners.iter().map(|(address, _)| address))
-            .finish()
+        f.debug_list().entries(self.addresses()).finish()
     }
 }
 
-/// Opens the listeners for a redirect URI on `host` and `port`.
+/// Opens the listeners for a redirect URI on `host` and `port`. They accept `connections` in all;
+/// for a sign-in that is `asya_connect_ipc::vault::MAX_BROWSER_STREAMS`.
 ///
 /// # Errors
 ///
 /// [`ListenError::NoPort`] for port 0; [`ListenError::InUse`] when another program listens on
 /// one of the addresses; [`ListenError::Failed`] otherwise.
-pub fn listen_loopback(host: LoopbackHost, port: u16) -> Result<LoopbackListeners, ListenError> {
+///
+/// # Panics
+///
+/// Outside a Tokio runtime with I/O enabled, as every Tokio socket.
+pub fn listen_loopback(
+    host: LoopbackHost,
+    port: u16,
+    connections: usize,
+) -> Result<LoopbackListeners, ListenError> {
     if port == 0 {
         return Err(ListenError::NoPort);
     }
@@ -108,139 +158,36 @@ pub fn listen_loopback(host: LoopbackHost, port: u16) -> Result<LoopbackListener
     if host == LoopbackHost::Localhost {
         let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
         match listen(v6) {
-            Ok(fd) => listeners.push((v6, fd)),
-            Err(ListenError::Failed { errno, .. })
-                if errno == Errno::AFNOSUPPORT.raw_os_error()
-                    || errno == Errno::ADDRNOTAVAIL.raw_os_error() =>
-            {
+            Ok(listener) => listeners.push((v6, listener)),
+            Err(ListenError::Failed { errno, .. }) if sys::has_no_ipv6(errno) => {
                 tracing::debug!(port, "no IPv6 loopback: listening on 127.0.0.1 only");
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(LoopbackListeners { listeners })
+    Ok(LoopbackListeners {
+        listeners,
+        left: connections,
+    })
 }
 
 /// One listening socket on `address`.
-fn listen(address: SocketAddr) -> Result<OwnedFd, ListenError> {
-    let failed = |errno: Errno| {
-        if errno == Errno::ADDRINUSE {
+fn listen(address: SocketAddr) -> Result<TcpListener, ListenError> {
+    let open = || {
+        let socket = new_socket(Family::of(&address))?;
+        sys::prepare_listener(&socket)?;
+        socket.bind(address)?;
+        socket.listen(BACKLOG)
+    };
+    open().map_err(|error: io::Error| {
+        let errno = error.raw_os_error().unwrap_or(sys::NO_CODE);
+        if sys::is_taken(errno) {
             ListenError::InUse { address }
         } else {
-            ListenError::Failed {
-                address,
-                errno: errno.raw_os_error(),
-            }
+            ListenError::Failed { address, errno }
         }
-    };
-    let family = match address {
-        SocketAddr::V4(_) => AddressFamily::INET,
-        SocketAddr::V6(_) => AddressFamily::INET6,
-    };
-    let fd = rustix::net::socket_with(
-        family,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        Some(ipproto::TCP),
-    )
-    .map_err(failed)?;
-    if family == AddressFamily::INET6 {
-        sockopt::set_ipv6_v6only(&fd, true).map_err(failed)?;
-    }
-    sockopt::set_socket_reuseaddr(&fd, true).map_err(failed)?;
-    rustix::net::bind(&fd, &address).map_err(failed)?;
-    rustix::net::listen(&fd, BACKLOG).map_err(failed)?;
-    Ok(fd)
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
-
-    use super::*;
-
-    /// A port free now (bound and closed again).
-    fn free_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap_or(0)
-    }
-
-    fn has_ipv6_loopback() -> bool {
-        TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
-    }
-
-    #[test]
-    fn localhost_listens_on_both_loopback_addresses() {
-        let port = free_port();
-        let listeners = listen_loopback(LoopbackHost::Localhost, port).unwrap();
-        let mut expected = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
-        if has_ipv6_loopback() {
-            expected.push(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
-        }
-        assert_eq!(listeners.addresses().collect::<Vec<_>>(), expected);
-        assert_eq!(listeners.len(), expected.len());
-        // Each accepts a browser's connection.
-        for (address, fd) in &listeners.listeners {
-            let server = TcpListener::from(fd.try_clone().unwrap());
-            let mut client = TcpStream::connect(address).unwrap();
-            client.write_all(b"x").unwrap();
-            let (mut accepted, _) = server.accept().unwrap();
-            let mut byte = [0u8; 1];
-            accepted.read_exact(&mut byte).unwrap();
-            assert_eq!(&byte, b"x");
-            let flags = rustix::io::fcntl_getfd(fd).unwrap();
-            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
-        }
-    }
-
-    #[test]
-    fn ipv4_loopback_listens_on_one_address() {
-        let port = free_port();
-        let listeners = listen_loopback(LoopbackHost::Ipv4, port).unwrap();
-        assert_eq!(
-            listeners.addresses().collect::<Vec<_>>(),
-            [SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
-        );
-    }
-
-    #[test]
-    fn a_port_held_by_another_program_is_refused_not_shared() {
-        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = other.local_addr().unwrap().port();
-        assert_eq!(
-            listen_loopback(LoopbackHost::Localhost, port).err(),
-            Some(ListenError::InUse {
-                address: SocketAddr::from((Ipv4Addr::LOCALHOST, port))
-            })
-        );
-        // The same for `::1` alone: the browser may go there.
-        if has_ipv6_loopback() {
-            let other = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-            let port = other.local_addr().unwrap().port();
-            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                assert_eq!(
-                    listen_loopback(LoopbackHost::Localhost, port).err(),
-                    Some(ListenError::InUse {
-                        address: SocketAddr::from((Ipv6Addr::LOCALHOST, port))
-                    })
-                );
-            }
-        }
-        // Our own listeners hold the port too: a second sign-in on it fails.
-        let port = free_port();
-        let first = listen_loopback(LoopbackHost::Ipv4, port).unwrap();
-        assert!(matches!(
-            listen_loopback(LoopbackHost::Ipv4, port),
-            Err(ListenError::InUse { .. })
-        ));
-        drop(first);
-        assert!(listen_loopback(LoopbackHost::Ipv4, port).is_ok());
-        assert_eq!(
-            listen_loopback(LoopbackHost::Ipv4, 0).err(),
-            Some(ListenError::NoPort)
-        );
-    }
-}
+mod tests;

@@ -17,7 +17,7 @@ pub const MAX_ATTEMPT_DELAY: Duration = Duration::from_secs(2);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Linux's limits for `TCP_KEEPIDLE` and `TCP_KEEPINTVL` (`MAX_TCP_KEEPIDLE`, `MAX_TCP_KEEPINTVL`,
-/// seconds) and `TCP_KEEPCNT` (`MAX_TCP_KEEPCNT`).
+/// seconds) and `TCP_KEEPCNT` (`MAX_TCP_KEEPCNT`). The same for every system.
 const MAX_KEEPALIVE_SECONDS: u64 = 32_767;
 const MAX_KEEPALIVE_COUNT: u32 = 127;
 
@@ -84,8 +84,8 @@ impl Default for KeepAlive {
 }
 
 impl KeepAlive {
-    /// `TCP_USER_TIMEOUT` (RFC 5482): how long sent data may stay unacknowledged before the
-    /// connection is dropped. Set to `idle + interval × count`, so a peer that vanished is
+    /// `TCP_USER_TIMEOUT` (RFC 5482; `TCP_MAXRT` on Windows, `TCP_RXT_CONNDROPTIME` on macOS): how
+    /// long sent data may stay unacknowledged before the connection is dropped. Set to `idle + interval × count`, so a peer that vanished is
     /// noticed in the same time whether the session was idle (keep-alive probes) or busy
     /// (retransmissions, which otherwise go on for about 15 minutes); with the defaults, 2
     /// minutes.

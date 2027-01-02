@@ -4,14 +4,12 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
-use rustix::io::Errno;
-use rustix::net::{AddressFamily, SocketFlags, SocketType};
-
 use crate::config::{BrokerConfig, ConfigError};
 use crate::error::{ConnectError, FailedAttempt};
 use crate::eyeballs::race;
-use crate::helper::{HelperResolver, ResolverHelper};
+use crate::resolve::SystemResolver;
 use crate::socket::{BrokeredSocket, TcpConnector};
+use crate::sys;
 use crate::target::{HostKind, InterfaceName, Target, Zone};
 
 /// Names the session a connection is opened for. The core assigns it; the broker writes it into
@@ -56,13 +54,12 @@ impl Connection {
         self.resolved_after
     }
 
-    /// The socket, to hand to the worker with `asya_connect_ipc::AsyncMainEndpoint::send_socket`
-    /// (it implements `AsFd`), then drop.
+    /// The socket, still here.
     pub fn socket(&self) -> &BrokeredSocket {
         &self.socket
     }
 
-    /// The socket, taken out (to keep it while the rest of the facts are dropped).
+    /// The socket, to hand to a worker with [`hand_over`](crate::hand_over).
     pub fn into_socket(self) -> BrokeredSocket {
         self.socket
     }
@@ -75,18 +72,18 @@ impl Connection {
 #[derive(Debug, Clone)]
 pub struct Broker {
     config: BrokerConfig,
-    resolver: HelperResolver,
+    resolver: SystemResolver,
     connector: TcpConnector,
 }
 
 impl Broker {
-    /// A broker with `config`, checked, that looks names up through `resolver`, the resolver
-    /// helper program (module `helper`; address literals need none).
-    pub fn new(config: BrokerConfig, resolver: ResolverHelper) -> Result<Self, ConfigError> {
+    /// A broker with `config`, checked, that looks names up through `resolver` (address literals
+    /// need no lookup).
+    pub fn new(config: BrokerConfig, resolver: SystemResolver) -> Result<Self, ConfigError> {
         config.validate()?;
         Ok(Self {
             config,
-            resolver: HelperResolver::new(resolver),
+            resolver,
             connector: TcpConnector {
                 keepalive: config.keepalive,
             },
@@ -98,12 +95,13 @@ impl Broker {
         &self.config
     }
 
-    /// Opens a connection to `target` for `session`: looks the name up in resolver helper
-    /// processes (one per address family), races the addresses (Happy Eyeballs, RFC 8305) within the configured timeouts,
-    /// and returns the first connection made, set up as [`BrokeredSocket`] describes.
+    /// Opens a connection to `target` for `session`: asks the system for the name
+    /// (once per address family), races the addresses (Happy Eyeballs, RFC 8305) within the
+    /// configured timeouts, and returns the first connection made, set up as [`BrokeredSocket`]
+    /// describes.
     ///
-    /// Cancel it by dropping the future: the resolver helpers are killed and every socket still
-    /// connecting is closed at once.
+    /// Cancel it by dropping the future: the lookups are given up ([`SystemResolver`]) and every
+    /// socket still connecting is closed at once.
     ///
     /// # Panics
     ///
@@ -210,41 +208,32 @@ fn finish(
     }
 }
 
-/// The index of the interface an IPv6 zone names (`SIOCGIFINDEX`, which any socket can ask;
-/// a datagram socket that is never connected sends nothing).
+/// The index of the interface an IPv6 zone names.
 fn interface_index(name: &InterfaceName) -> Result<u32, ConnectError> {
-    let failed = |errno: Errno| match errno {
-        Errno::NODEV => ConnectError::UnknownInterface { name: name.clone() },
-        errno => ConnectError::InterfaceLookupFailed {
+    match sys::interface_index(name.as_str()) {
+        Ok(Some(index)) => Ok(index),
+        Ok(None) => Err(ConnectError::UnknownInterface { name: name.clone() }),
+        Err(error) => Err(ConnectError::InterfaceLookupFailed {
             name: name.clone(),
-            errno: errno.raw_os_error(),
-        },
-    };
-    let probe = rustix::net::socket_with(
-        AddressFamily::INET6,
-        SocketType::DGRAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .or_else(|_| {
-        rustix::net::socket_with(
-            AddressFamily::INET,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-    })
-    .map_err(failed)?;
-    rustix::net::netdevice::name_to_index(&probe, name.as_str()).map_err(failed)
+            errno: error.raw_os_error().unwrap_or(sys::NO_CODE),
+        }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn helper() -> ResolverHelper {
-        let program = asya_connect_sandbox::WorkerProgram::open("/usr/bin/true").unwrap();
-        ResolverHelper::new(program, ["--resolver"])
+    /// The resolver of this system; no test here looks up a name.
+    #[cfg(target_os = "linux")]
+    fn resolver() -> SystemResolver {
+        let program = asya_connect_sandbox::linux::WorkerProgram::open("/usr/bin/true").unwrap();
+        SystemResolver::new(crate::ResolverHelper::new(program, ["--resolver"]))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn resolver() -> SystemResolver {
+        SystemResolver::new()
     }
 
     #[test]
@@ -252,15 +241,13 @@ mod tests {
         let mut config = BrokerConfig::default();
         config.keepalive.count = 0;
         assert_eq!(
-            Broker::new(config, helper()).err(),
+            Broker::new(config, resolver()).err(),
             Some(ConfigError::KeepAliveCount)
         );
     }
 
     #[test]
-    fn the_loopback_interface_has_an_index_and_a_missing_one_does_not() {
-        let lo = InterfaceName::new("lo").unwrap();
-        assert!(interface_index(&lo).unwrap() > 0);
+    fn a_zone_of_no_interface_is_a_typed_error() {
         let missing = InterfaceName::new("nosuchif0").unwrap();
         assert_eq!(
             interface_index(&missing),
@@ -272,7 +259,7 @@ mod tests {
 
     #[test]
     fn open_is_send_so_the_core_can_spawn_it() {
-        let broker = Broker::new(BrokerConfig::default(), helper()).unwrap();
+        let broker = Broker::new(BrokerConfig::default(), resolver()).unwrap();
         let target = Target::parse("192.0.2.1", 22).unwrap();
         let future = broker.open(SessionId(1), &target);
         assert_send(&future);
