@@ -111,12 +111,16 @@ pub enum PowerKind {
     ForwardAgent,
     /// X11 forwarding.
     ForwardX11,
+    /// Full access to the screen and the keyboard for the programs behind those windows.
+    FullX11,
     /// The key file.
     KeyFile,
     /// The proxy command.
     ProxyCommand,
     /// How the host key is looked up.
     HostKeys,
+    /// A server that has only an `ssh-rsa` host key is accepted.
+    OlderHostKeys,
     /// The shared folder.
     ShareFolder,
     /// The shared printers.
@@ -133,13 +137,15 @@ pub enum PowerKind {
 
 impl PowerKind {
     /// Every kind, in the order of the card.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Jump,
         Self::ProxyCommand,
         Self::KeyFile,
         Self::ForwardAgent,
         Self::ForwardX11,
+        Self::FullX11,
         Self::HostKeys,
+        Self::OlderHostKeys,
         Self::ShareFolder,
         Self::SharePrinters,
         Self::ShareSmartCards,
@@ -234,16 +240,25 @@ impl Powers {
             }),
             PowerKind::ForwardAgent => on(self.forward_agent),
             PowerKind::ForwardX11 => on(self.forward_x11),
+            PowerKind::FullX11 => on(self.forward_x11 && self.x11_full_access),
             PowerKind::KeyFile => text(self.key_file.as_ref().map(KeyPath::as_str)),
             PowerKind::ProxyCommand => self
                 .proxy_command
                 .as_ref()
                 .map(|command| command_digest(command).to_vec()),
-            PowerKind::HostKeys => (!self.host_keys.is_default()).then(|| {
-                let mut out = Vec::new();
-                push_host_keys(&mut out, &self.host_keys);
-                out
-            }),
+            PowerKind::HostKeys => {
+                // What is accepted has a row of its own.
+                let looked_up = HostKeySettings {
+                    accept_ssh_rsa: false,
+                    ..self.host_keys.clone()
+                };
+                (!looked_up.is_default()).then(|| {
+                    let mut out = Vec::new();
+                    push_host_keys(&mut out, &looked_up);
+                    out
+                })
+            }
+            PowerKind::OlderHostKeys => on(self.host_keys.accept_ssh_rsa),
             PowerKind::ShareFolder => on(self.share_folder),
             PowerKind::SharePrinters => on(self.share_printers),
             PowerKind::ShareSmartCards => on(self.share_smart_cards),
@@ -305,6 +320,7 @@ fn none(recipient: Recipient) -> Powers {
         jump: None,
         forward_agent: false,
         forward_x11: false,
+        x11_full_access: false,
         key_file: None,
         proxy_command: None,
         host_keys: HostKeySettings::default(),
@@ -401,6 +417,7 @@ impl<'a> Reader<'a> {
             0x0C => settings.user_known_hosts = Some(self.files()?),
             0x0D => settings.global_known_hosts = Some(self.files()?),
             0x0E => settings.revoked = self.files()?,
+            0x19 => settings.accept_ssh_rsa = true,
             _ => return None,
         }
         Some(())
@@ -479,6 +496,7 @@ impl<'a> Reader<'a> {
             }
             0x02 => powers.forward_agent = true,
             0x03 => powers.forward_x11 = true,
+            0x18 => powers.x11_full_access = true,
             0x04 => powers.key_file = Some(KeyPath::new(self.text()?).ok()?),
             0x05 => approved.command = Some(self.take(32)?.try_into().ok()?),
             0x06 => powers.tunnels.push(self.block()?.tunnel()?),
@@ -584,6 +602,68 @@ mod tests {
     }
 
     #[test]
+    fn the_two_stronger_powers_have_rows_of_their_own() {
+        let with = |x11: bool, full: bool, older: bool| {
+            let mut connection = ssh();
+            if let Settings::Ssh(ssh) = &mut connection.settings {
+                ssh.forward_x11 = x11;
+                ssh.x11_full_access = full;
+                ssh.host_keys.accept_ssh_rsa = older;
+            }
+            powers(&connection)
+        };
+        let windows = was(&with(true, false, false));
+        let change = with(true, true, true).changes_since(&windows);
+        assert_eq!(
+            change.powers,
+            [
+                (PowerKind::FullX11, Difference::New),
+                (PowerKind::OlderHostKeys, Difference::New)
+            ]
+        );
+        // Without the windows there is no access to lose but theirs.
+        let lost = with(false, true, false).changes_since(&was(&with(true, true, false)));
+        assert_eq!(
+            lost.powers,
+            [
+                (PowerKind::ForwardX11, Difference::Lost),
+                (PowerKind::FullX11, Difference::Lost)
+            ]
+        );
+        // Each kind is in the card once.
+        for (at, kind) in PowerKind::ALL.iter().enumerate() {
+            assert!(!PowerKind::ALL[at + 1..].contains(kind));
+        }
+    }
+
+    #[test]
+    fn a_jump_host_that_takes_older_keys_is_another_way() {
+        let hop = ssh();
+        let mut older = hop.clone();
+        if let Settings::Ssh(ssh) = &mut older.settings {
+            ssh.host_keys.accept_ssh_rsa = true;
+        }
+        let mut target = ssh();
+        target.jump = OrFolder::some(hop.id);
+        let through = |hop: &Connection| {
+            let held = SourceConnections::from_iter([hop.effective(&[])]);
+            let index = ConnectionIndex::new([(source(), held)]);
+            target.effective(&[]).powers(source(), &index)
+        };
+        let before = was(&through(&hop));
+        let now = through(&older);
+        let change = now.changes_since(&before);
+        assert_eq!(change.powers, [(PowerKind::Jump, Difference::Changed)]);
+        let WasApproved::Powers(read) = was(&now) else {
+            panic!("there is a jump host");
+        };
+        let Some(JumpPower::Through(hops)) = &read.powers().jump else {
+            panic!("it is usable");
+        };
+        assert!(hops[0].host_keys.accept_ssh_rsa);
+    }
+
+    #[test]
     fn a_proxy_command_is_known_to_be_another_and_never_kept() {
         let with = |command: &str| {
             let mut connection = ssh();
@@ -670,11 +750,12 @@ mod tests {
         longer.push(0x17);
         assert_eq!(WasApproved::from_bytes(&longer), None);
         // The same power twice, and powers in another order.
-        for tail in [[0x02, 0x02], [0x03, 0x02]] {
+        // Full access without the windows.
+        for tail in [&[0x02, 0x02][..], &[0x03, 0x02], &[0x18], &[0x19, 0x19]] {
             let mut other = with_tunnels(vec![]).to_bytes();
             assert_eq!(other, DOMAIN);
             powers(&ssh()).recipient.encode(&mut other);
-            other.extend_from_slice(&tail);
+            other.extend_from_slice(tail);
             assert_eq!(WasApproved::from_bytes(&other), None);
         }
         assert_eq!(WasApproved::from_bytes(b"asya-connect-powers-v3"), None);

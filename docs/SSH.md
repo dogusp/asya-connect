@@ -378,7 +378,7 @@ host keys." That is OpenSSH before 7.2 (2016) and many network devices that get 
 | --- | --- |
 | Key in the source | `[ssh]` `accept_ssh_rsa`, boolean, `false`. One of the host-key keys: it belongs to this connection alone |
 | Model | `HostKeySettings::accept_ssh_rsa: bool`; `is_default` looks at it; `PowerKind::OlderHostKeys` |
-| Digest | the record `0x19`, no value, when on; after `0x0E`, among the connection's own host-key settings and in each hop's. Nothing else in the encoding changes, so the version stays 3 and no approval is lost |
+| Digest | the record `0x19`, no value, when on; after `0x0E`, among the connection's own host-key settings and in each hop's. Full X11 access is the record `0x18`, after `0x03`. Both are in the encoding `asya-connect-powers-v4` |
 
 ```rust
 // crates/hostkeys/src/key.rs (A5). `blob` is RFC 4253's `string algorithm, string signature`. The algorithm has to be one of the key's; RSA below 2,048 bits never holds.
@@ -791,7 +791,7 @@ pub struct ResolvedConnection {
     pub tunnels: Vec<Tunnel>,
     pub powers: Vec<ConnectionPowers>, pub sends: Vec<AllowedCredential>,      // what has to be allowed (`Effective::approvals`), owned
     pub config_powers: Vec<ssh_config::Power>,       // quick connect: what ~/.ssh/config does on this computer
-    pub notes: Vec<NotUsed>,              // settings of ~/.ssh/config that are not followed, for the log and the card
+    pub notes: Vec<NotUsed>,              // settings of ~/.ssh/config that are not followed (`not_used` and `unevaluated` of every host on the way), for the log and the card
 }
 pub struct ResolvedHop { pub of: Option<ConnectionRef>, pub name: String, pub target: broker::Target, pub typed: String, pub user: Option<UserName>, pub sign_in: SignInBy,
     pub host_keys: HostKeySettings, pub keep_alive: KeepAlive, pub proxy_command: Option<model::ProxyCommand> }      // the command only in the first
@@ -1459,7 +1459,7 @@ At most five write at once. No file belongs to two parts that run together. `Car
 | --- | --- | --- | --- |
 | A1 | `crates/ssh-wire/**`; `crates/ipc/**` (3.1), its fuzz targets and `ssh_events`, `ssh_commands` | – | rust-core |
 | A2 | `crates/sftp/**`, its two fuzz targets, live tests against `sftp-server` | – | protocol-engineer |
-| A3 | `crates/credentials/**`, beside `places.rs`, which another agent writes now (where a name leads): `SigningKey`, agents, key files, `SignInBy`, `signed_data.rs`; `key_file`, `agent_answers`, `signed_data`. `crates/state`: announced keys (4.4), the agent key that worked, approvals of `~/.ssh/config` (7.6). Then `crates/fido`: `sign` | **the agent that writes the settings, the names of credentials and local state now** | vault |
+| A3 | `crates/credentials/**`, beside `places.rs` (where a name leads, written): `SigningKey`, agents, key files, `SignInBy`, `signed_data.rs`; `key_file`, `agent_answers`, `signed_data`. The state's parts (announced keys, the agent key that worked, approvals of `~/.ssh/config`) are written. Then `crates/fido`: `sign` | A1, A8 | vault |
 | A4 | `crates/broker/**`: `way.rs`, `program.rs` with 6.2's rules, `listen.rs`, `handover.rs`, `handed.rs` and what `folder/` shares with it, `MAX_RELAYS`; `crates/fs/src/mark.rs`; `proxy_command` | the `StreamKind` of A1 (text above) | protocol-engineer |
 | A5 | `crates/hostkeys/**`: `verify` with its `sha1` and `host_signature`, `update.rs`, `ssh-rsa` in the order of algorithms. `crates/platform/src/display*`, `x11_display` | – | platform-integration |
 | A6 | `crates/terminal/**` with `set_cell_limit`, `crates/terminal-wire/**` (8.6, the schemes); `crates/sandbox/**`: `SessionKind`, the limits, `HEAVIEST_SSH` (7.3, 10.1) | – (the schemes' values are in DESIGN) | rust-core |

@@ -29,8 +29,8 @@ use crate::file::{Checked, Lock, Place, default_path};
 use crate::path_bytes;
 use crate::schema::{self, MIGRATIONS, MigrateError, SCHEMA_VERSION};
 use crate::values::{
-    ConnectionKey, CredentialUse, MAX_EXPANDED, MAX_RECENT, Overrides, RecentConnection, Switch,
-    TreeRow, TreeState, WindowState,
+    ConnectionKey, CredentialUse, Gone, MAX_EXPANDED, MAX_RECENT, Overrides, RecentConnection,
+    Switch, TreeRow, TreeState, WindowState,
 };
 
 /// How long a handle waits for another one that holds the database locked before it gives up
@@ -970,37 +970,17 @@ impl Store {
     /// and mount), service, host and port, **and the same secret behind the name**. Host names are
     /// compared without regard to ASCII case.
     pub fn is_credential_allowed(&self, asked: &AllowedCredential) -> Result<bool, StateError> {
-        let kept = self.credential_permission(asked.sent())?;
-        Ok(kept.is_some_and(|kept| kept.secret.as_ref() == asked.secret()))
+        self.read(|tx| Ok(is_credential_allowed(tx, asked)?))
     }
 
-    /// What is kept of `sent`, whatever secret it was allowed for. It says nothing about whether it may be
+    /// What `sent` was allowed for last, whatever secret that was. It says nothing about whether it may be
     /// sent ([`Store::is_credential_allowed`]); it is for the question's words: when there is one and it
     /// does not count, the name leads elsewhere now than it did when the user allowed it.
-    pub fn credential_permission(
+    pub fn last_allowed_for(
         &self,
         sent: &SentCredential,
     ) -> Result<Option<CredentialUse>, StateError> {
-        let kept = Kept::of(&sent.credential);
-        let sql = format!(
-            "SELECT allowed_ms, {} FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
-            kept.place(),
-            kept.tables(),
-            kept.condition()
-        );
-        let values = kept.values_with(sent);
-        self.read(|tx| {
-            let found: Option<(i64, Option<Vec<u8>>)> = tx
-                .query_row(&sql, params_from_iter(values.iter()), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()?;
-            Ok(found.map(|(allowed, place)| CredentialUse {
-                sent: sent.clone(),
-                secret: place_from(place),
-                allowed: time(allowed),
-            }))
-        })
+        self.read(|tx| Ok(last_allowed(tx, sent)?))
     }
 
     /// Where `credential` was allowed, by host, then service, then port.
@@ -1050,13 +1030,22 @@ impl Store {
 
     // Forgetting.
 
-    /// Forgets everything kept for one connection (recent use, overrides, approval), when it is
-    /// deleted for good (after its Undo is no longer offered). The tree's rows are kept by path
-    /// and go with the next save of the tree.
-    pub fn forget_connection(&self, key: ConnectionKey) -> Result<(), StateError> {
+    /// Forgets what is kept for one connection, when it is gone. The tree's rows are kept by path and go
+    /// with the next save of the tree.
+    ///
+    /// Its recent use and the user's choices for it go in any case. Its approval, and the mark that one
+    /// was withdrawn, go only when the user deleted it here ([`Gone::DeletedHere`]). When its file only
+    /// vanished they stay: whoever can take the file away could otherwise put it back without the jump
+    /// host or the list of revoked keys, and a connection that was never asked about and has no powers
+    /// opens without a question.
+    pub fn forget_connection(&self, key: ConnectionKey, why: Gone) -> Result<(), StateError> {
+        let tables: &[&str] = match why {
+            Gone::DeletedHere => &["recent", "overrides", "remote_overrides", "approvals"],
+            Gone::Vanished => &["recent", "overrides", "remote_overrides"],
+        };
         self.write_on_disk(|tx| {
             let key = params![source_bytes(key.source), connection_bytes(key.connection)];
-            for table in ["recent", "overrides", "remote_overrides", "approvals"] {
+            for table in tables {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE source = ?1 AND connection = ?2"),
                     key,
@@ -1302,6 +1291,40 @@ pub(crate) fn insert_credential(
         )?;
     }
     Ok(inserted)
+}
+
+/// What is kept of `sent`, whatever secret it was allowed for.
+fn last_allowed(
+    tx: &Transaction<'_>,
+    sent: &SentCredential,
+) -> rusqlite::Result<Option<CredentialUse>> {
+    let kept = Kept::of(&sent.credential);
+    let sql = format!(
+        "SELECT allowed_ms, {} FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
+        kept.place(),
+        kept.tables(),
+        kept.condition()
+    );
+    let values = kept.values_with(sent);
+    let found: Option<(i64, Option<Vec<u8>>)> = tx
+        .query_row(&sql, params_from_iter(values.iter()), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    Ok(found.map(|(allowed, place)| CredentialUse {
+        sent: sent.clone(),
+        secret: place_from(place),
+        allowed: time(allowed),
+    }))
+}
+
+/// Whether exactly this is allowed: this credential for this server, with this secret behind its name.
+pub(crate) fn is_credential_allowed(
+    tx: &Transaction<'_>,
+    asked: &AllowedCredential,
+) -> rusqlite::Result<bool> {
+    let kept = last_allowed(tx, asked.sent())?;
+    Ok(kept.is_some_and(|kept| kept.secret.as_ref() == asked.secret()))
 }
 
 pub(crate) fn delete_credential(

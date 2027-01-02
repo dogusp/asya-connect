@@ -3,7 +3,7 @@
 use std::fmt;
 
 use asya_connect_fs::{FileName, FsError, NameProblem};
-use asya_connect_model::FieldProblem;
+use asya_connect_model::{FieldProblem, NotReady};
 
 /// A value out of its bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -47,6 +47,12 @@ pub enum InvalidValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a setting of the HashiCorp Vault server can't be read")]
 pub struct ServerNotUnderstood;
+
+impl From<ServerNotUnderstood> for NotReady {
+    fn from(_: ServerNotUnderstood) -> Self {
+        Self::ServerNotUnderstood
+    }
+}
 
 /// Why a value in the file is not used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -104,6 +104,9 @@ pub enum InvalidValue {
         crate::MAX_EXPANDED
     )]
     TooManyExpanded,
+    /// The name of a server that is empty, too long or no plain line.
+    #[error("the name of the server cannot be kept")]
+    ServerName,
 }
 
 /// An error of the local state store.

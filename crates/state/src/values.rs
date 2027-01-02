@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use asya_connect_model::{
-    ConnectionId, Host, Port, PowersDigest, SecretPlace, SentCredential, SourceId, WasApproved,
-    is_plain_line,
+    ConfigDigest, ConnectionId, Host, Port, PowersDigest, SecretPlace, SentCredential, SourceId,
+    Standing, WasApproved, is_plain_line,
 };
 use asya_connect_settings::{
     Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, Picture, SchemeName,
@@ -349,33 +349,139 @@ pub struct Approval {
     pub approved: SystemTime,
 }
 
-/// What this computer knows of a connection's powers.
+/// What is kept of a connection's approval ([`crate::Store::approval`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Standing {
-    /// The user approved some.
-    Approved(Approval),
+pub enum KeptApproval {
+    /// The user was never asked about it.
+    Never,
     /// The user took their approval back. Whatever the connection asks for now is asked about, also
     /// when it asks for nothing: what made it safer may be what was taken out since.
     Withdrawn,
+    /// The user approved some.
+    Approved(Approval),
 }
 
-impl Standing {
-    /// What [`asya_connect_model::Powers::approved_by`] and everything else that is asked whether a
-    /// connection is approved gets as its `stored`.
-    pub fn digest(&self) -> PowersDigest {
+impl KeptApproval {
+    /// What everything that decides about the connection is asked with
+    /// ([`asya_connect_model::Powers::approved_by`], [`asya_connect_model::ConnectApprovals::missing`],
+    /// [`asya_connect_model::TypedChange::allowed`], [`crate::Store::keep_allowed`]).
+    pub fn standing(&self) -> Standing {
         match self {
-            Self::Approved(approval) => approval.digest,
-            Self::Withdrawn => PowersDigest::WITHDRAWN,
+            Self::Never => Standing::Never,
+            Self::Withdrawn => Standing::Withdrawn,
+            Self::Approved(approval) => Standing::Approved(approval.digest),
         }
     }
 
-    /// The approval, if it stands.
-    pub fn into_approval(self) -> Option<Approval> {
+    /// The approval that stands, for the editor's card. It decides nothing: that there is none is two
+    /// things ([`KeptApproval::standing`]).
+    pub fn as_approval(&self) -> Option<&Approval> {
         match self {
             Self::Approved(approval) => Some(approval),
-            Self::Withdrawn => None,
+            Self::Never | Self::Withdrawn => None,
         }
     }
+
+    pub(crate) fn into_approval(self) -> Option<Approval> {
+        match self {
+            Self::Approved(approval) => Some(approval),
+            Self::Never | Self::Withdrawn => None,
+        }
+    }
+}
+
+/// Why what is kept of a connection is forgotten ([`crate::Store::forget_connection`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// The user deleted it here, and its Undo is over. A file with this id that comes later is a new
+    /// connection.
+    DeletedHere,
+    /// Its file is not there any more, and nobody said why: another computer deleted it, or somebody
+    /// took it away to put it back changed.
+    Vanished,
+}
+
+/// A server of HashiCorp Vault or OpenBao that the user allowed Asya Connect to sign in to. Local state
+/// alone makes one ([`crate::Store::allow_vault`], [`crate::Store::allowed_vault`]), so whoever signs in
+/// takes this and not a [`VaultServer`], and cannot forget to ask.
+///
+/// It says what was so when it was made. Another window can withdraw it, so it is looked up again before
+/// each sign-in and each renewal, and never kept in its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedVault(VaultServer);
+
+impl AllowedVault {
+    /// Only for what the database answered.
+    pub(crate) fn of(server: &VaultServer) -> Self {
+        Self(server.clone())
+    }
+
+    /// Where to sign in: this address, this namespace, this authority.
+    pub fn server(&self) -> &VaultServer {
+        &self.0
+    }
+}
+
+/// A server of HashiCorp Vault or OpenBao that the user signs in to no more. If they are signed in there,
+/// that ends now: the token is revoked and taken out of the credential store, and what was read with it is
+/// wiped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a sign-in to this server that is open has to end"]
+pub struct WithdrawnVault {
+    server: VaultServer,
+    was_allowed: bool,
+}
+
+impl WithdrawnVault {
+    pub(crate) fn new(server: &VaultServer, was_allowed: bool) -> Self {
+        Self {
+            server: server.clone(),
+            was_allowed,
+        }
+    }
+
+    /// Which.
+    pub fn server(&self) -> &VaultServer {
+        &self.server
+    }
+
+    /// Whether it was allowed until now. A sign-in to it ends also when it was not: another window may
+    /// have withdrawn it before.
+    pub fn was_allowed(&self) -> bool {
+        self.was_allowed
+    }
+
+    /// Whether the sign-in that was made with `open` has to end.
+    pub fn ends(&self, open: &AllowedVault) -> bool {
+        self.server == open.0
+    }
+}
+
+/// A host key that a server announced while its known key was verified (docs/SSH.md section 4.4). It is
+/// not trusted for that: when the server shows it later, the question is a milder one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncedKey {
+    /// The name the server's keys are saved under (`asya_connect_hostkeys::Target::lookup_name`).
+    pub target: String,
+    /// The SHA-256 fingerprint of the announced key.
+    pub fingerprint: [u8; 32],
+    /// The fingerprint of the key that was verified when it was announced. The entry counts only while
+    /// that one is still saved for the target; whoever asks compares it.
+    pub known: [u8; 32],
+    /// When it was announced first.
+    pub announced: SystemTime,
+}
+
+/// A host of the user's own `~/.ssh/config` that they approved with all it does on this computer
+/// (docs/SSH.md section 7.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigApproval {
+    /// The digest of the whole way and its powers. It alone says what is approved.
+    pub digest: ConfigDigest,
+    /// What the user typed for it in quick connect, to show in the list.
+    pub name: String,
+    /// When it was approved.
+    pub approved: SystemTime,
 }
 
 /// A connection opened recently.
@@ -470,6 +576,8 @@ pub enum AllowedItem {
     },
     /// A credential or a certificate for a service, host and port.
     Credential(CredentialUse),
+    /// A host of the user's own `~/.ssh/config`.
+    SshConfig(ConfigApproval),
     /// A server of HashiCorp Vault or OpenBao the user signs in to.
     Vault {
         /// Which.

@@ -26,7 +26,7 @@ use crate::limits::{
 use crate::note_list::NoteList;
 use crate::report::{
     CredentialProblem, CredentialRole, FileNote, ImportedPower, Label, NotCarriedReason, Note,
-    RenameReason, SkipReason, Skipped, Weight,
+    RenameReason, SkipReason, Skipped, TokenProblem, Weight,
 };
 use crate::secret::{FoundSecret, RawSecret, SecretKind, SecretPool};
 use crate::text::{CleanNotes, cut, split_host_port};
@@ -345,6 +345,12 @@ impl Draft {
         if looks_like_secret(command.as_str()) {
             self.note(Note::MayHoldSecret {
                 field: Field::ProxyCommand,
+            });
+        }
+        if let Some(token) = command.unknown_token() {
+            self.note(Note::CommandToken {
+                token: Label::new(&token),
+                problem: TokenProblem::Unknown,
             });
         }
         self.note(Note::ProxyCommandOff);

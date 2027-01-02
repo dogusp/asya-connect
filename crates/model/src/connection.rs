@@ -141,8 +141,12 @@ pub struct SshSettings {
     /// Forward the user's SSH agent. Off by default: the server could use the user's keys while
     /// the session is open.
     pub forward_agent: bool,
-    /// Forward X11 windows. Off by default.
+    /// Forward X11 windows. Off by default. The server's programs are untrusted: they see what is typed
+    /// into their own windows alone.
     pub forward_x11: bool,
+    /// With `forward_x11` only: the server's programs get full access to the screen and the keyboard, as
+    /// with `ssh -Y`. Off by default. Without `forward_x11` it says nothing and no file keeps it.
+    pub x11_full_access: bool,
     /// The tunnels, in the order the editor lists them.
     pub tunnels: Vec<Tunnel>,
     /// A `ProxyCommand` kept from an import; it never runs without the user's approval on their
@@ -566,6 +570,7 @@ impl Connection {
                 push(mine.missed != theirs.missed, Field::KeepAliveCount);
                 push(a.forward_agent != b.forward_agent, Field::ForwardAgent);
                 push(a.forward_x11 != b.forward_x11, Field::ForwardX11);
+                push(a.x11_full_access != b.x11_full_access, Field::X11FullAccess);
                 push(a.tunnels != b.tunnels, Field::Tunnels);
                 push(a.proxy_command != b.proxy_command, Field::ProxyCommand);
                 let (a, b) = (&a.host_keys, &b.host_keys);
@@ -579,6 +584,7 @@ impl Connection {
                     Field::GlobalKnownHosts,
                 );
                 push(a.revoked != b.revoked, Field::RevokedHostKeys);
+                push(a.accept_ssh_rsa != b.accept_ssh_rsa, Field::AcceptSshRsa);
             }
             (Settings::Rdp(a), Settings::Rdp(b)) => {
                 push(a.domain != b.domain, Field::RdpDomain);
@@ -655,6 +661,9 @@ impl Connection {
             (Field::ForwardX11, Settings::Ssh(a), Settings::Ssh(b)) => {
                 a.forward_x11 = b.forward_x11
             }
+            (Field::X11FullAccess, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.x11_full_access = b.x11_full_access
+            }
             (Field::Tunnels | Field::Tunnel { .. }, Settings::Ssh(a), Settings::Ssh(b)) => {
                 a.tunnels = b.tunnels.clone();
             }
@@ -672,6 +681,9 @@ impl Connection {
             }
             (Field::RevokedHostKeys, Settings::Ssh(a), Settings::Ssh(b)) => {
                 a.host_keys.revoked = b.host_keys.revoked.clone();
+            }
+            (Field::AcceptSshRsa, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.host_keys.accept_ssh_rsa = b.host_keys.accept_ssh_rsa
             }
             (Field::RdpDomain, Settings::Rdp(a), Settings::Rdp(b)) => a.domain = b.domain.clone(),
             (Field::RdpCredential, Settings::Rdp(a), Settings::Rdp(b)) => {
@@ -859,7 +871,7 @@ mod tests {
         assert_eq!(s.sign_in, OrFolder::Folder);
         assert_eq!((s.keep_alive.interval(), s.keep_alive.missed()), (30, 3));
         assert!(s.terminal_type.is_none() && s.start_folder.is_none());
-        assert!(!s.forward_agent && !s.forward_x11);
+        assert!(!s.forward_agent && !s.forward_x11 && !s.x11_full_access);
         let rdp = RdpSettings::default();
         assert!(rdp.share.clipboard && rdp.share.sound && !rdp.share.folder);
         assert!(!rdp.share.microphone && !rdp.admin_session && !rdp.require_nla);
@@ -1016,12 +1028,14 @@ mod tests {
             user_known_hosts: Some(Vec::new()),
             global_known_hosts: Some(vec![file("/etc/ssh/team_hosts")]),
             revoked: vec![file("~/.ssh/revoked")],
+            accept_ssh_rsa: true,
         };
         let fields = [
             Field::HostKeyAlias,
             Field::UserKnownHosts,
             Field::GlobalKnownHosts,
             Field::RevokedHostKeys,
+            Field::AcceptSshRsa,
         ];
         assert_eq!(mine.differences(&theirs), fields);
         let mut merged = mine.clone();
@@ -1087,6 +1101,10 @@ mod tests {
                 }),
                 (Field::KeepAliveCount, |c| {
                     ssh_settings(c).keep_alive.missed = 5;
+                }),
+                (Field::ForwardX11, |c| ssh_settings(c).forward_x11 = true),
+                (Field::X11FullAccess, |c| {
+                    ssh_settings(c).x11_full_access = true;
                 }),
             ],
         );

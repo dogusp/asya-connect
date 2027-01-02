@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_model::{
-    AllowedBySaving, AllowedCredential, Connection, ConnectionId, ConnectionIndex, CredentialKind,
-    CredentialName, CredentialService, FieldName, Host, KvPath, LimitsDigest, Name, Port,
-    PowerKind, Powers, PowersDigest, Protocol, ProxyCommand, SecretPlace, SentCredential, Settings,
-    SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultNamespace,
-    VaultRole, VaultSecret, VaultSigner, WasApproved,
+    AllowedBySaving, AllowedCredential, ChosenCredential, ConfigDigest, Connection, ConnectionId,
+    ConnectionIndex, CredentialKind, CredentialName, CredentialService, FieldName, Host, KvPath,
+    LimitsDigest, Name, Port, PowerKind, Powers, PowersDigest, Protocol, ProxyCommand, SecretPlace,
+    SentCredential, Settings, SourceId, Standing, UsedCredential, VaultAddress, VaultCertificate,
+    VaultMount, VaultNamespace, VaultRole, VaultSecret, VaultSigner, WasApproved,
 };
 use asya_connect_sources::{ItemPath, StaysApproved};
 
@@ -67,6 +67,15 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
     ),
     ("allowances", &[("name", "TEXT"), ("allowed_ms", "INTEGER")]),
     (
+        "announced",
+        &[
+            ("target", "TEXT"),
+            ("fingerprint", "BLOB"),
+            ("known", "BLOB"),
+            ("announced_ms", "INTEGER"),
+        ],
+    ),
+    (
         "approvals",
         &[
             ("source", "BLOB"),
@@ -95,6 +104,14 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
             ("host", "TEXT"),
             ("port", "INTEGER"),
             ("allowed_ms", "INTEGER"),
+        ],
+    ),
+    (
+        "config_approvals",
+        &[
+            ("digest", "BLOB"),
+            ("name", "TEXT"),
+            ("approved_ms", "INTEGER"),
         ],
     ),
     (
@@ -302,6 +319,12 @@ fn bounds_are_checked_by_the_schema_too() {
         "INSERT INTO vault_servers (server, namespace, authority, allowed_ms) VALUES ('', '', ?1, 0)",
         "INSERT INTO limits_seen (digest, seen_ms) VALUES (?1, 0)",
         "INSERT INTO agent_successes (host, port, fingerprint, used_ms) VALUES ('a', 22, ?1, 0)",
+        "INSERT INTO announced (target, fingerprint, known, announced_ms)
+         VALUES ('a', zeroblob(32), ?1, 0)",
+        "INSERT INTO announced (target, fingerprint, known, announced_ms)
+         VALUES ('', zeroblob(32), zeroblob(32), 0)",
+        "INSERT INTO config_approvals (digest, name, approved_ms) VALUES (?1, 'a', 0)",
+        "INSERT INTO config_approvals (digest, name, approved_ms) VALUES (zeroblob(32), '', 0)",
     ] {
         let params: &[&dyn rusqlite::ToSql] = if sql.contains("?1") { &[&source] } else { &[] };
         assert!(conn.execute(sql, params).is_err(), "accepted: {sql}");
@@ -511,17 +534,17 @@ fn an_approval_answers_only_for_its_digest_and_can_be_withdrawn() {
     let store = store();
     let key = key();
     assert!(!store.is_approved(key, &digest(1)).unwrap());
-    assert_eq!(store.approval(key).unwrap(), None);
+    assert_eq!(store.approval(key).unwrap(), KeptApproval::Never);
     store.approve(key, &powers(1), at(7)).unwrap();
     assert!(store.is_approved(key, &digest(1)).unwrap());
     assert!(!store.is_approved(key, &digest(2)).unwrap());
     assert_eq!(
         store.approval(key).unwrap(),
-        Some(Standing::Approved(Approval {
+        KeptApproval::Approved(Approval {
             digest: digest(1),
             what: WasApproved::from_bytes(&powers(1).to_bytes()),
             approved: at(7)
-        }))
+        })
     );
     // Approving other powers replaces the approval: the old digest no longer answers.
     store.approve(key, &powers(2), at(8)).unwrap();
@@ -530,7 +553,7 @@ fn an_approval_answers_only_for_its_digest_and_can_be_withdrawn() {
     assert!(store.withdraw(key).unwrap());
     assert!(!store.withdraw(key).unwrap());
     assert!(!store.is_approved(key, &digest(2)).unwrap());
-    assert_eq!(store.approval(key).unwrap(), Some(Standing::Withdrawn));
+    assert_eq!(store.approval(key).unwrap(), KeptApproval::Withdrawn);
 }
 
 /// After a Withdraw somebody takes the jump host or the list of revoked keys out of the file: what is
@@ -541,25 +564,23 @@ fn a_withdrawn_approval_is_not_the_same_as_none() {
     let key = key();
     let mut none = powers(1);
     none.proxy_command = None;
-    let stored = || {
-        store
-            .approval(key)
-            .unwrap()
-            .map(|standing| standing.digest())
-    };
-    assert!(none.approved_by(stored().as_ref()), "nobody was ever asked");
+    let stored = || store.approval(key).unwrap().standing();
+    assert!(none.approved_by(stored()), "nobody was ever asked");
     // There is nothing to withdraw.
     assert!(!store.withdraw(key).unwrap());
-    assert!(none.approved_by(stored().as_ref()));
+    assert!(none.approved_by(stored()));
 
     store.approve(key, &powers(1), at(1)).unwrap();
     let all = store.allowed().unwrap();
     store.withdraw(key).unwrap();
-    assert_eq!(stored(), Some(PowersDigest::WITHDRAWN));
-    assert!(!none.approved_by(stored().as_ref()));
-    assert!(!powers(1).approved_by(stored().as_ref()));
+    assert_eq!(stored(), Standing::Withdrawn);
+    assert!(store.approval(key).unwrap().as_approval().is_none());
+    assert!(!none.approved_by(stored()));
+    assert!(!powers(1).approved_by(stored()));
     assert!(!store.is_approved(key, &none.digest()).unwrap());
-    assert!(!store.is_approved(key, &PowersDigest::WITHDRAWN).unwrap());
+    // Not even by who asks for what stands in the mark's place.
+    let mark = PowersDigest::from_bytes([0; 32]);
+    assert!(!store.is_approved(key, &mark).unwrap());
     assert!(store.allowed().unwrap().is_empty(), "it allows nothing");
     assert_eq!(count(&store, "approved_powers"), 0);
 
@@ -569,11 +590,33 @@ fn a_withdrawn_approval_is_not_the_same_as_none() {
     // An approval takes the mark's place, one of no powers too.
     store.withdraw(key).unwrap();
     store.approve(key, &none, at(2)).unwrap();
-    assert!(none.approved_by(stored().as_ref()));
-    // And it goes with the connection.
+    assert!(none.approved_by(stored()));
+    // It stays when the file only vanished, and goes with a connection that was deleted here.
     store.withdraw(key).unwrap();
-    store.forget_connection(key).unwrap();
-    assert_eq!(stored(), None);
+    store.forget_connection(key, Gone::Vanished).unwrap();
+    assert_eq!(stored(), Standing::Withdrawn);
+    store.forget_connection(key, Gone::DeletedHere).unwrap();
+    assert_eq!(stored(), Standing::Never);
+}
+
+/// Somebody takes the file of an approved connection away and puts it back without its powers.
+#[test]
+fn an_approval_outlives_a_file_that_vanished() {
+    let store = store();
+    let key = key();
+    store.approve(key, &powers(1), at(1)).unwrap();
+    store.record_opened(key, at(1)).unwrap();
+    store.save_overrides(key, &full_overrides()).unwrap();
+    store.save_remote_overrides(key, &full_remote()).unwrap();
+    store.forget_connection(key, Gone::Vanished).unwrap();
+    assert!(store.recent().unwrap().is_empty());
+    assert!(store.overrides(key).unwrap().is_empty());
+    assert!(store.remote_overrides(key).unwrap().is_empty());
+    let standing = store.approval(key).unwrap().standing();
+    assert!(powers(1).approved_by(standing), "it came back as it was");
+    let mut none = powers(1);
+    none.proxy_command = None;
+    assert!(!none.approved_by(standing), "it came back changed");
 }
 
 /// `credential` sent to a service of a host.
@@ -602,6 +645,14 @@ fn entry(n: u8) -> SecretPlace {
 /// What is asked and allowed: a name leads to the first entry.
 fn known(sent: &SentCredential) -> AllowedCredential {
     AllowedCredential::new(sent.clone(), Some(entry(1))).unwrap()
+}
+
+/// [`known`], as a save allows a name that was typed.
+fn typed_name(sent: &SentCredential) -> ChosenCredential {
+    ChosenCredential {
+        allow: known(sent),
+        went_on_from: None,
+    }
 }
 
 fn named(name: &str) -> UsedCredential {
@@ -739,9 +790,29 @@ fn a_permission_is_gone_when_the_name_leads_elsewhere() {
             mount: VaultMount::new("a".repeat(4096)).unwrap(),
             path: KvPath::new("a".repeat(4096)).unwrap(),
             field: FieldName::new("a".repeat(256)).unwrap(),
+            user_field: Some(FieldName::new("a".repeat(256)).unwrap()),
             kind,
         }))
     };
+    let text_of = |user: Option<&str>| {
+        let SecretPlace::HashiCorpVault(mut secret) =
+            place("https://vault.example.org", CredentialKind::Password)
+        else {
+            panic!("a secret of a Vault");
+        };
+        secret.user_field = user.map(|user| FieldName::new(user).unwrap());
+        SecretPlace::HashiCorpVault(secret)
+    };
+    // Every text as long as its type takes it, in characters of four bytes: it fits the column.
+    let longest_place = SecretPlace::HashiCorpVault(Box::new(VaultSecret {
+        server: VaultAddress::new(text(VaultAddress::MAX_CHARS)).unwrap(),
+        namespace: Some(VaultNamespace::new(text(VaultNamespace::MAX_CHARS)).unwrap()),
+        mount: VaultMount::new(text(VaultMount::MAX_CHARS)).unwrap(),
+        path: KvPath::new(text(KvPath::MAX_CHARS)).unwrap(),
+        field: FieldName::new(text(FieldName::MAX_CHARS)).unwrap(),
+        user_field: Some(FieldName::new(text(FieldName::MAX_CHARS)).unwrap()),
+        kind: CredentialKind::Password,
+    }));
     let longest = VaultAddress::MAX_CHARS;
     let places = [
         entry(1),
@@ -753,10 +824,13 @@ fn a_permission_is_gone_when_the_name_leads_elsewhere() {
         place("https://vault.example.org", CredentialKind::Password),
         place(&text(longest), CredentialKind::Password),
         place(&text(longest), CredentialKind::SshKey),
+        text_of(None),
+        text_of(Some("user")),
+        longest_place,
     ];
     let of =
         |place: &SecretPlace| AllowedCredential::new(bank.clone(), Some(place.clone())).unwrap();
-    assert_eq!(store.credential_permission(&bank).unwrap(), None);
+    assert_eq!(store.last_allowed_for(&bank).unwrap(), None);
     for (at_second, allowed) in (1..).zip(&places) {
         store.allow_credential(&of(allowed), at(at_second)).unwrap();
         for asked in &places {
@@ -769,7 +843,7 @@ fn a_permission_is_gone_when_the_name_leads_elsewhere() {
             secret: Some(allowed.clone()),
             allowed: at(at_second),
         };
-        let permission = store.credential_permission(&bank).unwrap();
+        let permission = store.last_allowed_for(&bank).unwrap();
         assert_eq!(permission, Some(kept.clone()));
         let uses = store.credential_uses(&named("bank")).unwrap();
         assert_eq!(uses, [kept]);
@@ -791,7 +865,7 @@ fn a_permission_is_gone_when_the_name_leads_elsewhere() {
         for place in &places {
             assert!(!store.is_credential_allowed(&of(place)).unwrap());
         }
-        let kept = store.credential_permission(&bank).unwrap().unwrap();
+        let kept = store.last_allowed_for(&bank).unwrap().unwrap();
         assert_eq!(kept.secret, None);
     }
 }
@@ -812,10 +886,13 @@ fn a_vault_is_allowed_by_its_address_namespace_and_authority() {
         server("https://vault.example.net", None, None),
     ];
     for allowed in &servers {
-        store.allow_vault(allowed, at(1)).unwrap();
+        assert_eq!(store.allowed_vault(allowed).unwrap(), None);
+        let open = store.allow_vault(allowed, at(1)).unwrap();
+        assert_eq!(open.server(), allowed);
         for asked in &servers {
-            let counts = store.is_vault_allowed(asked).unwrap();
-            assert_eq!(counts, asked == allowed);
+            let found = store.allowed_vault(asked).unwrap();
+            let expected = (asked == allowed).then(|| open.clone());
+            assert_eq!(found, expected);
         }
         let all = store.allowed().unwrap();
         let item = AllowedItem::Vault {
@@ -823,12 +900,23 @@ fn a_vault_is_allowed_by_its_address_namespace_and_authority() {
             allowed: at(1),
         };
         assert_eq!(all, [item]);
-        store.withdraw_all(&all).unwrap();
-        assert!(!store.is_vault_allowed(allowed).unwrap());
+        let withdrawn = store.withdraw_all(&all).unwrap();
+        assert_eq!(withdrawn.len(), 1);
+        assert!(withdrawn[0].was_allowed() && withdrawn[0].ends(&open));
+        assert_eq!(store.allowed_vault(allowed).unwrap(), None);
         store.allow_again(&all).unwrap();
         assert_eq!(store.allowed().unwrap(), all);
-        assert!(store.withdraw_vault(allowed).unwrap());
-        assert!(!store.withdraw_vault(allowed).unwrap());
+        // A sign-in that is open ends, also when another window withdrew it before; one to another
+        // server goes on.
+        for was_allowed in [true, false] {
+            let withdrawn = store.withdraw_vault(allowed).unwrap();
+            assert_eq!(withdrawn.was_allowed(), was_allowed);
+            assert_eq!(withdrawn.server(), allowed);
+            assert!(withdrawn.ends(&open));
+            for other in servers.iter().filter(|other| *other != allowed) {
+                assert!(!withdrawn.ends(&AllowedVault::of(other)));
+            }
+        }
     }
 }
 
@@ -880,7 +968,7 @@ fn questions_that_are_off_are_listed_and_can_be_asked_again() {
     assert_eq!(store.overrides(quiet).unwrap(), own);
     // Also when the connection has no choices of its own any more.
     store.withdraw_all(&all).unwrap();
-    store.forget_connection(quiet).unwrap();
+    store.forget_connection(quiet, Gone::DeletedHere).unwrap();
     store.allow_again(&all).unwrap();
     assert_eq!(store.allowed().unwrap(), all);
 }
@@ -920,7 +1008,7 @@ fn forgetting_a_connection_keeps_its_neighbours() {
         store.save_remote_overrides(key, &full_remote()).unwrap();
         store.approve(key, &powers(3), at(1)).unwrap();
     }
-    store.forget_connection(gone).unwrap();
+    store.forget_connection(gone, Gone::DeletedHere).unwrap();
     assert_eq!(store.overrides(gone).unwrap(), Overrides::default());
     assert!(store.remote_overrides(gone).unwrap().is_empty());
     assert_eq!(count(&store, "approved_powers"), 2);
@@ -1082,7 +1170,7 @@ fn writes_that_make_a_check_stricter_wait_for_the_disk() {
     store.allow_credential(&known(&allowed), at(3)).unwrap();
     store.withdraw_credential(&allowed).unwrap();
     store.record_opened(key, at(4)).unwrap();
-    store.forget_connection(key).unwrap();
+    store.forget_connection(key, Gone::Vanished).unwrap();
     store.forget_source(key.source).unwrap();
     assert_eq!(
         durabilities(&store),
@@ -1105,12 +1193,13 @@ fn what_is_allowed_and_taken_away_waits_for_the_disk_as_it_should() {
     let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
     let mut allowed = AllowedBySaving {
         powers: None,
-        credentials: vec![known(&sent)],
+        credentials: vec![typed_name(&sent)],
     };
-    store.keep_allowed(key(), None, &allowed, at(1)).unwrap();
+    let never = Standing::Never;
+    store.keep_allowed(key(), never, &allowed, at(1)).unwrap();
     allowed.powers = Some(powers(1));
     let typed = key();
-    store.keep_allowed(typed, None, &allowed, at(1)).unwrap();
+    store.keep_allowed(typed, never, &allowed, at(1)).unwrap();
     let stays = StaysApproved {
         connection: typed.connection,
         was: digest(1),
@@ -1121,7 +1210,7 @@ fn what_is_allowed_and_taken_away_waits_for_the_disk_as_it_should() {
     assert_eq!(durabilities(&store), [Committed, OnDisk, OnDisk, OnDisk]);
     // Nothing to keep is no write.
     store
-        .keep_allowed(key(), None, &AllowedBySaving::default(), at(1))
+        .keep_allowed(key(), never, &AllowedBySaving::default(), at(1))
         .unwrap();
     store.approve_all(typed.source, &[], at(1)).unwrap();
     assert!(durabilities(&store).is_empty());
@@ -1200,14 +1289,7 @@ fn an_approval_says_what_it_was_for() {
     let store = store();
     let key = key();
     store.approve(key, &powers(1), at(1)).unwrap();
-    let approval = || {
-        store
-            .approval(key)
-            .unwrap()
-            .unwrap()
-            .into_approval()
-            .unwrap()
-    };
+    let approval = || store.approval(key).unwrap().into_approval().unwrap();
     let was = approval().what.unwrap();
     let change = powers(2).changes_since(&was);
     assert_eq!(change.powers.len(), 1);
@@ -1261,6 +1343,7 @@ fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
     store.approve(connection, &powers(1), at(1)).unwrap();
     store.allow_credential(&known(&credential), at(2)).unwrap();
     store.allow_credential(&known(&role), at(3)).unwrap();
+    store.approve_config(&config(1), "web", at(6)).unwrap();
     store.allow_unencrypted(&host, port, at(4)).unwrap();
     store.allow(Allowance::WeakerIsolation, at(5)).unwrap();
 
@@ -1277,14 +1360,15 @@ fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
         [
             AllowedItem::Connection {
                 key: connection,
-                approval: store
-                    .approval(connection)
-                    .unwrap()
-                    .and_then(Standing::into_approval)
-                    .unwrap(),
+                approval: store.approval(connection).unwrap().into_approval().unwrap(),
             },
             used(credential.clone(), 2),
             used(role.clone(), 3),
+            AllowedItem::SshConfig(ConfigApproval {
+                digest: config(1),
+                name: "web".to_owned(),
+                approved: at(6),
+            }),
             AllowedItem::Unencrypted(UnencryptedServer {
                 host: Host::parse("kiosk.example.org").unwrap(),
                 port,
@@ -1297,8 +1381,10 @@ fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
         ]
     );
 
-    store.withdraw_all(&all).unwrap();
+    let vaults = store.withdraw_all(&all).unwrap();
+    assert!(vaults.is_empty(), "no server of a Vault was among them");
     assert!(store.allowed().unwrap().is_empty());
+    assert!(!store.is_config_approved(&config(1)).unwrap());
     assert!(!store.is_credential_allowed(&known(&role)).unwrap());
     assert!(!store.is_unencrypted_allowed(&host, port).unwrap());
     // Allowed anew for other powers before the Undo: that is newer and stays.
@@ -1323,8 +1409,7 @@ fn an_approval_of_no_powers_is_undone_too() {
     let all = store.allowed().unwrap();
     store.withdraw_all(&all).unwrap();
     store.allow_again(&all).unwrap();
-    let standing = store.approval(key).unwrap().unwrap();
-    let what = standing.into_approval().unwrap().what;
+    let what = store.approval(key).unwrap().into_approval().unwrap().what;
     assert_eq!(what, Some(WasApproved::Nothing));
 }
 
@@ -1335,9 +1420,10 @@ fn what_saving_allowed_is_kept_together() {
     let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
     let allowed = AllowedBySaving {
         powers: Some(powers(1)),
-        credentials: vec![known(&sent)],
+        credentials: vec![typed_name(&sent)],
     };
-    assert!(store.keep_allowed(key, None, &allowed, at(1)).unwrap());
+    let kept = store.keep_allowed(key, Standing::Never, &allowed, at(1));
+    assert!(kept.unwrap());
     assert!(store.is_approved(key, &digest(1)).unwrap());
     assert!(store.is_credential_allowed(&known(&sent)).unwrap());
 }
@@ -1351,14 +1437,14 @@ fn what_went_on_from_an_approval_that_is_gone_is_not_kept() {
     let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
     let allowed = AllowedBySaving {
         powers: Some(powers(2)),
-        credentials: vec![known(&sent)],
+        credentials: vec![typed_name(&sent)],
     };
     store.approve(key, &powers(1), at(1)).unwrap();
     store.withdraw(key).unwrap();
-    for read in [None, Some(digest(1))] {
-        let kept = store.keep_allowed(key, read.as_ref(), &allowed, at(2));
+    for read in [Standing::Never, Standing::Approved(digest(1))] {
+        let kept = store.keep_allowed(key, read, &allowed, at(2));
         assert!(!kept.unwrap());
-        assert_eq!(store.approval(key).unwrap(), Some(Standing::Withdrawn));
+        assert_eq!(store.approval(key).unwrap(), KeptApproval::Withdrawn);
         assert!(!store.is_credential_allowed(&known(&sent)).unwrap());
     }
 
@@ -1378,7 +1464,199 @@ fn what_went_on_from_an_approval_that_is_gone_is_not_kept() {
     assert_eq!(left, [key.connection, another.connection, never.connection]);
     assert!(store.is_approved(same, &digest(2)).unwrap());
     assert!(store.is_approved(another, &digest(3)).unwrap());
-    assert_eq!(store.approval(never).unwrap(), None);
+    assert_eq!(store.approval(never).unwrap(), KeptApproval::Never);
+}
+
+/// The user moved a connection to another host with the name it had. That is allowed only while the name
+/// is for the host before, and for the same secret.
+#[test]
+fn a_permission_goes_on_only_from_one_that_is_still_there() {
+    let to = |host: &str| sent(&named("bank"), CredentialService::Ssh, host, 22);
+    let (before, after) = (to("db.example.org"), to("db2.example.org"));
+    let other = sent(&named("x"), CredentialService::Ssh, "db.example.org", 22);
+    let allowed = AllowedBySaving {
+        powers: Some(powers(1)),
+        credentials: vec![
+            typed_name(&other),
+            ChosenCredential {
+                allow: known(&after),
+                went_on_from: Some(known(&before)),
+            },
+        ],
+    };
+    let changes: [(&str, &dyn Fn(&Store), bool); 4] = [
+        ("still there", &|_| {}, true),
+        (
+            "withdrawn",
+            &|store| assert!(store.withdraw_credential(&before).unwrap()),
+            false,
+        ),
+        (
+            "for another secret",
+            &|store| {
+                let another = AllowedCredential::new(before.clone(), Some(entry(2))).unwrap();
+                store.allow_credential(&another, at(2)).unwrap();
+            },
+            false,
+        ),
+        (
+            "for a secret nobody can read",
+            &|store| {
+                raw(store)
+                    .execute("DELETE FROM credential_places", [])
+                    .unwrap();
+            },
+            false,
+        ),
+    ];
+    for (what, change, kept) in changes {
+        let store = store();
+        let key = key();
+        store.allow_credential(&known(&before), at(1)).unwrap();
+        change(&store);
+        let answer = store.keep_allowed(key, Standing::Never, &allowed, at(3));
+        assert_eq!(answer.unwrap(), kept, "{what}");
+        // All of it or nothing.
+        assert_eq!(store.is_approved(key, &digest(1)).unwrap(), kept, "{what}");
+        for credential in [&after, &other] {
+            let counts = store.is_credential_allowed(&known(credential)).unwrap();
+            assert_eq!(counts, kept, "{what}");
+        }
+    }
+}
+
+fn config(n: u8) -> ConfigDigest {
+    ConfigDigest::from_bytes([n; 32])
+}
+
+#[test]
+fn a_host_of_the_own_ssh_config_is_approved_by_its_digest() {
+    let store = store();
+    assert!(!store.is_config_approved(&config(1)).unwrap());
+    store.approve_config(&config(1), "web", at(1)).unwrap();
+    store.approve_config(&config(2), "db", at(2)).unwrap();
+    assert!(store.is_config_approved(&config(1)).unwrap());
+    assert!(!store.is_config_approved(&config(3)).unwrap());
+    // The file says something else for the name now: what it said before is asked about again.
+    store.approve_config(&config(3), "web", at(3)).unwrap();
+    assert!(!store.is_config_approved(&config(1)).unwrap());
+    assert!(store.is_config_approved(&config(3)).unwrap());
+    // Two names for the same host and powers: approved for both, and listed once.
+    store.approve_config(&config(3), "web-01", at(4)).unwrap();
+    assert!(store.is_config_approved(&config(3)).unwrap());
+    let item = |n, name: &str, second| {
+        AllowedItem::SshConfig(ConfigApproval {
+            digest: config(n),
+            name: name.to_owned(),
+            approved: at(second),
+        })
+    };
+    let all = store.allowed().unwrap();
+    assert_eq!(all, [item(2, "db", 2), item(3, "web-01", 4)]);
+
+    assert!(store.withdraw_config(&config(3)).unwrap());
+    assert!(!store.withdraw_config(&config(3)).unwrap());
+    assert!(!store.is_config_approved(&config(3)).unwrap());
+    // Undo, after another approval under the same name: that one is newer and stays.
+    store.approve_config(&config(4), "web-01", at(5)).unwrap();
+    store.allow_again(&all).unwrap();
+    let now = store.allowed().unwrap();
+    assert_eq!(now, [item(2, "db", 2), item(4, "web-01", 5)]);
+
+    for bad in ["", "a\nb", "a".repeat(1101).as_str()] {
+        let refused = store.approve_config(&config(5), bad, at(6));
+        assert!(matches!(
+            refused,
+            Err(StateError::Invalid(InvalidValue::ServerName))
+        ));
+    }
+    let longest = "a".repeat(1100);
+    store.approve_config(&config(5), &longest, at(6)).unwrap();
+}
+
+#[test]
+fn announced_keys_are_remembered_by_server() {
+    let store = store();
+    let key = |target: &str, print, known, second| AnnouncedKey {
+        target: target.to_owned(),
+        fingerprint: [print; 32],
+        known: [known; 32],
+        announced: at(second),
+    };
+    let (web, other) = ("web.example.org", "[web.example.org]:2222");
+    assert_eq!(store.announced(web, &[1; 32]).unwrap(), None);
+    store.announce(&key(web, 1, 100, 1)).unwrap();
+    store.announce(&key(other, 2, 100, 2)).unwrap();
+    assert_eq!(store.announced(web, &[2; 32]).unwrap(), None);
+    assert_eq!(store.announced(other, &[1; 32]).unwrap(), None);
+    // Announced at every connection: the first date stays.
+    store.announce(&key(web, 1, 100, 9)).unwrap();
+    let found = store.announced(web, &[1; 32]).unwrap();
+    assert_eq!(found, Some(key(web, 1, 100, 1)));
+    // Another key was verified this time: the date is of that one.
+    store.announce(&key(web, 1, 101, 10)).unwrap();
+    let found = store.announced(web, &[1; 32]).unwrap();
+    assert_eq!(found, Some(key(web, 1, 101, 10)));
+    let all = store.all_announced().unwrap();
+    assert_eq!(all, [key(other, 2, 100, 2), key(web, 1, 101, 10)]);
+    assert!(store.allowed().unwrap().is_empty(), "it allows nothing");
+
+    store.forget_announced(web).unwrap();
+    assert_eq!(store.all_announced().unwrap(), [key(other, 2, 100, 2)]);
+    for bad in ["", "a\nb"] {
+        let refused = store.announce(&key(bad, 1, 100, 1));
+        assert!(matches!(
+            refused,
+            Err(StateError::Invalid(InvalidValue::ServerName))
+        ));
+    }
+}
+
+#[test]
+fn a_server_cannot_announce_without_end() {
+    let store = store();
+    let key = |target: &str, print: u8, announced| AnnouncedKey {
+        target: target.to_owned(),
+        fingerprint: [print; 32],
+        known: [0; 32],
+        announced,
+    };
+    store.announce(&key("other", 1, at(0))).unwrap();
+    for print in 1_u8..=16 {
+        let announced = at(print.into());
+        store.announce(&key("web", print, announced)).unwrap();
+    }
+    let prints = || -> Vec<u8> {
+        let all = store.all_announced().unwrap();
+        let of_web = all.iter().filter(|key| key.target == "web");
+        of_web.map(|key| key.fingerprint[0]).collect()
+    };
+    assert_eq!(prints(), (1..=16).collect::<Vec<u8>>());
+    store.announce(&key("web", 17, at(17))).unwrap();
+    assert_eq!(prints(), (2..=17).collect::<Vec<u8>>());
+    // With a clock that went back: it stays, and the oldest goes.
+    store.announce(&key("web", 18, UNIX_EPOCH)).unwrap();
+    assert_eq!(prints()[..3], [18, 3, 4]);
+    assert_eq!(prints().len(), usize::try_from(MAX_ANNOUNCED).unwrap());
+    assert!(store.announced("other", &[1; 32]).unwrap().is_some());
+}
+
+#[test]
+fn what_makes_the_alarm_come_back_waits_for_the_disk() {
+    use crate::store::Durability::{Committed, OnDisk};
+    let store = store();
+    let key = AnnouncedKey {
+        target: "web".to_owned(),
+        fingerprint: [1; 32],
+        known: [2; 32],
+        announced: at(1),
+    };
+    store.announce(&key).unwrap();
+    store.forget_announced("web").unwrap();
+    // It takes the place of what was approved under the name before.
+    store.approve_config(&config(1), "web", at(1)).unwrap();
+    store.withdraw_config(&config(1)).unwrap();
+    assert_eq!(durabilities(&store), [Committed, OnDisk, OnDisk, OnDisk]);
 }
 
 fn limits(command: &str) -> LimitsDigest {

@@ -3,7 +3,9 @@
 //! read from the connection itself, never from what the file or the import helper says about it,
 //! so nothing can be left out of the list.
 
-use asya_connect_model::{Connection, CredentialName, OrFolder, Settings, SshSignIn, VaultRole};
+use asya_connect_model::{
+    Connection, CredentialName, HostKeySettings, OrFolder, Settings, SshSignIn, VaultRole,
+};
 
 use crate::report::{CredentialRole, ImportedPower};
 
@@ -46,9 +48,17 @@ pub(crate) fn powers(connection: &Connection) -> Vec<ImportedPower> {
 pub(crate) fn settings_powers(settings: &Settings) -> Vec<ImportedPower> {
     let all = match settings {
         Settings::Ssh(ssh) => vec![
-            (!ssh.host_keys.is_default(), ImportedPower::HostKeyLookup),
+            (
+                !is_usual_lookup(&ssh.host_keys),
+                ImportedPower::HostKeyLookup,
+            ),
+            (ssh.host_keys.accept_ssh_rsa, ImportedPower::OlderHostKeys),
             (ssh.forward_agent, ImportedPower::AgentForwarding),
             (ssh.forward_x11, ImportedPower::X11Forwarding),
+            (
+                ssh.forward_x11 && ssh.x11_full_access,
+                ImportedPower::FullX11,
+            ),
             (
                 matches!(ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(_))),
                 ImportedPower::KeyFile,
@@ -73,6 +83,16 @@ pub(crate) fn settings_powers(settings: &Settings) -> Vec<ImportedPower> {
     all.into_iter()
         .filter_map(|(on, power)| on.then_some(power))
         .collect()
+}
+
+/// Whether a server's key is looked up as it is without any setting. Which keys are accepted is a power
+/// of its own.
+fn is_usual_lookup(settings: &HostKeySettings) -> bool {
+    HostKeySettings {
+        accept_ssh_rsa: false,
+        ..settings.clone()
+    }
+    .is_default()
 }
 
 /// The credentials `settings` name.
@@ -145,6 +165,8 @@ mod tests {
                 ssh.host_keys.alias = Some(HostKeyAlias::new("other").unwrap());
                 ssh.forward_agent = true;
                 ssh.forward_x11 = true;
+                ssh.x11_full_access = true;
+                ssh.host_keys.accept_ssh_rsa = true;
                 ssh.sign_in = OrFolder::Own(SshSignIn::KeyFile(KeyPath::new("~/.ssh/id").unwrap()));
                 ssh.proxy_command = Some(ProxyCommand::new("nc %h %p").unwrap());
             }
@@ -154,8 +176,10 @@ mod tests {
             [
                 ImportedPower::Jump,
                 ImportedPower::HostKeyLookup,
+                ImportedPower::OlderHostKeys,
                 ImportedPower::AgentForwarding,
                 ImportedPower::X11Forwarding,
+                ImportedPower::FullX11,
                 ImportedPower::KeyFile,
                 ImportedPower::ProxyCommand,
             ]
@@ -217,9 +241,11 @@ mod tests {
                 .powers(SourceId::generate(), &ConnectionIndex::default());
             let expected: Vec<ImportedPower> = [
                 (model.jump.is_some(), ImportedPower::Jump),
-                (!model.host_keys.is_default(), ImportedPower::HostKeyLookup),
+                (!is_usual_lookup(&model.host_keys), ImportedPower::HostKeyLookup),
+                (model.host_keys.accept_ssh_rsa, ImportedPower::OlderHostKeys),
                 (model.forward_agent, ImportedPower::AgentForwarding),
                 (model.forward_x11, ImportedPower::X11Forwarding),
+                (model.x11_full_access, ImportedPower::FullX11),
                 (model.key_file.is_some(), ImportedPower::KeyFile),
                 (model.proxy_command.is_some(), ImportedPower::ProxyCommand),
                 (!model.tunnels.is_empty(), ImportedPower::Tunnels),

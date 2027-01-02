@@ -1,40 +1,47 @@
 //! What the user allowed on this computer, and the one list of it: approvals of powers with what they
-//! were given for, credentials for a server with the secret they stood for, HashiCorp Vault servers,
-//! VNC servers without encryption, what is allowed for everything, questions that are switched off.
-//! Beside it what was told or asked once, and the SSH agent's key a server took last,
-//! which allow nothing.
+//! were given for, credentials for a server with the secret they stood for, hosts of the user's own
+//! `~/.ssh/config`, HashiCorp Vault servers, VNC servers without encryption, what is allowed for
+//! everything, questions that are switched off.
+//! Beside it what was told or asked once, the host keys that servers announced and the SSH agent's key a
+//! server took last, which allow nothing.
 //!
 //! Whatever takes a permission away is on the disk before the call returns. An approval of powers that
-//! is withdrawn leaves a mark ([`PowersDigest::WITHDRAWN`] in its row), as a connection that never had
+//! is withdrawn leaves a mark ([`WITHDRAWN`] in its row), as a connection that never had
 //! one and has no powers opens without a question.
 
 use std::time::SystemTime;
 
 use asya_connect_model::{
-    AllowedBySaving, ConnectionId, CredentialName, Host, LimitsDigest, Port, Powers, PowersDigest,
-    SecretPlace, SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount,
-    VaultNamespace, VaultRole, VaultSigner, WasApproved, canonical_host,
+    AllowedBySaving, ConfigDigest, ConnectionId, CredentialName, Host, LimitsDigest, Port, Powers,
+    PowersDigest, SecretPlace, SourceId, Standing, UsedCredential, VaultAddress, VaultCertificate,
+    VaultMount, VaultNamespace, VaultRole, VaultSigner, WasApproved, canonical_host, is_plain_line,
 };
 use asya_connect_settings::VaultServer;
 use asya_connect_sources::StaysApproved;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, ToSql, Transaction, params};
 
-use crate::error::StateError;
-use crate::schema::MAX_POWERS_BYTES;
+use crate::error::{InvalidValue, StateError};
+use crate::schema::{MAX_NAME_BYTES, MAX_POWERS_BYTES};
 use crate::store::{
     Durability, OnConflict, Store, connection_bytes, delete_credential, insert_credential,
-    kept_path, key_from, millis, path_from, place_from, port_from, sent_from, set_switch,
-    source_bytes, switch_value, time,
+    is_credential_allowed, kept_path, key_from, millis, path_from, place_from, port_from,
+    sent_from, set_switch, source_bytes, switch_value, time,
 };
 use crate::values::{
-    Allowance, AllowedItem, Approval, ConnectionKey, CredentialUse, Once, Standing, Switch,
-    UnencryptedServer,
+    Allowance, AllowedItem, AllowedVault, AnnouncedKey, Approval, ConfigApproval, ConnectionKey,
+    CredentialUse, KeptApproval, Once, Switch, UnencryptedServer, WithdrawnVault,
 };
 
 /// The most sets of certificate limits remembered; the oldest go first, and are told again.
 pub const MAX_LIMITS_SEEN: u32 = 500;
 /// The most servers whose agent key is remembered; the longest unused go first.
 pub const MAX_AGENT_SUCCESSES: u32 = 1000;
+/// The most announced host keys that are kept for one server; the oldest go first.
+pub const MAX_ANNOUNCED: u32 = 16;
+
+/// What stands in the place of a digest after a Withdraw. No powers have it: it would take a preimage of
+/// BLAKE2b-256.
+const WITHDRAWN: [u8; 32] = [0; 32];
 
 impl Store {
     // Approvals of powers.
@@ -71,7 +78,7 @@ impl Store {
             let mut left = Vec::new();
             for stays in approved {
                 let key = ConnectionKey::new(source, stays.connection);
-                if stands(tx, key)? == Some(stays.was) {
+                if stands(tx, key)? == Standing::Approved(stays.was) {
                     approve(tx, key, &stays.powers, at)?;
                 } else {
                     left.push(stays.connection);
@@ -84,13 +91,16 @@ impl Store {
     /// Keeps what saving the connection `key` in our own editor allowed, all or nothing. Called after
     /// the save: a crash between the two leaves a connection that asks.
     ///
-    /// `read` is the digest [`asya_connect_model::TypedChange::allowed`] was asked with. When the
+    /// `read` is the standing that [`asya_connect_model::TypedChange::allowed`] was asked with. When the
     /// connection has another one by now (another window withdrew its approval, or gave one), nothing is
-    /// kept and the answer is `false`: what the save allowed went on from an approval that is gone.
+    /// kept and the answer is `false`: what the save allowed went on from an approval that is gone. The
+    /// same when a permission that one of the credentials went on from
+    /// ([`asya_connect_model::ChosenCredential::went_on_from`]) was withdrawn by now, or is for another
+    /// secret.
     pub fn keep_allowed(
         &self,
         key: ConnectionKey,
-        read: Option<&PowersDigest>,
+        read: Standing,
         allowed: &AllowedBySaving,
         at: SystemTime,
     ) -> Result<bool, StateError> {
@@ -100,14 +110,23 @@ impl Store {
             (Some(_), _) => Durability::OnDisk,
         };
         self.write_with(durability, |tx| {
-            if stands(tx, key)?.as_ref() != read {
+            if stands(tx, key)? != read {
                 return Ok(false);
+            }
+            for from in allowed
+                .credentials
+                .iter()
+                .filter_map(|c| c.went_on_from.as_ref())
+            {
+                if !is_credential_allowed(tx, from)? {
+                    return Ok(false);
+                }
             }
             if let Some(powers) = &allowed.powers {
                 approve(tx, key, powers, at)?;
             }
             for credential in &allowed.credentials {
-                let (sent, secret) = (credential.sent(), credential.secret());
+                let (sent, secret) = (credential.allow.sent(), credential.allow.secret());
                 insert_credential(tx, sent, secret, at, OnConflict::Replace)?;
             }
             Ok(true)
@@ -121,14 +140,12 @@ impl Store {
         key: ConnectionKey,
         digest: &PowersDigest,
     ) -> Result<bool, StateError> {
-        self.read(|tx| Ok(!digest.is_withdrawn() && stands(tx, key)?.as_ref() == Some(digest)))
+        self.read(|tx| Ok(stands(tx, key)? == Standing::Approved(*digest)))
     }
 
-    /// What this computer knows of the connection's powers, whatever they were; `None` when it was
-    /// never asked about any. The editor's card compares the digest with the connection's own, and
-    /// whoever asks whether a connection is approved hands it on as it is ([`Standing::digest`]): a
-    /// withdrawn approval is not none.
-    pub fn approval(&self, key: ConnectionKey) -> Result<Option<Standing>, StateError> {
+    /// What is kept of the connection's approval, whatever it was for. The editor's card shows it, and
+    /// whoever asks whether a connection is approved hands it on as [`KeptApproval::standing`].
+    pub fn approval(&self, key: ConnectionKey) -> Result<KeptApproval, StateError> {
         self.read(|tx| {
             let found = tx
                 .query_row(
@@ -139,10 +156,10 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            Ok(
-                found
-                    .and_then(|(digest, approved, powers)| standing_from(digest, approved, powers)),
-            )
+            Ok(match found {
+                None => KeptApproval::Never,
+                Some((digest, approved, powers)) => kept_approval(digest, approved, powers),
+            })
         })
     }
 
@@ -156,16 +173,21 @@ impl Store {
     // HashiCorp Vault servers.
 
     /// Records that the user signs in to this server, as the settings name it.
-    pub fn allow_vault(&self, server: &VaultServer, at: SystemTime) -> Result<(), StateError> {
+    pub fn allow_vault(
+        &self,
+        server: &VaultServer,
+        at: SystemTime,
+    ) -> Result<AllowedVault, StateError> {
         self.write(|tx| {
             insert_vault(tx, server, at, OnConflict::Replace)?;
-            Ok(())
+            Ok(AllowedVault::of(server))
         })
     }
 
-    /// Whether the user allowed to sign in to this server: this address, this namespace and this
-    /// authority together. If not, they are asked before anything is sent there, with the address shown.
-    pub fn is_vault_allowed(&self, server: &VaultServer) -> Result<bool, StateError> {
+    /// This server to sign in to, when the user allowed it: this address, this namespace and this
+    /// authority together. `None` when they did not: they are asked before anything is sent there, with the
+    /// address shown.
+    pub fn allowed_vault(&self, server: &VaultServer) -> Result<Option<AllowedVault>, StateError> {
         let (address, namespace, authority) = vault_values(server)?;
         self.read(|tx| {
             let found = tx
@@ -173,6 +195,49 @@ impl Store {
                     "SELECT 1 FROM vault_servers
                      WHERE server = ?1 AND namespace = ?2 AND authority = ?3",
                     params![address, namespace, authority],
+                    |_| Ok(AllowedVault::of(server)),
+                )
+                .optional()?;
+            Ok(found)
+        })
+    }
+
+    /// Withdraws [`Store::allow_vault`]. What it returns ends a sign-in to that server that is open.
+    pub fn withdraw_vault(&self, server: &VaultServer) -> Result<WithdrawnVault, StateError> {
+        self.write_on_disk(|tx| delete_vault(tx, server))
+    }
+
+    // Hosts of the user's own ~/.ssh/config.
+
+    /// Records that the user approved what their own `~/.ssh/config` does for the host they typed as
+    /// `name`: the whole way to it and its powers, by `digest`
+    /// (`asya_connect_ssh_config::ResolvedHost::approval_digest`). It takes the place of an earlier
+    /// approval under that name, which was of what the file said before, and waits for the disk.
+    ///
+    /// A Withdraw leaves no mark, unlike one of a saved connection: the file is the user's own.
+    ///
+    /// # Errors
+    /// [`InvalidValue::ServerName`] for a name that is empty, longer than 1,100 bytes or no plain line.
+    pub fn approve_config(
+        &self,
+        digest: &ConfigDigest,
+        name: &str,
+        at: SystemTime,
+    ) -> Result<(), StateError> {
+        check_name(name)?;
+        self.write_on_disk(|tx| {
+            insert_config(tx, digest, name, at, OnConflict::Replace)?;
+            Ok(())
+        })
+    }
+
+    /// Whether the user approved exactly this.
+    pub fn is_config_approved(&self, digest: &ConfigDigest) -> Result<bool, StateError> {
+        self.read(|tx| {
+            let found = tx
+                .query_row(
+                    "SELECT 1 FROM config_approvals WHERE digest = ?1",
+                    [digest.as_bytes().as_slice()],
                     |_| Ok(()),
                 )
                 .optional()?;
@@ -180,9 +245,9 @@ impl Store {
         })
     }
 
-    /// Withdraws [`Store::allow_vault`]. Returns whether it was allowed.
-    pub fn withdraw_vault(&self, server: &VaultServer) -> Result<bool, StateError> {
-        self.write_on_disk(|tx| delete_vault(tx, server))
+    /// Withdraws [`Store::approve_config`]. Returns whether it was approved.
+    pub fn withdraw_config(&self, digest: &ConfigDigest) -> Result<bool, StateError> {
+        self.write_on_disk(|tx| Ok(delete_config(tx, digest)?))
     }
 
     // VNC servers without encryption.
@@ -252,8 +317,8 @@ impl Store {
     // The list of it all.
 
     /// Everything that is allowed on this computer, as it is at one moment: connections, then
-    /// credentials by name and certificates by role, then HashiCorp Vault and VNC servers, then what is
-    /// allowed for everything and the questions that are switched off. An approval that was withdrawn is
+    /// credentials by name and certificates by role, then hosts of `~/.ssh/config` by the name that was
+    /// typed, then HashiCorp Vault and VNC servers, then what is allowed for everything and the questions that are switched off. An approval that was withdrawn is
     /// not among them. Keys of known servers and pinned certificates are not here (`crates/hostkeys`).
     pub fn allowed(&self) -> Result<Vec<AllowedItem>, StateError> {
         self.read(|tx| {
@@ -261,6 +326,7 @@ impl Store {
             list_approvals(tx, &mut all)?;
             list_credentials(tx, &mut all)?;
             list_certificates(tx, &mut all)?;
+            list_configs(tx, &mut all)?;
             list_vaults(tx, &mut all)?;
             list_unencrypted(tx, &mut all)?;
             for what in Allowance::ALL {
@@ -282,9 +348,11 @@ impl Store {
     }
 
     /// Withdraws these, all or none. What was not allowed any more is passed over. An approval of a
-    /// connection is withdrawn whatever it is for by now.
-    pub fn withdraw_all(&self, items: &[AllowedItem]) -> Result<(), StateError> {
+    /// connection is withdrawn whatever it is for by now. What it returns ends the sign-ins that are open
+    /// to those servers of HashiCorp Vault.
+    pub fn withdraw_all(&self, items: &[AllowedItem]) -> Result<Vec<WithdrawnVault>, StateError> {
         self.write_on_disk(|tx| {
+            let mut vaults = Vec::new();
             for item in items {
                 match item {
                     AllowedItem::Connection { key, .. } => withdraw(tx, *key)?,
@@ -292,14 +360,20 @@ impl Store {
                     AllowedItem::Unencrypted(server) => {
                         withdraw_unencrypted(tx, &server.host, server.port)?
                     }
-                    AllowedItem::Vault { server, .. } => delete_vault(tx, server)?,
+                    AllowedItem::SshConfig(config) => delete_config(tx, &config.digest)?,
+                    AllowedItem::Vault { server, .. } => {
+                        let withdrawn = delete_vault(tx, server)?;
+                        let was = withdrawn.was_allowed();
+                        vaults.push(withdrawn);
+                        was
+                    }
                     AllowedItem::General { what, .. } => delete_allowance(tx, *what)?,
                     AllowedItem::QuestionOff { switch, connection } => {
                         ask(tx, *switch, *connection, true)?
                     }
                 };
             }
-            Ok(())
+            Ok(vaults)
         })
     }
 
@@ -319,6 +393,10 @@ impl Store {
                     AllowedItem::Credential(used) => {
                         let (secret, at) = (used.secret.as_ref(), used.allowed);
                         insert_credential(tx, &used.sent, secret, at, OnConflict::Keep)?
+                    }
+                    AllowedItem::SshConfig(config) => {
+                        let (name, at) = (config.name.as_str(), config.approved);
+                        insert_config(tx, &config.digest, name, at, OnConflict::Keep)?
                     }
                     AllowedItem::Vault { server, allowed } => {
                         insert_vault(tx, server, *allowed, OnConflict::Keep)?
@@ -396,6 +474,73 @@ impl Store {
                 "INSERT OR IGNORE INTO asked_once (name, asked_ms) VALUES (?1, ?2)",
                 params![once.name(), millis(at)],
             )?;
+            Ok(())
+        })
+    }
+
+    // Host keys that servers announced.
+
+    /// Remembers that a server whose key was verified announced this one, and proved that it has it
+    /// (docs/SSH.md section 4.4). The date of the first time stays, unless another key was verified then.
+    /// At most [`MAX_ANNOUNCED`] are kept for a server; the oldest goes.
+    ///
+    /// # Errors
+    /// [`InvalidValue::ServerName`] for a target that is empty, longer than 1,100 bytes or no plain line.
+    pub fn announce(&self, key: &AnnouncedKey) -> Result<(), StateError> {
+        check_name(&key.target)?;
+        self.write(|tx| {
+            let fingerprint = key.fingerprint.as_slice();
+            tx.execute(
+                "INSERT INTO announced (target, fingerprint, known, announced_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (target, fingerprint)
+                 DO UPDATE SET known = excluded.known, announced_ms = excluded.announced_ms
+                 WHERE known <> excluded.known",
+                params![
+                    key.target,
+                    fingerprint,
+                    key.known.as_slice(),
+                    millis(key.announced)
+                ],
+            )?;
+            // This one stays even when the clock went back.
+            tx.execute(
+                "DELETE FROM announced WHERE target = ?1 AND fingerprint <> ?2
+                 AND fingerprint NOT IN
+                 (SELECT fingerprint FROM announced WHERE target = ?1 AND fingerprint <> ?2
+                  ORDER BY announced_ms DESC, fingerprint LIMIT ?3)",
+                params![key.target, fingerprint, MAX_ANNOUNCED - 1],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The key with this fingerprint, when this server announced it.
+    pub fn announced(
+        &self,
+        target: &str,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<AnnouncedKey>, StateError> {
+        let all = self.read(|tx| {
+            list_announced(
+                tx,
+                "WHERE target = ?1 AND fingerprint = ?2",
+                params![target, fingerprint.as_slice()],
+            )
+        })?;
+        Ok(all.into_iter().next())
+    }
+
+    /// Every announced key, by server and then by date, for the list of server keys.
+    pub fn all_announced(&self) -> Result<Vec<AnnouncedKey>, StateError> {
+        self.read(|tx| list_announced(tx, "", params![]))
+    }
+
+    /// Forgets what this server announced, when its saved key was forgotten or replaced and after an
+    /// announced one was saved. Waits for the disk: from then on the alarm is given again.
+    pub fn forget_announced(&self, target: &str) -> Result<(), StateError> {
+        self.write_on_disk(|tx| {
+            tx.execute("DELETE FROM announced WHERE target = ?1", [target])?;
             Ok(())
         })
     }
@@ -478,7 +623,7 @@ fn insert_approval(
             source,
             connection,
             conflict == OnConflict::Replace,
-            PowersDigest::WITHDRAWN.as_bytes().as_slice()
+            WITHDRAWN.as_slice()
         ],
     )?;
     let inserted = tx.execute(
@@ -504,17 +649,13 @@ fn withdraw(tx: &Transaction<'_>, key: ConnectionKey) -> rusqlite::Result<bool> 
     )?;
     let withdrawn = tx.execute(
         "UPDATE approvals SET digest = ?3 WHERE source = ?1 AND connection = ?2 AND digest <> ?3",
-        params![
-            source,
-            connection,
-            PowersDigest::WITHDRAWN.as_bytes().as_slice()
-        ],
+        params![source, connection, WITHDRAWN.as_slice()],
     )?;
     Ok(withdrawn > 0)
 }
 
-/// The digest that is kept for a connection, the mark of a Withdraw too.
-fn stands(tx: &Transaction<'_>, key: ConnectionKey) -> rusqlite::Result<Option<PowersDigest>> {
+/// What is kept of a connection's approval.
+fn stands(tx: &Transaction<'_>, key: ConnectionKey) -> rusqlite::Result<Standing> {
     let digest: Option<Vec<u8>> = tx
         .query_row(
             "SELECT digest FROM approvals WHERE source = ?1 AND connection = ?2",
@@ -522,24 +663,106 @@ fn stands(tx: &Transaction<'_>, key: ConnectionKey) -> rusqlite::Result<Option<P
             |row| row.get(0),
         )
         .optional()?;
-    Ok(digest
-        .and_then(|digest| digest.try_into().ok())
-        .map(PowersDigest::from_bytes))
+    Ok(digest.map_or(Standing::Never, standing_from))
+}
+
+/// What a kept digest says: the mark is a Withdraw, and so is what is no digest, which approves nothing
+/// either and is not "never asked".
+fn standing_from(digest: Vec<u8>) -> Standing {
+    match <[u8; 32]>::try_from(digest) {
+        Ok(digest) if digest != WITHDRAWN => Standing::Approved(PowersDigest::from_bytes(digest)),
+        _ => Standing::Withdrawn,
+    }
 }
 
 /// What was kept for a connection. What an approval was for counts only when it has the digest:
 /// otherwise somebody else wrote it.
-fn standing_from(digest: Vec<u8>, approved: i64, powers: Option<Vec<u8>>) -> Option<Standing> {
-    let digest = PowersDigest::from_bytes(digest.try_into().ok()?);
-    if digest.is_withdrawn() {
-        return Some(Standing::Withdrawn);
-    }
+fn kept_approval(digest: Vec<u8>, approved: i64, powers: Option<Vec<u8>>) -> KeptApproval {
+    let digest = match standing_from(digest) {
+        Standing::Approved(digest) => digest,
+        Standing::Withdrawn => return KeptApproval::Withdrawn,
+        Standing::Never => return KeptApproval::Never,
+    };
     let what = powers.and_then(|bytes| WasApproved::from_bytes(&bytes));
-    Some(Standing::Approved(Approval {
+    KeptApproval::Approved(Approval {
         digest,
         what: what.filter(|what| what.digest() == digest),
         approved: time(approved),
-    }))
+    })
+}
+
+/// Names that are kept as they were given: one plain line that fits its column.
+fn check_name(name: &str) -> Result<(), StateError> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || !is_plain_line(name) {
+        return Err(StateError::Invalid(InvalidValue::ServerName));
+    }
+    Ok(())
+}
+
+fn insert_config(
+    tx: &Transaction<'_>,
+    digest: &ConfigDigest,
+    name: &str,
+    at: SystemTime,
+    conflict: OnConflict,
+) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "{} INTO config_approvals (digest, name, approved_ms) VALUES (?1, ?2, ?3)",
+        conflict.sql()
+    );
+    let values = params![digest.as_bytes().as_slice(), name, millis(at)];
+    Ok(tx.execute(&sql, values)? > 0)
+}
+
+fn delete_config(tx: &Transaction<'_>, digest: &ConfigDigest) -> rusqlite::Result<bool> {
+    let removed = tx.execute(
+        "DELETE FROM config_approvals WHERE digest = ?1",
+        [digest.as_bytes().as_slice()],
+    )?;
+    Ok(removed > 0)
+}
+
+fn list_configs(tx: &Transaction<'_>, all: &mut Vec<AllowedItem>) -> rusqlite::Result<()> {
+    let mut statement =
+        tx.prepare("SELECT digest, name, approved_ms FROM config_approvals ORDER BY name")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let digest: Vec<u8> = row.get(0)?;
+        if let Ok(digest) = digest.try_into() {
+            all.push(AllowedItem::SshConfig(ConfigApproval {
+                digest: ConfigDigest::from_bytes(digest),
+                name: row.get(1)?,
+                approved: time(row.get(2)?),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// The announced keys that `condition`, which is ours, leaves.
+fn list_announced(
+    tx: &Transaction<'_>,
+    condition: &str,
+    values: &[&dyn ToSql],
+) -> Result<Vec<AnnouncedKey>, StateError> {
+    let mut statement = tx.prepare(&format!(
+        "SELECT target, fingerprint, known, announced_ms FROM announced {condition}
+         ORDER BY target, announced_ms, fingerprint"
+    ))?;
+    let mut rows = statement.query(values)?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (fingerprint, known): (Vec<u8>, Vec<u8>) = (row.get(1)?, row.get(2)?);
+        if let (Ok(fingerprint), Ok(known)) = (fingerprint.try_into(), known.try_into()) {
+            all.push(AnnouncedKey {
+                target: row.get(0)?,
+                fingerprint,
+                known,
+                announced: time(row.get(3)?),
+            });
+        }
+    }
+    Ok(all)
 }
 
 /// A server of HashiCorp Vault as it is kept: nothing in the place of a namespace is none, and in the
@@ -568,13 +791,13 @@ fn insert_vault(
     Ok(tx.execute(&sql, params![address, namespace, authority, millis(at)])? > 0)
 }
 
-fn delete_vault(tx: &Transaction<'_>, server: &VaultServer) -> Result<bool, StateError> {
+fn delete_vault(tx: &Transaction<'_>, server: &VaultServer) -> Result<WithdrawnVault, StateError> {
     let (address, namespace, authority) = vault_values(server)?;
     let removed = tx.execute(
         "DELETE FROM vault_servers WHERE server = ?1 AND namespace = ?2 AND authority = ?3",
         params![address, namespace, authority],
     )?;
-    Ok(removed > 0)
+    Ok(WithdrawnVault::new(server, removed > 0))
 }
 
 /// Switches a question on or off, for everything or for one connection.
@@ -655,8 +878,7 @@ fn list_approvals(tx: &Transaction<'_>, all: &mut Vec<AllowedItem>) -> rusqlite:
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let (source, connection): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
-        let standing = standing_from(row.get(2)?, row.get(3)?, row.get(4)?);
-        let approval = standing.and_then(Standing::into_approval);
+        let approval = kept_approval(row.get(2)?, row.get(3)?, row.get(4)?).into_approval();
         if let (Some(key), Some(approval)) = (key_from(&source, &connection), approval) {
             all.push(AllowedItem::Connection { key, approval });
         }

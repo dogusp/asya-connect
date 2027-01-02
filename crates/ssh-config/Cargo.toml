@@ -23,6 +23,7 @@ fuzzing = []
 # same function the known-hosts check uses, so both agree on the name.
 asya-connect-hostkeys = { path = "../hostkeys" }
 # Where an ssh-agent may be (`AgentPath`): the one rule about paths that lead to another computer.
+# The forwardings as tunnels, and the digest an approval of `~/.ssh/config` is kept under.
 asya-connect-model = { path = "../model" }
 # `%C`: the SHA-1 of `%l%h%p%r%j`, in hex, as OpenSSH computes it.
 sha1.workspace = true

@@ -7,7 +7,8 @@
 //! changed" where nothing did. A jump host is a connection of its own, so every hop has its own.
 //!
 //! They are also powers ([`crate::Powers`]): an alias lets another host's saved key vouch for
-//! this server, and the files decide which keys are trusted and which are revoked. The files are
+//! this server, the files decide which keys are trusted and which are revoked, and `accept_ssh_rsa`
+//! takes a weaker proof. The files are
 //! only read; a key the user trusts goes into Asya Connect's own file, which is always read too.
 
 use crate::error::{Field, FieldError, FieldProblem};
@@ -33,6 +34,9 @@ pub struct HostKeySettings {
     /// `RevokedHostKeys`: revocation files; none by default. One that cannot be read stops the
     /// connection, as in OpenSSH.
     pub revoked: Vec<HostKeyFile>,
+    /// Take a server that has only an `ssh-rsa` host key, which it proves with SHA-1 (docs/SSH.md
+    /// section 4.3). Off by default. The key is checked as every other is.
+    pub accept_ssh_rsa: bool,
 }
 
 impl HostKeySettings {
@@ -43,6 +47,7 @@ impl HostKeySettings {
             && self.user_known_hosts.is_none()
             && self.global_known_hosts.is_none()
             && self.revoked.is_empty()
+            && !self.accept_ssh_rsa
     }
 
     /// The bounds of the three lists: at most [`MAX_HOST_KEY_FILES`] files each and
@@ -103,6 +108,11 @@ mod tests {
         };
         assert!(!none.is_default(), "no file at all is a setting");
         assert!(none.check().is_empty());
+        let older = HostKeySettings {
+            accept_ssh_rsa: true,
+            ..HostKeySettings::default()
+        };
+        assert!(!older.is_default() && older.check().is_empty());
     }
 
     #[test]
@@ -110,8 +120,7 @@ mod tests {
         let mut settings = HostKeySettings {
             user_known_hosts: Some(files(MAX_HOST_KEY_FILES, 32)),
             global_known_hosts: Some(files(1, 1024)),
-            revoked: Vec::new(),
-            alias: None,
+            ..HostKeySettings::default()
         };
         assert!(settings.check().is_empty(), "exactly the limits");
         settings.revoked = files(1, 2);

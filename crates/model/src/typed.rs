@@ -35,7 +35,9 @@
 //!
 //! **A credential is allowed with what its name leads to** ([`AllowedCredential`]), so whoever asks
 //! [`TypedChange::allowed`] says that too. While the vault is locked nobody knows it: then nothing is
-//! allowed by saving, and the first connect asks.
+//! allowed by saving, and the first connect asks. One that is allowed because it was allowed somewhere
+//! else says so ([`ChosenCredential::went_on_from`]), as the user may have taken that back by the time
+//! it is kept.
 //!
 //! **Saved first, allowed after.** The save is on the disk when its `TypedChange` exists, and what it
 //! allowed is written into local state by a second step. A crash between the two leaves a connection
@@ -47,9 +49,9 @@ use crate::folder::Folder;
 use crate::id::SourceId;
 use crate::jump::ConnectionIndex;
 use crate::powers::{
-    CredentialSend, CredentialService, Powers, PowersDigest, SentCredential, VaultSigner,
+    CredentialSend, CredentialService, Powers, SentCredential, Standing, VaultSigner,
 };
-use crate::secret_place::AllowedCredential;
+use crate::secret_place::{AllowedCredential, Permission};
 
 /// A connection saved in the editor, with what its file and its folders said at that moment (the
 /// module's documentation).
@@ -80,7 +82,17 @@ pub struct AllowedBySaving {
     /// none, after the user removed the last. `None`: the approval it has, if any, stays as it is.
     pub powers: Option<Powers>,
     /// The credentials and the Vault roles the user chose for these services, hosts and ports.
-    pub credentials: Vec<AllowedCredential>,
+    pub credentials: Vec<ChosenCredential>,
+}
+
+/// A credential that saving allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenCredential {
+    /// What is allowed.
+    pub allow: AllowedCredential,
+    /// The permission it goes on from, when the user did not type the name but took it to another host
+    /// or service. It is allowed only while this one is. `None` for a name that was typed.
+    pub went_on_from: Option<AllowedCredential>,
 }
 
 impl TypedChange {
@@ -111,25 +123,24 @@ impl TypedChange {
     }
 
     /// What saving this connection of `source` allowed. `index` holds the connections of every open
-    /// source, `stored` is the digest of the approval the connection has on this computer, whatever
-    /// it was given for, `signer` is the Vault the user has set up for SSH certificates, if any, and
-    /// `allowed` says whether a credential is allowed already. `permission` gives a credential with the
-    /// secret its name leads to now, or `None` when that is not known or there is none to keep
-    /// (`asya_connect_credentials::Places::to_allow`): then it is not allowed by saving.
+    /// source, `standing` is what this computer knows of the connection's approval, whatever it was
+    /// given for, and `signer` is the Vault the user has set up for SSH certificates, if any. `lookup`
+    /// and `allowed` are as in [`crate::ConnectApprovals::missing`]; what is not known is not allowed by
+    /// saving.
     ///
     /// A role typed while no Vault is set up is not allowed by it, as nobody can say whose role it
     /// is: it is asked about at the first connect.
     ///
     /// # Errors
-    /// What `allowed` could not find out: then nothing was allowed by saving.
+    /// What `lookup` or `allowed` could not find out: then nothing was allowed by saving.
     pub fn allowed<E>(
         &self,
         source: SourceId,
         index: &ConnectionIndex<'_>,
-        stored: Option<&PowersDigest>,
+        standing: Standing,
         signer: Option<&VaultSigner>,
-        allowed: impl Fn(&SentCredential) -> Result<bool, E>,
-        permission: impl Fn(&SentCredential) -> Option<AllowedCredential>,
+        lookup: impl Fn(&SentCredential) -> Result<Permission, E>,
+        allowed: impl Fn(&AllowedCredential) -> Result<bool, E>,
     ) -> Result<AllowedBySaving, E> {
         let above: Vec<FolderAbove<'_>> = self
             .folders
@@ -148,10 +159,10 @@ impl TypedChange {
         let after = self.after.effective(&above);
         let powers = after.powers(source, index);
         let typed = match &before {
-            None => stored.is_none() && inherits_nothing(&after),
+            None => standing == Standing::Never && inherits_nothing(&after),
             Some(before) => {
                 let had = before.powers(source, index);
-                had.approved_by(stored) && inherits_only_approved(before, &had, &after)
+                had.approved_by(standing) && inherits_only_approved(before, &had, &after)
             }
         };
         let mut credentials = Vec::new();
@@ -160,12 +171,27 @@ impl TypedChange {
             None => Vec::new(),
         };
         for send in after.credentials(source, signer).unwrap_or_default() {
-            if is_chosen(before.as_ref(), &sent_before, &after, &send, &allowed)? {
-                credentials.extend(permission(&send.sent));
+            let went_on_from = |had: &SentCredential| -> Result<Option<AllowedCredential>, E> {
+                match lookup(had)? {
+                    Permission::Needed(had) => Ok(allowed(&had)?.then_some(had)),
+                    Permission::NotNeeded | Permission::NotKnown(_) => Ok(None),
+                }
+            };
+            let went_on_from =
+                match chosen(before.as_ref(), &sent_before, &after, &send, went_on_from)? {
+                    Chosen::No => continue,
+                    Chosen::Typed => None,
+                    Chosen::WentOn(had) => Some(had),
+                };
+            if let Permission::Needed(allow) = lookup(&send.sent)? {
+                credentials.push(ChosenCredential {
+                    allow,
+                    went_on_from,
+                });
             }
         }
         Ok(AllowedBySaving {
-            powers: (typed && !powers.approved_by(stored)).then_some(powers),
+            powers: (typed && !powers.approved_by(standing)).then_some(powers),
             credentials,
         })
     }
@@ -211,21 +237,21 @@ impl TypedFolder {
     /// What it does to a connection of `source` below the folder. `before` and `after` are the
     /// connection with [`TypedFolder::before`] and [`TypedFolder::after`] themselves in the folder's
     /// place, and everything else the same: what a copy of them gives counts as another folder's, and
-    /// asks. `index` and `stored` are as in [`TypedChange::allowed`].
+    /// asks. `index` and `standing` are as in [`TypedChange::allowed`].
     pub fn on(
         &self,
         before: &Effective<'_>,
         after: &Effective<'_>,
         source: SourceId,
         index: &ConnectionIndex<'_>,
-        stored: Option<&PowersDigest>,
+        standing: Standing,
     ) -> ByFolder {
         let (had, has) = (before.powers(source, index), after.powers(source, index));
-        if had.digest() == has.digest() || has.approved_by(stored) {
+        if had.digest() == has.digest() || has.approved_by(standing) {
             return ByFolder::Same;
         }
         // Without powers there was nothing to approve: neither its host nor its user name was.
-        let was_approved = !had.is_empty() && had.approved_by(stored);
+        let was_approved = !had.is_empty() && had.approved_by(standing);
         if was_approved && gets_only_typed(&self.after, before, after) {
             ByFolder::Approved(Box::new(has))
         } else {
@@ -287,28 +313,38 @@ fn inherits_only_approved(before: &Effective<'_>, had: &Powers, after: &Effectiv
         && (!is_inherited(&jump) || jump.value == before.jump().value)
 }
 
+/// Whether the user chose a credential for where it goes.
+enum Chosen {
+    No,
+    /// They typed its name, or where it goes, with nothing there before.
+    Typed,
+    /// It was named already, and this was allowed: they took it elsewhere.
+    WentOn(AllowedCredential),
+}
+
 /// Whether the user chose the credential of `send`, one that `after` sends, for where it goes.
-/// `sent_before` is what `before` sent.
-fn is_chosen<E>(
+/// `sent_before` is what `before` sent, and `allowed` gives the permission of one of those, if it has
+/// one.
+fn chosen<E>(
     before: Option<&Effective<'_>>,
     sent_before: &[CredentialSend<'_>],
     after: &Effective<'_>,
     send: &CredentialSend<'_>,
-    allowed: impl Fn(&SentCredential) -> Result<bool, E>,
-) -> Result<bool, E> {
+    allowed: impl Fn(&SentCredential) -> Result<Option<AllowedCredential>, E>,
+) -> Result<Chosen, E> {
     if send.from != Origin::Connection {
-        return Ok(false);
+        return Ok(Chosen::No);
     }
     let Some(before) = before else {
-        return Ok(true);
+        return Ok(Chosen::Typed);
     };
     // It was named already, by whoever wrote the file: the user only changed where it goes, the
     // protocol, or something else. That it may be sent is what they said of it before, if they did.
     let mut named = false;
     for had in sent_before {
         if had.from == Origin::Connection && had.sent.credential == send.sent.credential {
-            if allowed(&had.sent)? {
-                return Ok(true);
+            if let Some(had) = allowed(&had.sent)? {
+                return Ok(Chosen::WentOn(had));
             }
             named = true;
         }
@@ -316,7 +352,10 @@ fn is_chosen<E>(
     // A gateway gets the connection's credential without a word. One that was there already was not
     // typed with it.
     let to_gateway = send.sent.service == CredentialService::RdpGateway;
-    Ok(!named && (!to_gateway || gateway(before) != gateway(after)))
+    if named || (to_gateway && gateway(before) == gateway(after)) {
+        return Ok(Chosen::No);
+    }
+    Ok(Chosen::Typed)
 }
 
 fn gateway<'a>(connection: &Effective<'a>) -> Option<&'a RdpGateway> {
@@ -335,8 +374,8 @@ mod tests {
     use crate::effective::{FolderDefaults, OrFolder};
     use crate::host::Host;
     use crate::id::ConnectionId;
-    use crate::powers::UsedCredential;
-    use crate::secret_place::{CredentialKind, SecretPlace};
+    use crate::powers::{PowersDigest, UsedCredential};
+    use crate::secret_place::{CredentialKind, NotReady, SecretPlace};
     use crate::text::{
         CredentialName, KeyPath, Name, ProxyCommand, UserName, VaultAddress, VaultMount, VaultRole,
     };
@@ -401,16 +440,20 @@ mod tests {
             .digest()
     }
 
-    fn powers(change: &TypedChange, stored: Option<PowersDigest>) -> Option<PowersDigest> {
-        let none = |_: &SentCredential| Ok::<_, Infallible>(false);
+    /// What saving approved, when `approved` was before and nothing was withdrawn.
+    fn powers(change: &TypedChange, approved: Option<PowersDigest>) -> Option<PowersDigest> {
+        powers_after(change, approved.map_or(Standing::Never, Standing::Approved))
+    }
+
+    fn powers_after(change: &TypedChange, standing: Standing) -> Option<PowersDigest> {
         change
             .allowed(
                 source(),
                 &ConnectionIndex::default(),
-                stored.as_ref(),
+                standing,
                 None,
-                none,
-                permission,
+                lookup,
+                |_| Ok(false),
             )
             .unwrap()
             .powers
@@ -418,13 +461,17 @@ mod tests {
     }
 
     /// Every name leads to an entry of the vault.
-    fn permission(sent: &SentCredential) -> Option<AllowedCredential> {
+    fn lookup(sent: &SentCredential) -> Result<Permission, Infallible> {
+        Ok(Permission::Needed(known(sent)))
+    }
+
+    fn known(sent: &SentCredential) -> AllowedCredential {
         let kind = CredentialKind::Password;
         let secret = SecretPlace::Own {
             entry: [7; 16],
             kind,
         };
-        AllowedCredential::new(sent.clone(), Some(secret))
+        AllowedCredential::new(sent.clone(), Some(secret)).unwrap()
     }
 
     fn edited(before: &Connection, after: &Connection, folders: &[Option<Folder>]) -> TypedChange {
@@ -567,10 +614,10 @@ mod tests {
             .allowed(
                 source(),
                 &ConnectionIndex::default(),
+                Standing::Never,
                 None,
-                None,
-                |_| Ok::<_, Infallible>(true),
-                permission,
+                lookup,
+                |_| Ok(true),
             )
             .unwrap();
         assert_eq!(allowed, AllowedBySaving::default());
@@ -586,20 +633,25 @@ mod tests {
             .allowed(
                 source(),
                 &ConnectionIndex::default(),
-                None,
+                Standing::Never,
                 signer,
-                |sent| Ok::<_, Infallible>(already.contains(sent)),
-                permission,
+                lookup,
+                |had| Ok(already.contains(had.sent())),
             )
             .unwrap()
             .credentials
             .iter()
-            .map(|allowed| match &allowed.sent().credential {
-                UsedCredential::Named(name) => (name.as_str().to_owned(), allowed.sent().service),
-                UsedCredential::Certificate(certificate) => (
-                    format!("role {}", certificate.role.as_str()),
-                    allowed.sent().service,
-                ),
+            .map(|chosen| {
+                // What it goes on from is one that was allowed.
+                let from = chosen.went_on_from.as_ref();
+                assert!(from.is_none_or(|from| already.contains(from.sent())));
+                let sent = chosen.allow.sent();
+                match &sent.credential {
+                    UsedCredential::Named(name) => (name.as_str().to_owned(), sent.service),
+                    UsedCredential::Certificate(certificate) => {
+                        (format!("role {}", certificate.role.as_str()), sent.service)
+                    }
+                }
             })
             .collect()
     }
@@ -761,37 +813,82 @@ mod tests {
     fn a_credential_whose_secret_is_not_known_is_not_allowed_by_saving() {
         let mut team = connection(Protocol::Ssh);
         ssh_mut(&mut team).sign_in = OrFolder::Own(SshSignIn::Credential(credential("team")));
-        let allowed = TypedChange::made(with_agent(&team), Vec::new())
-            .allowed(
-                source(),
-                &ConnectionIndex::default(),
-                None,
-                None,
-                |_| Ok::<_, Infallible>(false),
-                |_| None,
-            )
-            .unwrap();
-        assert!(allowed.credentials.is_empty());
-        assert!(
-            allowed.powers.is_some(),
-            "the vault has nothing to do with it"
+        for permission in [
+            Permission::NotKnown(NotReady::Locked),
+            Permission::NotNeeded,
+        ] {
+            let allowed = TypedChange::made(with_agent(&team), Vec::new())
+                .allowed(
+                    source(),
+                    &ConnectionIndex::default(),
+                    Standing::Never,
+                    None,
+                    |_| Ok::<_, Infallible>(permission.clone()),
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert!(allowed.credentials.is_empty());
+            assert!(
+                allowed.powers.is_some(),
+                "the vault has nothing to do with it"
+            );
+        }
+    }
+
+    /// The name was there, and the user only took it to another host: what is allowed says which
+    /// permission it rests on. A name that was typed rests on none.
+    #[test]
+    fn a_credential_taken_elsewhere_names_the_permission_it_goes_on_from() {
+        let mut team = connection(Protocol::Ssh);
+        ssh_mut(&mut team).sign_in = OrFolder::Own(SshSignIn::Credential(credential("team")));
+        let mut elsewhere = team.clone();
+        elsewhere.host = Host::parse("other.example.org").unwrap();
+        let credentials = |change: TypedChange, allowed: bool| {
+            change
+                .allowed(
+                    source(),
+                    &ConnectionIndex::default(),
+                    Standing::Never,
+                    None,
+                    lookup,
+                    |_| Ok(allowed),
+                )
+                .unwrap()
+                .credentials
+        };
+        let was = known(&first_sent(&team, None));
+        let now = known(&first_sent(&elsewhere, None));
+        let went_on = credentials(edited(&team, &elsewhere, &[]), true);
+        assert_eq!(
+            went_on,
+            [ChosenCredential {
+                allow: now,
+                went_on_from: Some(was.clone()),
+            }]
+        );
+        assert!(credentials(edited(&team, &elsewhere, &[]), false).is_empty());
+        let typed = credentials(TypedChange::made(team, Vec::new()), true);
+        assert_eq!(
+            typed,
+            [ChosenCredential {
+                allow: was,
+                went_on_from: None,
+            }]
         );
     }
 
     #[test]
     fn after_a_withdraw_nothing_is_approved_by_what_was_there() {
         let plain = connection(Protocol::Ssh);
-        let withdrawn = Some(PowersDigest::WITHDRAWN);
-        let none = plain
-            .effective(&[])
-            .powers(source(), &ConnectionIndex::default());
-        assert!(none.approved_by(None));
-        assert!(!none.approved_by(withdrawn.as_ref()));
+        // Nor is a connection of the same id that is made anew.
+        let made = TypedChange::made(with_agent(&plain), Vec::new());
+        assert_eq!(powers_after(&made, Standing::Withdrawn), None);
         for (before, after) in [
             (&plain, with_agent(&plain)),
             (&with_agent(&plain), plain.clone()),
         ] {
-            assert_eq!(powers(&edited(before, &after, &[]), withdrawn), None);
+            let change = edited(before, &after, &[]);
+            assert_eq!(powers_after(&change, Standing::Withdrawn), None);
         }
     }
 
@@ -814,17 +911,13 @@ mod tests {
         }
         let then = c.effective(&read(change.before(), above));
         let now = c.effective(&read(Some(change.after()), above));
-        let stored = approved.then(|| {
+        let standing = if approved {
             let powers = then.powers(source(), &ConnectionIndex::default());
-            powers.digest()
-        });
-        change.on(
-            &then,
-            &now,
-            source(),
-            &ConnectionIndex::default(),
-            stored.as_ref(),
-        )
+            Standing::Approved(powers.digest())
+        } else {
+            Standing::Never
+        };
+        change.on(&then, &now, source(), &ConnectionIndex::default(), standing)
     }
 
     #[test]
@@ -927,14 +1020,20 @@ mod tests {
         let mut before = connection(Protocol::Ssh);
         ssh_mut(&mut before).sign_in = OrFolder::Own(SshSignIn::Credential(credential("team")));
         let after = with_agent(&before);
-        let result = edited(&before, &after, &[]).allowed(
-            source(),
-            &ConnectionIndex::default(),
-            None,
-            None,
-            |_| Err("the disk failed"),
-            permission,
-        );
-        assert_eq!(result, Err("the disk failed"));
+        let change = edited(&before, &after, &[]);
+        let result = |place: Result<Permission, &'static str>, allowed| {
+            change.allowed(
+                source(),
+                &ConnectionIndex::default(),
+                Standing::Never,
+                None,
+                |_| place.clone(),
+                |_| allowed,
+            )
+        };
+        let failed = Err("the disk failed");
+        let place = Permission::Needed(known(&first_sent(&before, None)));
+        assert_eq!(result(Ok(place), Err("the disk failed")), failed);
+        assert_eq!(result(Err("the disk failed"), Ok(true)), failed);
     }
 }

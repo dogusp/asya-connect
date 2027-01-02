@@ -151,6 +151,7 @@ fn the_largest_connection_fits_the_file_limit() {
         keep_alive: KeepAlive::new(KeepAlive::MAX_INTERVAL, KeepAlive::MAX_MISSED).unwrap(),
         forward_agent: true,
         forward_x11: true,
+        x11_full_access: true,
         tunnels,
         proxy_command: Some(ProxyCommand::new(wide(ProxyCommand::MAX_CHARS)).unwrap()),
         host_keys: HostKeySettings {
@@ -158,6 +159,7 @@ fn the_largest_connection_fits_the_file_limit() {
             user_known_hosts: files(),
             global_known_hosts: files(),
             revoked: files().unwrap(),
+            accept_ssh_rsa: true,
         },
     });
     connection.check().unwrap();

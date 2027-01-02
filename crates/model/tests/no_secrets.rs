@@ -50,6 +50,7 @@ fn sample_connections() -> Vec<Connection> {
             keep_alive: KeepAlive::default(),
             forward_agent: true,
             forward_x11: true,
+            x11_full_access: true,
             tunnels: vec![Tunnel {
                 id: TunnelId::generate(),
                 listen: Endpoint {
@@ -72,6 +73,7 @@ fn sample_connections() -> Vec<Connection> {
                 user_known_hosts: Some(vec![HostKeyFile::new("~/.ssh/known_hosts").unwrap()]),
                 global_known_hosts: Some(Vec::new()),
                 revoked: vec![HostKeyFile::new("/etc/ssh/revoked").unwrap()],
+                accept_ssh_rsa: true,
             },
         }),
         ..Connection::new(Name::new("web-01").unwrap(), host.clone(), Protocol::Ssh)
@@ -129,6 +131,7 @@ fn walk(connection: &Connection) {
             keep_alive,
             forward_agent,
             forward_x11,
+            x11_full_access,
             tunnels,
             proxy_command,
             host_keys,
@@ -136,8 +139,8 @@ fn walk(connection: &Connection) {
             let _: (&Option<TerminalType>, &Option<ServerFolder>) = (terminal_type, start_folder);
             let _: (u16, u16) = (keep_alive.interval(), keep_alive.missed());
             walk_host_keys(host_keys);
-            let _: (&bool, &bool, &Option<ProxyCommand>) =
-                (forward_agent, forward_x11, proxy_command);
+            let _: (&bool, &bool, &bool) = (forward_agent, forward_x11, x11_full_access);
+            let _: &Option<ProxyCommand> = proxy_command;
             walk_sign_in(sign_in);
             for Tunnel {
                 id,
@@ -245,7 +248,9 @@ fn walk_host_keys(host_keys: &HostKeySettings) {
         user_known_hosts,
         global_known_hosts,
         revoked,
+        accept_ssh_rsa,
     } = host_keys;
+    let _: &bool = accept_ssh_rsa;
     let _: &Option<HostKeyAlias> = alias;
     let _: (&Option<Vec<HostKeyFile>>, &Option<Vec<HostKeyFile>>) =
         (user_known_hosts, global_known_hosts);
@@ -286,6 +291,7 @@ fn walk_powers(powers: &Powers) {
         jump,
         forward_agent,
         forward_x11,
+        x11_full_access,
         key_file,
         proxy_command,
         host_keys,
@@ -320,6 +326,7 @@ fn walk_powers(powers: &Powers) {
     }
     let _: (&bool, &bool, &Option<KeyPath>, &Option<ProxyCommand>) =
         (forward_agent, forward_x11, key_file, proxy_command);
+    let _: &bool = x11_full_access;
     let _: &Option<CertificateFile> = vnc_ca_file;
     let _: [&bool; 5] = [
         share_folder,

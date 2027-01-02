@@ -62,7 +62,7 @@ pub use crate::approval::Approvals;
 pub use crate::error::{ImportError, XmlProblem};
 pub use crate::report::{
     Adjustment, CredentialProblem, CredentialRole, FileNote, FileProblem, ImportedPower, Label,
-    NotCarriedReason, Note, RenameReason, SkipReason, Skipped,
+    NotCarriedReason, Note, RenameReason, SkipReason, Skipped, TokenProblem,
 };
 pub use crate::secret::{FoundSecret, SecretKind};
 pub use crate::select::{NeededJumpHost, NotCarried, NotCarriedGroup, NotCarriedItem};

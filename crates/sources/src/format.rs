@@ -58,11 +58,13 @@ const SSH_KEYS: &[&str] = &[
     "keep_alive_count",
     "forward_agent",
     "forward_x11",
+    "x11_full_access",
     "proxy_command",
     "host_key_alias",
     "user_known_hosts",
     "global_known_hosts",
     "revoked_host_keys",
+    "accept_ssh_rsa",
     "tunnels",
 ];
 const TUNNEL_KEYS: &[&str] = &[
@@ -689,13 +691,17 @@ fn read_ssh(root: &Reader<'_>, found: &mut Found) -> Result<SshSettings, FileErr
         &KeyPath::top("ssh").child("proxy_command"),
         proxy_command.as_ref().map(ProxyCommand::as_str),
     );
+    let forward_x11 = ssh.bool("forward_x11", false)?;
+    // Read also where it says nothing, so that a value of another type is an error everywhere.
+    let x11_full_access = ssh.bool("x11_full_access", false)? && forward_x11;
     Ok(SshSettings {
         sign_in,
         terminal_type: ssh.optional("terminal_type", TerminalType::new)?,
         start_folder: ssh.optional("start_folder", ServerFolder::new)?,
         keep_alive: read_keep_alive(&ssh)?,
         forward_agent: ssh.bool("forward_agent", false)?,
-        forward_x11: ssh.bool("forward_x11", false)?,
+        forward_x11,
+        x11_full_access,
         tunnels,
         proxy_command,
         host_keys: HostKeySettings {
@@ -703,6 +709,7 @@ fn read_ssh(root: &Reader<'_>, found: &mut Found) -> Result<SshSettings, FileErr
             user_known_hosts: ssh.files("user_known_hosts")?,
             global_known_hosts: ssh.files("global_known_hosts")?,
             revoked: ssh.files("revoked_host_keys")?.unwrap_or_default(),
+            accept_ssh_rsa: ssh.bool("accept_ssh_rsa", false)?,
         },
     })
 }
@@ -897,6 +904,13 @@ fn set_bool(table: &mut Table, key: &str, value: bool) {
     set(table, key, Some(Value::from(value)));
 }
 
+/// A switch few connections have: it is written when it is on, and kept up to date where it is there
+/// already. `None` takes it out.
+fn set_if_on(table: &mut Table, key: &str, value: Option<bool>) {
+    let value = value.filter(|on| *on || table.contains_key(key));
+    set(table, key, value.map(Value::from));
+}
+
 fn set_files(table: &mut Table, key: &str, files: Option<&[HostKeyFile]>) {
     let array = files.map(|files| files.iter().map(HostKeyFile::as_str).collect::<Array>());
     set(table, key, array.map(Value::Array));
@@ -974,6 +988,12 @@ fn write_ssh(ssh: &mut Table, settings: &SshSettings) {
     set_int(ssh, "keep_alive_count", Some(keep_alive.missed().into()));
     set_bool(ssh, "forward_agent", settings.forward_agent);
     set_bool(ssh, "forward_x11", settings.forward_x11);
+    // Without the windows it says nothing and goes, as a credential does that no sign-in uses.
+    set_if_on(
+        ssh,
+        "x11_full_access",
+        settings.forward_x11.then_some(settings.x11_full_access),
+    );
     set_str(
         ssh,
         "proxy_command",
@@ -1003,6 +1023,7 @@ fn write_ssh(ssh: &mut Table, settings: &SshSettings) {
         .is_some_and(Array::is_empty);
     let revoked = (!host_keys.revoked.is_empty() || empty_already).then_some(&host_keys.revoked);
     set_files(ssh, "revoked_host_keys", revoked.map(Vec::as_slice));
+    set_if_on(ssh, "accept_ssh_rsa", Some(host_keys.accept_ssh_rsa));
     write_tunnels(ssh, &settings.tunnels);
 }
 
@@ -1316,6 +1337,7 @@ revoked_host_keys = []
                 ]),
                 global_known_hosts: Some(Vec::new()),
                 revoked: Vec::new(),
+                accept_ssh_rsa: false,
             }
         );
         assert!(!parsed.unknown_keys.iter().any(|key| key.contains("host")));
@@ -1409,6 +1431,52 @@ revoked_host_keys = []
             unreachable!()
         };
         assert!(vnc.shared && !vnc.require_encryption && vnc.ca_file.is_none());
+    }
+
+    #[test]
+    fn full_x11_access_and_older_host_keys_are_written_only_when_on() {
+        let ssh = |c: &mut Connection, edit: &dyn Fn(&mut SshSettings)| {
+            let Settings::Ssh(ssh) = &mut c.settings else {
+                unreachable!()
+            };
+            edit(ssh);
+            (ssh.x11_full_access, ssh.host_keys.accept_ssh_rsa)
+        };
+        let text = file("ssh", "[ssh]\nforward_x11 = true\n");
+        let mut c = read(&text);
+        assert_eq!(ssh(&mut c, &|_| {}), (false, false));
+        let plain = render_connection(&c, Some(&text));
+        assert!(!plain.contains("x11_full_access") && !plain.contains("accept_ssh_rsa"));
+
+        ssh(&mut c, &|s| {
+            s.x11_full_access = true;
+            s.host_keys.accept_ssh_rsa = true;
+        });
+        let on = render_connection(&c, Some(&text));
+        assert!(on.contains("x11_full_access = true\n") && on.contains("accept_ssh_rsa = true\n"));
+        assert_eq!(read(&on), c);
+        let parsed = parse_connection(on.as_bytes(), MAX).unwrap();
+        assert!(parsed.unknown_keys.is_empty());
+
+        // Once there they are kept up to date.
+        ssh(&mut c, &|s| {
+            s.x11_full_access = false;
+            s.host_keys.accept_ssh_rsa = false;
+        });
+        let off = render_connection(&c, Some(&on));
+        assert!(off.contains("x11_full_access = false\n"));
+        assert!(off.contains("accept_ssh_rsa = false\n"));
+
+        // Without the windows, full access says nothing, and goes.
+        let text = file("ssh", "[ssh]\nx11_full_access = true\n");
+        let mut c = read(&text);
+        assert_eq!(ssh(&mut c, &|_| {}), (false, false));
+        assert!(!render_connection(&c, Some(&text)).contains("x11_full_access"));
+        for line in ["x11_full_access = 1", "accept_ssh_rsa = \"yes\""] {
+            let text = file("ssh", &format!("[ssh]\n{line}\n"));
+            let error = parse_connection(text.as_bytes(), MAX).unwrap_err();
+            assert!(matches!(error, FileError::WrongType { .. }), "{line}");
+        }
     }
 
     #[test]

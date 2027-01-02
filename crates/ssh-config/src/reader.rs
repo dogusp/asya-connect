@@ -30,7 +30,8 @@ use crate::keywords::{self, Directive, LineError, MAX_HOSTS_FILES, MAX_KEY_FILES
 use crate::lexer::{Args, Lexed, lex};
 use crate::paths::Paths;
 use crate::pattern::{Budget, OverBudget, match_hostname, match_pattern, match_pattern_list};
-use crate::{ConfigError, LocalContext, Undecided, Unevaluated};
+use crate::session::{self, Forwarding, MAX_SEND_ENV, MAX_SET_ENV_WORDS};
+use crate::{ConfigError, LocalContext, NOT_CARRIED, Undecided, Unevaluated};
 
 /// How many bytes of configuration one pass may walk, counting a file each time it is
 /// included: real configurations are a few KiB; this stops a file included hundreds of
@@ -448,6 +449,17 @@ pub(crate) struct Options {
     pub(crate) identity_agent: Option<String>,
     /// The path of a `ForwardAgent` line, if one had one.
     pub(crate) forward_agent: Option<String>,
+    /// What the first `ForwardAgent` says; a path says yes.
+    pub(crate) forwards_agent: Option<bool>,
+    /// The words of the first `SetEnv`, [`MAX_SET_ENV_WORDS`] at most.
+    pub(crate) set_env: Option<Vec<String>>,
+    /// The words of every `SendEnv`, in order, [`MAX_SEND_ENV`] at most.
+    pub(crate) send_env: Vec<String>,
+    /// The forwardings that are followed, and the others as they are written.
+    pub(crate) forwardings: Vec<Forwarding>,
+    pub(crate) left_forwardings: Vec<(&'static str, String)>,
+    /// What the first line of each keyword of [`NOT_CARRIED`] says, where that is one text.
+    texts: BTreeMap<&'static str, String>,
     /// Other known keywords set by an applying line.
     pub(crate) set: BTreeSet<&'static str>,
     /// Unknown and unsupported keywords on applying lines.
@@ -461,6 +473,11 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    /// What a keyword of [`NOT_CARRIED`] was set to; for a flag `yes`, `no`, `true` or `false`.
+    pub(crate) fn text(&self, keyword: &str) -> Option<&str> {
+        self.texts.get(keyword).map(String::as_str)
+    }
+
     /// Reports something not evaluated, once.
     pub(crate) fn unevaluated(&mut self, criterion: &str, argument: &str) {
         if self
@@ -710,6 +727,11 @@ impl<'a> Resolution<'a> {
     /// them).
     fn set(&mut self, keyword: &'static str, value: &Value, flags: Flags) -> Result<(), LineError> {
         let options = &mut self.options;
+        if let Value::Text(text) = value
+            && NOT_CARRIED.contains(&keyword)
+        {
+            options.texts.entry(keyword).or_insert_with(|| text.clone());
+        }
         let first = |slot: &mut Option<String>| {
             if let (None, Value::Text(text)) = (&slot, value) {
                 *slot = Some(text.clone());
@@ -760,6 +782,29 @@ impl<'a> Resolution<'a> {
             }
             "forwardagent" => {
                 first(&mut options.forward_agent);
+                let says = !matches!(value, Value::Flag(false));
+                options.forwards_agent.get_or_insert(says);
+                options.set.insert(keyword);
+            }
+            "setenv" => {
+                if let (None, Value::List(words)) = (&options.set_env, value) {
+                    let words = words.iter().take(MAX_SET_ENV_WORDS);
+                    options.set_env = Some(words.map(str::to_owned).collect());
+                }
+                options.set.insert(keyword);
+            }
+            "sendenv" => {
+                if let Value::List(words) = value {
+                    let room = MAX_SEND_ENV.saturating_sub(options.send_env.len());
+                    let words = words.iter().take(room);
+                    options.send_env.extend(words.map(str::to_owned));
+                }
+                options.set.insert(keyword);
+            }
+            "localforward" | "remoteforward" | "dynamicforward" => {
+                if let Value::Forward(line) = value {
+                    session::keep(options, keyword, line);
+                }
                 options.set.insert(keyword);
             }
             "proxycommand" => first(&mut options.proxy_command),

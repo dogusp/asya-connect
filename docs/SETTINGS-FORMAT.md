@@ -99,7 +99,10 @@ from = "ask"
   defaults, and changes nothing until the file is mended or the user says to start afresh. Then it is
   renamed to `settings.toml.damaged-<seconds since 1970>` and never deleted, and the user is told the
   names of the credentials it said something about that are not in the new file. If the new file cannot be
-  written, the old one gets its name back.
+  written, the old one gets its name back. If that fails too, no file of this name is there: Asya Connect
+  goes on with what it read before, and changes nothing until there is a file again or the user says once
+  more to start afresh. The damaged file stays where it was put. An Asya Connect that is started in the
+  meantime finds no file and begins with the defaults.
 - The folder may be a link, the file may not: a change replaces the file, and would replace the link.
   Link the folder to keep the settings elsewhere.
 

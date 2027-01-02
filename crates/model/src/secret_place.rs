@@ -12,7 +12,7 @@
 //!
 //! [`SecretPlace::to_bytes`] is how local state keeps it, one encoding for one place: `1`, then `o`, the
 //! entry's 16 bytes and the kind; or `h`, the kind, the address, `0` or `1` and the namespace, the
-//! mount, the path and the field. A kind is one byte (`p`, `k`, `f`, `t`); every text is its length (4
+//! mount, the path, the field, and `0` or `1` and the field with the user name. A kind is one byte (`p`, `k`, `f`, `t`); every text is its length (4
 //! bytes, big-endian) and its UTF-8 bytes.
 
 use crate::approved::Reader;
@@ -152,6 +152,8 @@ pub struct VaultSecret {
     pub path: KvPath,
     /// The field that is sent.
     pub field: FieldName,
+    /// The field with the user name, when one is sent with it.
+    pub user_field: Option<FieldName>,
     /// What it is.
     pub kind: CredentialKind,
 }
@@ -177,16 +179,12 @@ impl SecretPlace {
             Self::HashiCorpVault(secret) => {
                 out.extend([b'h', secret.kind.byte()]);
                 push_text(&mut out, secret.server.as_str());
-                match &secret.namespace {
-                    None => out.push(0),
-                    Some(namespace) => {
-                        out.push(1);
-                        push_text(&mut out, namespace.as_str());
-                    }
-                }
+                let namespace = secret.namespace.as_ref();
+                push_optional(&mut out, namespace.map(VaultNamespace::as_str));
                 push_text(&mut out, secret.mount.as_str());
                 push_text(&mut out, secret.path.as_str());
                 push_text(&mut out, secret.field.as_str());
+                push_optional(&mut out, secret.user_field.as_ref().map(FieldName::as_str));
             }
         }
         out
@@ -206,10 +204,9 @@ impl SecretPlace {
             b'h' => {
                 let kind = CredentialKind::from_byte(read.byte()?)?;
                 let server = VaultAddress::new(read.text()?).ok()?;
-                let namespace = match read.byte()? {
-                    0 => None,
-                    1 => Some(VaultNamespace::new(read.text()?).ok()?),
-                    _ => return None,
+                let namespace = match optional(&mut read)? {
+                    None => None,
+                    Some(text) => Some(VaultNamespace::new(text).ok()?),
                 };
                 Self::HashiCorpVault(Box::new(VaultSecret {
                     server,
@@ -217,12 +214,35 @@ impl SecretPlace {
                     mount: VaultMount::new(read.text()?).ok()?,
                     path: KvPath::new(read.text()?).ok()?,
                     field: FieldName::new(read.text()?).ok()?,
+                    user_field: match optional(&mut read)? {
+                        None => None,
+                        Some(text) => Some(FieldName::new(text).ok()?),
+                    },
                     kind,
                 }))
             }
             _ => return None,
         };
         read.0.is_empty().then_some(place)
+    }
+}
+
+fn push_optional(out: &mut Vec<u8>, text: Option<&str>) {
+    match text {
+        None => out.push(0),
+        Some(text) => {
+            out.push(1);
+            push_text(out, text);
+        }
+    }
+}
+
+/// What [`push_optional`] wrote; `None` for anything else.
+fn optional<'a>(read: &mut Reader<'a>) -> Option<Option<&'a str>> {
+    match read.byte()? {
+        0 => Some(None),
+        1 => read.text().map(Some),
+        _ => None,
     }
 }
 
@@ -235,6 +255,49 @@ impl SecretPlace {
 pub struct AllowedCredential {
     sent: SentCredential,
     secret: Option<SecretPlace>,
+}
+
+/// Whether the user has to have allowed that a credential goes to a server, and with which secret. It is
+/// looked up before every question and every send, so that neither is about a name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Permission {
+    /// No: they are asked for it at each connection, and type it for this server.
+    NotNeeded,
+    /// Yes. This is what the question shows, what local state is asked about, and what it keeps when they
+    /// allow it.
+    Needed(AllowedCredential),
+    /// What the name leads to is not known now. A typed save allows nothing then, and a connect stops
+    /// there: what is missing comes first, and then it is looked up again.
+    NotKnown(NotReady),
+}
+
+/// What has to come first, before it is known or can be read where a credential is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NotReady {
+    /// Nobody said what this name is here: the user does now (`setup-name.png`), and it is looked up
+    /// again.
+    #[error("no credential of this name is set up on this computer")]
+    NotSetUp,
+    /// The user's vault has to be unlocked to know.
+    #[error("the vault is locked")]
+    Locked,
+    /// It is in HashiCorp Vault, and no server is set.
+    #[error("no HashiCorp Vault server is set up")]
+    NoServer,
+    /// It is in HashiCorp Vault, and the user is not signed in there: not at all, or to another server
+    /// than the settings name now.
+    #[error("not signed in to HashiCorp Vault")]
+    SignedOut,
+    /// It is in HashiCorp Vault, and a setting of the server cannot be read: the user sets that again.
+    #[error("the settings of the HashiCorp Vault server cannot be read")]
+    ServerNotUnderstood,
+    /// The settings say something about this name that cannot be read, or may do: the user sets it up
+    /// again, or mends the file.
+    #[error("where this credential is cannot be read from the settings")]
+    NotUnderstood,
+    /// It is there and of no use for this ("RDP needs a password").
+    #[error("this credential is of another kind than is needed")]
+    WrongKind(CredentialKind),
 }
 
 impl AllowedCredential {
@@ -278,6 +341,7 @@ mod tests {
             mount: VaultMount::new("kv").unwrap(),
             path: KvPath::new("ops/prod-admin").unwrap(),
             field: FieldName::new("password").unwrap(),
+            user_field: None,
             kind: CredentialKind::Password,
         }
     }
@@ -322,6 +386,8 @@ mod tests {
             other(|s| s.mount = VaultMount::new("kv2").unwrap()),
             other(|s| s.path = KvPath::new("ops/prod").unwrap()),
             other(|s| s.field = FieldName::new("token").unwrap()),
+            other(|s| s.user_field = Some(FieldName::new("user").unwrap())),
+            other(|s| s.user_field = Some(FieldName::new("login").unwrap())),
             other(|s| s.kind = CredentialKind::SshKey),
             own([7; 16], CredentialKind::Password),
             own([8; 16], CredentialKind::Password),
@@ -360,6 +426,28 @@ mod tests {
             let allowed = AllowedCredential::new(certificate.clone(), secret).unwrap();
             assert_eq!(allowed.secret(), None);
         }
+    }
+
+    /// The longest place there can be fits the database's column (`crates/state`, 60,000 bytes).
+    #[test]
+    fn the_longest_place_is_bounded() {
+        let long = |max: usize| "\u{1F511}".repeat(max);
+        let secret = VaultSecret {
+            server: VaultAddress::new(long(VaultAddress::MAX_CHARS)).unwrap(),
+            namespace: Some(VaultNamespace::new(long(VaultNamespace::MAX_CHARS)).unwrap()),
+            mount: VaultMount::new(long(VaultMount::MAX_CHARS)).unwrap(),
+            path: KvPath::new(long(KvPath::MAX_CHARS)).unwrap(),
+            field: FieldName::new(long(FieldName::MAX_CHARS)).unwrap(),
+            user_field: Some(FieldName::new(long(FieldName::MAX_CHARS)).unwrap()),
+            kind: CredentialKind::Password,
+        };
+        let place = SecretPlace::HashiCorpVault(Box::new(secret));
+        let bytes = place.to_bytes();
+        // Six lengths and five single bytes beside the texts.
+        let texts = 4 * (2064 + 4097 + 4096 + 4096 + 256 + 256);
+        assert_eq!(bytes.len(), texts + 6 * 4 + 5);
+        assert!(bytes.len() <= 60_000);
+        assert_eq!(SecretPlace::from_bytes(&bytes), Some(place));
     }
 
     proptest! {

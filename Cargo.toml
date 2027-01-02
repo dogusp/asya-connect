@@ -117,6 +117,10 @@ sha1 = { version = "0.11.0", default-features = false }
 rsa = { version = "=0.10.0", default-features = false }
 signature = { version = "3.0.0", default-features = false }
 ssh-key = { version = "=0.7.1", default-features = false }
+# Private key files in PEM (crates/credentials), docs/SSH.md section 5.3: PKCS#1, PKCS#8 and SEC 1.
+pkcs1 = { version = "0.8.0", default-features = false }
+pkcs8 = { version = "0.11.0", default-features = false }
+sec1 = { version = "0.8.1", default-features = false }
 
 # The terminal core (crates/terminal), ARCHITECTURE section 4.4: `alacritty_terminal` pinned
 # exactly (its `Term` and `vte` only; no `serde` feature), as measured in `research/m0/terminal/`.

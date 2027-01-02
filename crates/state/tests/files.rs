@@ -312,14 +312,8 @@ fn times_survive_a_reopen_to_the_millisecond() {
     let when = UNIX_EPOCH + Duration::from_millis(1_766_400_123_456);
     let key = key();
     open(&path).store.approve(key, &powers(9), when).unwrap();
-    let approval = open(&path)
-        .store
-        .approval(key)
-        .unwrap()
-        .unwrap()
-        .into_approval()
-        .unwrap();
-    assert_eq!(approval.approved, when);
+    let kept = open(&path).store.approval(key).unwrap();
+    assert_eq!(kept.as_approval().unwrap().approved, when);
 }
 
 fn key_from(text: &str) -> ConnectionKey {

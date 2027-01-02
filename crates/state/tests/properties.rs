@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_model::strategies::{connection_id, source_id};
-use asya_connect_model::{ConnectionId, ConnectionIndex, Powers, PowersDigest, SourceId};
+use asya_connect_model::{ConnectionId, ConnectionIndex, Powers, PowersDigest, SourceId, Standing};
 use asya_connect_sources::ItemPath;
 use asya_connect_state::{
-    Bell, ConnectionKey, CursorShape, DownloadFolder, FontSize, FullPath, MAX_RECENT,
+    Bell, ConnectionKey, CursorShape, DownloadFolder, FontSize, FullPath, KeptApproval, MAX_RECENT,
     MAX_WINDOW_SIDE, NameClash, Overrides, SchemeName, Scrollback, Store, TreeState, WindowState,
 };
 use proptest::collection::{btree_set, vec};
@@ -171,7 +171,7 @@ proptest! {
         store.save_tree(one, &TreeState::from_expanded(rows).unwrap()).unwrap();
         prop_assert_eq!(store.overrides(theirs).unwrap(), Overrides::default());
         prop_assert!(!store.is_approved(theirs, &p.digest()).unwrap());
-        prop_assert_eq!(store.approval(theirs).unwrap(), None);
+        prop_assert_eq!(store.approval(theirs).unwrap(), KeptApproval::Never);
         prop_assert_eq!(store.tree(two).unwrap(), None);
         prop_assert!(store.recent().unwrap().iter().all(|r| r.key != theirs));
         prop_assert!(store.asks_before_line_break_paste(theirs).unwrap());
@@ -198,12 +198,14 @@ proptest! {
         store.approve(key, &powers, when).unwrap();
         prop_assert!(store.is_approved(key, &approved).unwrap());
         prop_assert!(!store.is_approved(key, &asked).unwrap());
-        let approval = store.approval(key).unwrap().unwrap().into_approval().unwrap();
+        let kept = store.approval(key).unwrap();
+        prop_assert_eq!(kept.standing(), Standing::Approved(approved));
+        let approval = kept.as_approval().unwrap();
         prop_assert_eq!(approval.digest, approved);
         prop_assert_eq!(approval.approved, when);
         // What was approved is known, unless it is not kept.
-        if let Some(what) = approval.what {
-            prop_assert!(powers.changes_since(&what).is_empty());
+        if let Some(what) = &approval.what {
+            prop_assert!(powers.changes_since(what).is_empty());
         }
     }
 

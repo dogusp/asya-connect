@@ -11,6 +11,8 @@
 //! | `ssh.host_key_alias`, `ssh.user_known_hosts`, `ssh.global_known_hosts`, `ssh.revoked_host_keys` | which keys vouch for the server: an alias lets another host's saved key do it, and a file named by the writer may hold the writer's key or leave a revoked one out |
 //! | `ssh.forward_agent` | the use of the user's SSH keys while the session is open |
 //! | `ssh.forward_x11` | a window on the user's display, and its input |
+//! | `ssh.x11_full_access`, with `forward_x11` | the whole screen and keyboard: what is typed in any window |
+//! | `ssh.accept_ssh_rsa` | a weaker proof of the server's host key, with SHA-1 |
 //! | `ssh.key_file` (sign in with a key file) | the reading of a file of the user's |
 //! | `ssh.proxy_command` | a command run on the user's computer |
 //! | every enabled tunnel | remote tunnels reach into the user's network; local and SOCKS tunnels listen on the user's computer (on more than loopback, facing the network); and any of them may start with the session |
@@ -64,7 +66,7 @@
 //! target's and each hop's, with its powers and their digest, and every credential the route sends;
 //! or an error where there is no usable route, or a certificate nobody could sign. The core opens a
 //! connection only when [`ConnectApprovals::missing`] finds nothing. Local state keeps the approvals
-//! by (source, connection id) with their [`PowersDigest`], and the allowed credentials and
+//! by (source, connection id) with their [`PowersDigest`] ([`Standing`]), and the allowed credentials and
 //! certificates by [`crate::AllowedCredential`], never in a source. Until then the connection's
 //! tunnels start by hand only. [`Effective::powers`] alone is for showing what one connection may do,
 //! in its editor.
@@ -86,11 +88,12 @@
 //!   - `0x01` one record per hop of the route, outermost first: the length of the hop's encoding
 //!     (4 bytes, big-endian) and the encoding: the 16 bytes of the source's id, the 16 bytes of
 //!     the connection's id, its recipient as above, and its host-key settings as `0x0B` to
-//!     `0x0E` below;
+//!     `0x0E` and `0x19` below;
 //!   - `0x0F` instead, when there is no usable route (a jump host not found, a circle): the 16
 //!     bytes of the id the connection names; or `0x17` alone, when it is not known whether it goes
 //!     through one (its folder's file could not be read);
-//!   - `0x02` agent forwarding on; `0x03` X11 forwarding on (no value);
+//!   - `0x02` agent forwarding on; `0x03` X11 forwarding on, then `0x18` when with full access (no
+//!     value);
 //!   - `0x04` key file: the text, as below;
 //!   - `0x05` proxy command: the 32 bytes of BLAKE2b-256 over its UTF-8 bytes. Local state keeps this
 //!     encoding, and a command can have a password in it, which is so never written there;
@@ -98,6 +101,7 @@
 //!   - `0x0C` user known hosts, `0x0D` global known hosts, `0x0E` revoked host keys: how many
 //!     files (4 bytes, big-endian), then each as text, in order; the first two are written when
 //!     set, also with no file, the third when there is a file;
+//!   - `0x19` a server with only an `ssh-rsa` host key is accepted (no value);
 //!   - `0x06` one record per enabled tunnel, sorted by the bytes of their values: the length of
 //!     the tunnel's encoding (4 bytes, big-endian) and the encoding: its kind (`L` local, `R`
 //!     remote, `S` SOCKS), its start (`W` with the session, `H` by hand), the listening host and
@@ -123,6 +127,7 @@ use crate::host::{Endpoint, Host, Port};
 use crate::host_keys::HostKeySettings;
 use crate::id::{ConnectionId, SourceId, TunnelId};
 use crate::jump::{ConnectionIndex, ConnectionRef, JumpError};
+use crate::secret_place::{AllowedCredential, NotReady, Permission};
 use crate::text::{
     CertificateFile, CredentialName, HostKeyFile, KeyPath, ProxyCommand, UserName, VaultAddress,
     VaultMount, VaultNamespace, VaultRole,
@@ -143,6 +148,8 @@ pub struct Powers {
     pub forward_agent: bool,
     /// X11 forwarding.
     pub forward_x11: bool,
+    /// X11 forwarding with full access to the screen and the keyboard; only with `forward_x11`.
+    pub x11_full_access: bool,
     /// The key file it signs in with.
     pub key_file: Option<KeyPath>,
     /// The command it connects through.
@@ -335,16 +342,14 @@ impl Powers {
             && self.vnc_ca_file.is_none()
     }
 
-    /// Whether these powers are approved, where `stored` is the digest the connection's approval on
-    /// this computer was given for, if it has one: exactly these powers, or none at all and never
-    /// any before. An approval that was withdrawn ([`PowersDigest::WITHDRAWN`]) approves nothing,
-    /// not even no powers at all: whoever writes the file could otherwise take the jump host or the
-    /// list of revoked keys out after the Withdraw, and nobody would be asked.
+    /// Whether these powers are approved by what this computer knows of the connection: exactly these
+    /// powers were, or there are none at all and never was any question of them ([`Standing`]).
     #[must_use]
-    pub fn approved_by(&self, stored: Option<&PowersDigest>) -> bool {
-        match stored {
-            Some(stored) => !stored.is_withdrawn() && *stored == self.digest(),
-            None => self.is_empty(),
+    pub fn approved_by(&self, standing: Standing) -> bool {
+        match standing {
+            Standing::Approved(digest) => digest == self.digest(),
+            Standing::Never => self.is_empty(),
+            Standing::Withdrawn => false,
         }
     }
 
@@ -389,6 +394,9 @@ impl Powers {
         }
         if self.forward_x11 {
             out.push(0x03);
+            if self.x11_full_access {
+                out.push(0x18);
+            }
         }
         if let Some(key_file) = &self.key_file {
             out.push(0x04);
@@ -450,6 +458,9 @@ pub(crate) fn push_host_keys(out: &mut Vec<u8>, host_keys: &HostKeySettings) {
             push_text(out, file.as_str());
         }
     }
+    if host_keys.accept_ssh_rsa {
+        out.push(0x19);
+    }
 }
 
 /// Text: its length, then its bytes.
@@ -487,16 +498,6 @@ pub fn canonical_host(host: &Host) -> String {
 pub struct PowersDigest([u8; 32]);
 
 impl PowersDigest {
-    /// Kept in place of an approval that the user withdrew: it approves nothing, not even no powers
-    /// at all ([`Powers::approved_by`]). No powers have this digest, as nobody can find a text
-    /// whose BLAKE2b is a given value.
-    pub const WITHDRAWN: Self = Self([0; 32]);
-
-    /// Whether it stands for an approval that was withdrawn.
-    pub fn is_withdrawn(&self) -> bool {
-        *self == Self::WITHDRAWN
-    }
-
     /// The digest of an encoding.
     pub(crate) fn of(encoded: &[u8]) -> Self {
         Self(Blake2b256::digest(encoded).into())
@@ -521,6 +522,55 @@ impl fmt::Debug for PowersDigest {
         }
         write!(f, "…)")
     }
+}
+
+/// The BLAKE2b-256 digest of everything a host of the user's own `~/.ssh/config` is reached through and
+/// does on this computer (`asya_connect_ssh_config::ResolvedHost::approval_digest`). A type of its own,
+/// so that it is never looked up among the approvals of saved connections.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConfigDigest([u8; 32]);
+
+impl ConfigDigest {
+    /// The digest of an encoding, which has to begin with what it is of.
+    pub fn of(encoded: &[u8]) -> Self {
+        Self(Blake2b256::digest(encoded).into())
+    }
+
+    /// The digest's bytes, to keep in local state.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// A digest kept in local state.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for ConfigDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ConfigDigest(")?;
+        for byte in &self.0[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, "…)")
+    }
+}
+
+/// What this computer knows of the user's word on a connection's powers.
+///
+/// An enum with no conversion from an `Option`, as "there is no approval" is two things: a connection
+/// without powers that was never asked about opens without a question, and one whose approval the user
+/// took back does not. Whoever writes its file could otherwise take the jump host or the list of revoked
+/// keys out after the Withdraw, and nobody would be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The user was never asked about it.
+    Never,
+    /// The user approved some and took that back. It approves nothing, not even no powers at all.
+    Withdrawn,
+    /// The user approved the powers with this digest.
+    Approved(PowersDigest),
 }
 
 /// What a credential is sent to.
@@ -674,6 +724,25 @@ pub struct ConnectApprovals<'a> {
     credentials: Vec<CredentialSend<'a>>,
 }
 
+/// A credential that is sent and was not allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingCredential<'c, 'a> {
+    /// Whose sign-in it is for, and who names it.
+    pub send: &'c CredentialSend<'a>,
+    /// It with the secret its name leads to: what the question shows, and what local state keeps when
+    /// the user says yes. Nothing else is to be kept: the name may lead elsewhere by then.
+    pub allow: AllowedCredential,
+}
+
+/// A credential that is sent, and whose name leads nobody knows where now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownCredential<'c, 'a> {
+    /// Whose sign-in it is for, and who names it.
+    pub send: &'c CredentialSend<'a>,
+    /// What has to come first.
+    pub first: NotReady,
+}
+
 /// What one connect needs and the user has not allowed. The connection is opened only when it is
 /// empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,13 +752,16 @@ pub struct MissingApprovals<'c, 'a> {
     /// other ones when it was approved: what it lost is what to say.
     pub powers: Vec<&'c ConnectionPowers>,
     /// The credentials to be allowed.
-    pub credentials: Vec<&'c CredentialSend<'a>>,
+    pub credentials: Vec<MissingCredential<'c, 'a>>,
+    /// The credentials of which it is not known what they are. The connect stops here: this comes first
+    /// (the vault is unlocked, the name set up), and then everything is looked up again.
+    pub unknown: Vec<UnknownCredential<'c, 'a>>,
 }
 
 impl MissingApprovals<'_, '_> {
     /// Whether nothing is missing.
     pub fn is_empty(&self) -> bool {
-        self.powers.is_empty() && self.credentials.is_empty()
+        self.powers.is_empty() && self.credentials.is_empty() && self.unknown.is_empty()
     }
 }
 
@@ -706,35 +778,41 @@ impl<'a> ConnectApprovals<'a> {
         &self.credentials
     }
 
-    /// What is not allowed yet. `stored` gives the digest a connection's approval was given for,
-    /// whatever its powers are now, [`PowersDigest::WITHDRAWN`] when the user took it back, and `None`
-    /// only when there never was one; `allowed` says whether the user allowed this credential for this
-    /// service, host and port, and its name still leads to the secret it was allowed for
-    /// ([`crate::AllowedCredential`]).
+    /// What is not allowed yet. `standing` says what this computer knows of a connection's approval,
+    /// whatever its powers are now; `lookup` says what the name of a credential leads to now
+    /// (`asya_connect_credentials::Places::permission`), and `allowed` whether the user allowed it, with
+    /// that secret, for this service, host and port.
     ///
     /// # Errors
-    /// What `stored` or `allowed` could not find out. It is never taken for "no": an approval
-    /// that could not be read may be the one that says a connection lost its jump host.
+    /// What one of the three could not find out. It is never taken for "no": an approval that could
+    /// not be read may be the one that says a connection lost its jump host.
     pub fn missing<E>(
         &self,
-        stored: impl Fn(ConnectionRef) -> Result<Option<PowersDigest>, E>,
-        allowed: impl Fn(&SentCredential) -> Result<bool, E>,
+        standing: impl Fn(ConnectionRef) -> Result<Standing, E>,
+        lookup: impl Fn(&SentCredential) -> Result<Permission, E>,
+        allowed: impl Fn(&AllowedCredential) -> Result<bool, E>,
     ) -> Result<MissingApprovals<'_, 'a>, E> {
         let mut missing = MissingApprovals {
             powers: Vec::new(),
             credentials: Vec::new(),
+            unknown: Vec::new(),
         };
         for needed in &self.powers {
-            if !needed
-                .powers
-                .approved_by(stored(needed.connection)?.as_ref())
-            {
+            if !needed.powers.approved_by(standing(needed.connection)?) {
                 missing.powers.push(needed);
             }
         }
         for send in &self.credentials {
-            if !allowed(&send.sent)? {
-                missing.credentials.push(send);
+            match lookup(&send.sent)? {
+                Permission::NotNeeded => {}
+                Permission::Needed(allow) => {
+                    if !allowed(&allow)? {
+                        missing.credentials.push(MissingCredential { send, allow });
+                    }
+                }
+                Permission::NotKnown(first) => {
+                    missing.unknown.push(UnknownCredential { send, first });
+                }
             }
         }
         Ok(missing)
@@ -890,6 +968,7 @@ impl<'a> Effective<'a> {
             jump,
             forward_agent: false,
             forward_x11: false,
+            x11_full_access: false,
             key_file: None,
             proxy_command: None,
             host_keys: HostKeySettings::default(),
@@ -908,6 +987,7 @@ impl<'a> Effective<'a> {
             Settings::Ssh(ssh) => {
                 powers.forward_agent = ssh.forward_agent;
                 powers.forward_x11 = ssh.forward_x11;
+                powers.x11_full_access = ssh.forward_x11 && ssh.x11_full_access;
                 powers.proxy_command = ssh.proxy_command.clone();
                 powers.host_keys = ssh.host_keys.clone();
                 powers.tunnels = ssh
@@ -941,6 +1021,7 @@ mod tests {
     use crate::effective::{FolderAbove, FolderDefaults, OrFolder};
     use crate::folder::Folder;
     use crate::jump::SourceConnections;
+    use crate::secret_place::{CredentialKind, SecretPlace};
     use crate::text::{Description, HostKeyAlias, Name};
     use crate::unread::{Unread, UnreadPart};
 
@@ -1018,6 +1099,7 @@ mod tests {
         let s = ssh_mut(&mut c);
         s.forward_agent = true;
         s.forward_x11 = true;
+        s.x11_full_access = true;
         s.sign_in = key_file("~/.ssh/id_ed25519");
         s.proxy_command = Some(ProxyCommand::new("ssh -W %h:%p jump.example.org").unwrap());
         s.tunnels = vec![
@@ -1064,6 +1146,7 @@ mod tests {
         let mut c = powerful();
         let powers = alone(&c);
         assert!(powers.jump.is_some() && powers.forward_agent && powers.forward_x11);
+        assert!(powers.x11_full_access);
         assert!(powers.key_file.is_some() && powers.proxy_command.is_some());
         let reach: Vec<_> = powers.tunnels.iter().map(TunnelPower::reach).collect();
         assert_eq!(
@@ -1114,6 +1197,7 @@ mod tests {
             Box::new(|c| c.jump = OrFolder::some(ConnectionId::generate())),
             Box::new(|c| ssh_mut(c).forward_agent = false),
             Box::new(|c| ssh_mut(c).forward_x11 = false),
+            Box::new(|c| ssh_mut(c).x11_full_access = false),
             Box::new(|c| ssh_mut(c).sign_in = OrFolder::Own(SshSignIn::Agent)),
             Box::new(|c| ssh_mut(c).sign_in = key_file("~/.ssh/other")),
             Box::new(|c| ssh_mut(c).proxy_command = None),
@@ -1152,6 +1236,7 @@ mod tests {
             Box::new(|c| ssh_mut(c).host_keys.global_known_hosts = Some(Vec::new())),
             Box::new(|c| ssh_mut(c).host_keys.global_known_hosts = Some(files(&["/a"]))),
             Box::new(|c| ssh_mut(c).host_keys.revoked = files(&["/a"])),
+            Box::new(|c| ssh_mut(c).host_keys.accept_ssh_rsa = true),
             // Whom the powers go to.
             Box::new(|c| c.host = Host::parse("attacker.example.net").unwrap()),
             Box::new(|c| c.port = Some(Port::new(2222).unwrap())),
@@ -1169,7 +1254,7 @@ mod tests {
             change(&mut c);
             let changed = alone(&c).digest();
             // Tunnel 1 is already SOCKS: that change is no change.
-            if index == 14 {
+            if index == 15 {
                 assert_eq!(changed, digest);
                 continue;
             }
@@ -1205,6 +1290,40 @@ mod tests {
         let digest = alone(&c).digest();
         ssh_mut(&mut c).host_keys.alias = Some(HostKeyAlias::new("bastion").unwrap());
         assert_eq!(alone(&c).digest(), digest);
+    }
+
+    #[test]
+    fn full_access_to_the_screen_is_a_power_only_with_the_windows() {
+        let mut c = ssh();
+        ssh_mut(&mut c).x11_full_access = true;
+        assert!(alone(&c).is_empty(), "without X11 it says nothing");
+        assert_eq!(alone(&c).digest(), alone(&ssh()).digest());
+        ssh_mut(&mut c).forward_x11 = true;
+        let full = alone(&c);
+        ssh_mut(&mut c).x11_full_access = false;
+        assert!(full.x11_full_access && full.digest() != alone(&c).digest());
+    }
+
+    /// A weaker proof is asked about for the connection itself and for each of its jump hosts, where the
+    /// connection that goes through them has it in its own digest too.
+    #[test]
+    fn older_host_keys_are_a_power_of_a_hop_too() {
+        let mine = source(1);
+        let bastion = ssh();
+        let mut older = bastion.clone();
+        ssh_mut(&mut older).host_keys.accept_ssh_rsa = true;
+        assert!(!alone(&older).is_empty());
+        let mut web = ssh();
+        web.jump = OrFolder::some(bastion.id);
+        let first = approvals(&web, &[], &[(mine, &bastion)]);
+        let kept = approve_all(&first);
+        let now = approvals(&web, &[], &[(mine, &older)]);
+        let at = |c: &Connection| ConnectionRef {
+            source: mine,
+            id: c.id,
+        };
+        assert_eq!(asked(&now, &kept), [at(&bastion), at(&web)]);
+        assert!(asked(&now, &approve_all(&now)).is_empty());
     }
 
     #[test]
@@ -1452,12 +1571,32 @@ mod tests {
         now: &ConnectApprovals<'_>,
         kept: &[(ConnectionRef, PowersDigest)],
     ) -> Vec<ConnectionRef> {
-        let stored = |at| {
-            let found = kept.iter().find(|(of, _)| *of == at);
-            Ok::<_, Infallible>(found.map(|(_, digest)| *digest))
-        };
-        let missing = now.missing(stored, |_| Ok(true)).unwrap();
+        let missing = now
+            .missing(|at| standing(kept, at), lookup, |_| Ok(true))
+            .unwrap();
         missing.powers.iter().map(|n| n.connection).collect()
+    }
+
+    /// What local state says of a connection when it has `kept`.
+    fn standing(
+        kept: &[(ConnectionRef, PowersDigest)],
+        at: ConnectionRef,
+    ) -> Result<Standing, Infallible> {
+        let found = kept.iter().find(|(of, _)| *of == at);
+        Ok(found.map_or(Standing::Never, |(_, digest)| Standing::Approved(*digest)))
+    }
+
+    /// Every name leads to one entry of the vault.
+    fn known(sent: &SentCredential) -> AllowedCredential {
+        let secret = SecretPlace::Own {
+            entry: [7; 16],
+            kind: CredentialKind::Password,
+        };
+        AllowedCredential::new(sent.clone(), Some(secret)).unwrap()
+    }
+
+    fn lookup(sent: &SentCredential) -> Result<Permission, Infallible> {
+        Ok(Permission::Needed(known(sent)))
     }
 
     /// What local state keeps after the user approved everything of `first`.
@@ -1529,8 +1668,8 @@ mod tests {
         assert_eq!(asked(&first, &only_web), [at(team, &bastion)]);
         // No way, nothing to approve, and nothing to open.
         assert_eq!(
-            web.effective(&[]).approvals(mine, &index_of(&[])),
-            Err(JumpError::Missing(bastion.id))
+            web.effective(&[]).approvals(mine, &index_of(&[]), None),
+            Err(ApprovalsError::Way(JumpError::Missing(bastion.id)))
         );
         // Without powers and hops there is nothing to ask.
         let plain = ssh();
@@ -1598,8 +1737,55 @@ mod tests {
     fn what_local_state_cannot_say_is_not_taken_for_no() {
         let plain = ssh();
         let now = approvals(&plain, &[], &[]);
-        let result = now.missing(|_| Err("the disk failed"), |_| Ok(true));
-        assert_eq!(result, Err("the disk failed"));
+        let failed = || "the disk failed";
+        let needed = |sent: &SentCredential| Ok(Permission::Needed(known(sent)));
+        let result = now.missing(|_| Err(failed()), needed, |_| Ok(true));
+        assert_eq!(result, Err(failed()));
+        let mut named = ssh();
+        ssh_mut(&mut named).sign_in = sign_in("team");
+        let now = approvals(&named, &[], &[]);
+        let never = |_| Ok(Standing::Never);
+        let result = now.missing(never, |_| Err(failed()), |_| Ok(true));
+        assert_eq!(result, Err(failed()));
+        let result = now.missing(never, needed, |_| Err(failed()));
+        assert_eq!(result, Err(failed()));
+    }
+
+    /// The vault is locked, or the name not set up: nobody can be asked about the right secret, and the
+    /// connect does not go on. A name that is a question needs no permission.
+    #[test]
+    fn a_connect_stops_at_a_credential_that_is_not_known() {
+        let mut named = ssh();
+        ssh_mut(&mut named).sign_in = sign_in("team");
+        let now = approvals(&named, &[], &[]);
+        let missing = |permission: Permission| {
+            let never = |_| Ok::<_, Infallible>(Standing::Never);
+            // Nothing is asked of local state about a credential that is not known.
+            let refuse = |_: &AllowedCredential| -> Result<bool, Infallible> { unreachable!() };
+            now.missing(never, move |_| Ok(permission.clone()), refuse)
+                .unwrap()
+        };
+        let locked = missing(Permission::NotKnown(NotReady::Locked));
+        assert!(!locked.is_empty());
+        assert!(locked.powers.is_empty() && locked.credentials.is_empty());
+        let [unknown] = locked.unknown.as_slice() else {
+            panic!("one credential is sent");
+        };
+        assert_eq!(unknown.first, NotReady::Locked);
+        assert_eq!(unknown.send, &now.credentials()[0]);
+        assert!(missing(Permission::NotNeeded).is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_approval_approves_not_even_no_powers() {
+        let (plain, powerful) = (alone(&ssh()), alone(&powerful()));
+        assert!(plain.approved_by(Standing::Never));
+        assert!(!powerful.approved_by(Standing::Never));
+        for powers in [&plain, &powerful] {
+            assert!(!powers.approved_by(Standing::Withdrawn));
+            assert!(powers.approved_by(Standing::Approved(powers.digest())));
+        }
+        assert!(!plain.approved_by(Standing::Approved(powerful.digest())));
     }
 
     fn sign_in(name: &str) -> OrFolder<SshSignIn> {
@@ -1684,15 +1870,20 @@ mod tests {
         );
         // The powers allowed are not enough: the folder's credential for the hop is missing.
         let kept = approve_all(&now);
-        let stored = |at| {
-            let found = kept.iter().find(|(of, _)| *of == at);
-            Ok::<_, Infallible>(found.map(|(_, digest)| *digest))
-        };
-        let missing = now.missing(stored, |s| Ok(*s == to_web)).unwrap();
+        let stored = |at| standing(&kept, at);
+        let missing = now
+            .missing(stored, lookup, |allow| Ok(*allow.sent() == to_web))
+            .unwrap();
         assert!(missing.powers.is_empty() && !missing.is_empty());
-        let names: Vec<_> = missing.credentials.iter().map(|c| &c.sent).collect();
-        assert_eq!(names, [&to_bastion]);
-        let all = now.missing(stored, |_| Ok(true)).unwrap();
+        let [only] = missing.credentials.as_slice() else {
+            panic!("one is missing");
+        };
+        // What is shown and kept is the name with the secret it was looked up with.
+        assert_eq!(
+            (&only.send.sent, &only.allow),
+            (&to_bastion, &known(&to_bastion))
+        );
+        let all = now.missing(stored, lookup, |_| Ok(true)).unwrap();
         assert!(all.is_empty());
     }
 
@@ -1766,9 +1957,12 @@ mod tests {
             let stored = |at| {
                 let mut all = now.powers().iter();
                 let found = all.find(|needed| needed.connection == at);
-                Ok::<_, Infallible>(found.map(|needed| needed.digest))
+                let found = found.map(|needed| Standing::Approved(needed.digest));
+                Ok::<_, Infallible>(found.unwrap_or(Standing::Never))
             };
-            let missing = now.missing(stored, |sent| Ok(kept.contains(sent))).unwrap();
+            let missing = now
+                .missing(stored, lookup, |allow| Ok(kept.contains(allow.sent())))
+                .unwrap();
             missing.credentials.len()
         };
         let kept = [to_bastion, to_web];
@@ -1893,14 +2087,18 @@ mod tests {
         bastion.port = Some(Port::new(2222).unwrap());
         bastion.user = user("ops");
         ssh_mut(&mut bastion).host_keys.global_known_hosts = Some(files(&["/etc/hosts_a"]));
+        ssh_mut(&mut bastion).host_keys.accept_ssh_rsa = true;
         c.jump = OrFolder::some(bastion.id);
         let index = index_of(&[(source(2), &bastion)]);
         ssh_mut(&mut c).forward_agent = true;
+        ssh_mut(&mut c).forward_x11 = true;
+        ssh_mut(&mut c).x11_full_access = true;
         ssh_mut(&mut c).host_keys = HostKeySettings {
             alias: Some(HostKeyAlias::new("Alias").unwrap()),
             user_known_hosts: Some(Vec::new()),
             global_known_hosts: None,
             revoked: files(&["~/.ssh/revoked"]),
+            accept_ssh_rsa: true,
         };
         let hex: String = c
             .effective(&[])
@@ -1954,10 +2152,10 @@ mod tests {
     const EXPECTED_VNC: &str = "199c3b91a981fa7801cf8adf6979a792ccf50e992a4ca054ed341d3046e57519";
 
     /// BLAKE2b-256 of: `asya-connect-powers-v4`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
-    /// `web-01.example.org`; 0x12 and port 22 in 2 bytes; 0x14 (no user); 0x01, the length 80 of
+    /// `web-01.example.org`; 0x12 and port 22 in 2 bytes; 0x14 (no user); 0x01, the length 81 of
     /// the hop in 4 bytes, the source's and the connection's 16 bytes, 0x10 `s`, 0x11 and
-    /// `192.0.2.1`, 0x12 and port 2222, 0x13 and `ops`, 0x0D, one file, `/etc/hosts_a`; 0x02;
-    /// 0x0B and `alias`; 0x0C and no file; 0x0E, one file, `~/.ssh/revoked`. Computed with
+    /// `192.0.2.1`, 0x12 and port 2222, 0x13 and `ops`, 0x0D, one file, `/etc/hosts_a`, 0x19; 0x02;
+    /// 0x03, 0x18; 0x0B and `alias`; 0x0C and no file; 0x0E, one file, `~/.ssh/revoked`; 0x19. Computed with
     /// Python's `hashlib.blake2b(digest_size=32)`, independently of this code.
-    const EXPECTED: &str = "a3932cfa90ba629474bbd50a244563cc0fcc8d57af9b61c78b1ec98a2016960d";
+    const EXPECTED: &str = "5c38f5d7324ba939afe90d0f2c5480e3839fb79e1068217b742e4d891894bd08";
 }

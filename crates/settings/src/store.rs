@@ -78,6 +78,10 @@ struct Disk {
     seen: Option<Signature>,
     /// Whether another time of the file would show a change since then.
     sure: bool,
+    /// What the damaged file is called since [`SettingsStore::start_afresh`] could neither finish nor
+    /// give it its name back. While no file has the settings' name, that none is there says nothing: it
+    /// was not the user who took it away.
+    left_aside: Option<FileName>,
     /// `None` on a disk that cannot lock: two Asya Connects are then kept apart only by the look just
     /// before a file is replaced.
     lock: Option<Arc<LockFile>>,
@@ -180,6 +184,7 @@ impl SettingsStore {
     /// [`SettingsStore::put`] for what was read.
     fn take_in(&self, disk: &mut Disk, found: &Found) -> bool {
         (disk.seen, disk.sure) = (found.signature, found.sure);
+        disk.left_aside = None;
         self.put(match &found.bytes {
             Ok(bytes) => parse(bytes),
             Err(why) => Err(why.clone()),
@@ -201,6 +206,9 @@ impl SettingsStore {
             return Ok(false);
         }
         let found = self.read_settled(&disk)?;
+        if was_left_aside(&disk, &found) {
+            return Ok(false);
+        }
         Ok(self.take_in(&mut disk, &found))
     }
 
@@ -294,7 +302,9 @@ impl SettingsStore {
         let _held = self.take_lock(&mut disk)?;
         for _ in 0..TRIES {
             let found = self.read_settled(&disk)?;
-            self.take_in(&mut disk, &found);
+            if !was_left_aside(&disk, &found) {
+                self.take_in(&mut disk, &found);
+            }
             let loaded = self.current();
             if let Some(why) = &loaded.unusable {
                 return Err(SettingsError::Unusable(why.clone()));
@@ -343,7 +353,8 @@ impl SettingsStore {
     ///
     /// # Errors
     /// The disk's. The file has its name then and the settings are as before, or, when it could not be
-    /// given back, [`SettingsError::LeftAside`] says what it is called.
+    /// given back, [`SettingsError::LeftAside`] says what it is called. The settings stay as they are
+    /// then, and cannot be changed, until a file is there again or this is called once more.
     pub fn start_afresh(&self) -> Result<Option<Afresh>, SettingsError> {
         self.start_afresh_with(Folder::write)
     }
@@ -355,7 +366,13 @@ impl SettingsStore {
         let mut disk = self.disk();
         let _held = self.take_lock(&mut disk)?;
         let found = self.read_settled(&disk)?;
-        self.take_in(&mut disk, &found);
+        // Moved already, by a call before this one.
+        let moved = was_left_aside(&disk, &found)
+            .then(|| disk.left_aside.clone())
+            .flatten();
+        if moved.is_none() {
+            self.take_in(&mut disk, &found);
+        }
         let before = self.current();
         if before.unusable.is_none() {
             return Ok(None);
@@ -366,9 +383,19 @@ impl SettingsStore {
         if let Some(new) = &new {
             readable(new)?;
         }
-        let (mut dropped, perhaps_more) = match &found.bytes {
-            Ok(bytes) => names_in_damaged(&String::from_utf8_lossy(bytes)),
-            Err(_) => (Vec::new(), true),
+        let damaged = match &moved {
+            Some(aside) => match self.folder.read(aside, MAX_FILE_BYTES) {
+                Ok(found) => found.map(|(bytes, _)| bytes),
+                Err(error) => {
+                    tracing::warn!("the damaged settings could not be read: {error}");
+                    None
+                }
+            },
+            None => found.bytes.ok(),
+        };
+        let (mut dropped, perhaps_more) = match damaged {
+            Some(bytes) => names_in_damaged(&String::from_utf8_lossy(&bytes)),
+            None => (Vec::new(), true),
         };
         let lost = before.settings.credentials.iter();
         dropped.extend(
@@ -379,9 +406,13 @@ impl SettingsStore {
         dropped.sort_unstable();
         dropped.dedup();
 
-        let aside = self.put_aside()?;
+        let aside = match moved {
+            Some(aside) => aside,
+            None => self.put_aside()?,
+        };
         // Whatever happens now, the file is looked at anew the next time.
         (disk.seen, disk.sure) = (None, false);
+        disk.left_aside = None;
         if let Some(new) = new
             && let Err(error) = write(&self.folder, &self.file, new.as_bytes(), Replace::New)
         {
@@ -390,6 +421,7 @@ impl SettingsStore {
                 Ok(()) => Err(error.into()),
                 Err(why) => {
                     tracing::warn!("the damaged settings keep their new name: {why}");
+                    disk.left_aside = Some(aside.clone());
                     Err(SettingsError::LeftAside { aside, error })
                 }
             };
@@ -447,6 +479,11 @@ impl SettingsStore {
             thread::sleep(LOCK_STEP);
         }
     }
+}
+
+/// Whether no file is there only because the damaged one could not be given its name back.
+fn was_left_aside(disk: &Disk, found: &Found) -> bool {
+    disk.left_aside.is_some() && found.signature.is_none()
 }
 
 fn open_lock(folder: &Folder) -> Result<Option<Arc<LockFile>>, SettingsError> {
@@ -544,6 +581,77 @@ mod tests {
         // Which is used from the next look on.
         assert!(store.look_again().unwrap());
         assert_eq!(store.current().unusable, None);
+    }
+
+    /// The damaged file was moved, the new one could not be written, and the old name could not be given
+    /// back either: that no file is there then does not mean that the user wants the defaults.
+    #[test]
+    fn a_file_left_aside_is_not_taken_for_none() {
+        let (_root, store) = store(Some("[sessions]\nconnect_timeout = 30\n"));
+        let path = store.folder.path().join(SETTINGS_FILE);
+        let damaged = "[sessions]\nreconnect =\n[credentials.team]\nplace = \"ask\"\n";
+        std::fs::write(&path, damaged).unwrap();
+        store.look_again().unwrap();
+        let before = store.current();
+        assert!(before.unusable.is_some());
+        // A folder of that name while it is to be given back, and gone again afterwards.
+        let fail = |folder: &Folder, file: &FileName, _: &[u8], _: Replace| {
+            std::fs::create_dir(folder.path().join(file.as_os_str())).unwrap();
+            Err(FsError::NotFound)
+        };
+        let result = store.start_afresh_with(fail);
+        let Err(SettingsError::LeftAside { aside, .. }) = result else {
+            panic!("the name was taken");
+        };
+        std::fs::remove_dir(&path).unwrap();
+
+        for _ in 0..2 {
+            assert!(!store.look_again().unwrap());
+            let now = store.current();
+            assert_eq!(now.settings, before.settings);
+            assert_eq!(now.unusable, before.unusable);
+        }
+        let result = store.change(|settings| settings.appearance.theme = Theme::Dark);
+        assert!(matches!(result, Err(SettingsError::Unusable(_))));
+        assert!(!path.exists(), "nothing was written");
+
+        // Started afresh once more, the file that is aside already is the damaged one.
+        let done = store.start_afresh().unwrap().unwrap();
+        assert_eq!(done.aside, aside);
+        let team = CredentialName::new("team").unwrap();
+        assert!(done.dropped.contains(&team));
+        let now = store.current();
+        assert_eq!(now.unusable, None);
+        let seconds = now.settings.sessions.connect_timeout;
+        assert_eq!(seconds, ConnectTimeout::new(30).unwrap());
+        assert!(path.exists());
+        let aside = store.folder.path().join(aside.as_os_str());
+        assert_eq!(std::fs::read(aside).unwrap(), damaged.as_bytes());
+        assert!(store.disk().left_aside.is_none());
+    }
+
+    /// The user puts a file there in place of the one that was left aside.
+    #[test]
+    fn a_file_put_in_place_of_one_left_aside_is_used() {
+        let (_root, store) = store(Some("[sessions]\nconnect_timeout = 30\n"));
+        let path = store.folder.path().join(SETTINGS_FILE);
+        std::fs::write(&path, "reconnect =\n").unwrap();
+        store.look_again().unwrap();
+        store.disk().left_aside = Some(FileName::new("settings.toml.damaged-1").unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!store.look_again().unwrap());
+        assert!(store.current().unusable.is_some());
+
+        std::fs::write(&path, "[sessions]\nconnect_timeout = 40\n").unwrap();
+        assert!(store.look_again().unwrap());
+        let now = store.current();
+        assert_eq!(now.unusable, None);
+        let seconds = now.settings.sessions.connect_timeout;
+        assert_eq!(seconds, ConnectTimeout::new(40).unwrap());
+        // From then on a file that is gone is one the user took away.
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.look_again().unwrap());
+        assert_eq!(*store.current().settings, Settings::default());
     }
 
     /// Reading the settings waits neither for the disk nor for another process.

@@ -14,15 +14,17 @@
 //! ([`Settings::credentials_unknown`]).
 //!
 //! Whatever is found, sending it to a server is a question of its own, which local state answers.
-//! It is asked with the name **and** the place it leads to ([`Places::permission`]), so that a name
-//! which leads elsewhere later is asked about again.
+//! It is asked with the name **and** the place it leads to, so that a name which leads elsewhere later is
+//! asked about again: [`Places::permission`] before the user is asked, and [`Places::find`] when the
+//! secret is fetched. The second gives the place only with the permission for that very place
+//! ([`Found`]), as the settings and the vault can change between the two.
 
 use std::collections::BTreeMap;
 
 use asya_connect_model::{
-    AllowedCredential, CredentialKind, CredentialName, CredentialService, KeyPath, SecretPlace,
-    SentCredential, SignIn, UsedCredential, VaultAddress, VaultMount, VaultNamespace, VaultRole,
-    VaultSecret,
+    AllowedCredential, CredentialKind, CredentialName, CredentialService, KeyPath, NotReady,
+    Permission, SecretPlace, SentCredential, UsedCredential, VaultAddress, VaultCertificate,
+    VaultMount, VaultNamespace, VaultSecret,
 };
 use asya_connect_settings::{
     CertificateLife, CredentialPlace, KvPlace, ServerNotUnderstood, Settings, VaultServer,
@@ -92,24 +94,22 @@ pub enum Meaning<'a> {
         /// Where it is there, and which fields are what.
         place: &'a KvPlace,
     },
-    /// A certificate that HashiCorp Vault or OpenBao signs for this role.
+    /// A certificate that HashiCorp Vault or OpenBao signs.
     Certificate {
-        /// The role.
-        role: &'a VaultRole,
-        /// Who signs.
-        from: CertificatePlace<'a>,
+        /// Who signs it and for which role, as the user allowed it. The settings name the same namespace
+        /// and mount, and the user is signed in to their server; whether the address of the client that is
+        /// signed in, as that client writes it, is `signer.server`, is for who has the client to check
+        /// before it is asked to sign.
+        certificate: &'a VaultCertificate,
+        /// How long it is asked to live.
+        life: CertificateLife,
     },
-    /// The keys of the user's SSH agent.
-    Agent,
-    /// This key file. Its passphrase, when it turns out to have one: [`Places::passphrase_of`].
-    KeyFile(&'a KeyPath),
 }
 
 impl Meaning<'_> {
     /// The place of the secret a name leads to, which the user's permission to send it is kept with.
-    /// `None` when there is no stored secret: a question, the agent, a key file. A certificate says
-    /// itself who signs it ([`asya_connect_model::VaultCertificate`]).
-    pub fn identity(&self) -> Option<SecretPlace> {
+    /// `None` when there is no stored secret. A certificate says itself who signs it.
+    fn identity(&self) -> Option<SecretPlace> {
         match self {
             Self::Own(entry) => Some(SecretPlace::Own {
                 entry: entry.id,
@@ -127,20 +127,47 @@ impl Meaning<'_> {
                 mount: VaultMount::new(*mount).ok()?,
                 path: place.path.clone(),
                 field: place.field.clone(),
+                user_field: place.user_field.clone(),
                 kind: place.kind,
             }))),
-            Self::Ask | Self::Certificate { .. } | Self::Agent | Self::KeyFile(_) => None,
+            Self::Ask | Self::Certificate { .. } => None,
         }
     }
 }
 
-/// Whether the user has to have allowed that a credential goes to a server.
+/// Where a credential for a server is, which cannot be seen without the answer whether it may be sent there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Permission {
-    /// No: they are asked for it at each connection, and type it for this server.
-    NotNeeded,
-    /// Yes. This is what local state is asked about, and what it keeps when they allow it.
-    Needed(AllowedCredential),
+pub struct Found<'a> {
+    meaning: Meaning<'a>,
+    /// What the user has to have allowed; `None` when they are asked for it and type it for this server.
+    needs: Option<AllowedCredential>,
+}
+
+/// What [`Found`] is, once local state was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IfAllowed<'a> {
+    /// It may be sent, and is here.
+    Yes(Meaning<'a>),
+    /// The user did not allow this. Nothing is fetched, and the connection is asked about from the
+    /// beginning.
+    No(AllowedCredential),
+}
+
+impl<'a> Found<'a> {
+    /// Where to look, when the user allowed that what is there is sent to this server. `allowed` is local
+    /// state's `is_credential_allowed`; it is not asked about what needs no permission.
+    ///
+    /// # Errors
+    /// What `allowed` could not find out.
+    pub fn if_allowed<E>(
+        self,
+        allowed: impl FnOnce(&AllowedCredential) -> Result<bool, E>,
+    ) -> Result<IfAllowed<'a>, E> {
+        Ok(match self.needs {
+            Some(needs) if !allowed(&needs)? => IfAllowed::No(needs),
+            _ => IfAllowed::Yes(self.meaning),
+        })
+    }
 }
 
 /// Who signs certificates, as the settings say it. The signer that the user allows
@@ -156,41 +183,6 @@ pub struct CertificatePlace<'a> {
     pub mount: &'a str,
     /// How long the certificate is asked to live.
     pub life: CertificateLife,
-}
-
-/// What has to come first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum NotReady {
-    /// Nobody said what this name is here: the user does now (`setup-name.png`), and it is looked up
-    /// again.
-    #[error("no credential of this name is set up on this computer")]
-    NotSetUp,
-    /// The user's vault has to be unlocked to know.
-    #[error("the vault is locked")]
-    Locked,
-    /// It is in HashiCorp Vault, and no server is set.
-    #[error("no HashiCorp Vault server is set up")]
-    NoServer,
-    /// It is in HashiCorp Vault, and the user is not signed in there: not at all, or to another server
-    /// than the settings name now.
-    #[error("not signed in to HashiCorp Vault")]
-    SignedOut,
-    /// It is in HashiCorp Vault, and a setting of the server cannot be read: the user sets that again.
-    #[error("the settings of the HashiCorp Vault server cannot be read")]
-    ServerNotUnderstood,
-    /// The settings say something about this name that cannot be read, or may do: the user sets it up
-    /// again, or mends the file ([`Settings::credentials_unknown`]).
-    #[error("where this credential is cannot be read from the settings")]
-    NotUnderstood,
-    /// It is there and of no use for this ("RDP needs a password").
-    #[error("this credential is of another kind than is needed")]
-    WrongKind(CredentialKind),
-}
-
-impl From<ServerNotUnderstood> for NotReady {
-    fn from(_: ServerNotUnderstood) -> Self {
-        Self::ServerNotUnderstood
-    }
 }
 
 /// A row of the list of credentials (the picker, and Settings, "Credentials").
@@ -253,68 +245,67 @@ pub struct Places<'a> {
 }
 
 impl<'a> Places<'a> {
-    /// What a connection of `service` signs in with.
+    /// Where `sent` is, for the moment it is sent, together with what the user has to have allowed for it:
+    /// one look, so that the secret comes from the place that is checked.
     ///
     /// # Errors
-    /// What has to come first; then it is asked again.
-    pub fn sign_in(
-        &self,
-        sign_in: SignIn<'a>,
-        service: CredentialService,
-    ) -> Result<Meaning<'a>, NotReady> {
-        match sign_in {
-            SignIn::Credential(name) => self.named(name, WantedFor::SignIn(service)),
-            SignIn::VaultCertificate(role) => {
+    /// What has to come first; then it is asked again. For a certificate also [`NotReady::SignedOut`] when
+    /// the settings name another namespace or mount by now than the one that was asked about.
+    pub fn find<'s>(&self, sent: &'s SentCredential) -> Result<Found<'s>, NotReady>
+    where
+        'a: 's,
+    {
+        let meaning = match &sent.credential {
+            UsedCredential::Named(name) => self.named(name, WantedFor::SignIn(sent.service))?,
+            UsedCredential::Certificate(certificate) => {
                 let from = self.signer()?;
-                Ok(Meaning::Certificate { role, from })
+                self.signed_in()?;
+                let signer = &certificate.signer;
+                let namespace = signer.namespace.as_ref();
+                let same = same_path(signer.mount.as_str(), from.mount)
+                    && same_path(
+                        namespace.map_or("", VaultNamespace::as_str),
+                        from.namespace.map_or("", VaultNamespace::as_str),
+                    );
+                if !same {
+                    return Err(NotReady::SignedOut);
+                }
+                Meaning::Certificate {
+                    certificate,
+                    life: from.life,
+                }
             }
-            SignIn::Agent => Ok(Meaning::Agent),
-            SignIn::KeyFile(path) => Ok(Meaning::KeyFile(path)),
-            SignIn::Ask => Ok(Meaning::Ask),
+        };
+        let needs = needs(sent, &meaning)?;
+        Ok(Found { meaning, needs })
+    }
+
+    /// Whether the user has to have allowed `sent`, and with which secret: the `lookup` of
+    /// [`asya_connect_model::ConnectApprovals::missing`] and of
+    /// [`asya_connect_model::TypedChange::allowed`]. It is known without being signed in to HashiCorp
+    /// Vault. While the vault is locked nobody knows which entry has the name, and so nothing is allowed:
+    /// the user is asked at the first connection, when it is open.
+    pub fn permission(&self, sent: &SentCredential) -> Permission {
+        let needs = match &sent.credential {
+            UsedCredential::Certificate(_) => Ok(AllowedCredential::new(sent.clone(), None)),
+            UsedCredential::Named(name) => self
+                .leads_to(name, WantedFor::SignIn(sent.service))
+                .and_then(|meaning| needs(sent, &meaning)),
+        };
+        match needs {
+            Ok(Some(needed)) => Permission::Needed(needed),
+            Ok(None) => Permission::NotNeeded,
+            Err(missing) => Permission::NotKnown(missing),
         }
     }
 
     /// Where `name` leads, for `wanted`.
-    ///
-    /// # Errors
-    /// What has to come first; then it is asked again.
-    pub fn named(&self, name: &CredentialName, wanted: WantedFor) -> Result<Meaning<'a>, NotReady> {
+    fn named(&self, name: &CredentialName, wanted: WantedFor) -> Result<Meaning<'a>, NotReady> {
         let meaning = self.leads_to(name, wanted)?;
         if let Meaning::HashiCorpVault { .. } = meaning {
             self.signed_in()?;
         }
         Ok(meaning)
-    }
-
-    /// Whether the user has to have allowed `sent`, and with which secret: to ask local state before it
-    /// is sent, and to keep the answer. It is known without being signed in to HashiCorp Vault.
-    ///
-    /// # Errors
-    /// What has to come first. While the vault is locked nobody knows which entry has the name, and so
-    /// nothing is allowed: the user is asked at the first connection, when it is open.
-    pub fn permission(&self, sent: &SentCredential) -> Result<Permission, NotReady> {
-        let secret = match &sent.credential {
-            UsedCredential::Certificate(_) => None,
-            UsedCredential::Named(name) => {
-                let meaning = self.leads_to(name, WantedFor::SignIn(sent.service))?;
-                if meaning == Meaning::Ask {
-                    return Ok(Permission::NotNeeded);
-                }
-                meaning.identity()
-            }
-        };
-        AllowedCredential::new(sent.clone(), secret)
-            .map(Permission::Needed)
-            .ok_or(NotReady::NotUnderstood)
-    }
-
-    /// What a typed save allows of `sent` ([`asya_connect_model::TypedChange::allowed`]): nothing when
-    /// where the name leads is not known yet, or is a question.
-    pub fn to_allow(&self, sent: &SentCredential) -> Option<AllowedCredential> {
-        match self.permission(sent) {
-            Ok(Permission::Needed(allowed)) => Some(allowed),
-            Ok(Permission::NotNeeded) | Err(_) => None,
-        }
     }
 
     /// [`Places::named`], also while the user is not signed in to HashiCorp Vault.
@@ -466,9 +457,14 @@ impl<'a> Places<'a> {
         }
     }
 
-    fn signer(&self) -> Result<CertificatePlace<'a>, NotReady> {
+    /// Who signs certificates, by the settings. The signer a connect asks about
+    /// ([`asya_connect_model::VaultSigner`]) is made of it, after the client of HashiCorp Vault parsed its
+    /// parts. Known without being signed in.
+    ///
+    /// # Errors
+    /// [`NotReady::NoServer`] or [`NotReady::ServerNotUnderstood`].
+    pub fn signer(&self) -> Result<CertificatePlace<'a>, NotReady> {
         let server = self.server()?;
-        self.signed_in()?;
         let vault = &self.settings.hashicorp_vault;
         Ok(CertificatePlace {
             server,
@@ -496,11 +492,30 @@ impl<'a> Places<'a> {
     }
 }
 
+/// What the user has to have allowed to send what `meaning` leads to as `sent`; `None` for a question.
+fn needs(
+    sent: &SentCredential,
+    meaning: &Meaning<'_>,
+) -> Result<Option<AllowedCredential>, NotReady> {
+    if *meaning == Meaning::Ask {
+        return Ok(None);
+    }
+    AllowedCredential::new(sent.clone(), meaning.identity())
+        .map(Some)
+        .ok_or(NotReady::NotUnderstood)
+}
+
+/// Whether two texts are one namespace or mount: the client writes them with or without a `/` at their
+/// ends, and the settings as the user did.
+fn same_path(one: &str, other: &str) -> bool {
+    one.trim_matches('/') == other.trim_matches('/')
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
 
-    use asya_connect_model::{FieldName, Host, KvPath, Port};
+    use asya_connect_model::{FieldName, Host, KvPath, Port, VaultRole, VaultSigner};
     use asya_connect_settings::{Choice, FullPath, ServerCertificate};
 
     use super::*;
@@ -621,7 +636,7 @@ mod tests {
             assert_eq!(places.passphrase_of(&key), Err(NotReady::NotUnderstood));
             assert_eq!(
                 places.permission(&sent("admin", CredentialService::Ssh)),
-                Err(NotReady::NotUnderstood)
+                Permission::NotKnown(NotReady::NotUnderstood)
             );
             // What was read before goes on.
             assert_eq!(places.named(&guest, SSH), Ok(Meaning::Ask));
@@ -650,7 +665,7 @@ mod tests {
         let of = |settings: &Settings, own: OwnNames<'_>| match places(settings, own)
             .permission(&bank_sent)
         {
-            Ok(Permission::Needed(allowed)) => allowed,
+            Permission::Needed(allowed) => allowed,
             other => panic!("{other:?}"),
         };
         let in_vault = |change: fn(&mut Settings, &mut KvPlace)| {
@@ -685,6 +700,8 @@ mod tests {
             }),
             in_vault(|_, place| place.path = KvPath::new("ops/other").unwrap()),
             in_vault(|_, place| place.field = FieldName::new("root").unwrap()),
+            in_vault(|_, place| place.user_field = Some(FieldName::new("user").unwrap())),
+            in_vault(|_, place| place.user_field = Some(FieldName::new("login").unwrap())),
             in_vault(|_, place| place.kind = CredentialKind::SshKey),
         ];
         for (at, one) in all.iter().enumerate() {
@@ -708,19 +725,20 @@ mod tests {
         let ssh = CredentialService::Ssh;
         let locked = places(&settings, OwnNames::Locked);
         let bank = sent("bank", ssh);
-        assert_eq!(locked.permission(&bank), Err(NotReady::Locked));
-        assert_eq!(locked.to_allow(&bank), None);
+        let unknown = Permission::NotKnown;
+        assert_eq!(locked.permission(&bank), unknown(NotReady::Locked));
         let none = places(&settings, OwnNames::NoVault);
-        assert_eq!(none.permission(&bank), Err(NotReady::NotSetUp));
+        assert_eq!(none.permission(&bank), unknown(NotReady::NotSetUp));
         // A question needs no permission; what is in HashiCorp Vault is known before the sign-in.
         let guest = sent("guest", ssh);
-        assert_eq!(none.permission(&guest), Ok(Permission::NotNeeded));
-        assert_eq!(none.to_allow(&guest), None);
+        assert_eq!(none.permission(&guest), Permission::NotNeeded);
         let out = Places {
             signed_in: None,
             ..none
         };
-        assert!(out.to_allow(&sent("team", ssh)).is_some());
+        let team = sent("team", ssh);
+        assert!(matches!(out.permission(&team), Permission::Needed(_)));
+        assert_eq!(out.find(&team), Err(NotReady::SignedOut));
     }
 
     /// Signed in to one server, and the settings name another: in its address, its namespace, or who
@@ -743,13 +761,12 @@ mod tests {
             },
         ];
         let team = name("team");
-        let role = VaultRole::new("ops").unwrap();
+        let certificate = certificate(None, "ssh-client-signer");
         let of = |settings: &Settings| {
             let places = places(settings, OwnNames::NoVault);
-            let certificate = SignIn::VaultCertificate(&role);
             [
                 places.named(&team, SSH).err(),
-                places.sign_in(certificate, CredentialService::Ssh).err(),
+                places.find(&certificate).err(),
             ]
         };
         let place = || CredentialPlace::HashiCorpVault(Box::new(kv(CredentialKind::Password)));
@@ -801,38 +818,128 @@ mod tests {
         assert_eq!(signed_out.named(&key, SSH), Err(NotReady::SignedOut));
     }
 
-    #[test]
-    fn every_way_to_sign_in_has_a_place() {
-        let settings = settings([("guest", CredentialPlace::Ask)]);
-        let with = places(&settings, OwnNames::NoVault);
-        let ssh = CredentialService::Ssh;
-        let (role, key) = (
-            VaultRole::new("ops").unwrap(),
-            KeyPath::new("~/.ssh/id_ed25519").unwrap(),
-        );
-        let guest = name("guest");
-        for (sign_in, meaning) in [
-            (SignIn::Ask, Meaning::Ask),
-            (SignIn::Credential(&guest), Meaning::Ask),
-            (SignIn::Agent, Meaning::Agent),
-            (SignIn::KeyFile(&key), Meaning::KeyFile(&key)),
-        ] {
-            assert_eq!(with.sign_in(sign_in, ssh), Ok(meaning));
+    /// A certificate for the role `ops`.
+    fn certificate(namespace: Option<&str>, mount: &str) -> SentCredential {
+        SentCredential {
+            credential: UsedCredential::Certificate(VaultCertificate {
+                signer: VaultSigner {
+                    server: SERVER.address.clone(),
+                    namespace: namespace.map(|text| VaultNamespace::new(text).unwrap()),
+                    mount: VaultMount::new(mount).unwrap(),
+                },
+                role: VaultRole::new("ops").unwrap(),
+            }),
+            ..sent("any", CredentialService::Ssh)
         }
-        let certificate = SignIn::VaultCertificate(&role);
-        let Ok(Meaning::Certificate { role: found, from }) = with.sign_in(certificate, ssh) else {
-            panic!("no certificate");
+    }
+
+    /// What local state says: all of these, or none.
+    fn says(answer: bool) -> impl Fn(&AllowedCredential) -> Result<bool, &'static str> {
+        move |_| Ok(answer)
+    }
+
+    /// The place comes out only with the permission for it.
+    #[test]
+    fn what_was_checked_is_what_is_fetched() {
+        let bank = name("bank");
+        let bank_sent = sent("bank", CredentialService::Ssh);
+        let first = own(&bank, CredentialKind::Password);
+        let second = OwnEntry {
+            id: [8; 16],
+            ..first
         };
-        assert_eq!((found, from.mount), (&role, "ssh-client-signer"));
-        assert_eq!(from.life.minutes(), 10);
+        let none = settings([]);
+        let (before, after) = ([first], [second]);
+        let with_first = places(&none, OwnNames::Open(&before));
+        let Permission::Needed(allowed) = with_first.permission(&bank_sent) else {
+            panic!("the entry is there");
+        };
+        let is_allowed = |asked: &AllowedCredential| Ok::<_, &str>(*asked == allowed);
+        let found = with_first.find(&bank_sent).unwrap();
+        assert_eq!(
+            found.if_allowed(is_allowed),
+            Ok(IfAllowed::Yes(Meaning::Own(first)))
+        );
+        // Another entry has the name between the question and the sending.
+        let found = places(&none, OwnNames::Open(&after));
+        let found = found.find(&bank_sent).unwrap();
+        let Ok(IfAllowed::No(asked)) = found.if_allowed(is_allowed) else {
+            panic!("it was allowed for another secret");
+        };
+        assert_ne!(asked, allowed);
+        // What local state cannot say is not an answer.
+        let found = with_first.find(&bank_sent).unwrap();
+        assert_eq!(found.if_allowed(|_| Err("busy")), Err("busy"));
+    }
+
+    #[test]
+    fn a_question_is_sent_without_a_permission() {
+        let settings = settings([("guest", CredentialPlace::Ask)]);
+        let guest = sent("guest", CredentialService::Ssh);
+        let found = places(&settings, OwnNames::Locked).find(&guest).unwrap();
+        assert_eq!(
+            found.if_allowed(says(false)),
+            Ok(IfAllowed::Yes(Meaning::Ask))
+        );
+    }
+
+    #[test]
+    fn a_certificate_is_of_the_signer_that_was_asked_about() {
+        let mut settings = settings([]);
+        let sent = certificate(None, "ssh-client-signer");
+        let with = places(&settings, OwnNames::Locked);
+        let signer = with.signer().unwrap();
+        assert_eq!(signer.server, &SERVER.address);
+        assert_eq!(
+            (signer.namespace, signer.mount, signer.life.minutes()),
+            (None, "ssh-client-signer", 10)
+        );
+        let UsedCredential::Certificate(allowed) = &sent.credential else {
+            panic!("a certificate");
+        };
+        let found = with.find(&sent).unwrap();
+        assert_eq!(
+            found.clone().if_allowed(says(false)),
+            Ok(IfAllowed::No(
+                AllowedCredential::new(sent.clone(), None).unwrap()
+            ))
+        );
+        assert_eq!(
+            found.if_allowed(says(true)),
+            Ok(IfAllowed::Yes(Meaning::Certificate {
+                certificate: allowed,
+                life: signer.life,
+            }))
+        );
+        for other in [
+            certificate(Some("team/"), "ssh-client-signer"),
+            certificate(None, "ssh"),
+        ] {
+            assert_eq!(with.find(&other), Err(NotReady::SignedOut));
+        }
+
+        // It is known who signs without being signed in; nobody signs then.
         let out = Places {
             signed_in: None,
             ..with
         };
-        assert_eq!(out.sign_in(certificate, ssh), Err(NotReady::SignedOut));
+        assert_eq!(out.signer(), Ok(signer));
+        assert!(matches!(out.permission(&sent), Permission::Needed(_)));
+        assert_eq!(out.find(&sent), Err(NotReady::SignedOut));
         let none = Settings::default();
         let without = places(&none, OwnNames::NoVault);
-        assert_eq!(without.sign_in(certificate, ssh), Err(NotReady::NoServer));
+        assert_eq!(without.find(&sent), Err(NotReady::NoServer));
+
+        // The client ends a namespace with a slash.
+        settings.hashicorp_vault.namespace = Choice::Set(VaultNamespace::new("team").unwrap());
+        let server = settings.hashicorp_vault.server().unwrap().unwrap();
+        let with = Places {
+            settings: &settings,
+            own: OwnNames::NoVault,
+            signed_in: Some(&server),
+        };
+        let sent = certificate(Some("team/"), "ssh-client-signer");
+        assert!(with.find(&sent).is_ok());
     }
 
     #[test]

@@ -48,12 +48,16 @@
 //! - **Powers** ([`ResolvedHost::powers`]): what a configuration written by someone else could
 //!   make act on the user's computer (commands, local files read, which known-hosts files and
 //!   which name decide the host key, expanded tokens and variables), for local approval
-//!   (ARCHITECTURE section 10.3).
+//!   (ARCHITECTURE section 10.3). [`ResolvedHost::approval_digest`] is what such an approval is given
+//!   for.
+//! - **What is not followed is told of** ([`ResolvedHost::not_used`], docs/SSH.md section 7.6), for a
+//!   connection made straight from the user's own file. What a *saved* connection does not hold is in
+//!   [`ResolvedHost::unsupported`], for the import.
 //! - **Lenient where OpenSSH's answer depends on how it was built**: a keyword OpenSSH 10.6
 //!   does not know is reported in [`ResolvedHost::unsupported`] rather than refused
 //!   (distributions add their own, such as Fedora's `GSSAPIKexAlgorithms`); algorithm names
-//!   are checked as lists, not against a client's algorithm table; forwarding
-//!   specifications are checked for their arguments only.
+//!   are checked as lists, not against a client's algorithm table; a forwarding that cannot be read
+//!   is left out and told of.
 //!
 //! [`ssh_config(5)` "TOKENS"]: https://man.openbsd.org/ssh_config#TOKENS
 //!
@@ -85,6 +89,7 @@ mod paths;
 mod pattern;
 mod raw;
 mod reader;
+mod session;
 mod sys;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,7 +99,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use asya_connect_model::AgentPath;
+use asya_connect_model::{AgentPath, ConfigDigest, Forward};
 use sha1::{Digest, Sha1};
 
 pub use agent::{IdentityAgent, RefusedAgent};
@@ -105,6 +110,7 @@ pub use files::{
 };
 pub use jump::HopSpec;
 pub use reader::{MAX_CONFIG_BYTES, MAX_PASS_BYTES};
+pub use session::{Forwarding, MAX_ENVIRONMENT, MAX_VARIABLE_NAME, MAX_VARIABLE_VALUE, NotUsed};
 
 use expand::{TokenSet, Tokens, expand, tilde};
 use paths::Paths;
@@ -737,7 +743,28 @@ pub struct ResolvedHost {
     /// Every value in which a `%` token, a `${VAR}` or `~` was expanded, in the order resolved
     /// (`HostName`, `User`, then the files).
     pub expansions: Vec<Expansion>,
-    /// Keywords set for this host that this resolution does not carry: ones OpenSSH 10.6 does
+    /// `IdentitiesOnly`: sign in with the keys and certificates of the files alone, the agent asked
+    /// only for one of those.
+    pub identities_only: bool,
+    /// `ForwardAgent yes`: the server may use the user's own agent. Off for a path or a variable, which
+    /// name another one. Like everything else of the session, it is never set for a jump host, which
+    /// has none (`ssh -W`).
+    pub forward_agent: bool,
+    /// `ForwardX11 yes`: windows, untrusted whatever `ForwardX11Trusted` says.
+    pub forward_x11: bool,
+    /// The forwardings between ports, 32 at most.
+    pub forwardings: Vec<Forwarding>,
+    /// `SetEnv`: names and values, [`MAX_ENVIRONMENT`] at most. A value may be a secret: it is in no
+    /// log and no `Debug`.
+    pub set_env: Environ,
+    /// `SendEnv`: patterns of names. Ask [`ResolvedHost::sends`].
+    pub send_env: Vec<String>,
+    /// `RemoteCommand` with its tokens replaced: what runs on the server in place of a shell.
+    pub remote_command: Option<String>,
+    /// What is not followed when a connection is made from this, as [`NotUsed`] has it. Without the
+    /// `Match` criteria, which are in [`ResolvedHost::unevaluated`].
+    pub not_used: Vec<NotUsed>,
+    /// Keywords set for this host that a saved connection does not hold: ones OpenSSH 10.6 does
     /// not know or does not support, and every known one listed in [`NOT_CARRIED`]
     /// (`SendEnv`, `ForwardAgent`, forwardings, `Ciphers`…). Reported for the import, in
     /// lower case (aliases under OpenSSH's main name), sorted.
@@ -792,12 +819,118 @@ pub enum Power {
     /// `CASignatureAlgorithms` that may add to the defaults: which signatures a host
     /// certificate's authority may use.
     CaSignatureAlgorithms(AlgorithmList),
+    /// `ForwardAgent yes`: the server may have the user's agent sign.
+    ForwardAgent,
+    /// `ForwardX11 yes`: a window of the server's on the user's display.
+    ForwardX11,
+    /// A forwarding: a port opened here, or one of the server's that reaches something here.
+    Forwarding(Forwarding),
 }
 
-/// The keywords OpenSSH 10.6 knows that are read and checked but not carried by
-/// [`ResolvedHost`] (every one but `Host`, `Match`, `Include`, the values [`ResolvedHost`]
-/// holds, `Tag` and `IgnoreUnknown`, which only steer the reading, and `RefuseConnection`,
-/// which is an error), and `identityagent`, which is carried, but by no saved connection; each one set for a host is listed in [`ResolvedHost::unsupported`].
+impl Power {
+    /// Its bytes in [`ResolvedHost::approval_digest`]: a byte that says which it is, and its values.
+    fn encode(&self, typed: &str, out: &mut Vec<u8>) {
+        let path = |out: &mut Vec<u8>, tag: u8, path: &Path| {
+            out.push(tag);
+            push_bytes(out, path.as_os_str().as_encoded_bytes());
+        };
+        let text = |out: &mut Vec<u8>, tag: u8, text: &str| {
+            out.push(tag);
+            push_bytes(out, text.as_bytes());
+        };
+        match self {
+            Self::ProxyCommand(command) => {
+                text(out, 1, command);
+                // `%n` in it, and `%k`, are what the user typed.
+                push_bytes(out, typed.as_bytes());
+            }
+            Self::MatchExec(command) => text(out, 2, command),
+            Self::IdentityFile(file) => path(out, 3, file),
+            Self::CertificateFile(file) => path(out, 4, file),
+            Self::HostKeyAlias(alias) => text(out, 5, alias),
+            Self::UserKnownHostsFile(file) => path(out, 6, file),
+            Self::GlobalKnownHostsFile(file) => path(out, 7, file),
+            Self::RevokedHostKeys(file) => path(out, 8, file),
+            Self::IdentityAgent(agent) => text(out, 9, agent.as_str()),
+            Self::Expansion(expansion) => {
+                text(out, 10, expansion.keyword);
+                push_bytes(out, expansion.written.as_bytes());
+                push_bytes(out, expansion.result.as_bytes());
+            }
+            Self::HostKeyAlgorithms(list) => encode_list(out, 11, list),
+            Self::CaSignatureAlgorithms(list) => encode_list(out, 12, list),
+            Self::ForwardAgent => out.push(13),
+            Self::ForwardX11 => out.push(14),
+            Self::Forwarding(forwarding) => {
+                let (tag, to) = match &forwarding.forward {
+                    Forward::Local { to } => (15, Some(to)),
+                    Forward::Remote { to } => (16, Some(to)),
+                    Forward::Socks => (17, None),
+                };
+                out.push(tag);
+                for end in std::iter::once(&forwarding.listen).chain(to) {
+                    push_bytes(out, end.host.to_string().as_bytes());
+                    out.extend_from_slice(&end.port.get().to_be_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn encode_list(out: &mut Vec<u8>, tag: u8, list: &AlgorithmList) {
+    let (how, names) = match list {
+        AlgorithmList::Append(names) => (b'+', names),
+        AlgorithmList::Remove(names) => (b'-', names),
+        AlgorithmList::Prepend(names) => (b'^', names),
+        AlgorithmList::Replace(names) => (b'=', names),
+    };
+    out.extend_from_slice(&[tag, how]);
+    push_bytes(out, names.as_bytes());
+}
+
+/// A length, 8 bytes big-endian, and the bytes.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_count(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn push_count(out: &mut Vec<u8>, count: usize) {
+    // No supported system has a `usize` of more than 64 bits.
+    out.extend_from_slice(&u64::try_from(count).unwrap_or(u64::MAX).to_be_bytes());
+}
+
+/// The variables of a `SetEnv`, whose `Debug` shows their names alone: a value may be a secret.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Environ(Vec<(String, String)>);
+
+impl Environ {
+    /// Names and values, in the order of the file.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        let all = self.0.iter();
+        all.map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Environ {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
+}
+
+/// The keywords OpenSSH 10.6 knows that no *saved* connection is given (every one but `Host`, `Match`,
+/// `Include`, `Tag` and `IgnoreUnknown`, which only steer the reading, `RefuseConnection`, which is an
+/// error, and those an import carries); each one set for a host is listed in
+/// [`ResolvedHost::unsupported`]. Some of them are in [`ResolvedHost`] all the same, for a connection
+/// made straight from the file: `IdentityAgent`, `IdentitiesOnly`, `SetEnv`, `SendEnv`,
+/// `RemoteCommand`, `ForwardAgent`, `ForwardX11` and the forwardings.
 ///
 /// The settings that say how a host key is looked up (`HostKeyAlias`, `UserKnownHostsFile`,
 /// `GlobalKnownHostsFile`, `RevokedHostKeys`) are carried, by [`ResolvedHost`] and by a saved
@@ -840,6 +973,7 @@ pub const NOT_CARRIED: &[&str] = &[
     "gssapiauthentication",
     "gssapidelegatecredentials",
     "hashknownhosts",
+    "hostbasedacceptedalgorithms",
     "hostbasedauthentication",
     "identitiesonly",
     "identityagent",
@@ -862,6 +996,8 @@ pub const NOT_CARRIED: &[&str] = &[
     "pkcs11provider",
     "preferredauthentications",
     "proxyusefdpass",
+    "pubkeyacceptedalgorithms",
+    "pubkeyauthentication",
     "rekeylimit",
     "remotecommand",
     "remoteforward",
@@ -900,7 +1036,7 @@ impl ResolvedHost {
     /// connection would do on this computer. Empty when it needs no approval.
     ///
     /// This list alone is not what an approval is keyed by: the same powers can serve another
-    /// host. The connection model's approval digest covers them together with the host they
+    /// host. [`ResolvedHost::approval_digest`] covers them together with the host they
     /// connect to (name, port, user), every hop, and the values tokens were replaced with.
     #[must_use]
     pub fn powers(&self) -> Vec<&Power> {
@@ -909,6 +1045,43 @@ impl ResolvedHost {
             all.extend(hop.powers());
         }
         all
+    }
+
+    /// The jump hosts, first hop first, and then this host: everything a connection goes through.
+    /// Each has its own [`ResolvedHost::undecided`] and [`ResolvedHost::not_used`] to look at.
+    pub fn way(&self) -> impl Iterator<Item = &Self> {
+        self.jump().iter().chain(std::iter::once(self))
+    }
+
+    /// Whether the variable `name` of this computer is sent: the language alone is (`LANG`, `LC_*`),
+    /// and only if a `SendEnv` names it.
+    #[must_use]
+    pub fn sends(&self, name: &str) -> bool {
+        session::sends(&self.send_env, name)
+    }
+
+    /// What the user's word on [`ResolvedHost::powers`] is given for, to keep in local state: the
+    /// host, port and user of the whole way, with the powers of each. Any change of those asks again.
+    /// With no powers there is nothing to ask, and no need of it.
+    ///
+    /// BLAKE2b-256 over `asya-connect-ssh-config-v1`, the number of hosts on the way, and for each its
+    /// host name, port and user, the number of its powers and each of them: a byte that says which it
+    /// is, and its values. Every text has its length before it, every number is big-endian, so no two
+    /// ways are written alike.
+    #[must_use]
+    pub fn approval_digest(&self) -> ConfigDigest {
+        let mut out = b"asya-connect-ssh-config-v1".to_vec();
+        push_count(&mut out, self.way().count());
+        for host in self.way() {
+            push_bytes(&mut out, host.host_name.as_bytes());
+            out.extend_from_slice(&host.port.to_be_bytes());
+            push_bytes(&mut out, host.user.as_bytes());
+            push_count(&mut out, host.powers.len());
+            for power in &host.powers {
+                power.encode(&host.original_host, &mut out);
+            }
+        }
+        ConfigDigest::of(&out)
     }
 }
 
@@ -1445,6 +1618,27 @@ impl SshConfig {
         // Of a path to forward only whether it may be named is told: no connection carries it.
         agent("forwardagent", options.forward_agent.as_ref())?;
 
+        // A hop has no session of its own: `ssh -W` runs nothing there and forwards nothing else.
+        let end = depth == 0;
+        let (session, not_used) =
+            session::read(&options, &refused_agents, end, &mut spending.budget)?;
+        let identities_only = session::is_on(&options, "identitiesonly");
+        let remote_command = match options.text("remotecommand") {
+            Some(command)
+                if end
+                    && session::runs_a_command(&options)
+                    && !command.eq_ignore_ascii_case("none") =>
+            {
+                match expand(command, TokenSet::Command, &tokens, &environment) {
+                    Ok(command) => Some(command),
+                    // `ssh` stops here. No import carries it, so there it costs nobody the host.
+                    Err(error) if self.files.trusted() => return Err(error),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+
         let proxy = match (hops, command) {
             (Some(hops), _) => Proxy::Jump(self.resolve_chain(&hops, depth, spending)?),
             (None, Some(command)) => Proxy::Command(command),
@@ -1535,6 +1729,9 @@ impl SshConfig {
                 .cloned()
                 .map(Power::CaSignatureAlgorithms),
         );
+        powers.extend(session.forward_agent.then_some(Power::ForwardAgent));
+        powers.extend(session.forward_x11.then_some(Power::ForwardX11));
+        powers.extend(session.forwardings.iter().cloned().map(Power::Forwarding));
 
         let strict_host_key_checking =
             options
@@ -1572,6 +1769,14 @@ impl SshConfig {
             unevaluated,
             undecided: options.undecided,
             expansions,
+            identities_only,
+            forward_agent: session.forward_agent,
+            forward_x11: session.forward_x11,
+            forwardings: session.forwardings,
+            set_env: Environ(session.set_env),
+            send_env: session.send_env,
+            remote_command,
+            not_used,
             unsupported,
             powers,
         })
@@ -1726,6 +1931,64 @@ mod tests {
 
     fn as_u64(value: usize) -> u64 {
         u64::try_from(value).unwrap()
+    }
+
+    #[test]
+    fn the_approval_digest_is_stable() {
+        let text = "Host db\n  HostName db.example.org\n  User ops\n  ProxyJump gw.example.org:2222\n  \
+                    ForwardAgent yes\n  LocalForward 8080 web.example.org:80\n  \
+                    HostKeyAlgorithms +ssh-rsa\n  HostKeyAlias alias\nHost gw*\n  User jump\n  \
+                    ProxyCommand nc %h %p\n";
+        let config = SshConfig::from_text(text, local()).unwrap();
+        let host = config.resolve(&Query::new("db")).unwrap();
+        // Computed with Python's `hashlib.blake2b(digest_size=32)`, independently of this code, over
+        // the text the documentation of `approval_digest` describes.
+        assert_eq!(
+            format!("{:?}", host.approval_digest()),
+            "ConfigDigest(15f4728c8d64050a…)"
+        );
+    }
+
+    #[test]
+    fn the_approval_digest_covers_the_whole_way() {
+        let digest = |text: &str, query: &str| {
+            let config = SshConfig::from_text(text, local()).unwrap();
+            config
+                .resolve(&Query::new(query))
+                .unwrap()
+                .approval_digest()
+        };
+        let base = "Host a b\n  HostName db.example.org\n  ProxyJump gw\n  IdentityFile /k/a\n\
+                    Host gw\n  HostName gw.example.org\n  IdentityFile /k/gw\n";
+        let was = digest(base, "a");
+        assert_eq!(was, digest(base, "a"));
+        // Another name for the same way, with nothing that hangs on the name.
+        assert_eq!(was, digest(base, "b"));
+        for (from, to) in [
+            ("db.example.org", "other.example.org"),
+            ("gw.example.org", "other.example.org"),
+            ("/k/a", "/k/b"),
+            ("/k/gw", "/k/b"),
+            ("ProxyJump gw", "ProxyJump root@gw"),
+            ("ProxyJump gw", "ProxyJump gw:2222"),
+            ("ProxyJump gw", "ProxyJump none"),
+            ("ProxyJump gw", "ProxyJump gw\n  User root"),
+            ("ProxyJump gw", "ProxyJump gw\n  Port 2222"),
+            ("ProxyJump gw", "ProxyJump gw\n  ForwardAgent yes"),
+            ("ProxyJump gw", "ProxyJump gw\n  ForwardX11 yes"),
+            ("ProxyJump gw", "ProxyJump gw\n  DynamicForward 1080"),
+        ] {
+            assert_ne!(was, digest(&base.replace(from, to), "a"), "{to}");
+        }
+        // What a setting does to the server alone changes nothing.
+        let quiet = base.replace(
+            "ProxyJump gw",
+            "ProxyJump gw\n  SetEnv A=b\n  Compression yes",
+        );
+        assert_eq!(was, digest(&quiet, "a"));
+        // `%n` in a command is what was typed.
+        let command = "Host a b\n  HostName db.example.org\n  ProxyCommand nc %n 22\n";
+        assert_ne!(digest(command, "a"), digest(command, "b"));
     }
 
     #[test]

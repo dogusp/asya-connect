@@ -13,9 +13,9 @@ use std::time::{Duration, SystemTime};
 
 use asya_connect_model::{
     ApprovalsError, Connection, ConnectionIndex, ConnectionRef, CurrentError, Folder,
-    FolderDefaults, Host, JumpError, Name, NotCurrent, NotLoaded, OrFolder, Origin, Port,
-    PowersDigest, Protocol, Settings, SourceId, TypedChange, TypedFolder, Unread, UnreadPart,
-    UserName,
+    FolderDefaults, Host, JumpError, Name, NotCurrent, NotLoaded, OrFolder, Origin, Permission,
+    Port, PowersDigest, Protocol, Settings, SourceId, Standing, TypedChange, TypedFolder, Unread,
+    UnreadPart, UserName,
 };
 use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
@@ -2304,16 +2304,19 @@ fn not_approved(
     kept: &[(ConnectionRef, PowersDigest)],
 ) -> Vec<(ConnectionRef, PowersDigest)> {
     let index = ConnectionIndex::new([(this_source(), source.connections())]);
-    let stored = |at| {
+    let standing = |at| {
         let found = kept.iter().find(|(of, _)| *of == at);
-        Ok::<_, std::convert::Infallible>(found.map(|(_, digest)| *digest))
+        let found = found.map(|(_, digest)| Standing::Approved(*digest));
+        Ok::<_, std::convert::Infallible>(found.unwrap_or(Standing::Never))
     };
     let now = source
         .effective(connection.id)
         .unwrap()
         .approvals(this_source(), &index, None)
         .unwrap();
-    let missing = now.missing(stored, |_| Ok(true)).unwrap();
+    let missing = now
+        .missing(standing, |_| Ok(Permission::NotNeeded), |_| Ok(true))
+        .unwrap();
     missing
         .powers
         .iter()
@@ -2349,21 +2352,21 @@ fn a_connection_whose_folder_file_is_deleted_is_asked_about_before_it_goes_direc
     assert_eq!(asked[0].0, kept[0].0);
 }
 
-/// The digest saving approved, when `stored` was approved before.
+/// The digest saving approved, when `approved` was before.
 fn approved_by_saving(
     source: &Source,
     change: &TypedChange,
-    stored: Option<PowersDigest>,
+    approved: Option<PowersDigest>,
 ) -> Option<PowersDigest> {
     let index = ConnectionIndex::new([(this_source(), source.connections())]);
     change
         .allowed(
             this_source(),
             &index,
-            stored.as_ref(),
+            approved.map_or(Standing::Never, Standing::Approved),
             None,
-            |_| Ok::<_, std::convert::Infallible>(false),
-            |_| None,
+            |_| Ok::<_, std::convert::Infallible>(Permission::NotNeeded),
+            |_| Ok(false),
         )
         .unwrap()
         .powers
@@ -2457,7 +2460,10 @@ fn typing_a_folder_keeps_the_approved_connections_below_it_approved() {
     write_connection(&beside, "other.toml", &with_agent("other"));
     let mut source = Source::open(dir.path());
     let kept = not_approved(&source, &known, &[])[0].1;
-    let stored = |id| Ok::<_, std::convert::Infallible>((id == known.id).then_some(kept));
+    let standing = |id| {
+        let approved = (id == known.id).then_some(Standing::Approved(kept));
+        Ok::<_, std::convert::Infallible>(approved.unwrap_or(Standing::Never))
+    };
 
     let typed = Folder {
         name: Name::new("Live").unwrap(),
@@ -2477,7 +2483,7 @@ fn typing_a_folder_keeps_the_approved_connections_below_it_approved() {
             source.connections_with(&path("prod"), &typed),
         )]);
         let shown = source
-            .by_typed_folder(&path("prod"), &change, this_source(), &index, stored)
+            .by_typed_folder(&path("prod"), &change, this_source(), &index, standing)
             .unwrap();
         assert_eq!(shown.asks, asks);
     }
@@ -2492,7 +2498,7 @@ fn typing_a_folder_keeps_the_approved_connections_below_it_approved() {
     assert_eq!(placed.path, path("live"));
     let index = ConnectionIndex::new([(this_source(), source.connections())]);
     let allowed = source
-        .by_typed_folder(&placed.path, &change, this_source(), &index, stored)
+        .by_typed_folder(&placed.path, &change, this_source(), &index, standing)
         .unwrap();
     assert_eq!(allowed.asks, asks);
     let [stays] = allowed.approved.as_slice() else {

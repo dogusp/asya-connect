@@ -222,6 +222,17 @@ fn compare_with(ours: &ResolvedHost, theirs: &BTreeMap<String, String>, context:
         }
         Proxy::Jump(_) => assert!(theirs.contains_key("proxyjump"), "{context}"),
     }
+    for (keyword, is_on) in [
+        ("identitiesonly", ours.identities_only),
+        ("forwardagent", ours.forward_agent),
+        ("forwardx11", ours.forward_x11),
+    ] {
+        // The path of another agent is told of, and its keys are not forwarded.
+        if ours.not_used.iter().all(|item| item.keyword != keyword) {
+            let word = if is_on { "yes" } else { "no" };
+            assert_eq!(theirs[keyword], word, "{keyword} {context}");
+        }
+    }
     let (interval, count) = (ours.server_alive_interval, ours.server_alive_count_max);
     assert_eq!(
         count.unwrap_or(3).to_string(),
@@ -1061,6 +1072,12 @@ mod generated {
             ("Tag", "t1"),
             ("SessionType", "none"),
             ("SendEnv", "LANG"),
+            ("IdentitiesOnly", "yes"),
+            ("IdentitiesOnly", "no"),
+            ("ForwardAgent", "yes"),
+            ("ForwardAgent", "no"),
+            ("ForwardX11", "yes"),
+            ("ForwardX11", "no"),
             ("IdentityFile", "~/.ssh/id_x"),
             ("CanonicalizeHostname", "no"),
             ("ServerAliveInterval", "1m30s"),

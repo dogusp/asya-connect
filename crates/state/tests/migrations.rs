@@ -19,14 +19,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use asya_connect_model::{
-    AllowedCredential, ConnectionId, CredentialKind, CredentialName, CredentialService, Host, Port,
-    PowersDigest, SecretPlace, SentCredential, SourceId, UsedCredential, VaultAddress,
-    VaultCertificate, VaultMount, VaultRole, VaultSigner,
+    AllowedCredential, ConfigDigest, ConnectionId, CredentialKind, CredentialName,
+    CredentialService, Host, Port, PowersDigest, SecretPlace, SentCredential, SourceId,
+    UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultRole, VaultSigner,
 };
 use asya_connect_sources::ItemPath;
 use asya_connect_state::{
-    Allowance, Bell, ConnectionKey, CursorShape, DownloadFolder, FrameLimit, Monitors, NameClash,
-    Once, Picture, SCHEMA_VERSION, Store, Switch, TreeRow, VaultServer, VncColors, WindowState,
+    Allowance, AnnouncedKey, Bell, ConnectionKey, CursorShape, DownloadFolder, FrameLimit,
+    Monitors, NameClash, Once, Picture, SCHEMA_VERSION, Store, Switch, TreeRow, VaultServer,
+    VncColors, WindowState,
 };
 use common::folder;
 
@@ -158,8 +159,9 @@ INSERT INTO certificate_targets VALUES
      1767312000000);
 ";
 
-/// What version 3 added, frozen on 2027-01-02. Never edited. (`credential_places` and `vault_servers`
-/// were added here on that same day, before anything was released.)
+/// What version 3 added, frozen on 2027-01-02. Never edited. (`credential_places`,
+/// `vault_servers`, `announced` and `config_approvals` were added here on that same day, before anything
+/// was released.)
 const V3_FROZEN: &str = r"
 CREATE TABLE remote_overrides (
     source BLOB NOT NULL CHECK (length(source) = 16),
@@ -229,6 +231,18 @@ CREATE TABLE agent_successes (
     used_ms INTEGER NOT NULL,
     PRIMARY KEY (host, port)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE announced (
+    target TEXT NOT NULL CHECK (length(CAST(target AS BLOB)) BETWEEN 1 AND 1100),
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    known BLOB NOT NULL CHECK (length(known) = 32),
+    announced_ms INTEGER NOT NULL,
+    PRIMARY KEY (target, fingerprint)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE config_approvals (
+    digest BLOB PRIMARY KEY CHECK (length(digest) = 32),
+    name TEXT NOT NULL UNIQUE CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 1100),
+    approved_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 PRAGMA user_version = 3;
 ";
 
@@ -250,6 +264,11 @@ INSERT INTO asked_once VALUES ('decoder-offer', 1767312000000);
 INSERT INTO agent_successes VALUES
     ('db.example.org', 22, x'0909090909090909090909090909090909090909090909090909090909090909',
      1767312000000);
+INSERT INTO announced VALUES
+    ('db.example.org', x'0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a',
+     x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', 1767312000000);
+INSERT INTO config_approvals VALUES
+    (x'0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c', 'web', 1767312000000);
 ";
 
 /// The download folder in the rows.
@@ -365,7 +384,7 @@ fn check(version: u32, store: &Store) {
     let allowed = store.is_credential_allowed(&of([7; 16])).unwrap();
     assert_eq!(allowed, version >= 3);
     assert!(!store.is_credential_allowed(&of([8; 16])).unwrap());
-    let kept = store.credential_permission(&named).unwrap().unwrap();
+    let kept = store.last_allowed_for(&named).unwrap().unwrap();
     assert_eq!(kept.secret.is_some(), version >= 3);
     let certificate = to_the_database(UsedCredential::Certificate(VaultCertificate {
         signer: VaultSigner {
@@ -383,8 +402,8 @@ fn check(version: u32, store: &Store) {
         "what an older version never asked is not allowed"
     );
     // An approval of an older version goes on; what it was for is not known.
-    let standing = store.approval(key).unwrap().unwrap();
-    assert_eq!(standing.into_approval().unwrap().what, None);
+    let kept = store.approval(key).unwrap();
+    assert_eq!(kept.as_approval().unwrap().what, None);
 
     let kiosk = Host::parse("kiosk.example.org").unwrap();
     let port = Port::new(5901).unwrap();
@@ -396,12 +415,16 @@ fn check(version: u32, store: &Store) {
         namespace: None,
         authority: None,
     };
-    assert_eq!(store.is_vault_allowed(&vault).unwrap(), version >= 3);
+    let allowed = store.allowed_vault(&vault).unwrap();
+    assert_eq!(allowed.is_some(), version >= 3);
+    let config = ConfigDigest::from_bytes([12; 32]);
+    assert_eq!(store.is_config_approved(&config).unwrap(), version >= 3);
+    let announced = store.announced("db.example.org", &[10; 32]).unwrap();
     if version < 3 {
         assert!(remote.is_empty());
         assert!(!store.is_unencrypted_allowed(&kiosk, port).unwrap());
         assert!(store.is_first_time(Once::DecoderOffer).unwrap());
-        assert_eq!((fingerprint, weaker), (None, None));
+        assert_eq!((fingerprint, weaker, announced), (None, None, None));
         return;
     }
     assert_eq!(remote.picture, Some(Picture::LeastData));
@@ -425,9 +448,16 @@ fn check(version: u32, store: &Store) {
     assert!(store.is_first_time(Once::KeyboardMessage).unwrap());
     assert_eq!(fingerprint, Some([9; 32]));
     assert_eq!(weaker, Some(at(1_767_312_000_000)));
-    // The connection, the credential, the certificate, the two servers, the allowance, and the question
-    // that is switched off for everything and for this connection.
-    assert_eq!(store.allowed().unwrap().len(), 8);
+    let of_the_database = AnnouncedKey {
+        target: "db.example.org".to_owned(),
+        fingerprint: [10; 32],
+        known: [11; 32],
+        announced: at(1_767_312_000_000),
+    };
+    assert_eq!(announced, Some(of_the_database));
+    // The connection, the credential, the certificate, the host of ~/.ssh/config, the two servers, the
+    // allowance, and the question that is switched off for everything and for this connection.
+    assert_eq!(store.allowed().unwrap().len(), 9);
 }
 
 /// The schema's statements, as SQLite keeps them, in order.

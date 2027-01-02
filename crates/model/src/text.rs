@@ -336,7 +336,7 @@ text_type!(
     /// (`user@example.org`, `EXAMPLE\user`).
     ///
     /// It may not hold whitespace or any of `' ` " $ ; & < > | ( ) { }`, start with `-` or end
-    /// with `\`. A user name is expanded into commands (`%u` and `%r` of a `ProxyCommand`, the
+    /// with `\`. A user name is expanded into commands (`%r` of a `ProxyCommand`, the
     /// `ssh_config` it is exported to), and a shared source could write one that is a command:
     /// this is the set OpenSSH 9.6 refuses in user names for the same reason (`valid_ruser` in
     /// `ssh.c`, CVE-2023-51385), with `$` and every whitespace added, since `$` expands in a shell
@@ -443,16 +443,47 @@ text_type!(
     /// their own computer; that approval is local state, never written to a source
     /// (ARCHITECTURE section 10.3, [`crate::Powers`]).
     ///
-    /// Whoever runs it (M3) must not let an expanded value become shell syntax, the hole of
-    /// CVE-2023-51385: the command is split into words first and run without a shell, each
-    /// `%h`, `%p`, `%r`/`%u` and `%%` token expanded inside its own word only (so a value can
-    /// never add a word or an operator); or, where a shell is needed, every expanded value is
-    /// refused if it holds a character a shell gives meaning to, as OpenSSH 9.6 and later do.
+    /// It runs without a shell (docs/SSH.md section 6.2): it is split into words first, and each token
+    /// is expanded inside its own word, so that a value never adds a word or an operator (the hole of
+    /// CVE-2023-51385). The tokens are OpenSSH's for this option ([`ProxyCommand::TOKENS`]): `%h` and
+    /// `%n` the connection's host (never its name, which no approval covers; in quick connect `%n` is
+    /// what was typed), `%p` the port, `%r` the user, `%k` the host-key alias or else `%n`, `%%` a
+    /// percent sign. A command with any other is kept and never run ([`ProxyCommand::unknown_token`]).
     /// The values are checked here too ([`crate::Host`] holds only letters, digits, `.`, `-`, `_`
     /// and `:`; [`UserName`] refuses shell characters), but the runner does not rely on it.
     ProxyCommand,
     Rule::line(1024)
 );
+
+impl ProxyCommand {
+    /// What may follow a `%`, as in OpenSSH's `expand_proxy_command`. `%u`, the local user elsewhere in
+    /// an `ssh_config`, is not among them.
+    pub const TOKENS: [char; 6] = ['h', 'n', 'p', 'r', 'k', '%'];
+
+    /// Whether it has the token `%` with this character. `%%h` is a percent sign and an `h`.
+    pub fn has_token(&self, token: char) -> bool {
+        self.tokens().any(|found| found == Some(token))
+    }
+
+    /// The first token that means nothing here (`%u`), a `%` at the end alone: such a command is
+    /// refused when it is to run, as OpenSSH refuses it.
+    pub fn unknown_token(&self) -> Option<String> {
+        self.tokens().find_map(|token| match token {
+            Some(known) if Self::TOKENS.contains(&known) => None,
+            Some(other) => Some(format!("%{other}")),
+            None => Some("%".to_owned()),
+        })
+    }
+
+    /// What follows each `%` that begins a token; `None` for one at the end.
+    fn tokens(&self) -> impl Iterator<Item = Option<char>> + '_ {
+        let mut rest = self.0.chars();
+        std::iter::from_fn(move || {
+            rest.find(|c| *c == '%')?;
+            Some(rest.next())
+        })
+    }
+}
 
 impl fmt::Debug for ProxyCommand {
     /// Without the command, which can have a password in it.
@@ -835,6 +866,31 @@ mod tests {
         assert_eq!(format!("{command:?}"), "ProxyCommand(..)");
         assert_eq!(command.as_str(), "sshpass -phunter2 ssh %h");
         assert_eq!(format!("{:?}", Name::new("web").unwrap()), "\"web\"");
+    }
+
+    #[test]
+    fn a_proxy_command_s_tokens_are_openssh_s() {
+        let command = |text: &str| ProxyCommand::new(text).unwrap();
+        let known = command("relay %h %n:%p %r %k 100%%");
+        assert_eq!(known.unknown_token(), None);
+        assert!(
+            ProxyCommand::TOKENS
+                .iter()
+                .all(|token| known.has_token(*token))
+        );
+        for (text, unknown) in [
+            ("nc %u %h", Some("%u")),
+            ("nc %h %", Some("%")),
+            ("nc %%u %h", None),
+            ("nc %%%u", Some("%u")),
+            ("nc 100% %h", Some("% ")),
+            ("nc %\u{e9}", Some("%\u{e9}")),
+            ("nc host 22", None),
+        ] {
+            assert_eq!(command(text).unknown_token().as_deref(), unknown, "{text}");
+        }
+        assert!(!command("nc %%n %h").has_token('n'));
+        assert!(!command("nc %").has_token('%'));
     }
 
     #[test]

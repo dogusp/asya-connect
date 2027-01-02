@@ -141,7 +141,9 @@ CREATE TABLE certificate_targets (
 /// namespace (empty for none) and the file with their authority (empty for the system's); VNC
 /// servers allowed without encryption and what is allowed for everything; the limits of
 /// certificates that were told and what is asked only once; the key of the SSH agent that a server
-/// took last, by the SHA-256 of its public half. Hosts are as in `credential_targets`.
+/// took last, by the SHA-256 of its public half; the host keys that verified servers announced, by the
+/// name they are saved under; the hosts of the user's own `~/.ssh/config` that they approved. Hosts are
+/// as in `credential_targets`.
 const V3: &str = r"
 CREATE TABLE remote_overrides (
     source BLOB NOT NULL CHECK (length(source) = 16),
@@ -219,10 +221,27 @@ CREATE TABLE agent_successes (
     used_ms INTEGER NOT NULL,
     PRIMARY KEY (host, port)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE announced (
+    target TEXT NOT NULL CHECK (length(CAST(target AS BLOB)) BETWEEN 1 AND 1100),
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    known BLOB NOT NULL CHECK (length(known) = 32),
+    announced_ms INTEGER NOT NULL,
+    PRIMARY KEY (target, fingerprint)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE config_approvals (
+    digest BLOB PRIMARY KEY CHECK (length(digest) = 32),
+    name TEXT NOT NULL UNIQUE CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 1100),
+    approved_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 ";
 
 /// The most bytes of `approved_powers.powers`. Longer ones are not kept; the digest is.
 pub(crate) const MAX_POWERS_BYTES: usize = 32_768;
+/// The most bytes of `announced.target` and `config_approvals.name`: a host name or alias of 1,024 bytes
+/// with brackets, a port and a user's name beside it.
+pub(crate) const MAX_NAME_BYTES: usize = 1_100;
 /// The most bytes of `remote_overrides.monitor_names`, one name per line.
 #[cfg(test)]
 pub(crate) const MAX_MONITORS_BYTES: usize = 8_208;

@@ -5,14 +5,15 @@
 //! checked the same way and remembered only as "set", for [`crate::NOT_CARRIED`]. Two checks
 //! are lighter than `ssh`'s, on purpose, because their answer depends on how the client was
 //! built: algorithm names (`Ciphers`, `KexAlgorithms`…) are checked as comma lists, not
-//! against the build's algorithm table, and forwarding specifications are checked for their
-//! arguments, not parsed. A keyword `ssh` does not know is not an error here (distributions
+//! against the build's algorithm table, and a forwarding whose words cannot be read is only told of
+//! ([`crate::ResolvedHost::not_used`]). A keyword `ssh` does not know is not an error here (distributions
 //! add their own, such as Fedora's `GSSAPIKexAlgorithms`): it is reported in
 //! [`crate::ResolvedHost::unsupported`] instead. One more is known, Apple's `UseKeychain`.
 
 use crate::files::FileProvider;
 use crate::jump;
 use crate::lexer::Args;
+use crate::session::ForwardLine;
 
 /// The most `IdentityFile`s and `CertificateFile`s (`SSH_MAX_IDENTITY_FILES`,
 /// `SSH_MAX_CERTIFICATE_FILES`).
@@ -87,6 +88,10 @@ pub(crate) enum Value {
     Jump(Option<String>),
     /// A count, or a time in seconds; `None` for a time of `none`.
     Number(Option<u32>),
+    /// `ForwardAgent` with `yes` or `no`; a path is [`Value::Text`].
+    Flag(bool),
+    /// A forwarding.
+    Forward(Box<ForwardLine>),
     /// Checked, not carried.
     Other,
 }
@@ -506,7 +511,9 @@ fn read(
                     "keyword {name} extra arguments at end of line"
                 )));
             }
-            other(name)
+            let target = args.get(1).filter(|target| !target.is_empty());
+            let line = ForwardLine::read(first.unwrap_or_default(), target, remote, files);
+            set(name, Value::Forward(Box::new(line)))
         }
         Kind::PermitRemoteOpen => {
             if args.is_empty() {
@@ -548,7 +555,7 @@ fn read(
             if args.iter().any(|arg| arg.is_empty() || arg.contains('=')) {
                 return Err(LineError::from("Invalid environment name.".to_owned()));
             }
-            other(name)
+            set(name, Value::List(args.clone()))
         }
         Kind::SetEnv => {
             if args.is_empty() {
@@ -557,7 +564,7 @@ fn read(
             if args.iter().any(|arg| !arg.contains('=')) {
                 return Err(LineError::from("Invalid SetEnv.".to_owned()));
             }
-            other(name)
+            set(name, Value::List(args.clone()))
         }
         Kind::ControlPersist => {
             let value = non_empty_single(args, name)?;
@@ -678,8 +685,8 @@ fn read(
         }
         Kind::ForwardAgent => {
             let value = non_empty_single(args, name)?;
-            if FLAG.iter().any(|flag| flag.eq_ignore_ascii_case(value)) {
-                return other(name);
+            if let Some(flag) = FLAG.iter().find(|flag| flag.eq_ignore_ascii_case(value)) {
+                return set(name, Value::Flag(matches!(*flag, "yes" | "true")));
             }
             agent_path(value)?;
             set(name, Value::Text(value.to_owned()))
@@ -1093,6 +1100,31 @@ mod tests {
             read_line("GSSAPIKexAlgorithms x"),
             Directive::Unknown("gssapikexalgorithms".to_owned())
         );
+    }
+
+    #[test]
+    fn what_a_session_asks_for_is_kept() {
+        let value = |line: &str| match read_line(line) {
+            Directive::Set { value, .. } => value,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(value("ForwardAgent Yes"), Value::Flag(true));
+        assert_eq!(value("ForwardAgent no"), Value::Flag(false));
+        assert_eq!(value("ForwardAgent /a"), Value::Text("/a".to_owned()));
+        let list = |words: &[&str]| Value::List(Args::from_strs(words));
+        assert_eq!(value("SetEnv A=b C=d"), list(&["A=b", "C=d"]));
+        assert_eq!(value("SendEnv LANG -LC_*"), list(&["LANG", "-LC_*"]));
+        for (line, written) in [
+            ("LocalForward 8080 localhost:80", "8080 localhost:80"),
+            ("RemoteForward 8080", "8080"),
+            ("RemoteForward 8080 \"\"", "8080"),
+            ("DynamicForward 1080", "1080"),
+        ] {
+            let Value::Forward(forward) = value(line) else {
+                panic!("{line}");
+            };
+            assert_eq!(forward.written, written);
+        }
     }
 
     #[test]

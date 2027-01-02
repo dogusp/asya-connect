@@ -76,8 +76,8 @@ use asya_connect_fs::{
 };
 use asya_connect_model::{
     ByFolder, Connection, ConnectionId, ConnectionIndex, Effective, Folder, FolderAbove, FolderId,
-    Name, NameSet, NotLoaded, Powers, PowersDigest, SourceConnections, SourceId, TypedChange,
-    TypedFolder, Unread, UnreadPart, name_key, same_name, to_nfc,
+    Name, NameSet, NotLoaded, Powers, PowersDigest, SourceConnections, SourceId, Standing,
+    TypedChange, TypedFolder, Unread, UnreadPart, name_key, same_name, to_nfc,
 };
 use blake2::{Blake2b256, Digest};
 
@@ -2158,8 +2158,8 @@ impl Source {
 
     /// What typing `change` for the folder at `path` does to the connections below it
     /// ([`TypedFolder::on`]): `path` is where the folder was placed, `id` this source's local id,
-    /// `index` holds the connections of every open source, read after the save, and `stored` gives the
-    /// digest of the approval a connection has on this computer.
+    /// `index` holds the connections of every open source, read after the save, and `standing` gives
+    /// what this computer knows of a connection's approval.
     ///
     /// It can also be asked before saving, with what the folder says now and what is typed so far and
     /// [`Source::connections_with`] in the index: how many will ask, for the page's last line. Nothing
@@ -2169,14 +2169,14 @@ impl Source {
     /// powers than the ones approved here, and asks.
     ///
     /// # Errors
-    /// What `stored` could not find out.
+    /// What `standing` could not find out.
     pub fn by_typed_folder<'a, E>(
         &'a self,
         path: &ItemPath,
         change: &'a TypedFolder,
         id: SourceId,
         index: &ConnectionIndex<'_>,
-        stored: impl Fn(ConnectionId) -> Result<Option<PowersDigest>, E>,
+        standing: impl Fn(ConnectionId) -> Result<Standing, E>,
     ) -> Result<AllowedByFolder, E> {
         let mut allowed = AllowedByFolder::default();
         for item in self.items() {
@@ -2190,19 +2190,19 @@ impl Source {
             let connection = &item.connection;
             let before = connection.effective(&with(change.before()));
             let after = connection.effective(&with(Some(change.after())));
-            let stored = stored(connection.id)?;
-            match (
-                change.on(&before, &after, id, index, stored.as_ref()),
-                stored,
-            ) {
+            let standing = standing(connection.id)?;
+            match (change.on(&before, &after, id, index, standing), standing) {
                 (ByFolder::Same, _) => {}
-                (ByFolder::Approved(powers), Some(was)) => allowed.approved.push(StaysApproved {
-                    connection: connection.id,
-                    was,
-                    powers: *powers,
-                }),
+                (ByFolder::Approved(powers), Standing::Approved(was)) => {
+                    allowed.approved.push(StaysApproved {
+                        connection: connection.id,
+                        was,
+                        powers: *powers,
+                    })
+                }
                 // Without an approval there is none to go on.
-                (ByFolder::Approved(_), None) | (ByFolder::Asks, _) => {
+                (ByFolder::Approved(_), Standing::Never | Standing::Withdrawn)
+                | (ByFolder::Asks, _) => {
                     allowed.asks.push(connection.id);
                 }
             }

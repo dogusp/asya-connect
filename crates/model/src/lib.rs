@@ -26,7 +26,7 @@
 //!   different since they were approved ([`Powers::changes_since`]), and all the approvals one
 //!   connect needs ([`Effective::approvals`]);
 //! - which secret a credential's name stood for when it was allowed ([`AllowedCredential`]), by its
-//!   place ([`SecretPlace`]);
+//!   place ([`SecretPlace`]), and the one way to ask about one ([`Permission`]);
 //! - what saving in Asya Connect's own editor allows ([`TypedChange`], [`TypedFolder`]).
 //!
 //! **No secret lives here.** A connection names its credential ([`CredentialName`]) or a key
@@ -80,13 +80,14 @@ pub use limits::LimitsDigest;
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
 pub use powers::{
-    ApprovalsError, ConnectApprovals, ConnectionPowers, CredentialSend, CredentialService,
-    HopPower, JumpPower, MissingApprovals, NoSigner, Powers, PowersDigest, Recipient,
-    SentCredential, TunnelPower, TunnelReach, UsedCredential, VaultCertificate, VaultSigner,
-    canonical_host,
+    ApprovalsError, ConfigDigest, ConnectApprovals, ConnectionPowers, CredentialSend,
+    CredentialService, HopPower, JumpPower, MissingApprovals, MissingCredential, NoSigner, Powers,
+    PowersDigest, Recipient, SentCredential, Standing, TunnelPower, TunnelReach, UnknownCredential,
+    UsedCredential, VaultCertificate, VaultSigner, canonical_host,
 };
 pub use secret_place::{
-    AllowedCredential, CredentialKind, FieldName, KvPath, SecretPlace, VaultSecret,
+    AllowedCredential, CredentialKind, FieldName, KvPath, NotReady, Permission, SecretPlace,
+    VaultSecret,
 };
 pub use text::{
     AgentPath, CertificateFile, CredentialName, Description, Domain, HostKeyAlias, HostKeyFile,
@@ -94,5 +95,5 @@ pub use text::{
     VaultAddress, VaultMount, VaultNamespace, VaultRole, is_plain_line, looks_like_secret,
     sanitize_line,
 };
-pub use typed::{AllowedBySaving, ByFolder, TypedChange, TypedFolder};
+pub use typed::{AllowedBySaving, ByFolder, ChosenCredential, TypedChange, TypedFolder};
 pub use unread::{NotCurrent, Unread, UnreadPart};

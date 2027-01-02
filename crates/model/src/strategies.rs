@@ -171,13 +171,17 @@ fn host_key_settings() -> impl Strategy<Value = HostKeySettings> {
         option::of(host_key_files()),
         option::of(host_key_files()),
         host_key_files(),
+        any::<bool>(),
     )
         .prop_map(
-            |(alias, user_known_hosts, global_known_hosts, revoked)| HostKeySettings {
-                alias,
-                user_known_hosts,
-                global_known_hosts,
-                revoked,
+            |(alias, user_known_hosts, global_known_hosts, revoked, accept_ssh_rsa)| {
+                HostKeySettings {
+                    alias,
+                    user_known_hosts,
+                    global_known_hosts,
+                    revoked,
+                    accept_ssh_rsa,
+                }
             },
         );
     prop_oneof![Just(HostKeySettings::default()), set]
@@ -200,7 +204,7 @@ fn ssh_settings() -> impl Strategy<Value = SshSettings> {
     (
         or_folder(ssh_sign_in()),
         (terminal, start, keep_alive()),
-        any::<[bool; 2]>(),
+        any::<[bool; 3]>(),
         tunnels(),
         proxy,
         host_key_settings(),
@@ -209,7 +213,7 @@ fn ssh_settings() -> impl Strategy<Value = SshSettings> {
             |(
                 sign_in,
                 (terminal_type, start_folder, keep_alive),
-                [forward_agent, forward_x11],
+                [forward_agent, forward_x11, full],
                 tunnels,
                 proxy_command,
                 host_keys,
@@ -220,6 +224,8 @@ fn ssh_settings() -> impl Strategy<Value = SshSettings> {
                 keep_alive,
                 forward_agent,
                 forward_x11,
+                // Without the windows it says nothing, and no file keeps it.
+                x11_full_access: forward_x11 && full,
                 tunnels,
                 proxy_command,
                 host_keys,

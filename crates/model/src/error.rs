@@ -45,6 +45,8 @@ pub enum Field {
     ForwardAgent,
     /// Whether X11 windows are forwarded.
     ForwardX11,
+    /// Whether the programs behind those windows get full access to the screen and the keyboard.
+    X11FullAccess,
     /// An SSH `ProxyCommand` kept from an import.
     ProxyCommand,
     /// The name an SSH host key is looked up under (`HostKeyAlias`).
@@ -55,6 +57,8 @@ pub enum Field {
     GlobalKnownHosts,
     /// The files of revoked host keys (`RevokedHostKeys`).
     RevokedHostKeys,
+    /// Whether a server that has only an `ssh-rsa` host key is taken.
+    AcceptSshRsa,
     /// The tunnel list as a whole (its length, duplicate listeners).
     Tunnels,
     /// One part of one tunnel.
@@ -144,11 +148,13 @@ impl fmt::Display for Field {
             Self::KeepAliveCount => "Give up after",
             Self::ForwardAgent => "Forward my SSH agent",
             Self::ForwardX11 => "Forward X11 windows",
+            Self::X11FullAccess => "Full access to your screen and keyboard",
             Self::ProxyCommand => "Proxy command",
             Self::HostKeyAlias => "Host key alias",
             Self::UserKnownHosts => "Known hosts files",
             Self::GlobalKnownHosts => "Global known hosts files",
             Self::RevokedHostKeys => "Revoked host keys files",
+            Self::AcceptSshRsa => "Accept older host keys (ssh-rsa)",
             Self::Tunnels => "Tunnels",
             Self::Tunnel { index, part } => {
                 let part = match part {
@@ -209,7 +215,7 @@ pub enum FieldProblem {
     #[error("Remove the invisible characters (such as zero-width spaces).")]
     InvisibleCharacter,
     /// A user name with a space or a character a shell gives meaning to, or that starts with
-    /// `-` or ends with `\`: it could become part of a command (`%u` / `%r` in a proxy command).
+    /// `-` or ends with `\`: it could become part of a command (`%r` in a proxy command).
     #[error(
         "A user name cannot hold spaces or any of ' ` \" $ ; & < > | ( ) {{ }}, start with - or \
          end with \\."

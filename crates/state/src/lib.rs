@@ -17,19 +17,22 @@
 //!   off is a permission, and a settings file may come from elsewhere;
 //! - **approvals of powers** keyed by (source, connection id, digest) ([`Store::approve`],
 //!   ARCHITECTURE section 10.3), with the time, what they were given for, and Withdraw,
-//!   which stays as a mark ([`Standing`]);
+//!   which stays as a mark ([`KeptApproval`]);
+//! - **hosts of the user's own `~/.ssh/config`** that they approved with what the file does for them, by a
+//!   digest over all of it ([`Store::approve_config`]);
 //! - **credentials allowed for a service, host and port**, each with the place its name led to then, so
 //!   that a name which leads to another secret is asked about again, and the HashiCorp Vault roles that
 //!   may sign a certificate for one ([`Store::allow_credential`],
 //!   [`AllowedCredential`](asya_connect_model::AllowedCredential), ARCHITECTURE section 10.3). This is
 //!   the only place that says so: an entry of the vault does not;
 //! - **HashiCorp Vault servers the user signs in to** ([`Store::allow_vault`]), as the settings that name
-//!   one may come from elsewhere;
+//!   one may come from elsewhere. Signing in takes an [`AllowedVault`], which only comes from here;
 //! - **VNC servers allowed without encryption** ([`Store::allow_unencrypted`]) and what is allowed for
 //!   everything ([`Allowance`]: weaker isolation);
 //! - **the one list** of all that is allowed ([`Store::allowed`]), to look through, withdraw and undo;
-//! - **what was told or asked once** ([`Once`], [`Store::limits_seen`]) and the key of the SSH agent
-//!   that a server took last ([`Store::agent_key_that_worked`]), which allow nothing.
+//! - **what was told or asked once** ([`Once`], [`Store::limits_seen`]), the host keys that verified
+//!   servers announced ([`Store::announce`]) and the key of the SSH agent that a server took last
+//!   ([`Store::agent_key_that_worked`]), which allow nothing.
 //!
 //! Everything about a connection is keyed by [`ConnectionKey`], (source's local id, connection
 //! id), never by the id alone. Not here, by the documents: the list of sources with their local
@@ -65,16 +68,17 @@ mod schema;
 mod store;
 mod values;
 
-pub use allowed::{MAX_AGENT_SUCCESSES, MAX_LIMITS_SEEN};
+pub use allowed::{MAX_AGENT_SUCCESSES, MAX_ANNOUNCED, MAX_LIMITS_SEEN};
 pub use error::{Damage, InvalidValue, IoStep, StateError};
 pub use file::{MAX_DAMAGED_COPIES, default_path};
 pub use schema::SCHEMA_VERSION;
 pub use store::{BUSY_TIMEOUT, Journal, MAX_VALUE_BYTES, Opened, Recovery, Store};
 pub use values::{
-    Allowance, AllowedItem, Approval, ChosenMonitors, ConnectionKey, CredentialUse, FrameLimit,
-    MAX_EXPANDED, MAX_MONITOR_NAME, MAX_MONITORS, MAX_RECENT, MAX_WINDOW_SIDE, Monitors, Once,
-    Overrides, RecentConnection, RemoteOverrides, SharedFolder, Standing, Switch, TreeRow,
-    TreeState, UnencryptedServer, VncColors, WindowState,
+    Allowance, AllowedItem, AllowedVault, AnnouncedKey, Approval, ChosenMonitors, ConfigApproval,
+    ConnectionKey, CredentialUse, FrameLimit, Gone, KeptApproval, MAX_EXPANDED, MAX_MONITOR_NAME,
+    MAX_MONITORS, MAX_RECENT, MAX_WINDOW_SIDE, Monitors, Once, Overrides, RecentConnection,
+    RemoteOverrides, SharedFolder, Switch, TreeRow, TreeState, UnencryptedServer, VncColors,
+    WindowState, WithdrawnVault,
 };
 // A choice of a connection's own is another value of a setting.
 pub use asya_connect_settings::{

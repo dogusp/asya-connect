@@ -106,10 +106,14 @@ pub enum ImportedPower {
     Jump,
     /// It looks the server's key up under another name or in files the import names.
     HostKeyLookup,
+    /// It takes a server that has only an `ssh-rsa` host key, which is proven with SHA-1.
+    OlderHostKeys,
     /// It lets the server use the user's SSH agent.
     AgentForwarding,
     /// It opens windows of the server on the user's display.
     X11Forwarding,
+    /// It gives the programs of those windows full access to the screen and the keyboard.
+    FullX11,
     /// It reads a private key file of the user's.
     KeyFile,
     /// It runs a command on the user's computer.
@@ -168,6 +172,14 @@ pub enum Note {
     /// A `ProxyCommand` was imported. It is switched off: it runs only after the user allowed
     /// it in that connection on this computer (ARCHITECTURE 10.3).
     ProxyCommandOff,
+    /// A token of its `ProxyCommand` does not say here what it said in the file. The user looks at the
+    /// command before allowing it.
+    CommandToken {
+        /// The token, with its `%`.
+        token: Label,
+        /// What is different.
+        problem: TokenProblem,
+    },
     /// The file switches this power on: it is used only after the user allowed it in that
     /// connection on this computer (ARCHITECTURE 10.3). A jump host, a `ProxyCommand` and a
     /// shared folder have no such note: the connection's row shows the first, and
@@ -264,6 +276,7 @@ impl Note {
             | Self::TakenAsJumpHost { .. }
             | Self::AddedAsJumpHost { .. }
             | Self::ProxyCommandOff
+            | Self::CommandToken { .. }
             | Self::CredentialNotImported { .. } => Weight::Decide,
             Self::NotCarried { reason, .. } => reason.weight(),
             Self::Renamed { .. } | Self::Dropped { .. } | Self::Adjusted(_) => Weight::Changed,
@@ -283,6 +296,7 @@ impl Note {
         match self {
             Self::NotCarried { setting, .. } | Self::Repeated { setting } => setting.len(),
             Self::Renamed { from, .. } => from.len(),
+            Self::CommandToken { token, .. } => token.len(),
             Self::Dropped { value, .. } => value.len(),
             Self::NamesCredential { name, .. } => name.as_str().len(),
             Self::AddedAsJumpHost { of } | Self::TakenAsJumpHost { of } => of.len(),
@@ -348,6 +362,18 @@ impl NotCarriedReason {
             Self::NotSupported | Self::Unknown | Self::Appearance | Self::Off => Weight::Rest,
         }
     }
+}
+
+/// What is different about a token of a `ProxyCommand` ([`Note::CommandToken`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TokenProblem {
+    /// `ssh` puts the name that was typed in its place, Asya Connect the connection's host: an approval
+    /// does not cover a connection's name, so a command never gets it. The host's full name differs
+    /// from the name in the file.
+    NameAsTyped,
+    /// No token of a proxy command (`%u`): the command does not run until it is taken out.
+    Unknown,
 }
 
 /// Why an item was renamed.

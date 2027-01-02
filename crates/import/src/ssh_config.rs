@@ -30,8 +30,10 @@
 //! a [`Node`] that all the hosts sharing that way share; then the connections are added. What is
 //! held between the two is bounded ([`crate::limits::MAX_KEPT_BYTES`]), and nothing here recurses.
 //!
-//! Reported: every keyword `crates/ssh-config` reads but does not carry (agent and X11 forwarding,
-//! forwardings, algorithms…), `CertificateFile`, any other host-key setting that is
+//! Reported: every keyword no saved connection is given (agent and X11 forwarding,
+//! forwardings, algorithms…), a `CertificateFile` other than the one beside the key, which is used by
+//! itself, `IdentitiesOnly` where no key is named (a connection with a key uses that one alone), a
+//! `%n` in a command, which is another name here, any other host-key setting that is
 //! not valid in a connection (left out), the `Match` criteria it did not evaluate (an `exec`
 //! command is never run), the files it includes that did not come along, and every value a `%`
 //! token, `${VAR}` or `~` was expanded into for the host name or the user. An `IdentityAgent` or a
@@ -55,7 +57,9 @@ use asya_connect_ssh_config::{
 use crate::Import;
 use crate::build::{Builder, Draft, JumpRef};
 use crate::limits::{MAX_ITEMS, MAX_KEPT_BYTES, MAX_RAW_NAME_BYTES};
-use crate::report::{Adjustment, FileNote, Label, NotCarriedReason, Note, SkipReason, Weight};
+use crate::report::{
+    Adjustment, FileNote, Label, NotCarriedReason, Note, SkipReason, TokenProblem, Weight,
+};
 use crate::text::cut;
 
 /// The keywords that are not carried from this format yet, sorted.
@@ -347,6 +351,7 @@ impl Reader<'_> {
         }
         if let Proxy::Command(command) = &resolved.proxy {
             draft.set_proxy_command(command)?;
+            note_typed_name(resolved, &mut draft);
         }
         let host_keys = host_keys(resolved, self.local.home(), &mut draft)?;
         let keep_alive = keep_alive(resolved, &mut draft);
@@ -548,6 +553,47 @@ fn host_keys(
     Ok(settings)
 }
 
+/// In `ssh` the `%n` of a command is the name that was typed, here the connection's host, as no
+/// approval covers a connection's name. Where the two differ the command says something else. `%k` is
+/// the same name where no `HostKeyAlias` is set.
+fn note_typed_name(resolved: &ResolvedHost, draft: &mut Draft) {
+    if resolved
+        .original_host
+        .eq_ignore_ascii_case(&resolved.host_name)
+    {
+        return;
+    }
+    let Settings::Ssh(ssh) = &draft.settings else {
+        return;
+    };
+    let has = |token| {
+        let command = ssh.proxy_command.as_ref();
+        command.is_some_and(|command| command.has_token(token))
+    };
+    let tokens = [
+        ("%n", has('n')),
+        ("%k", has('k') && resolved.host_key_alias.is_none()),
+    ];
+    for (token, is_there) in tokens {
+        if is_there {
+            draft.note(Note::CommandToken {
+                token: Label::new(token),
+                problem: TokenProblem::NameAsTyped,
+            });
+        }
+    }
+}
+
+/// Whether `certificate` lies beside the key that signs in, under the name `ssh-keygen` gives it: it is
+/// used with the key without being named.
+fn is_beside_the_key(resolved: &ResolvedHost, certificate: &Path) -> bool {
+    resolved.identity_files.first().is_some_and(|key| {
+        let mut beside = key.clone().into_os_string();
+        beside.push("-cert.pub");
+        certificate.as_os_str() == beside
+    })
+}
+
 /// Notes what the resolution holds that the connection does not carry.
 fn report(resolved: &ResolvedHost, draft: &mut Draft) {
     let is_refused = |keyword: &str| {
@@ -569,10 +615,17 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
             draft.not_carried(keyword, NotCarriedReason::NotYet);
         }
     }
+    // A connection that names a key signs in with that one alone.
+    let names_a_key = matches!(
+        &draft.settings,
+        Settings::Ssh(ssh) if matches!(ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(_)))
+    );
+    let says_more = resolved.identities_only && !names_a_key;
     let rest: Vec<&String> = resolved
         .unsupported
         .iter()
         .filter(|keyword| !NOT_YET.contains(&keyword.as_str()) && !is_refused(keyword))
+        .filter(|keyword| keyword.as_str() != "identitiesonly" || says_more)
         .collect();
     draft.note_all(Weight::Rest, &rest, |keyword| Note::NotCarried {
         setting: Label::new(keyword),
@@ -586,6 +639,7 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
     }
     for power in own_powers(resolved) {
         match power {
+            Power::CertificateFile(file) if is_beside_the_key(resolved, file) => {}
             Power::CertificateFile(_) => {
                 draft.not_carried("certificatefile", NotCarriedReason::NotYet)
             }
@@ -604,6 +658,9 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
             | Power::MatchExec(_)
             | Power::IdentityFile(_)
             | Power::IdentityAgent(_)
+            | Power::ForwardAgent
+            | Power::ForwardX11
+            | Power::Forwarding(_)
             | Power::Expansion(_) => {}
         }
     }
@@ -718,6 +775,72 @@ mod tests {
             "nc -X 5 -x proxy.example.com:1080 %h %p"
         );
         assert!(p.notes.contains(&Note::ProxyCommandOff));
+    }
+
+    #[test]
+    fn a_command_with_the_name_that_was_typed_says_so() {
+        let import = import_text(
+            "Host db\n  HostName db.example.com\n  ProxyCommand relay %n %k\n\
+             Host aliased\n  HostName db.example.com\n  HostKeyAlias x\n  ProxyCommand relay %k\n\
+             Host same.example.com\n  ProxyCommand relay %n\n\
+             Host escaped\n  HostName db.example.com\n  ProxyCommand relay %%n %h\n\
+             Host local\n  HostName db.example.com\n  ProxyCommand relay %u\n",
+        );
+        let tokens = |name: &str| -> Vec<(String, TokenProblem)> {
+            let notes = named(&import, name).notes.iter();
+            notes
+                .filter_map(|note| match note {
+                    Note::CommandToken { token, problem } => {
+                        Some((token.as_str().to_owned(), *problem))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            tokens("db"),
+            [
+                ("%n".to_owned(), TokenProblem::NameAsTyped),
+                ("%k".to_owned(), TokenProblem::NameAsTyped)
+            ]
+        );
+        for name in ["aliased", "same.example.com", "escaped"] {
+            assert!(tokens(name).is_empty(), "{name}");
+        }
+        assert_eq!(tokens("local"), [("%u".to_owned(), TokenProblem::Unknown)]);
+    }
+
+    #[test]
+    fn what_a_connection_does_by_itself_is_not_reported() {
+        let import = import_text(
+            "Host own\n  IdentityFile ~/.ssh/id\n  CertificateFile ~/.ssh/id-cert.pub\n  \
+             IdentitiesOnly yes\n\
+             Host other\n  IdentityFile ~/.ssh/id\n  CertificateFile ~/.ssh/other-cert.pub\n\
+             Host alone\n  IdentitiesOnly yes\n  SetEnv A=b\n  RemoteCommand x\n  \
+             PubkeyAuthentication no\n\
+             Host off\n  IdentitiesOnly no\n",
+        );
+        let settings = |name: &str| -> Vec<String> {
+            let notes = named(&import, name).notes.iter();
+            notes
+                .filter_map(|note| match note {
+                    Note::NotCarried { setting, .. } => Some(setting.as_str().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(settings("own").is_empty(), "{:?}", settings("own"));
+        assert_eq!(settings("other"), ["certificatefile"]);
+        assert_eq!(
+            settings("alone"),
+            [
+                "identitiesonly",
+                "pubkeyauthentication",
+                "remotecommand",
+                "setenv"
+            ]
+        );
+        assert!(settings("off").is_empty());
     }
 
     #[test]
