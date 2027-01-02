@@ -3,9 +3,18 @@
 //!
 //! **Who makes them.** The worker asks for two buffers of a size
 //! ([`crate::FromWorker::NeedBuffers`]), the main process makes them ([`BufferOrder`]) and sends
-//! both. At most one request is open, and while it is, the worker sends no frame. At most
-//! [`MAX_BUFFERS_ALIVE`] buffers of a session exist in the main process: two that are still being
-//! drawn from while a resize brings two new ones.
+//! both. At most one request is open, and while it is, the worker sends no frame.
+//!
+//! **What a worker can make it cost.** The main process can let go of its own mapping, but never of
+//! the worker's: a worker that keeps what it was given keeps those pages alive, whatever is counted
+//! here. So two things are limited:
+//!
+//! - at most [`MAX_BUFFERS_ALIVE`] buffers of a session are in use in the main process: two that are
+//!   still being drawn from while a resize brings two new ones;
+//! - a session keeps its two pieces of memory and gets them again for every size that fits into
+//!   them. New memory is made only when it must be larger, and then at least half as large again as
+//!   the old. So all that is ever made for one session is at most [`MAX_SESSION_BUFFER_BYTES`],
+//!   however often and for however long its worker asks.
 //!
 //! **Who may write.** A buffer belongs to the worker until a [`crate::FromWorker::Damage`] hands it
 //! over, and to the main process until it sends [`crate::ToWorker::BufferReleased`]. The main
@@ -25,43 +34,80 @@ use crate::bounded::BoundedVec;
 use crate::error::{Error, FrameError};
 use crate::handle::OwnedRaw;
 use crate::message::{BufferId, DamageRect, FromWorker, MAX_BUFFERS, MAX_DAMAGE_RECTS, ToWorker};
-use crate::shm::{BufferGeometry, BufferTrace, ReadOnlyBuffer, WritableBuffer};
+use crate::shm::{BufferGeometry, BufferTrace, Pages, ReadOnlyBuffer, WritableBuffer};
 
-/// The most framebuffers of one session that exist in the main process at a time, those that
+/// The most framebuffers of one session whose memory the main process has at a time, those that
 /// were replaced and are still being uploaded included.
 pub const MAX_BUFFERS_ALIVE: usize = 2 * MAX_BUFFERS as usize;
 
-/// The traces of every buffer made for a session.
+/// The most memory ever made for the framebuffers of one session, in its whole life: 2 GiB.
+///
+/// Each piece is at least 1.5 times the one before it, unless it is [`crate::MAX_BUFFER_BYTES`],
+/// which is the last one there can be. Of the others the largest is smaller than that, and together
+/// they are less than `1 + 2/3 + 4/9 + … = 3` times the largest. So one buffer costs less than
+/// 4 × 256 MiB, and the session's two less than 2 GiB.
+///
+/// It is a limit for the life of the session and not one for a time, because honest use cannot come
+/// near it: dragging a window larger and smaller over a 5K screen (5120 × 2880, 56 MiB a buffer)
+/// makes less than 5.7 × 56 MiB a buffer, 640 MiB in all, whether it takes a second or an
+/// hour. New buffers for each size, two sizes a second for five minutes, would have been 66 GiB, and
+/// a limit above that would have stopped nobody.
+pub const MAX_SESSION_BUFFER_BYTES: usize = 8 * crate::MAX_BUFFER_BYTES;
+
+/// The smallest piece of memory made for a framebuffer.
+const MIN_CAPACITY: usize = 1024 * 1024;
+
+/// How much memory to make for a buffer of `len` bytes, when the one before has `before` and is too
+/// small (0: there is none). Rounded up to eighths of a power of two, so that a window that grows
+/// slowly finds room.
+fn capacity_for(len: usize, before: usize) -> usize {
+    let wanted = len
+        .max(before.saturating_add(before / 2))
+        .clamp(MIN_CAPACITY, crate::MAX_BUFFER_BYTES);
+    // The largest is a power of two itself, so this does not go past it.
+    wanted.next_multiple_of(wanted.next_power_of_two() / 8)
+}
+
+/// The memory of a session's buffers, and the traces of all that was made.
 #[derive(Debug, Clone, Default)]
 struct Census(Arc<Counted>);
 
 #[derive(Debug, Default)]
 struct Counted {
-    /// Held while buffers are made, which takes a while, so that two calls at once count each
-    /// other's. Only [`BufferOrder::make`] waits for it.
-    making: Mutex<()>,
+    /// The memory the session has now, one piece for each buffer; empty before the first request.
+    /// Held while more is made, which takes a while, so that two calls at once get the same. Only
+    /// [`BufferOrder::make`] waits for it.
+    memory: Mutex<Vec<Arc<Pages>>>,
     /// Held for a moment only: the runtime's threads ask here too.
     traces: Mutex<Vec<BufferTrace>>,
 }
 
 impl Census {
-    /// Makes both buffers of a request, if there may be two more.
+    /// Both buffers of a request: in the memory there is, or in new, if there may be two more.
     fn make(&self, geometry: BufferGeometry) -> Result<Vec<(ReadOnlyBuffer, OwnedRaw)>, Error> {
-        let _making = self.0.making.lock().unwrap_or_else(PoisonError::into_inner);
-        let alive = {
-            let mut traces = self.traces();
-            traces.retain(BufferTrace::is_alive);
-            traces.len()
-        };
-        if alive + usize::from(MAX_BUFFERS) > MAX_BUFFERS_ALIVE {
-            return Err(FrameError::TooManyAlive(alive).into());
+        let mut memory = self.0.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        // Both pieces have the same size.
+        let before = memory.first().map_or(0, |pages| pages.capacity());
+        if before < geometry.byte_len() {
+            let alive = {
+                let mut traces = self.traces();
+                traces.retain(BufferTrace::is_alive);
+                traces.len()
+            };
+            if alive + usize::from(MAX_BUFFERS) > MAX_BUFFERS_ALIVE {
+                return Err(FrameError::TooManyAlive(alive).into());
+            }
+            let capacity = capacity_for(geometry.byte_len(), before);
+            let new = BufferId::all()
+                .map(|_| Pages::create(capacity))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.traces().extend(new.iter().map(Pages::trace));
+            *memory = new;
         }
-        let made: Vec<_> = BufferId::all()
-            .map(|_| ReadOnlyBuffer::create(geometry))
-            .collect::<Result<_, _>>()?;
-        self.traces()
-            .extend(made.iter().map(|(buffer, _)| buffer.trace()));
-        Ok(made)
+        memory
+            .iter()
+            .map(|pages| ReadOnlyBuffer::over(pages, geometry))
+            .collect()
     }
 
     fn traces(&self) -> MutexGuard<'_, Vec<BufferTrace>> {
@@ -78,7 +124,8 @@ impl Census {
 /// [`crate::AsyncMainEndpoint::give_buffers`].
 ///
 /// The worker waits with its frames until then. Answer at most once for each frame the screen
-/// shows: a worker that asks again and again then costs no more than one that draws.
+/// shows: a worker that asks again and again then costs no more than one that draws. In memory it
+/// costs at most [`MAX_SESSION_BUFFER_BYTES`], however often it asks.
 #[derive(Debug)]
 pub struct BufferOrder {
     geometry: BufferGeometry,
@@ -92,14 +139,19 @@ impl BufferOrder {
         self.geometry
     }
 
-    /// Makes the two buffers. Takes all of their memory from the system at once, up to 512 MiB, so
-    /// it belongs into `spawn_blocking`.
+    /// Makes the two buffers, in the memory the session has already if they fit. Otherwise it takes
+    /// new memory from the system at once, up to 512 MiB, so it belongs into `spawn_blocking`.
+    /// Called again for the same order it gives the same buffers again.
+    ///
+    /// A frame of the old buffers that is still held keeps its memory and may be read on, but the
+    /// worker may draw into the same bytes as soon as it has the new ones: what is uploaded of an
+    /// old frame then is torn for the moment until the next frame, which is the whole screen.
     ///
     /// # Errors
     ///
-    /// [`Error::Frame`] with [`FrameError::TooManyAlive`] while frames of earlier buffers are
-    /// still in use: call it again once they were dropped. [`Error::Io`] when the system has no
-    /// memory for them.
+    /// [`Error::Frame`] with [`FrameError::TooManyAlive`] when new memory is needed while frames in
+    /// memory from before the present one are still in use: call it again once they were dropped.
+    /// [`Error::Io`] when the system has no memory for them.
     pub fn make(&self) -> Result<NewBuffers, Error> {
         Ok(NewBuffers {
             geometry: self.geometry,
@@ -118,6 +170,8 @@ pub struct NewBuffers {
 #[derive(Debug)]
 struct RecvSlot {
     buffer: ReadOnlyBuffer,
+    /// The answer it came with: the same memory may come again with the next.
+    answer: u64,
     held: bool,
 }
 
@@ -127,6 +181,8 @@ pub(crate) struct FrameReceiver {
     slots: [Option<RecvSlot>; MAX_BUFFERS as usize],
     /// What the worker asked for and did not get yet.
     asked: Option<BufferGeometry>,
+    /// How many requests were answered.
+    answers: u64,
     census: Census,
 }
 
@@ -140,6 +196,8 @@ pub(crate) struct FrameReceiver {
 #[derive(Debug)]
 pub struct HeldFrame {
     id: BufferId,
+    /// As in its slot.
+    answer: u64,
     buffer: ReadOnlyBuffer,
     rects: BoundedVec<DamageRect, MAX_DAMAGE_RECTS>,
 }
@@ -182,16 +240,21 @@ impl FrameReceiver {
     }
 
     /// Takes the buffers that were made for the open request in place of the old ones, and gives
-    /// the messages to send, each with its handle. A frame of an old buffer stays usable.
+    /// the messages to send, each with its handle. A frame of an old buffer stays usable. Buffers
+    /// that were made for another session are refused: its worker has them too.
     pub(crate) fn attach(&mut self, new: NewBuffers) -> Result<Vec<(ToWorker, OwnedRaw)>, Error> {
-        if self.asked != Some(new.geometry) {
+        let ours = new.made.iter().all(|(buffer, _)| self.census.knows(buffer));
+        if self.asked != Some(new.geometry) || !ours {
             return Err(FrameError::NotAsked.into());
         }
         self.asked = None;
+        self.answers += 1;
+        let answer = self.answers;
         let mut messages = Vec::with_capacity(new.made.len());
         for (id, (buffer, handle)) in BufferId::all().zip(new.made) {
             *self.slot(id) = Some(RecvSlot {
                 buffer,
+                answer,
                 held: false,
             });
             let geometry = new.geometry;
@@ -228,6 +291,7 @@ impl FrameReceiver {
         slot.held = true;
         Ok(HeldFrame {
             id,
+            answer: slot.answer,
             buffer: slot.buffer.clone(),
             rects,
         })
@@ -237,16 +301,14 @@ impl FrameReceiver {
     /// that was replaced meanwhile, which the worker does not have any more. Refused for a frame
     /// that is not this session's.
     pub(crate) fn release(&mut self, frame: HeldFrame) -> Result<Option<ToWorker>, Error> {
-        // In range: see `slot`. Taken by its field, as `census` is needed beside it.
-        match self.slots[usize::from(frame.id.index())].as_mut() {
+        if !self.census.knows(&frame.buffer) {
+            return Err(FrameError::BufferNotHeld(frame.id.index()).into());
+        }
+        match self.slot(frame.id) {
+            Some(slot) if slot.answer != frame.answer => Ok(None),
             Some(slot) if slot.held && slot.buffer.same_mapping(&frame.buffer) => {
                 slot.held = false;
                 Ok(Some(ToWorker::BufferReleased { buffer: frame.id }))
-            }
-            Some(slot)
-                if !slot.buffer.same_mapping(&frame.buffer) && self.census.knows(&frame.buffer) =>
-            {
-                Ok(None)
             }
             _ => Err(FrameError::BufferNotHeld(frame.id.index()).into()),
         }
@@ -542,10 +604,32 @@ mod tests {
     }
 
     #[test]
+    fn buffers_of_another_session_are_not_attached() -> Result<(), Error> {
+        let (mut ours, mut theirs) = (FrameReceiver::default(), FrameReceiver::default());
+        let order = ours.asked(geometry(8, 4)?)?;
+        let foreign = theirs.asked(geometry(8, 4)?)?;
+        assert!(matches!(
+            ours.attach(foreign.make()?),
+            Err(Error::Frame(FrameError::NotAsked))
+        ));
+        // The request is still open, for the right ones.
+        assert_eq!(ours.attach(order.make()?)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn a_frame_of_another_receiver_is_not_released_here() -> Result<(), Error> {
         let mut ours = receiver()?;
         let mut theirs = receiver()?;
         let _held = ours.damage(id(0)?, rects(&[WHOLE])?)?;
+        let foreign = theirs.damage(id(0)?, rects(&[WHOLE])?)?;
+        assert!(matches!(
+            ours.release(foreign),
+            Err(Error::Frame(FrameError::BufferNotHeld(0)))
+        ));
+        // Also when the two sessions had another number of answers.
+        let order = theirs.asked(geometry(8, 4)?)?;
+        theirs.attach(order.make()?)?;
         let foreign = theirs.damage(id(0)?, rects(&[WHOLE])?)?;
         assert!(matches!(
             ours.release(foreign),
@@ -577,15 +661,16 @@ mod tests {
     fn a_worker_that_asks_without_end_gets_no_more_than_four() -> Result<(), Error> {
         let mut frames = FrameReceiver::default();
         let mut kept = Vec::new();
-        for _ in 0..2 {
-            let order = frames.asked(geometry(8, 4)?)?;
+        // 1 MiB and 2 MiB a buffer: the second needs new memory.
+        for side in [512, 724] {
+            let order = frames.asked(geometry(side, side)?)?;
             frames.attach(order.make()?)?;
             for index in 0..MAX_BUFFERS {
                 kept.push(frames.damage(id(index)?, rects(&[WHOLE])?)?);
             }
         }
         // Two are on the screen still, two are the session's: no more until some are let go.
-        let order = frames.asked(geometry(8, 4)?)?;
+        let order = frames.asked(geometry(1024, 1024)?)?;
         assert!(matches!(
             order.make(),
             Err(Error::Frame(FrameError::TooManyAlive(MAX_BUFFERS_ALIVE)))
@@ -594,9 +679,70 @@ mod tests {
         assert!(order.make().is_err());
         kept.clear();
         // The session's own two are replaced by these.
-        let new = order.make()?;
-        assert!(order.make().is_err());
-        frames.attach(new)?;
+        frames.attach(order.make()?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_keeps_its_memory_for_every_size_that_fits() -> Result<(), Error> {
+        let mut frames = FrameReceiver::default();
+        let first = frames.asked(geometry(500, 500)?)?.make()?;
+        let pages: Vec<ReadOnlyBuffer> = first.made.iter().map(|(b, _)| b.clone()).collect();
+        frames.attach(first)?;
+        let whole = |side| rects(&[(0, 0, side, side)]);
+        for side in [500, 1, 512, 300] {
+            let order = frames.asked(geometry(side, side)?)?;
+            // Asked for twice, answered once.
+            let (new, again) = (order.make()?, order.make()?);
+            for made in [&new, &again] {
+                for ((buffer, _), pages) in made.made.iter().zip(&pages) {
+                    assert!(buffer.same_mapping(pages));
+                    assert_eq!(buffer.geometry(), geometry(side, side)?);
+                }
+            }
+            frames.attach(new)?;
+            let held = frames.damage(id(0)?, whole(side)?)?;
+            assert!(frames.release(held)?.is_some());
+        }
+        // One pixel too many.
+        let larger = frames.asked(geometry(513, 512)?)?.make()?;
+        assert!(!larger.made.iter().any(|(b, _)| b.same_mapping(&pages[0])));
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_from_before_the_same_memory_came_again_is_let_go_of_in_silence() -> Result<(), Error>
+    {
+        let mut frames = receiver()?;
+        let old = frames.damage(id(0)?, rects(&[WHOLE])?)?;
+        let order = frames.asked(geometry(8, 4)?)?;
+        frames.attach(order.make()?)?;
+        let new = frames.damage(id(0)?, rects(&[WHOLE])?)?;
+        assert!(old.buffer().same_mapping(new.buffer()));
+        // The worker knows nothing of the old one: a release of it would hand out the new one.
+        assert!(frames.release(old)?.is_none());
+        assert!(matches!(
+            frames.damage(id(0)?, rects(&[WHOLE])?),
+            Err(Error::Frame(FrameError::BufferHeld(0)))
+        ));
+        assert!(frames.release(new)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_dragged_over_a_large_screen_costs_little() -> Result<(), Error> {
+        // Up to 5120 × 2880 and back, one column at a time; only the sizes, no memory.
+        let (mut capacity, mut made) = (0, 0);
+        for width in (1..=5120).chain((1..=5120).rev()) {
+            for height in [1, 720, 1440, 2160, 2880] {
+                let len = geometry(width, height)?.byte_len();
+                if capacity < len {
+                    capacity = capacity_for(len, capacity);
+                    made += capacity;
+                }
+            }
+        }
+        assert!(2 * made <= 640 * 1024 * 1024, "{made}");
         Ok(())
     }
 
@@ -778,6 +924,30 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn no_order_of_sizes_makes_more_memory_than_the_limit(
+            sizes in proptest::collection::vec(
+                prop_oneof![1..=crate::MAX_BUFFER_BYTES, 1..4 * MIN_CAPACITY],
+                1..200,
+            ),
+            sorted in any::<bool>(),
+        ) {
+            let mut sizes = sizes;
+            if sorted {
+                sizes.sort_unstable();
+            }
+            let (mut capacity, mut made) = (0, 0);
+            for len in sizes {
+                if capacity < len {
+                    let larger = capacity_for(len, capacity);
+                    prop_assert!((len..=crate::MAX_BUFFER_BYTES).contains(&larger));
+                    capacity = larger;
+                    made += capacity;
+                }
+            }
+            prop_assert!(usize::from(MAX_BUFFERS) * made < MAX_SESSION_BUFFER_BYTES);
+        }
+
         #[test]
         fn an_honest_worker_is_never_refused(steps in proptest::collection::vec(step(), 1..60)) {
             run(steps).map_err(|error| TestCaseError::fail(error.to_string()))?;

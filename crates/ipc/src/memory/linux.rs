@@ -7,7 +7,19 @@
 //! Seals do not stop a worker from punching holes into it (`fallocate(FALLOC_FL_PUNCH_HOLE)`,
 //! `madvise(MADV_REMOVE)`); its seccomp filter does.
 //!
-//! A secret is never mapped: it is written and read with `pwrite` and `pread`, which cannot fault.
+//! A secret is written and read with `pwrite` and `pread`, which cannot fault, and never through a
+//! mapping. But a `memfd` can be swapped out like any other memory, and only mapped pages can be
+//! locked. So the main process maps its first [`LOCKED_BYTES`], locks them (`mlock`, which takes the
+//! pages too), and never looks at that mapping. A locked page is never written to the swap, whoever
+//! else uses it: the worker's reading is covered as well, which is why a worker, whose seccomp
+//! filter has no `mlock`, does not do it again.
+//!
+//! What is not locked can reach the swap, and stays there until the system writes over it: a secret
+//! beyond its first [`LOCKED_BYTES`] (only an answer listing thousands of entries is that large),
+//! and every secret when the limit is used up (`RLIMIT_MEMLOCK`, 8 MiB for each process since
+//! Linux 5.16, 64 KiB before, shared with whatever else locks) or refused. That is no error, as
+//! the user could do nothing about it but give up the connection; ARCHITECTURE section 10.5
+//! says it, and that an encrypted swap is the cure. Hibernation writes locked pages too.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -24,6 +36,11 @@ const SEALS: SealFlags = SealFlags::SHRINK
     .union(SealFlags::GROW)
     .union(SealFlags::SEAL);
 
+/// How much of a secret is kept out of the swap: more than every credential, and every answer of a
+/// key-value store (Vault's own limit for an entry is 1 MiB), and little enough that several fit
+/// into the limit at once.
+const LOCKED_BYTES: usize = 1024 * 1024;
+
 /// Makes a file of `len` bytes that are not allocated yet, asking for `MFD_NOEXEC_SEAL` and doing
 /// without it on kernels older than 6.3, which refuse the unknown flag with `EINVAL`.
 fn create(name: &str, len: usize) -> io::Result<OwnedFd> {
@@ -39,15 +56,16 @@ fn create(name: &str, len: usize) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Checks that what came is a file of `len` bytes. It comes from the main process, which a worker
-/// trusts; this finds a mistake before it becomes a fault in the middle of a frame.
-fn check_size(fd: &OwnedFd, len: usize) -> Result<(), Error> {
+/// Checks that what came is a file whose size `fits`, for `len` bytes. It comes from the main
+/// process, which a worker trusts; this finds a mistake before it becomes a fault in the middle of a
+/// frame.
+fn check_size(fd: &OwnedFd, len: usize, fits: impl Fn(u64, u64) -> bool) -> Result<(), Error> {
     let stat = rustix::fs::fstat(fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(HandleRejection::NotMemory.into());
     }
     let actual = u64::try_from(stat.st_size).unwrap_or(0);
-    if actual != len as u64 {
+    if !fits(actual, len as u64) {
         return Err(HandleRejection::WrongSize {
             expected: len as u64,
             actual,
@@ -70,9 +88,10 @@ impl PixelMemory {
         Ok((Self(Mapping::new(fd.as_fd(), len, Access::Read)?), fd))
     }
 
-    /// The worker's side: maps what it was handed for writing.
+    /// The worker's side: maps the first `len` bytes of what it was handed for writing. There may
+    /// be more: memory is used again for smaller screens.
     pub(crate) fn receive(handle: OwnedRaw, len: usize) -> Result<Self, Error> {
-        check_size(&handle, len)?;
+        check_size(&handle, len, |actual, len| actual >= len)?;
         Ok(Self(Mapping::new(handle.as_fd(), len, Access::Write)?))
     }
 
@@ -89,20 +108,33 @@ impl PixelMemory {
 #[derive(Debug)]
 pub(crate) struct SecretPages {
     fd: OwnedFd,
+    /// Holds the lock on the pages, and is used for nothing else. `None` in a worker, and where
+    /// the system refused.
+    _locked: Option<Mapping>,
 }
 
 impl SecretPages {
-    /// Makes room for `len` bytes. Pages are taken as they are written.
+    /// Makes room for `len` bytes. What can be locked is locked before anything is written into
+    /// it; other pages are taken as they are written.
     pub(crate) fn create(len: usize) -> io::Result<Self> {
         let fd = create("asya-connect-secret", len)?;
         rustix::fs::fcntl_add_seals(&fd, SEALS)?;
-        Ok(Self { fd })
+        let locked = Mapping::new(fd.as_fd(), len.min(LOCKED_BYTES), Access::Read)
+            .ok()
+            .filter(Mapping::keep_in_memory);
+        Ok(Self {
+            fd,
+            _locked: locked,
+        })
     }
 
     /// Takes what the main process handed over.
     pub(crate) fn receive(handle: OwnedRaw, len: usize) -> Result<Self, Error> {
-        check_size(&handle, len)?;
-        Ok(Self { fd: handle })
+        check_size(&handle, len, |actual, len| actual == len)?;
+        Ok(Self {
+            fd: handle,
+            _locked: None,
+        })
     }
 
     /// Another handle for the worker.
@@ -186,6 +218,51 @@ mod tests {
         let fd = SecretPages::create(64)?.for_worker()?;
         assert!(rustix::fs::ftruncate(&fd, 0).is_err());
         assert!(rustix::fs::ftruncate(&fd, 65).is_err());
+        Ok(())
+    }
+
+    /// What the kernel says of this process' mapping of a file: `Size` and `Locked`, in KiB.
+    fn size_and_locked(inode: u64) -> Result<Option<(u64, u64)>, Box<dyn std::error::Error>> {
+        let inode = inode.to_string();
+        let smaps = std::fs::read_to_string("/proc/self/smaps")?;
+        let mut lines = smaps
+            .lines()
+            .skip_while(|line| line.split_whitespace().nth(4) != Some(inode.as_str()))
+            .skip(1);
+        let mut value = |name: &str| -> Result<Option<u64>, std::num::ParseIntError> {
+            lines
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::parse)
+                .transpose()
+        };
+        Ok(value("Size:")?.zip(value("Locked:")?))
+    }
+
+    #[test]
+    fn a_secret_is_locked_where_the_limit_allows_and_works_where_it_does_not() -> TestResult {
+        // The limit is this whole process', and other tests lock at the same time: the system may
+        // refuse. What it did is seen from outside, and the secret is the same either way.
+        for len in [11, 100_000, LOCKED_BYTES + 5000] {
+            let pages = SecretPages::create(len)?;
+            let inode = rustix::fs::fstat(&pages.fd)?.st_ino;
+            let seen = size_and_locked(inode)?;
+            if pages._locked.is_some() {
+                let (size, locked) = seen.ok_or("no mapping")?;
+                assert_eq!(size, locked);
+                assert!(size * 1024 >= len.min(LOCKED_BYTES) as u64, "{size} KiB");
+            } else {
+                assert_eq!(seen, None, "a mapping without its lock is of no use");
+            }
+            let secret = vec![3; len];
+            pages.write(&secret)?;
+            let received = SecretPages::receive(pages.for_worker()?, len)?;
+            let mut copy = vec![0; len];
+            received.read(&mut copy)?;
+            assert_eq!(copy, secret);
+            drop(pages);
+            assert_eq!(size_and_locked(inode)?, None);
+        }
         Ok(())
     }
 

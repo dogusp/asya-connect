@@ -96,8 +96,8 @@ pub(crate) fn channel_start(args: &[String]) -> Result<ChannelStart, &'static st
         .ok_or("no --channel")
 }
 
-/// Not counted: the system's own threads open and close handles at any time. No handle can come to
-/// the main process here, and `channel/windows.rs` tests that those it gives are taken back.
+/// Not counted: the system's own threads open and close handles at any time, so a number would show
+/// nothing. `main.rs` says so when it runs, and where the same is shown.
 pub(crate) fn open_handles() -> io::Result<Option<usize>> {
     Ok(None)
 }

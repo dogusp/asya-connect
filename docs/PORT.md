@@ -329,13 +329,15 @@ The frozen hello stays as it is, inside the payload.
 buffer until the first byte of its frame is written.
 
 **macOS details.** `SO_SNDBUF` and `SO_RCVBUF` 256 KiB (the default is 8 KiB [xnu-unp]), `SO_NOSIGPIPE` on both ends (`MSG_NOSIGNAL`
-is in the newest kernel source, but not known to be in 14.4). The header is read with `recvmsg` and room for 254 descriptors, the most one message can carry (XNU refuses more with `EINVAL`): the kernel has already put the
-descriptors into the process when it finds that the room is too small, and those would be lost open. More than the header says, or any on a payload read (so payloads are read with `recvmsg` and the same room too; a plain `recv` would leave them open unnoticed): close all, broken. Each one gets `FD_CLOEXEC` by `fcntl`, as
+is in the newest kernel source, but not known to be in 14.4). The main process first looks with `recvmsg(MSG_PEEK)` and an 8-byte control room: XNU blanks descriptors in a look and says `MSG_CTRUNC`, so a worker's descriptors never
+enter the process, and the channel is broken. Every real read, on both sides, has room for 254 descriptors, the most one message can carry (XNU refuses more with `EINVAL`), since the kernel has already put them into the process when it finds that the room is too small. More
+than the header says, or any on a payload read: close all, broken. Each one gets `FD_CLOEXEC` by `fcntl`, as
 there is no `MSG_CMSG_CLOEXEC`; the gap does not matter because every process we start uses `POSIX_SPAWN_CLOEXEC_DEFAULT`. **A socket is kept by the sender
 until the worker says it has it.** XNU's collector (`unp_gc`, run after any local socket of any process closes) shuts the receiving side of a
 socket that only a message in flight still holds, so a connection whose sender closed its copy at once could arrive dead. The
 worker answers each handed-over connection with its number (`Took`), and only then, or at the worker's end, the main process closes its own. Memory,
-pipes and files are not touched by it. The same rule holds on Linux, where it costs nothing. **[measure: M3]** forces the case.
+pipes and files are not touched by it. The same rule holds on Linux, where it costs nothing. What the main process keeps, and its end of the channel, is closed on a thread of its own, as the
+last close can wait for a worker's `SO_LINGER`. **[measure: M3]** forces the case.
 
 **Windows details.** The worker's end is opened for overlapped I/O. Before the runtime exists (handshake, `Ready`, the panic
 hook's `Fatal`) it is used with an event and `GetOverlappedResultEx` with a deadline. `mio` copies a write and reports it done before it is, so the
@@ -350,7 +352,8 @@ process would have to fetch a handle out of a process that may be hostile. So it
 - The worker sends `NeedBuffers { geometry }`. The main process checks the geometry (sides 1 to 16,384, 256 MiB at most), makes two
   buffers and sends each with `Buffer { id, geometry }` and one handle.
 - At most one request open; a second one is a broken protocol. At most four buffers alive (two old ones still on the
-  screen during a resize). The requests are answered at most once per display frame.
+  screen during a resize). The two pieces of memory are used again for every size that fits; new ones are at least 1.5 times
+  larger, so a session's whole life takes at most 2 GiB. The requests are answered at most once per display frame.
 - The main process maps only memory it made, with the size it knows. Every receiver in the main process refuses a message with a handle.
 
 What that replaces: the seals, and the checks on arrival. On Linux the buffer keeps `F_SEAL_SHRINK | F_SEAL_GROW |
@@ -374,7 +377,8 @@ record and checks each rectangle against that, as today.
 
 `SecretFd` becomes `SecretMemory`: the same memory as above, from 1 byte to 8 MiB, made by the main process in both directions.
 
-- **To the worker:** the main process writes the bytes, sends the handle, unmaps and closes. The worker copies them
+- **To the worker:** the main process writes the bytes, sends the handle, and keeps its side until the worker has
+  read it or ended; then it overwrites and closes. The worker copies them
   once into `Zeroizing`, overwrites the memory and closes.
 - **Back** (the vault-client's answer): the main process makes an empty one of `MAX_ANSWER_BYTES` and sends it with the request.
   The helper writes and sends `Done { len }`. The main process checks `len`, copies once, overwrites, and only then reads what it
@@ -382,7 +386,7 @@ record and checks each rectangle against that, as today.
 - macOS and Windows cannot `pread` such memory, so it is mapped for the moment. While it is, it is kept out of the page
   file: `mlock`, `VirtualLock`. If that is refused (a limit), it goes on; macOS encrypts its swap, Windows does
   not unless the disk is, and section 10 says so.
-- Linux keeps `pread`/`pwrite` and never maps.
+- Linux keeps `pread`/`pwrite`. It maps the first 1 MiB only to lock it (`mlock`) and never looks at that mapping.
 
 ### 4.4 Interfaces of `crates/ipc`
 
@@ -975,7 +979,7 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 | **W6** `windows-agent` | Opens the pipes of OpenSSH's agent, Pageant and KeePassXC, asks for the keys, prints the owner | Pageant's pipe name by our own calculation (taken from the crate `pageant` 0.2.5), and since which version it exists; who owns these pipes | B5 |
 | **M1** `macos-lock` (extended) | The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after, also with the four newer operation names, and the name for `process-exec`; whether the rule on socket options is taken and refuses `SO_LINGER` and `TCP_NODELAY`; whether the memory allocator finds room under `RLIMIT_AS`. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
 | **M2** `macos-process` | `kevent` and a tokio runtime with the received socket inside the lock; `aws-lc-rs` after `warm_up`; `AsyncFd` over a `kqueue` outside; 1,000 workers started and killed; the main process killed while a worker computes | 5.3 and 5.4 | A2, B1 |
-| **M3** `macos-channel` | Framed messages with 0 to 4 descriptors, the sender closing its own at once, memory pressure, 1 million frames; 300 descriptors against 4 | No descriptor lost, none leaked; speed | A3 |
+| **M3** `macos-channel` | Framed messages with 0 to 4 descriptors, the sender closing its own at once, memory pressure, 1 million frames; 300 descriptors against 4; a look (`MSG_PEEK`) with an 8-byte control room at 0, 1 and 254 descriptors, with and without bytes; closing a socket with `SO_LINGER` and untaken data | No descriptor lost, none leaked; speed. Does a descriptor ever enter the process through the look? | A3 |
 | **M4** `macos-memory` | `task_for_pid` and `lldb` by the same user against the signed bundle, with and without the hardened runtime | What the ad-hoc signature is worth | section 10 |
 | **M5** `macos-keychain` | Two versions of a signed bundle, one entry; also with the keychain locked | What the user is asked, and when | B5 |
 | **M6** `macos-desktop` | A signed bundle that sends a notification, listens for the lock of the screen by both ways, shows an open panel and looks which process draws it, and prints `SSH_AUTH_SOCK` when started from the Finder | 6.10, 5.5, 6.7 | B5 |

@@ -107,6 +107,9 @@ fn recv_once(fd: BorrowedFd<'_>, role: Role) -> Result<Result<Packet, Error>, Er
     let mut space = RecvControl([MaybeUninit::uninit(); RECV_CONTROL_LEN]);
     // The main process takes no descriptor, so it gives no room for one: the kernel then drops
     // what a worker sent without ever putting it into this process, and says so.
+    // Dropping closes it, in this call and on this thread, and closing a socket waits for as long as
+    // its `SO_LINGER` says. Nothing here can prevent that: the worker's seccomp filter does, which
+    // allows no `SO_LINGER` (`SETTABLE_SOCKET_OPTIONS` in the sandbox crate).
     let room: &mut [MaybeUninit<u8>] = match role {
         Role::Worker => &mut space.0,
         Role::Main => &mut [],

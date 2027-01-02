@@ -10,7 +10,8 @@
 //!    ([`VaultRequest::receive_secrets`] takes them apart): the credential the operation needs (the
 //!    Vault token, or the password of a `userpass` or `ldap` sign-in), the CA file the user chose,
 //!    and always the room for the answer ([`MAX_ANSWER_BYTES`]). Each is memory the main process
-//!    made ([`crate::SecretMemory`]); never is a secret in the message;
+//!    made ([`crate::SecretMemory`]), and keeps until the helper answered or ended
+//!    ([`crate::OutgoingSecret`]); never is a secret in the message;
 //! 3. the main process sends the connection the broker made to the server's address, as a
 //!    [`ToVaultClient::Stream`] for [`StreamPurpose::Server`]. The helper answers every stream with
 //!    [`FromVaultClient::Took`] as soon as it has it, and the main process keeps the books with a
@@ -29,6 +30,9 @@
 //!    with the library's error kinds and Vault's messages, escaped by the helper
 //!    ([`VaultFailure`]).
 //!
+//! [`AsyncVaultClient`] is the main process's side with this order kept: what comes at another
+//! moment, or once too often, is a broken protocol, and what may not be sent is not.
+//!
 //! Every variable-length field is bounded while it is decoded; numbers that have a range are
 //! checked while decoded too. The main process treats all of it as written by someone else: the
 //! helper parses what a server sent, and may have been taken over by it. The bounds are chosen
@@ -37,7 +41,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
 use crate::bounded::{BoundedString, BoundedVec};
@@ -48,6 +53,10 @@ use crate::message::{FatalReport, SandboxReport, SocketId, StreamEnd};
 use crate::secret::{AnswerRoom, ReceivedSecret};
 use crate::stream::StreamHandles;
 use crate::wiped::WipedText;
+
+mod client;
+
+pub use client::AsyncVaultClient;
 
 /// The version of the vault-client helper's protocol, checked in the handshake. It changes
 /// whenever an encoded message or answer changes.
@@ -107,6 +116,11 @@ pub const MAX_METADATA_ENTRIES: usize = 256;
 pub const MAX_METADATA_TEXT: usize = 4096;
 /// The most versions of a secret's metadata (`asya_connect_hashivault::MAX_VERSIONS`).
 pub const MAX_VERSIONS: usize = 10_000;
+/// The most custom metadata entries of all versions of a secret's metadata together. Each version
+/// alone may have [`MAX_METADATA_ENTRIES`], but 10,000 times as many would turn an answer of 5 MB
+/// into more than 120 MB. Vault gives a version's entries with the version, not in this list, so
+/// 16 versions' worth is more than an honest answer has.
+pub const MAX_VERSION_ENTRIES: usize = 16 * MAX_METADATA_ENTRIES;
 /// The most names of a listing (`asya_connect_hashivault::MAX_LIST_ENTRIES`).
 pub const MAX_LIST_ENTRIES: usize = 100_000;
 /// The longest name in a listing, in bytes.
@@ -783,8 +797,23 @@ impl VaultAnswer {
     ///
     /// # Errors
     ///
-    /// [`Error::TooLong`] above [`MAX_ANSWER_BYTES`]; [`Error::Encode`].
+    /// [`Error::TooLong`] above [`MAX_ANSWER_BYTES`], or for versions with more than
+    /// [`MAX_VERSION_ENTRIES`] in all; [`Error::Encode`].
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if let Self::KvMetadata(metadata) = self {
+            let entries: usize = metadata
+                .versions
+                .iter()
+                .map(|version| version.custom_metadata.len())
+                .sum();
+            if entries > MAX_VERSION_ENTRIES {
+                return Err(LengthError {
+                    len: entries,
+                    max: MAX_VERSION_ENTRIES,
+                }
+                .into());
+            }
+        }
         let size = postcard::serialize_with_flavor(self, postcard::ser_flavors::Size::default())
             .map_err(|e| Error::Encode(CodecError(e)))?;
         if size > MAX_ANSWER_BYTES {
@@ -870,8 +899,50 @@ pub struct KvMetadataInfo {
     pub updated_time: BoundedString<MAX_TIME_LEN>,
     /// The custom metadata.
     pub custom_metadata: Metadata,
-    /// Every version Vault still knows.
+    /// Every version Vault still knows, with at most [`MAX_VERSION_ENTRIES`] custom metadata
+    /// entries in all.
+    #[serde(deserialize_with = "versions")]
     pub versions: BoundedVec<VersionInfo, MAX_VERSIONS>,
+}
+
+/// Decodes versions as [`BoundedVec`] does, and stops as soon as their custom metadata is more than
+/// [`MAX_VERSION_ENTRIES`].
+fn versions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BoundedVec<VersionInfo, MAX_VERSIONS>, D::Error> {
+    struct Versions;
+
+    impl<'de> Visitor<'de> for Versions {
+        type Value = Vec<VersionInfo>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "at most {MAX_VERSIONS} versions with {MAX_VERSION_ENTRIES} entries in all"
+            )
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let stated = seq.size_hint().unwrap_or(MAX_VERSIONS);
+            if stated > MAX_VERSIONS {
+                return Err(A::Error::invalid_length(stated, &self));
+            }
+            // Once, as in `BoundedVec`.
+            let mut versions = Vec::with_capacity(stated);
+            let mut entries = 0;
+            while let Some(version) = seq.next_element::<VersionInfo>()? {
+                entries += version.custom_metadata.len();
+                if versions.len() == MAX_VERSIONS || entries > MAX_VERSION_ENTRIES {
+                    return Err(A::Error::custom("more versions or metadata than allowed"));
+                }
+                versions.push(version);
+            }
+            Ok(versions)
+        }
+    }
+
+    let versions = deserializer.deserialize_seq(Versions)?;
+    BoundedVec::new(versions).map_err(D::Error::custom)
 }
 
 /// One name of a listing.
@@ -1627,8 +1698,6 @@ mod tests {
         let mut lookup = request(Operation::LookupSelf, trust);
         lookup.credential = Some(len(token.size())?);
         let handles = vec![token.handle()?, ca.handle()?, room];
-        token.handed_over();
-        ca.handed_over();
 
         let secrets = lookup.receive_secrets(handles)?;
         let read = |secret: Option<ReceivedSecret>| match secret {
@@ -1794,6 +1863,39 @@ mod tests {
             VaultAnswer::decode(&vec![0u8; MAX_ANSWER_BYTES + 1]),
             Err(Error::TooLong(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn versions_share_one_limit_for_their_metadata() -> Result<(), Error> {
+        let version = |entries: usize| -> Result<VersionInfo, Error> {
+            Ok(VersionInfo {
+                custom_metadata: BoundedVec::new(vec![(text("k"), text("v")); entries])?,
+                ..VersionInfo::default()
+            })
+        };
+        let answer = |more: usize| -> Result<VaultAnswer, Error> {
+            let mut versions = Vec::new();
+            for _ in 0..MAX_VERSION_ENTRIES / MAX_METADATA_ENTRIES {
+                versions.push(version(MAX_METADATA_ENTRIES)?);
+            }
+            versions.push(version(more)?);
+            Ok(VaultAnswer::KvMetadata(KvMetadataInfo {
+                versions: BoundedVec::new(versions)?,
+                ..KvMetadataInfo::default()
+            }))
+        };
+        let most = answer(0)?.encode()?;
+        let VaultAnswer::KvMetadata(metadata) = VaultAnswer::decode(&most)? else {
+            return Err(Error::Closed);
+        };
+        assert_eq!(metadata.versions.len(), 17);
+        let too_many = answer(1)?;
+        assert!(matches!(too_many.encode(), Err(Error::TooLong(_))));
+        // What a helper that does not check would write.
+        let bytes = postcard::to_allocvec(&too_many).unwrap_or_default();
+        assert!(!bytes.is_empty());
+        assert!(matches!(VaultAnswer::decode(&bytes), Err(Error::Decode(_))));
         Ok(())
     }
 

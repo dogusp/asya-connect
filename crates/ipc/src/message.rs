@@ -459,6 +459,9 @@ pub mod report_bits {
         pub const TRIED_SYSTEM_FILE: u8 = 1;
         /// `tried`: executable memory was refused.
         pub const TRIED_DYNAMIC_CODE: u8 = 1 << 1;
+        /// `tried`: the system said that the container is a less privileged one. Missing when this
+        /// Windows does not know the question; no wall rests on it.
+        pub const SAID_LESS_PRIVILEGED: u8 = 1 << 2;
     }
 
     /// The bits of [`SandboxReport::Macos`](super::SandboxReport::Macos).

@@ -89,6 +89,7 @@ impl SecretPages {
 
     fn map(&self) -> io::Result<Mapping> {
         let map = Mapping::new(self.fd.as_fd(), self.len, Access::Write)?;
+        // Mapped for a moment only: a refusal changes nothing else.
         map.keep_in_memory();
         Ok(map)
     }

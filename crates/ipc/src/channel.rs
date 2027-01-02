@@ -266,7 +266,12 @@ impl AsyncChannel {
     /// Receives one packet (as [`Channel::recv`]), and sends what was waiting.
     ///
     /// Cancel safe: if the future is dropped before it completes, nothing is lost.
+    ///
+    /// It takes part in the runtime's budget for a task, as Tokio's own sockets do: a peer that
+    /// never stops sending cannot keep the other tasks of this thread from running. Before anything
+    /// is taken, so that a call dropped here lost nothing.
     pub(crate) async fn recv(&self) -> Result<Packet, Error> {
+        tokio::task::coop::consume_budget().await;
         self.raw.recv().await
     }
 
@@ -277,8 +282,13 @@ impl AsyncChannel {
 }
 
 /// Sends one last message from a process that is about to end, from the panic hook: no memory is
-/// allocated, no lock is taken, and it waits a second at most. It owns a handle of the channel, so
-/// the other side sees the end of the channel only when this is gone too.
+/// allocated and no lock of this crate is taken. It owns a handle of the channel, so the other side
+/// sees the end of the channel only when this is gone too.
+///
+/// How long it takes: on Linux and macOS one system call that never waits, as the message goes at
+/// once or not at all. On Windows up to a second until the main process has room, and then as long
+/// as the system takes to give back a write that was called off; in that time the process does not
+/// end.
 #[derive(Debug)]
 pub struct LastWords {
     raw: sys::LastWords,
@@ -286,9 +296,12 @@ pub struct LastWords {
 
 impl LastWords {
     /// Sends `message`, an encoded message of 1 to [`MAX_LAST_WORDS_BYTES`] bytes, as one packet,
-    /// as well as it goes: `false` when it did not. If another packet was only half written
-    /// (macOS, when the main process does not read), the channel breaks instead, which ends the
-    /// session just as well.
+    /// as well as it goes: `false` when it did not, or not as a whole.
+    ///
+    /// On macOS and Windows a packet of this process may be half written at that moment, when the
+    /// main process does not read fast enough, or this message itself may go only in part. What
+    /// comes is no frame then, and the main process gets [`Error::Framing`] instead of the
+    /// message. That ends the session just as well; only the reason is not known.
     pub fn say(&self, message: &[u8]) -> bool {
         (1..=MAX_LAST_WORDS_BYTES).contains(&message.len()) && self.raw.say(message)
     }
@@ -526,6 +539,29 @@ mod tests {
         assert_eq!(main.recv().await?.bytes, b"before");
         assert_eq!(main.recv().await?.bytes, b"last");
         assert!(matches!(main.recv().await, Err(Error::Closed)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_stops_sending_leaves_room_for_other_tasks() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let main = main.into_async()?;
+        // More than one turn of a task may take (128 in Tokio), and all there from the start.
+        for _ in 0..300 {
+            worker.send(b"x", Vec::new(), soon())?;
+        }
+        // The first may wait for the system to say that there is something.
+        main.recv().await?;
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let other = tokio::spawn({
+            let ran = std::sync::Arc::clone(&ran);
+            async move { ran.store(true, Ordering::Release) }
+        });
+        for _ in 1..300 {
+            main.recv().await?;
+        }
+        assert!(ran.load(Ordering::Acquire), "the other task never ran");
+        other.await.map_err(|_| Error::Closed)?;
         Ok(())
     }
 

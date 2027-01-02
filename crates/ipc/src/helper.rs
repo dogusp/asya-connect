@@ -25,8 +25,9 @@
 //! - on the main side, **sends that never wait** ([`Error::PeerBacklogged`] when the helper is
 //!   not reading) and a deadline on the handshake: the main process never waits on a helper.
 //!
-//! What the messages mean, and their order, is the helper crate's business; it treats every
-//! message from a helper as it treats a worker's: as written by someone else.
+//! What the messages mean, and their order, is the business of whoever defines them; it treats every
+//! message from a helper as it treats a worker's: as written by someone else. For the vault-client
+//! helper this crate does it, with [`crate::vault::AsyncVaultClient`].
 //!
 //! As with a session worker's endpoints, any error ends the channel's use, and a receive is kept
 //! waiting: on macOS and Windows it also writes what a send could not write at once. A helper's

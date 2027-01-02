@@ -5,8 +5,12 @@
 //!
 //! It has its own `main` (no libtest harness) so that the child role is not a test of its own, and
 //! so that no other thread spawns a process while it prepares the handles for the child (the only
-//! other thread is a watchdog that sleeps). The main side runs on a current-thread Tokio runtime,
-//! so the number of open descriptors is exact, which the leak checks rely on.
+//! other threads are a watchdog that sleeps and those on which the crate closes a socket). The main
+//! side runs on a current-thread Tokio runtime, so on Linux and macOS the number of open
+//! descriptors is exact, which the leak checks rely on. On Windows nothing is counted, and the run
+//! says so: the system's own threads open and close handles at any time. What is shown there
+//! instead is that no handle gets in and that one that was not sent is taken back
+//! (`channel/windows.rs`).
 //!
 //! What a system does in its own way, its malformed packets too, is in `linux.rs`, `macos.rs` and
 //! `windows.rs`.
@@ -22,7 +26,7 @@
 )]
 
 use std::process::{Child, Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asya_connect_ipc::{
     AsyncMainEndpoint, BorrowedRaw, BoundedVec, BufferGeometry, BufferId, Channel, DamageRect,
@@ -165,6 +169,9 @@ fn main() -> ExitCode {
             word => filters.push(word.to_owned()),
         }
     }
+    if let Ok(None) = sys::open_handles() {
+        eprintln!("child_process: handles left open are not looked for on this system");
+    }
     let matches = |name: &str, word: &str| {
         if exact {
             name == word
@@ -254,6 +261,25 @@ fn ensure(condition: bool, what: &str) -> TestResult {
     if condition { Ok(()) } else { Err(what.into()) }
 }
 
+/// Checks that as many handles are open as `before`. Some are closed on another thread, so it may
+/// take a moment.
+fn nothing_left_open(before: Option<usize>, what: &str) -> TestResult {
+    let Some(before) = before else {
+        return Ok(());
+    };
+    let by = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = sys::open_handles()?;
+        if now == Some(before) {
+            return Ok(());
+        }
+        if Instant::now() >= by {
+            return Err(format!("{what}: {before} handles were open, now {now:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn pattern(index: usize) -> u8 {
     (index % 251) as u8
 }
@@ -321,10 +347,7 @@ fn a_worker_process_round_trip() -> TestResult {
             )?;
             worker.wait_success()?;
         }
-        ensure(
-            sys::open_handles()? == before,
-            "descriptors leaked by a whole session",
-        )
+        nothing_left_open(before, "after a whole session")
     })
 }
 
@@ -337,6 +360,8 @@ fn hostile_worker_processes_are_refused_without_leaks() -> TestResult {
         let before = sys::open_handles()?;
         for hostile in HOSTILE.iter().chain(sys::HOSTILE) {
             let what = hostile.name;
+            // What the session before closes on another thread would disturb the count below.
+            nothing_left_open(before, "before the next hostile session")?;
             let (worker, channel) = Worker::start(what)?;
             let mut main = AsyncMainEndpoint::handshake(channel, DEADLINE).await?;
             ensure(matches!(main.recv().await?, WorkerEvent::Ready(_)), "ready")?;
@@ -346,16 +371,14 @@ fn hostile_worker_processes_are_refused_without_leaks() -> TestResult {
                 Err(e) => return Err(format!("{what}: wrong error {e:?}").into()),
                 Ok(event) => return Err(format!("{what}: accepted {event:?}").into()),
             }
+            // Not a moment later: what it sent must not be open here at all.
             ensure(
                 sys::open_handles()? == baseline,
-                &format!("{what}: something it sent was left open"),
+                &format!("{what}: something it sent is open"),
             )?;
             worker.wait_success()?;
         }
-        ensure(
-            sys::open_handles()? == before,
-            "descriptors leaked by a hostile session",
-        )
+        nothing_left_open(before, "after the hostile sessions")
     })
 }
 

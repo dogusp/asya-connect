@@ -16,9 +16,12 @@ use crate::raw;
 
 pub(super) const COUNT: usize = 2;
 
+/// What is kept of a connection on its way.
+pub(super) type Kept = OwnedHandle;
+
 /// Nothing is kept: a pipe on its way stays open, and a second handle here would hide from the
 /// relay that the worker closed its own.
-pub(super) fn keep(_pipe: &OwnedHandle) -> Option<io::Result<OwnedHandle>> {
+pub(super) fn keep(_pipe: &OwnedHandle) -> Option<io::Result<Kept>> {
     None
 }
 

@@ -356,14 +356,18 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
   the first message. Every variable-length field has a stated maximum, enforced while decoding.
   Decoders are fuzzed (`cargo fuzz`) in both directions.
 - **Handles go to the worker only.** The main process makes everything that is shared, with a size
-  it knows, and hands it over; a packet with a handle from a worker is refused, on Linux before the
-  kernel puts it into the process, and on Windows its numbers are never looked at. Each message type
+  it knows, and hands it over; a packet with a handle from a worker is refused, on Linux and
+  macOS before the kernel puts it into the process (on macOS the main process looks with `MSG_PEEK`
+  before each read), and on Windows its numbers are never looked at. Each message type
   carries an exact number of handles, 4 at most in a packet.
-- **Framebuffers**: the worker sends `NeedBuffers` with the screen's geometry, the main process makes
-  two buffers and sends each with its handle. At most one request is open, no frame comes while it
-  is, and at most four buffers of a session exist in the main process (two old ones may still be on
-  their way to the GPU). The main process answers at most once per frame of the display. A resize is
-  another request. The worker draws into a buffer that is its own, sends the damage rectangles, and
+- **Framebuffers**: the worker sends `NeedBuffers` with the screen's geometry, the main process
+  answers with two buffers, each with its handle. At most one request is open and no frame comes
+  while it is. The session keeps the memory of its two buffers and uses it again for every size that
+  fits; new memory is made only when it is too small, and is then at least 1.5 times larger. So a
+  worker that asks without end, and keeps its own mappings, holds at most 2 GiB in the whole life of
+  its session, and dragging a window over a 5K screen costs about 640 MiB. At most four buffers exist
+  in the main process (two old ones may still be on their way to the GPU). It answers at most once
+  per frame of the display. A resize is another request. The worker draws into a buffer that is its own, sends the damage rectangles, and
   the buffer is the main process's until it releases it. The main process maps its view for reading
   only and uploads only those rectangles.
 - **Why that memory cannot fault**: its size never changes. Linux: a `memfd`, every page allocated,
@@ -379,11 +383,15 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
   the main process copies. **What was handed over is kept until the worker says `Took`**: macOS
   shuts down a socket that only a message on its way still holds, whenever any process closes a
   local socket. `StreamEnded` says why a connection broke where the worker cannot see it. None is
-  sent before the worker reported `Ready`.
+  sent before the worker reported `Ready`. The worker has the same socket, so it could make the main
+  process's `close` wait (`SO_LINGER`). What was kept is therefore closed on a thread of its own, and
+  on Linux the seccomp filter allows no `SO_LINGER`. The main process makes the socket non-blocking
+  before it hands it over.
 - **Secrets** (a credential, the vault-client's answer) travel in memory of their own, 1 byte to
-  8 MiB, made by the main process for both directions and named in no message. It is read once into
-  wiped memory and overwritten; on macOS and Windows, where it must be mapped for that, it is kept
-  out of the page file as far as the system allows.
+  8 MiB, made by the main process for both directions and named in no message. The worker
+  reads it once into wiped memory and overwrites it. The main process keeps its side until the worker
+  has read it or ended, and overwrites it again; of an answer it overwrites the whole room, whatever
+  length was said. The memory is kept out of the swap as far as the system allows (10.5).
 - **Folders on Windows**, where a worker can open no file: `FolderRequest` and `FolderAnswer`, at most
   32 waiting, each number used once at a time. The paths in them are bounded and **not** checked:
   whoever answers checks every name. On Linux and macOS a request is a broken protocol.
@@ -394,13 +402,15 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
   waits in a buffer of four of the largest frames, and beyond that the worker is ended. On macOS and
   Windows that buffer is emptied while receiving, so an endpoint always has a receive waiting. A
   worker that produces faster than the window draws drops intermediate frames, never queues them.
+  Every receive takes part in the runtime's budget, so a worker that never stops sending cannot keep
+  other tasks from running.
 - **Any error ends the session**, whichever it is. Only when a send says that the worker is gone does
   the main process go on receiving, up to the end, as the last message may say why. A worker's last
   message is sent so that it arrives although the process ends; the panic hook has a way of its own
   that needs neither memory nor a runtime.
 - **Limits**: 2 framebuffers per session, 256 damage rectangles per message, sides of 1 to 16,384
   pixels and at most 256 MiB per buffer, 64 connections on their way, 1,024 bytes of text in a
-  worker's fatal report. Bounded strings and lists refuse a stated length above their limit before
+  worker's fatal report, 4,096 custom metadata entries over all versions of a Vault secret. Bounded strings and lists refuse a stated length above their limit before
   allocating, and allocate once; decoding refuses trailing bytes.
 - **The hello is frozen**: message 0 in both directions is "index 0, then a varint version" and is
   read by a prefix decoder that ignores anything appended, so two different builds always report
@@ -1818,6 +1828,11 @@ nothing in `crates/` depends on the interface toolkit).
   interface's; and only a regular file of bounded size is read. What remains is that approving such a
   path trusts that server with the content of the file, also when it changes later: for a list of host
   keys or a certificate authority, that server decides which keys are trusted.
+- Secrets on their way between processes can reach the swap. Linux: the first 1 MiB of each is locked
+  (`mlock`), which covers every credential; what is beyond that, everything when `RLIMIT_MEMLOCK` is
+  used up (8 MiB since Linux 5.16), and all memory at hibernation is written out. Windows: locked
+  while mapped, as far as the limit allows; otherwise it can reach the page file. macOS encrypts its
+  swap. An encrypted disk or swap is the cure.
 - With `kernel.yama.ptrace_scope` 0 (Yama off or set to classic ptrace), any program of the user
   can attach to an Asya Connect process between `execve` and its own `PR_SET_DUMPABLE` 0, the main
   process included; a worker that is already traced refuses to confine itself, but a

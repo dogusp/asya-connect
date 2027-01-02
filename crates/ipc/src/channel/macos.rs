@@ -7,6 +7,12 @@
 //! - When the room for descriptors is too small, the kernel has already put them into the
 //!   process: they would stay open, unknown. So every read, of a payload too, has room for more
 //!   than one message can carry (254), and too many are closed and break the channel.
+//! - The main process takes none at all, so it looks before it reads ([`descriptors_wait`]): what
+//!   a worker sends beside bytes stays in the kernel's buffer, not in this process, and the
+//!   channel is broken.
+//! - What is left in that buffer is closed with the last descriptor of the channel, and closing a
+//!   socket can wait ([`raw::ClosedElsewhere`]). So the main process closes its end on a thread of
+//!   its own.
 //! - Descriptors arrive without close-on-exec, which is set at once. The gap is harmless: every
 //!   process we start inherits only what it is given (`POSIX_SPAWN_CLOEXEC_DEFAULT`).
 //! - There is no `MSG_NOSIGNAL` on every version we run on, so both ends are set to raise no
@@ -15,7 +21,7 @@
 
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -23,7 +29,8 @@ use rustix::event::PollFlags;
 use rustix::io::{Errno, FdFlags};
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, sockopt,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
+    sockopt,
 };
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -31,7 +38,9 @@ use tokio::io::unix::AsyncFd;
 use super::framing::{AsyncFrames, Came, Frames, Wire, Wrote};
 use super::{MAX_HANDLES_PER_PACKET, MAX_LAST_WORDS_BYTES, Packet};
 use crate::error::{Error, HandleRejection};
-use crate::framed::{Carried, Frame, HEADER_BYTES, HandlesIn, header as frame_header};
+use crate::framed::{
+    Carried, Frame, FramingError, HEADER_BYTES, HandlesIn, header as frame_header,
+};
 use crate::handle::{BorrowedRaw, OwnedRaw};
 use crate::raw;
 
@@ -46,6 +55,49 @@ const RECV_SPACE: usize = rustix::cmsg_space!(ScmRights(MAX_DESCRIPTORS));
 
 /// Room for those of a frame.
 const SEND_SPACE: usize = rustix::cmsg_space!(ScmRights(MAX_HANDLES_PER_PACKET));
+
+/// Room for descriptors in which not even the head of a control message fits (`struct cmsghdr` has
+/// 12 bytes): see [`descriptors_wait`].
+#[repr(C, align(8))]
+struct NoRoom([MaybeUninit<u8>; 8]);
+
+// `repr(C)` and a `cmsghdr` of three 32-bit numbers; rustix hands the room on from its first
+// aligned byte, which is the first.
+const _: () = assert!(size_of::<NoRoom>() == 8 && align_of::<NoRoom>() >= align_of::<u32>());
+
+/// This side's end.
+#[derive(Debug)]
+pub(super) enum Socket {
+    /// The main process's. A worker can put sockets into its buffer.
+    Main(raw::ClosedElsewhere),
+    /// The worker's: what comes here is the main process's.
+    Worker(OwnedFd),
+}
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Main(socket) => socket.as_fd(),
+            Self::Worker(socket) => socket.as_fd(),
+        }
+    }
+}
+
+impl AsRawFd for Socket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.as_fd().as_raw_fd()
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if let Self::Main(socket) = self {
+            // The worker sees the end now, whenever the other thread closes the rest. Only our
+            // sending is shut: shutting the other way would close here what waits there.
+            let _ = rustix::net::shutdown(&*socket, Shutdown::Write);
+        }
+    }
+}
 
 /// Nobody needs to be told who the peer is.
 pub(super) fn this_process() -> io::Result<Option<OwnedRaw>> {
@@ -78,6 +130,50 @@ fn packet(frame: Frame<OwnedFd>) -> Packet {
     Packet {
         bytes: frame.payload,
         handles: frame.beside,
+    }
+}
+
+/// Whether descriptors wait beside the next bytes. Takes nothing, and puts nothing into this
+/// process: XNU gives a look (`MSG_PEEK`) the control message with its descriptors blanked
+/// (`soreceive_ctl`, `sopeek_scm_rights`), and says `MSG_CTRUNC` when it does not fit the room
+/// (`copyout_control`). In this room it never fits, so there is nothing here that could be taken
+/// for a descriptor. A control message starts a record of its own (`sbappendcontrol`), so none can
+/// join the bytes that were looked at. Measured by `macos-channel` (docs/PORT.md, M3).
+fn descriptors_wait(socket: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut room = NoRoom([MaybeUninit::uninit(); 8]);
+    let mut control = RecvAncillaryBuffer::new(&mut room.0);
+    let mut byte = [0];
+    loop {
+        match rustix::net::recvmsg(
+            socket,
+            &mut [IoSliceMut::new(&mut byte)],
+            &mut control,
+            RecvFlags::PEEK,
+        ) {
+            Ok(seen) => return Ok(seen.flags.contains(ReturnFlags::CTRUNC)),
+            Err(Errno::INTR) => {}
+            // The end, which the read itself reports.
+            Err(Errno::CONNRESET) => return Ok(false),
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+}
+
+/// Reads what is there into `bytes`: `None` when it is not for this side, as descriptors came with
+/// it. `WouldBlock` when nothing is there.
+fn receive(socket: &Socket, bytes: &mut [u8]) -> io::Result<Option<(usize, Vec<OwnedFd>)>> {
+    if matches!(socket, Socket::Main(_)) && descriptors_wait(socket.as_fd())? {
+        return Ok(None);
+    }
+    receive_with_all_descriptors(socket.as_fd(), bytes).map(Some)
+}
+
+/// What [`receive`] gave, as the frames want it.
+fn came(received: io::Result<Option<(usize, Vec<OwnedFd>)>>) -> Came<OwnedFd> {
+    match or_nothing(received)? {
+        None => Ok(None),
+        Some(None) => Err(FramingError::LooseHandles.into()),
+        Some(piece) => Ok(piece),
     }
 }
 
@@ -149,7 +245,7 @@ fn send_with_descriptors(
 /// An end that waits in the kernel.
 #[derive(Debug)]
 pub(super) struct Raw {
-    socket: OwnedFd,
+    socket: Socket,
     frames: Frames<OwnedFd, OwnedFd>,
 }
 
@@ -170,7 +266,7 @@ impl Raw {
             rustix::io::ioctl_fionbio(end, true)?;
         }
         let main = Raw {
-            socket: main,
+            socket: Socket::Main(raw::ClosedElsewhere::new(main)),
             frames: Frames::new(HandlesIn::Refused),
         };
         Ok((main, worker))
@@ -185,7 +281,7 @@ impl Raw {
             return Err(HandleRejection::NotAChannel.into());
         }
         Ok(Raw {
-            socket,
+            socket: Socket::Worker(socket),
             frames: Frames::new(HandlesIn::Beside),
         })
     }
@@ -198,7 +294,7 @@ impl Raw {
 
     pub(super) fn last_words(&self) -> io::Result<LastWords> {
         Ok(LastWords {
-            socket: self.socket.try_clone()?,
+            socket: self.socket.as_fd().try_clone_to_owned()?,
         })
     }
 
@@ -225,11 +321,10 @@ impl Raw {
     }
 
     pub(super) fn recv(&self, by: Option<Instant>) -> Result<Packet, Error> {
-        let socket = self.socket.as_fd();
         let frame = self.frames.read(|room| {
             loop {
-                let came = or_nothing(receive_with_all_descriptors(socket, room))?;
-                if came.is_some() || !raw::wait(socket, PollFlags::IN, by)? {
+                let came = came(receive(&self.socket, room))?;
+                if came.is_some() || !raw::wait(self.socket.as_fd(), PollFlags::IN, by)? {
                     return Ok(came);
                 }
             }
@@ -245,14 +340,12 @@ impl Raw {
     }
 }
 
-impl Wire for AsyncFd<OwnedFd> {
+impl Wire for AsyncFd<Socket> {
     type In = OwnedFd;
     type Out = OwnedFd;
 
     fn try_read(&self, room: &mut [u8]) -> Came<OwnedFd> {
-        or_nothing(self.try_io(Interest::READABLE, |socket| {
-            receive_with_all_descriptors(socket.as_fd(), room)
-        }))
+        came(self.try_io(Interest::READABLE, |socket| receive(socket, room)))
     }
 
     fn try_write(&self, bytes: &[u8], handles: &[OwnedFd]) -> Wrote {
@@ -280,7 +373,7 @@ impl Wire for AsyncFd<OwnedFd> {
 
 /// An end inside Tokio.
 #[derive(Debug)]
-pub(super) struct AsyncRaw(AsyncFrames<AsyncFd<OwnedFd>>);
+pub(super) struct AsyncRaw(AsyncFrames<AsyncFd<Socket>>);
 
 impl AsyncRaw {
     pub(super) fn try_send(&self, bytes: &[u8], handles: Vec<OwnedRaw>) -> Result<(), Error> {
@@ -334,7 +427,6 @@ impl LastWords {
 mod tests {
     use super::*;
     use crate::channel::{joined, soon};
-    use crate::framed::FramingError;
 
     /// Sends what this crate never would.
     fn send_raw(from: BorrowedFd<'_>, bytes: &[u8], handles: &[BorrowedFd<'_>]) -> io::Result<()> {
@@ -364,8 +456,50 @@ mod tests {
         io::Write::write(write, b"x").is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
     }
 
+    /// The same, for what another thread closes.
+    fn all_closed_soon(write: &mut io::PipeWriter) -> bool {
+        let by = soon();
+        while !all_closed(write) {
+            if by <= Instant::now() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// How many descriptors of this process are `file`. The system gives the lowest free numbers,
+    /// so looking at the first few thousand is enough for a test.
+    fn open_here(file: &std::fs::File) -> io::Result<usize> {
+        let wanted = rustix::fs::fstat(file)?;
+        Ok((0..4096)
+            .filter(|number| {
+                // SAFETY: only asks about the number, for this one call; one that is not open
+                // gives an error.
+                let fd = unsafe { BorrowedFd::borrow_raw(*number) };
+                rustix::fs::fstat(fd)
+                    .is_ok_and(|stat| (stat.st_dev, stat.st_ino) == (wanted.st_dev, wanted.st_ino))
+            })
+            .count())
+    }
+
     #[test]
-    fn a_descriptor_from_a_worker_is_closed_and_breaks_the_channel() -> Result<(), Error> {
+    fn a_descriptor_from_a_worker_is_never_open_in_the_main_process() -> Result<(), Error> {
+        // A file nobody else in this process has open.
+        let file = std::fs::File::open(std::env::current_exe()?)?;
+        let (main, worker) = joined()?;
+        let many = [file.as_fd(); MAX_DESCRIPTORS];
+        send_raw(worker.raw_handle(), &frame_header(4, 1), &many)?;
+        assert!(matches!(
+            main.recv(Some(soon())),
+            Err(Error::Framing(FramingError::LooseHandles))
+        ));
+        assert_eq!(open_here(&file)?, 1, "only the one this test holds");
+        Ok(())
+    }
+
+    #[test]
+    fn a_descriptor_from_a_worker_never_gets_in_and_breaks_the_channel() -> Result<(), Error> {
         for count in [1, 4, MAX_DESCRIPTORS] {
             let (main, worker) = joined()?;
             let (read, mut write) = traced()?;
@@ -373,18 +507,68 @@ mod tests {
             let stated = u8::try_from(count.min(4)).unwrap_or(4);
             send_raw(worker.raw_handle(), &frame_header(stated, 1), &handles)?;
             drop(handles);
-            drop(read);
-            assert!(!all_closed(&mut write));
             assert!(matches!(
                 main.recv(Some(soon())),
                 Err(Error::Framing(FramingError::LooseHandles))
             ));
-            assert!(all_closed(&mut write));
+            drop(read);
+            assert!(!all_closed(&mut write), "it waits in the kernel's buffer");
             assert!(matches!(
                 main.recv(Some(soon())),
                 Err(Error::Framing(FramingError::Broken))
             ));
+            drop(main);
+            assert!(all_closed_soon(&mut write));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_descriptor_without_a_byte_or_in_the_middle_of_a_frame_breaks_the_channel()
+    -> Result<(), Error> {
+        for before in [&b""[..], &frame_header(0, 4), b"\xC0"] {
+            for bytes in [&b""[..], b"ab"] {
+                let (main, worker) = joined()?;
+                let (read, mut write) = traced()?;
+                if !before.is_empty() {
+                    send_raw(worker.raw_handle(), before, &[])?;
+                }
+                send_raw(worker.raw_handle(), bytes, &[read.as_fd()])?;
+                assert!(matches!(
+                    main.recv(Some(soon())),
+                    Err(Error::Framing(FramingError::LooseHandles))
+                ));
+                drop(read);
+                drop(main);
+                assert!(all_closed_soon(&mut write));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_breaks_the_channel_inside_tokio_too() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let main = main.into_async()?;
+        let (read, mut write) = traced()?;
+        send_raw(worker.raw_handle(), &frame_header(1, 1), &[read.as_fd()])?;
+        assert!(matches!(
+            main.recv().await,
+            Err(Error::Framing(FramingError::LooseHandles))
+        ));
+        drop(read);
+        drop(main);
+        assert!(all_closed_soon(&mut write));
+        Ok(())
+    }
+
+    #[test]
+    fn the_worker_sees_the_end_at_once() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        main.send(b"last", Vec::new(), soon())?;
+        drop(main);
+        assert_eq!(worker.recv(Some(soon()))?.bytes, b"last");
+        assert!(matches!(worker.recv(Some(soon())), Err(Error::Closed)));
         Ok(())
     }
 

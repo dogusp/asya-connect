@@ -1,7 +1,7 @@
 //! Shared memory, always made by the main process (ARCHITECTURE section 2.4): [`PixelMemory`] for
 //! framebuffers, which stays mapped, and [`SecretPages`] for one secret, which is mapped for a
-//! moment or, on Linux, never. Each has a size that can never change, so that reading it cannot
-//! fail; how, is in the file of each system.
+//! moment or, on Linux, only to keep it out of the swap. Each has a size that can never change, so
+//! that reading it cannot fail; how, is in the file of each system.
 
 #[cfg_attr(target_os = "linux", path = "memory/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "memory/macos.rs")]

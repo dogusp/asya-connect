@@ -6,14 +6,15 @@ use std::os::windows::io::{
     AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
 };
 use std::ptr::{NonNull, null, null_mut};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle,
     ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
-    GENERIC_WRITE, GetHandleInformation, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
+    GENERIC_WRITE, GetHandleInformation, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STATUS_PENDING,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -249,10 +250,14 @@ pub(crate) fn take_back(peer: &OwnedHandle, there: u64) {
 }
 
 /// Takes a handle the main process put into this process and named in a frame.
+///
+/// Real handles are positive and multiples of 4. Negative numbers name this process, this thread and
+/// their tokens without being handles of anything (`GetCurrentProcess` is -1), and the system passes
+/// over the two lowest bits, so that one handle would have four numbers, and four owners.
 pub(crate) fn adopt(number: u64) -> Result<OwnedHandle, Error> {
     let raw: RawHandle = usize::try_from(number)
         .ok()
-        .filter(|value| *value != 0 && *value != usize::MAX)
+        .filter(|value| value.cast_signed() > 0 && value.is_multiple_of(4))
         .map(std::ptr::without_provenance_mut)
         .ok_or(HandleRejection::NotAHandle)?;
     let mut flags = 0;
@@ -358,9 +363,37 @@ fn operation(event: &OwnedHandle) -> OVERLAPPED {
     }
 }
 
+/// Whether the system still works on an operation, and so may write into its buffer and into
+/// `overlapped` itself: it puts the result there as the last thing it does.
+fn is_pending(overlapped: &OVERLAPPED) -> bool {
+    // SAFETY: a field of a structure that is there. Volatile, as the system changes it.
+    let state = unsafe { (&raw const overlapped.Internal).read_volatile() };
+    state == STATUS_PENDING.cast_unsigned() as usize
+}
+
+/// Waits for an operation that was called off until the system is done with it, however it ends,
+/// and gives how many bytes it moved. This has no deadline, as returning earlier would leave the
+/// system a buffer that is used for something else by then. Where waiting for the event fails, it
+/// asks again and again.
+fn settle(handle: BorrowedHandle<'_>, overlapped: &OVERLAPPED) -> io::Result<usize> {
+    let mut count = 0;
+    while is_pending(overlapped) {
+        // SAFETY: the operation was started on this handle with this structure.
+        unsafe { GetOverlappedResult(handle.as_raw_handle(), overlapped, &mut count, 1) };
+        if is_pending(overlapped) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // It has ended: this waits for nothing and says how.
+    // SAFETY: as above.
+    check(unsafe { GetOverlappedResult(handle.as_raw_handle(), overlapped, &mut count, 0) })?;
+    Ok(count as usize)
+}
+
 /// Waits for an operation started on `handle` with `overlapped`: how many bytes it moved, or
 /// `None` when `by` passed first. In every case the system holds nothing of ours any more when
-/// this returns: a late operation is cancelled and waited for.
+/// this returns: an operation that is late, or that could not be waited for, is called off and
+/// waited for.
 fn finish(
     handle: BorrowedHandle<'_>,
     overlapped: &OVERLAPPED,
@@ -378,21 +411,19 @@ fn finish(
         return Ok(Some(count as usize));
     }
     let error = failed();
-    if !is_code(&error, &[WAIT_TIMEOUT, ERROR_IO_INCOMPLETE]) {
+    let late = is_code(&error, &[WAIT_TIMEOUT, ERROR_IO_INCOMPLETE]);
+    // The error is the operation's own only if that has ended; otherwise the waiting failed.
+    if !late && !is_pending(overlapped) {
         return Err(error);
     }
-    // SAFETY: as above. Waiting after the cancel is what makes the memory ours again; the
-    // operation may also have finished just before it.
-    let done = unsafe {
-        CancelIoEx(handle.as_raw_handle(), overlapped);
-        GetOverlappedResult(handle.as_raw_handle(), overlapped, &mut count, 1)
-    };
-    if done != 0 {
-        return Ok(Some(count as usize));
-    }
-    match failed() {
-        error if is_code(&error, &[ERROR_OPERATION_ABORTED]) => Ok(None),
-        error => Err(error),
+    // SAFETY: as above. That it finds nothing to call off is fine: then it has just ended.
+    unsafe { CancelIoEx(handle.as_raw_handle(), overlapped) };
+    match settle(handle, overlapped) {
+        // It was quicker than the cancel: what it moved is not lost.
+        Ok(count) => Ok(Some(count)),
+        Err(ended) if !is_code(&ended, &[ERROR_OPERATION_ABORTED]) => Err(ended),
+        Err(_) if late => Ok(None),
+        Err(_) => Err(error),
     }
 }
 
@@ -607,4 +638,73 @@ pub(crate) fn is_open_for_test(number: u64) -> bool {
     let mut flags = 0;
     // SAFETY: only asks; a number that is no handle gives an error.
     unsafe { GetHandleInformation(std::ptr::without_provenance_mut(number), &mut flags) != 0 }
+}
+
+/// An event the system can set and nobody can wait for.
+#[cfg(test)]
+fn deaf_event() -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::EVENT_MODIFY_STATE;
+
+    duplicate(event()?.as_raw_handle(), EVENT_MODIFY_STATE, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::soon;
+
+    #[test]
+    fn an_operation_that_cannot_be_waited_for_leaves_nothing_behind() -> io::Result<()> {
+        let (ours, theirs) = pipe_pair()?;
+        let mut room = [0xaa; 4];
+        let read = read_by(ours.as_handle(), &mut room, &deaf_event()?, Some(soon()));
+        assert!(read.is_err(), "waited through a deaf event: {read:?}");
+        // If the read still ran, it would take these bytes, into memory that is not its any more.
+        let event = event()?;
+        let wrote = write_by(theirs.as_handle(), b"data", &event, soon())?;
+        assert_eq!(wrote, Some(4));
+        assert_eq!(room, [0xaa; 4]);
+        let read = read_by(ours.as_handle(), &mut room, &event, Some(soon()))?;
+        assert_eq!((read, &room), (Some(4), b"data"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_read_leaves_nothing_behind() -> io::Result<()> {
+        let (ours, theirs) = pipe_pair()?;
+        let event = event()?;
+        let mut room = [0xaa; 4];
+        let by = Instant::now() + Duration::from_millis(20);
+        assert_eq!(
+            read_by(ours.as_handle(), &mut room, &event, Some(by))?,
+            None
+        );
+        write_by(theirs.as_handle(), b"data", &event, soon())?;
+        assert_eq!(room, [0xaa; 4]);
+        let read = read_by(ours.as_handle(), &mut room, &event, Some(soon()))?;
+        assert_eq!((read, &room), (Some(4), b"data"));
+        Ok(())
+    }
+
+    #[test]
+    fn what_no_handle_can_be_is_not_taken_for_one() -> io::Result<()> {
+        let refused = |number| {
+            matches!(
+                adopt(number),
+                Err(Error::HandleRejected(HandleRejection::NotAHandle))
+            )
+        };
+        // This process, this thread and their tokens: -1 to -6.
+        for pseudo in 1..=6_u64 {
+            assert!(refused(pseudo.wrapping_neg()), "-{pseudo}");
+        }
+        // Other numbers of one real handle.
+        let handle = event()?;
+        let number = handle.as_raw_handle().addr() as u64;
+        for bits in 1..4 {
+            assert!(refused(number | bits), "{number} with {bits}");
+        }
+        assert!(is_open_for_test(number), "a refused number was closed");
+        Ok(())
+    }
 }

@@ -1,6 +1,7 @@
 //! An end whose system keeps no packets apart (macOS, Windows): the frames of both directions,
 //! what waits to be written, and who writes it. The system's own calls come from the two files
-//! beside this one; its tests run on every system, on a stream socket where there is no other.
+//! beside this one. Its tests run on all three systems, over a TCP connection of this computer,
+//! which is a stream everywhere; what is the system's own (pipes, descriptors) is tested there.
 //!
 //! Inside Tokio, what the system does not take at once stays in the bounded queue, and the task
 //! that receives writes it as soon as there is room. So an end must be receiving for its sends to
@@ -15,8 +16,8 @@ use crate::error::Error;
 use crate::framed::{Carried, Frame, HandlesIn, Progress, Reader, Writer};
 
 /// Bytes that were read, and the handles beside them; 0 bytes at the end. `None`: nothing now, or
-/// not in time.
-pub(super) type Came<I> = io::Result<Option<(usize, Vec<I>)>>;
+/// not in time. An [`Error::Framing`] breaks the channel for good.
+pub(super) type Came<I> = Result<Option<(usize, Vec<I>)>, Error>;
 
 /// How many bytes were written. `None`: nothing now, or not in time.
 pub(super) type Wrote = io::Result<Option<usize>>;
@@ -49,8 +50,16 @@ impl<I, O: Carried> Frames<I, O> {
     ) -> Result<Option<Frame<I>>, Error> {
         let mut reader = lock(&self.reader);
         loop {
-            let Some((count, came)) = receive(reader.room()?)? else {
-                return Ok(None);
+            let received = receive(reader.room()?);
+            let (count, came) = match received {
+                Ok(Some(came)) => came,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    if matches!(error, Error::Framing(_)) {
+                        reader.give_up();
+                    }
+                    return Err(error);
+                }
             };
             match reader.took(count, came)? {
                 Progress::More => {}
@@ -61,6 +70,7 @@ impl<I, O: Carried> Frames<I, O> {
     }
 
     /// Whether a packet would join the queue now.
+    #[cfg(windows)]
     pub(super) fn has_room(&self, bytes: usize, numbers: usize) -> bool {
         lock(&self.writer).has_room(bytes, numbers)
     }
@@ -151,10 +161,12 @@ impl<W: Wire> AsyncFrames<W> {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn wire(&self) -> &W {
         &self.wire
     }
 
+    #[cfg(windows)]
     pub(super) fn frames(&self) -> &Frames<W::In, W::Out> {
         &self.frames
     }
@@ -178,6 +190,7 @@ impl<W: Wire> AsyncFrames<W> {
     }
 
     /// Writes what waits, and says whether a packet has room now.
+    #[cfg(windows)]
     pub(super) fn make_room(&self, bytes: usize, numbers: usize) -> Result<bool, Error> {
         self.flush()?;
         Ok(self.frames.has_room(bytes, numbers))
@@ -212,11 +225,9 @@ impl<W: Wire> AsyncFrames<W> {
         }
     }
 
-    /// Waits until everything was written.
-    #[cfg_attr(
-        windows,
-        expect(dead_code, reason = "its last packet goes another way")
-    )]
+    /// Waits until everything was written. Windows needs it in the tests only: its last packet
+    /// goes another way.
+    #[cfg(any(not(windows), test))]
     pub(super) async fn drain(&self) -> Result<(), Error> {
         while !self.flush()? {
             self.wire.writable().await?;
@@ -249,15 +260,12 @@ impl<W: Wire> AsyncFrames<W> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::time::Duration;
-
-    use tokio::io::Interest;
-    use tokio::io::unix::AsyncFd;
 
     use super::*;
     use crate::MAX_PACKET_BYTES;
@@ -272,7 +280,18 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct Plain(AsyncFd<UnixStream>);
+    struct Plain(tokio::net::TcpStream);
+
+    /// Two ends of a stream. A TCP connection is the one kind all three systems have.
+    fn stream_pair() -> io::Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let one = TcpStream::connect(listener.local_addr()?)?;
+        let (other, _) = listener.accept()?;
+        for end in [&one, &other] {
+            end.set_nodelay(true)?;
+        }
+        Ok((one, other))
+    }
 
     fn or_nothing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         match result {
@@ -287,45 +306,41 @@ mod tests {
         type Out = Nothing;
 
         fn try_read(&self, room: &mut [u8]) -> Came<Nothing> {
-            let read = self
-                .0
-                .try_io(Interest::READABLE, |mut stream| stream.read(room));
-            Ok(or_nothing(read)?.map(|count| (count, Vec::new())))
+            Ok(or_nothing(self.0.try_read(room))?.map(|count| (count, Vec::new())))
         }
 
         fn try_write(&self, bytes: &[u8], _handles: &[Nothing]) -> Wrote {
-            or_nothing(
-                self.0
-                    .try_io(Interest::WRITABLE, |mut stream| stream.write(bytes)),
-            )
+            or_nothing(self.0.try_write(bytes))
         }
 
         fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.0.poll_read_ready(cx).map_ok(drop)
+            self.0.poll_read_ready(cx)
         }
 
         fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.0.poll_write_ready(cx).map_ok(drop)
+            self.0.poll_write_ready(cx)
         }
 
         async fn writable(&self) -> io::Result<()> {
-            self.0.writable().await.map(drop)
+            self.0.writable().await
         }
 
         fn is_gone(error: &io::Error) -> bool {
             matches!(
                 error.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
             )
         }
     }
 
     type End = AsyncFrames<Plain>;
 
-    fn end(stream: UnixStream) -> io::Result<End> {
+    fn end(stream: TcpStream) -> io::Result<End> {
         stream.set_nonblocking(true)?;
         Ok(AsyncFrames::new(
-            Plain(AsyncFd::new(stream)?),
+            Plain(tokio::net::TcpStream::from_std(stream)?),
             Frames::new(HandlesIn::Refused),
         ))
     }
@@ -338,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_receive_that_waits_already_finishes_a_later_send() -> Result<(), Error> {
-        let (ours, theirs) = UnixStream::pair()?;
+        let (ours, theirs) = stream_pair()?;
         let ours = Arc::new(end(ours)?);
         let theirs = end(theirs)?;
         let receiving = tokio::spawn({
@@ -347,15 +362,17 @@ mod tests {
         });
         // The receive runs, finds nothing to write and waits for something to read.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        // More than the socket takes at once: nobody calls anything on this side again.
+        // More than the system takes at once, so that some of it waits in our own queue: nobody
+        // calls anything on this side again.
         let big = vec![3; MAX_PACKET_BYTES];
-        let mut sent = 0;
-        while sent < 50 {
+        let mut sent = 0_usize;
+        loop {
             match ours.try_send(&big, Vec::new(), &[]) {
                 Ok(()) => sent += 1,
                 Err(Error::PeerBacklogged) => break,
                 Err(error) => return Err(error),
             }
+            assert!(sent < 1000, "the queue never filled");
         }
         for _ in 0..sent {
             assert_eq!(in_time(theirs.recv()).await??.payload, big);
@@ -368,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_sides_that_send_at_the_same_time_do_not_lock_up() -> Result<(), Error> {
-        let (one, other) = UnixStream::pair()?;
+        let (one, other) = stream_pair()?;
         let (one, other) = (Arc::new(end(one)?), Arc::new(end(other)?));
         let big = vec![4; MAX_PACKET_BYTES];
         let mut tasks = Vec::new();
@@ -398,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn a_frame_that_comes_one_byte_at_a_time_survives_given_up_receives() -> Result<(), Error>
     {
-        let (ours, mut theirs) = UnixStream::pair()?;
+        let (ours, mut theirs) = stream_pair()?;
         let ours = end(ours)?;
         let mut frame = header(0, 5).to_vec();
         frame.extend_from_slice(b"bytes");
@@ -416,7 +433,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_stops_inside_a_frame_is_an_error_and_between_two_the_end()
     -> Result<(), Error> {
-        let (ours, mut theirs) = UnixStream::pair()?;
+        let (ours, mut theirs) = stream_pair()?;
         let ours = end(ours)?;
         theirs.write_all(&header(0, 5))?;
         drop(theirs);
@@ -429,15 +446,21 @@ mod tests {
             Err(Error::Framing(FramingError::Broken))
         ));
 
-        let (ours, theirs) = UnixStream::pair()?;
+        let (ours, theirs) = stream_pair()?;
         let ours = end(ours)?;
         drop(theirs);
         assert!(matches!(in_time(ours.recv()).await?, Err(Error::Closed)));
-        assert!(matches!(
-            ours.try_send(b"x", Vec::new(), &[])
-                .and_then(|()| ours.flush().map(drop)),
-            Err(Error::Closed)
-        ));
+        // The system may take a few more bytes before it hears that nobody is there.
+        let refused = in_time(async {
+            loop {
+                if let Err(error) = ours.try_send(b"x", Vec::new(), &[]) {
+                    return error;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert!(matches!(refused, Error::Closed), "{refused:?}");
         Ok(())
     }
 

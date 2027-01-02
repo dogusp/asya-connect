@@ -6,10 +6,14 @@
 //! past what it made itself: the size comes from its own record and cannot change
 //! (`crate::memory`).
 //!
+//! The memory of a buffer may be larger than its pixels: a session keeps its two pieces of memory
+//! when the screen's size changes and they are large enough ([`crate::BufferOrder`]).
+//!
 //! The worker keeps writing into its buffers, so the bytes the main process reads may change while
 //! it reads them and may be anything at all: they are pixels, copied out and uploaded, never
 //! parsed and never looked at through a Rust reference.
 
+use std::io;
 use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +28,8 @@ pub const MAX_DIMENSION: u32 = 16_384;
 
 /// The largest framebuffer, in bytes (256 MiB: 8192 × 8192, or three 4K monitors side by side,
 /// at four bytes per pixel). A hostile worker can make the main process have at most
-/// [`crate::MAX_BUFFERS_ALIVE`] of these per session.
+/// [`crate::MAX_BUFFERS_ALIVE`] of these mapped per session, and can keep alive, by mapping them
+/// itself, at most [`crate::MAX_SESSION_BUFFER_BYTES`] in the whole life of the session.
 pub const MAX_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// How the pixels of a framebuffer are laid out.
@@ -169,7 +174,7 @@ impl WritableBuffer {
     ///
     /// # Errors
     ///
-    /// [`Error::HandleRejected`] or [`Error::Io`] when it is no memory of this size.
+    /// [`Error::HandleRejected`] or [`Error::Io`] when it is no memory, or less than this.
     pub fn receive(handle: OwnedRaw, geometry: BufferGeometry) -> Result<Self, Error> {
         Ok(Self {
             memory: PixelMemory::receive(handle, geometry.byte_len())?,
@@ -194,28 +199,55 @@ impl WritableBuffer {
     }
 }
 
+/// The memory of a framebuffer in the main process: its view of it, and the worker's handle, of
+/// which each hand-over gives a copy.
+#[derive(Debug)]
+pub(crate) struct Pages {
+    view: PixelMemory,
+    handle: OwnedRaw,
+}
+
+impl Pages {
+    /// Takes `capacity` bytes from the system now.
+    pub(crate) fn create(capacity: usize) -> io::Result<Arc<Self>> {
+        let (view, handle) = PixelMemory::create(capacity)?;
+        Ok(Arc::new(Self { view, handle }))
+    }
+
+    /// How many bytes there are.
+    pub(crate) fn capacity(&self) -> usize {
+        self.view.map().len()
+    }
+
+    /// A trace of this memory.
+    pub(crate) fn trace(self: &Arc<Self>) -> BufferTrace {
+        BufferTrace(Arc::downgrade(self))
+    }
+}
+
 /// The main process's side of a framebuffer: memory it made, mapped for reading only.
 ///
-/// A handle: clones share the one mapping, which is undone when the last clone is dropped. So a
-/// frame being uploaded keeps its pages even if the buffer is replaced meanwhile, and counts as one
-/// of the session's [`crate::MAX_BUFFERS_ALIVE`] until then.
+/// A handle: clones share the one mapping, which is undone when the last clone is dropped and the
+/// session has other memory. So a frame being uploaded keeps its pages even if the buffer is
+/// replaced meanwhile, and they count as one of the session's [`crate::MAX_BUFFERS_ALIVE`] until
+/// then.
 #[derive(Debug, Clone)]
 pub struct ReadOnlyBuffer {
-    memory: Arc<PixelMemory>,
+    memory: Arc<Pages>,
     geometry: BufferGeometry,
 }
 
-/// Knows a buffer without keeping it.
+/// Knows a buffer's memory without keeping it.
 #[derive(Debug, Clone)]
-pub(crate) struct BufferTrace(Weak<PixelMemory>);
+pub(crate) struct BufferTrace(Weak<Pages>);
 
 impl BufferTrace {
-    /// Whether anybody in this process still has the buffer.
+    /// Whether anybody in this process still has the memory.
     pub(crate) fn is_alive(&self) -> bool {
         self.0.strong_count() > 0
     }
 
-    /// Whether it is the trace of `buffer`.
+    /// Whether it is the trace of `buffer`'s memory.
     pub(crate) fn is_of(&self, buffer: &ReadOnlyBuffer) -> bool {
         std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&buffer.memory))
     }
@@ -230,17 +262,23 @@ impl ReadOnlyBuffer {
     ///
     /// [`Error::Io`] when the system refuses it, for want of memory among others.
     pub fn create(geometry: BufferGeometry) -> Result<(Self, OwnedRaw), Error> {
-        let (memory, handle) = PixelMemory::create(geometry.byte_len())?;
-        let buffer = Self {
-            memory: Arc::new(memory),
-            geometry,
-        };
-        Ok((buffer, handle))
+        Self::over(&Pages::create(geometry.byte_len())?, geometry)
     }
 
-    /// A trace of this buffer.
-    pub(crate) fn trace(&self) -> BufferTrace {
-        BufferTrace(Arc::downgrade(&self.memory))
+    /// A buffer in memory that is there already, and a worker's handle of it. What an earlier
+    /// buffer left in the memory is still there: pixels of the same worker.
+    pub(crate) fn over(
+        memory: &Arc<Pages>,
+        geometry: BufferGeometry,
+    ) -> Result<(Self, OwnedRaw), Error> {
+        if geometry.byte_len() > memory.capacity() {
+            return Err(Error::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        let buffer = Self {
+            memory: Arc::clone(memory),
+            geometry,
+        };
+        Ok((buffer, memory.handle.try_clone()?))
     }
 
     /// Whether `other` is a handle to the same mapping.
@@ -253,9 +291,9 @@ impl ReadOnlyBuffer {
         self.geometry
     }
 
-    /// The size of the mapping in bytes.
+    /// The size of the pixels in bytes. The mapping has at least as many.
     pub fn len(&self) -> usize {
-        self.memory.map().len()
+        self.geometry.byte_len()
     }
 
     /// Always false: a geometry is at least one pixel.
@@ -268,7 +306,7 @@ impl ReadOnlyBuffer {
     /// them); read them only by copying, never through a Rust reference, and only within
     /// [`len`](Self::len) bytes.
     pub fn as_ptr(&self) -> *const u8 {
-        self.memory.map().as_ptr()
+        self.memory.view.map().as_ptr()
     }
 
     /// Copies the pixels of `rect` into `dst`, row after row with no padding, so `dst` must be
@@ -288,9 +326,9 @@ impl ReadOnlyBuffer {
         let stride = self.geometry.stride();
         for (row, out) in dst.chunks_exact_mut(row_bytes).enumerate() {
             let offset = (rect.y() as usize + row) * stride + rect.x() as usize * bpp;
-            // `check_rect` proved that the row lies inside the geometry, which is the mapping's
-            // size; the copy checks it once more.
-            if !self.memory.map().copy_out(offset, out) {
+            // `check_rect` proved that the row lies inside the geometry, and `over` that the
+            // mapping is at least as large; the copy checks it once more.
+            if !self.memory.view.map().copy_out(offset, out) {
                 return Err(FrameError::RectOutOfBounds {
                     x: rect.x(),
                     y: rect.y(),
@@ -398,6 +436,25 @@ mod tests {
     }
 
     #[test]
+    fn memory_is_used_again_for_what_fits_and_for_nothing_larger() -> Result<(), Error> {
+        let pages = Pages::create(64)?;
+        for (width, height) in [(4, 4), (2, 3), (1, 1)] {
+            let geometry = geometry(width, height)?;
+            let (reader, handle) = ReadOnlyBuffer::over(&pages, geometry)?;
+            assert_eq!(reader.len(), geometry.byte_len());
+            let mut writer = WritableBuffer::receive(handle, geometry)?;
+            // The worker maps the pixels, not the rest of the memory.
+            assert_eq!(writer.pixels_mut().len(), geometry.byte_len());
+            writer.pixels_mut().fill(width as u8);
+            let mut last = [0; 4];
+            reader.copy_rect(&rect(width - 1, height - 1, 1, 1)?, &mut last)?;
+            assert_eq!(last, [width as u8; 4]);
+        }
+        assert!(ReadOnlyBuffer::over(&pages, geometry(17, 1)?).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_worker_that_writes_while_the_main_process_reads_does_no_harm() -> Result<(), Error> {
         let (mut writer, reader) = pair(256, 256)?;
         let done = std::sync::atomic::AtomicBool::new(false);
@@ -440,7 +497,7 @@ mod tests {
     fn a_trace_knows_its_buffer_and_when_it_is_gone() -> Result<(), Error> {
         let (_writer, one) = pair(1, 1)?;
         let (_writer, other) = pair(1, 1)?;
-        let trace = one.trace();
+        let trace = one.memory.trace();
         assert!(trace.is_of(&one) && trace.is_of(&one.clone()) && !trace.is_of(&other));
         let upload = one.clone();
         drop(one);

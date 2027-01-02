@@ -1,6 +1,6 @@
 //! The decoders allocate no more than the bounds of the message types allow, whatever bytes they
 //! are given: a hostile worker cannot make the main process allocate in proportion to the lengths
-//! it claims.
+//! it claims, and a hostile vault-client helper cannot make a small answer a large one in memory.
 //!
 //! A counting allocator wraps the system allocator and records, per thread, the peak of the bytes
 //! allocated while a decode runs. Per thread, so that the harness's other threads cannot disturb
@@ -9,6 +9,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use asya_connect_ipc::vault::{
+    KvField, KvListEntry, KvMetadataInfo, MAX_FIELDS, MAX_LIST_ENTRIES, MAX_METADATA_ENTRIES,
+    MAX_VERSION_ENTRIES, MAX_VERSIONS, VaultAnswer, VersionInfo,
+};
 use asya_connect_ipc::{
     BoundedVec, BufferId, DamageRect, EntryInfo, EntryKind, FatalKind, FatalReport, FolderAnswer,
     FolderEntry, FolderName, FolderOp, FolderPath, FolderRequest, FolderResult, FromWorker,
@@ -79,6 +83,18 @@ fn limit(input: usize) -> usize {
     rects.max(names).max(entries) + input + 256
 }
 
+/// The same for an answer of the vault-client helper, whose lists are longer.
+fn answer_limit(input: usize) -> usize {
+    // A metadata entry is two texts.
+    let metadata = |entries: usize| entries * size_of::<(String, String)>();
+    let names = MAX_LIST_ENTRIES * size_of::<KvListEntry>();
+    let fields = MAX_FIELDS * size_of::<KvField>() + metadata(MAX_METADATA_ENTRIES);
+    // The secret's own entries, those of all versions, and those of the one that is one too many.
+    let versions = MAX_VERSIONS * size_of::<VersionInfo>()
+        + metadata(MAX_VERSION_ENTRIES + 2 * MAX_METADATA_ENTRIES);
+    names.max(fields).max(versions) + input + 256
+}
+
 /// The peak heap use of `f` on this thread, above what was live when it started.
 fn peak_of(f: impl FnOnce()) -> usize {
     let start = LIVE.with(Cell::get);
@@ -92,6 +108,49 @@ fn decode_both(bytes: &[u8]) -> usize {
         let _ = std::hint::black_box(ToWorker::decode(bytes));
         let _ = std::hint::black_box(FromWorker::decode(bytes));
     })
+}
+
+fn decode_answer(bytes: &[u8]) -> usize {
+    peak_of(|| {
+        let _ = std::hint::black_box(VaultAnswer::decode(bytes));
+    })
+}
+
+/// An unsigned number as `postcard` writes it.
+fn varint(number: usize) -> Vec<u8> {
+    postcard::to_allocvec(&number).unwrap_or_default()
+}
+
+/// The metadata of a secret with `versions` versions of `entries` empty custom metadata entries
+/// each: two bytes here and two texts in memory for every entry.
+fn metadata_answer(versions: usize, entries: usize) -> Vec<u8> {
+    // `KvMetadata` (variant 1), three numbers, two times, no entries of the secret's own.
+    let mut bytes = vec![1, 0, 0, 0, 0, 0, 0];
+    bytes.extend(varint(versions));
+    // A number, two times, not destroyed.
+    let mut version = vec![0; 4];
+    version.extend(varint(entries));
+    version.extend(vec![0; 2 * entries]);
+    bytes.extend(version.repeat(versions));
+    bytes
+}
+
+/// A listing (variant 2) of `count` empty names: two bytes here and a whole entry in memory for
+/// each.
+fn list_answer(count: usize) -> Vec<u8> {
+    let mut bytes = vec![2];
+    bytes.extend(varint(count));
+    bytes.extend(vec![0; 2 * count]);
+    bytes
+}
+
+/// Valid answers, as seeds for mutation.
+fn answer_seeds() -> Vec<Vec<u8>> {
+    let empty = VaultAnswer::KvMetadata(KvMetadataInfo::default()).encode();
+    let mut seeds = vec![metadata_answer(16, 256), metadata_answer(200, 3)];
+    seeds.push(list_answer(300));
+    seeds.extend(empty.ok().map(|bytes| bytes.to_vec()));
+    seeds
 }
 
 /// Valid encodings of the largest messages, as seeds for mutation.
@@ -175,7 +234,55 @@ fn claimed_lengths_far_beyond_the_bounds_allocate_nothing_for_them() {
     }
 }
 
+#[test]
+fn an_answer_of_empty_texts_stays_small_in_memory() {
+    // Every version with as many entries as one may have: about 5 MB that would be 120 MB.
+    let versions = metadata_answer(MAX_VERSIONS, MAX_METADATA_ENTRIES);
+    assert!(VaultAnswer::decode(&versions).is_err());
+    // As many as all together may have, and as many names as a listing may have.
+    let most = metadata_answer(
+        MAX_VERSION_ENTRIES / MAX_METADATA_ENTRIES,
+        MAX_METADATA_ENTRIES,
+    );
+    assert!(VaultAnswer::decode(&most).is_ok());
+    let names = list_answer(MAX_LIST_ENTRIES);
+    assert!(VaultAnswer::decode(&names).is_ok());
+    let too_many_names = list_answer(MAX_LIST_ENTRIES + 1);
+    assert!(VaultAnswer::decode(&too_many_names).is_err());
+    let too_many_versions = metadata_answer(MAX_VERSIONS + 1, 0);
+    assert!(VaultAnswer::decode(&too_many_versions).is_err());
+    for bytes in [versions, most, names, too_many_names, too_many_versions] {
+        let used = decode_answer(&bytes);
+        let limit = answer_limit(bytes.len());
+        assert!(used <= limit, "{used} bytes allocated, limit {limit}");
+    }
+}
+
 proptest! {
+    #[test]
+    fn arbitrary_answers_stay_within_the_bounds(
+        bytes in proptest::collection::vec(any::<u8>(), 0..4096),
+    ) {
+        let used = decode_answer(&bytes);
+        let limit = answer_limit(bytes.len());
+        prop_assert!(used <= limit, "{} bytes allocated, limit {}", used, limit);
+    }
+
+    #[test]
+    fn mutated_answers_stay_within_the_bounds(
+        seed in prop::sample::select(answer_seeds()),
+        edits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..16),
+    ) {
+        let mut bytes = seed;
+        for (at, value) in edits {
+            let at = at.index(bytes.len());
+            bytes[at] = value;
+        }
+        let used = decode_answer(&bytes);
+        let limit = answer_limit(bytes.len());
+        prop_assert!(used <= limit, "{} bytes allocated, limit {}", used, limit);
+    }
+
     #[test]
     fn arbitrary_bytes_stay_within_the_bounds(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
         let used = decode_both(&bytes);

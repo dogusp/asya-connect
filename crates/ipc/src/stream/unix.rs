@@ -5,7 +5,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rustix::fs::FileType;
+use rustix::fs::{FileType, OFlags};
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketType, sockopt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -13,12 +13,22 @@ use tokio::net::TcpStream;
 
 use super::StreamHandles;
 use crate::error::{Error, HandleRejection};
+use crate::raw::ClosedElsewhere;
 
 pub(super) const COUNT: usize = 1;
 
-/// A copy to keep until the receiver took the connection.
-pub(super) fn keep(socket: &OwnedFd) -> Option<io::Result<OwnedFd>> {
-    Some(socket.try_clone())
+/// What is kept of a connection on its way.
+pub(super) type Kept = ClosedElsewhere;
+
+/// A copy to keep until the receiver took the connection. The connection is made non-blocking
+/// here, so that the worker needs no right to change that.
+pub(super) fn keep(socket: &OwnedFd) -> Option<io::Result<Kept>> {
+    Some(copy(socket))
+}
+
+fn copy(socket: &OwnedFd) -> io::Result<Kept> {
+    rustix::io::ioctl_fionbio(socket, true)?;
+    Ok(ClosedElsewhere::new(socket.try_clone()?))
 }
 
 impl StreamHandles {
@@ -42,9 +52,14 @@ impl ServerStream {
             })
         })?;
         check(&socket)?;
+        // The main process did it already, as the mode belongs to the socket and not to a
+        // descriptor; only a sender that does without [`super::UntakenStreams`] leaves it to us.
+        let ready =
+            rustix::fs::fcntl_getfl(&socket).is_ok_and(|flags| flags.contains(OFlags::NONBLOCK));
         let socket = std::net::TcpStream::from(socket);
-        // The mode belongs to the socket, which the main process's copy shares.
-        socket.set_nonblocking(true)?;
+        if !ready {
+            socket.set_nonblocking(true)?;
+        }
         Ok(Self(TcpStream::from_std(socket)?))
     }
 }
@@ -157,9 +172,103 @@ pub(crate) fn connected_for_test() -> io::Result<(StreamHandles, TestServer)> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{IoSlice, Write};
+    use std::mem::MaybeUninit;
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
     use super::*;
+
+    /// How long the last close of a [`spoil`]ed socket waits where it is made: 8 seconds. What
+    /// `SO_LINGER` counts is seconds on Linux and hundredths of one on macOS.
+    const LINGER: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 800 } else { 8 });
+
+    /// Far less than that, and far more than a close needs.
+    const AT_ONCE: Duration = Duration::from_secs(3);
+
+    /// What a worker that means harm does to a connection: it writes more than the server takes,
+    /// asks for the close to wait for that, and makes the socket one that waits.
+    fn spoil(socket: &OwnedFd) -> Result<(), Error> {
+        let stream = std::net::TcpStream::from(socket.try_clone()?);
+        stream.set_nonblocking(true)?;
+        let bytes = vec![0; 64 * 1024];
+        loop {
+            match (&stream).write(&bytes) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        sockopt::set_socket_linger(&stream, Some(LINGER)).map_err(io::Error::from)?;
+        stream.set_nonblocking(false)?;
+        Ok(())
+    }
+
+    /// Sends `socket` into a channel whose other end never looks.
+    fn put_into(channel: &UnixStream, socket: &OwnedFd) -> io::Result<()> {
+        let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let handles = [socket.as_fd()];
+        assert!(control.push(SendAncillaryMessage::ScmRights(&handles)));
+        rustix::net::sendmsg(
+            channel,
+            &[IoSlice::new(b"x")],
+            &mut control,
+            SendFlags::empty(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_the_worker_spoiled_is_let_go_of_at_once() -> Result<(), Error> {
+        let mut streams = super::super::UntakenStreams::default();
+        for forgotten in [false, true] {
+            let id = crate::SocketId(u32::from(forgotten));
+            let (handles, _server) = connected_for_test()?;
+            let worker = streams.hand_over(id, handles)?;
+            for socket in &worker {
+                spoil(socket)?;
+            }
+            drop(worker);
+            let start = Instant::now();
+            if forgotten {
+                assert!(streams.forget(id));
+            } else {
+                streams.took(id)?;
+            }
+            assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_spoiled_connection_inside_a_closed_channel_holds_up_nobody() -> Result<(), Error> {
+        // Here nothing can be put back first: only the thread helps.
+        let (ours, theirs) = UnixStream::pair()?;
+        let (handles, _server) = connected_for_test()?;
+        let socket = handles.into_handles().pop().ok_or(Error::Closed)?;
+        spoil(&socket)?;
+        put_into(&theirs, &socket)?;
+        drop(socket);
+        let start = Instant::now();
+        drop(ClosedElsewhere::new(ours.into()));
+        assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_is_handed_over_ready_for_the_worker() -> Result<(), Error> {
+        let mut streams = super::super::UntakenStreams::default();
+        let (handles, _server) = connected_for_test()?;
+        for socket in streams.hand_over(crate::SocketId(1), handles)? {
+            let flags = rustix::fs::fcntl_getfl(&socket).map_err(io::Error::from)?;
+            assert!(flags.contains(OFlags::NONBLOCK));
+        }
+        Ok(())
+    }
 
     fn rejected(socket: OwnedFd) -> Option<HandleRejection> {
         match check(&socket) {

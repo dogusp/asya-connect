@@ -7,7 +7,8 @@
 //!
 //! **A handed-over connection is kept by its sender until the receiver says it has it**
 //! ([`UntakenStreams`]): macOS shuts down a socket that only a message on its way still holds,
-//! whenever any process closes a local socket (XNU `unp_gc`).
+//! whenever any process closes a local socket (XNU `unp_gc`). What is kept is a socket the receiver
+//! has too, so closing it is made where a receiver that means harm cannot hold up the sender.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -75,7 +76,7 @@ impl StreamHandles {
 /// receiver took it, and knows which numbers are in use.
 #[derive(Debug, Default)]
 pub struct UntakenStreams {
-    kept: BTreeMap<SocketId, Vec<OwnedRaw>>,
+    kept: BTreeMap<SocketId, Vec<sys::Kept>>,
 }
 
 impl UntakenStreams {
@@ -97,12 +98,13 @@ impl UntakenStreams {
         if self.kept.len() >= MAX_UNTAKEN_STREAMS {
             return Err(Error::PeerBacklogged);
         }
-        let kept: io::Result<Vec<OwnedRaw>> = stream.0.iter().filter_map(sys::keep).collect();
+        let kept: io::Result<Vec<sys::Kept>> = stream.0.iter().filter_map(sys::keep).collect();
         self.kept.insert(id, kept?);
         Ok(stream.into_handles())
     }
 
-    /// The receiver has `id`: what was kept of it is closed here.
+    /// The receiver has `id`: what was kept of it is closed. This never waits, whatever the
+    /// receiver did to the connection.
     ///
     /// # Errors
     ///

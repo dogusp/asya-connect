@@ -57,11 +57,11 @@ impl Mapping {
         self.start.as_ptr().cast_const()
     }
 
-    /// Asks that the pages stay out of the page file while they are mapped, for a secret. A
-    /// refusal (a limit) is not an error: the secret is mapped for a moment only, and what the
-    /// systems promise about their page files is written in ARCHITECTURE section 10.5.
-    pub(crate) fn keep_in_memory(&self) {
-        let _ = raw::keep_in_memory(self.start, self.len);
+    /// Asks that the pages stay out of the swap or page file while they are mapped, for a secret;
+    /// whether the system does. A refusal (a limit) is no error of the secret's: it goes on without,
+    /// and what the systems promise about their swap is written in ARCHITECTURE section 10.5.
+    pub(crate) fn keep_in_memory(&self) -> bool {
+        raw::keep_in_memory(self.start, self.len).is_ok()
     }
 
     /// Copies the bytes from `offset` into `to`; `false`, and nothing copied, when they are not
@@ -84,7 +84,8 @@ impl Mapping {
     }
 
     /// Copies `from` to `offset`; `false`, and nothing copied, when it does not fit inside the
-    /// mapping or the mapping is for reading only.
+    /// mapping or the mapping is for reading only. Linux writes its secrets without a mapping.
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) fn copy_in(&mut self, offset: usize, from: &[u8]) -> bool {
         if self.access != Access::Write || !self.holds(offset, from.len()) {
             return false;
@@ -105,7 +106,10 @@ impl Mapping {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `len` readable bytes that live as long as `self`. Only a worker calls this, on
         // a framebuffer: the main process, which it trusts, maps that read-only, and `&self`
-        // excludes a `&mut` in this process, so nothing writes the bytes while this is alive.
+        // excludes a `&mut` in this process, so nothing writes the bytes while this is alive. The
+        // same memory can come a second time, for another size of the screen; the worker's
+        // `FrameSender` writes into no buffer from the moment it asks for that until the new
+        // mappings have replaced the old ones.
         unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
     }
 

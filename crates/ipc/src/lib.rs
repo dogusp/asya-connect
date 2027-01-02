@@ -76,7 +76,9 @@ pub use folder::{
     FolderProblem, FolderRequest, FolderResult, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES,
     MAX_FOLDER_FILES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_REQUESTS,
 };
-pub use frames::{BufferOrder, FrameTarget, HeldFrame, MAX_BUFFERS_ALIVE, NewBuffers};
+pub use frames::{
+    BufferOrder, FrameTarget, HeldFrame, MAX_BUFFERS_ALIVE, MAX_SESSION_BUFFER_BYTES, NewBuffers,
+};
 pub use handle::{BorrowedRaw, OwnedRaw};
 pub use helper::{AsyncHelperClient, AsyncHelperEndpoint, HelperEndpoint, HelperMessage};
 pub use message::{

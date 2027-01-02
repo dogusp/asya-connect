@@ -5,14 +5,18 @@
 //!
 //! - **to a worker**: [`SecretMemory::holding`] writes the secret; its handle and its length go with
 //!   a message; the worker's [`ReceivedSecret::read_and_wipe`] copies it once into wiped memory,
-//!   overwrites it and closes it;
+//!   overwrites it and closes it. The main process keeps its [`OutgoingSecret`] until the worker
+//!   has read it or is gone, and overwrites it once more: a worker that was ended before it read
+//!   anything leaves no secret behind;
 //! - **back**: [`SecretMemory::empty`] makes the room; the helper's [`AnswerRoom::fill`] writes and
 //!   says how much; the main process's [`ExpectedSecret::take`] checks the length, copies **once**,
-//!   overwrites, and only the copy is looked at, as the helper could still be writing.
+//!   overwrites the whole room, whatever length was said, and only the copy is looked at, as the
+//!   helper could still be writing.
 //!
-//! Every type here overwrites what it is responsible for when it is dropped on any other way. What
-//! a process holds of the memory is closed then too, and the last one to close gives it back to the
-//! system, which fills it with zeros before anybody else gets it.
+//! Every type here overwrites what it is responsible for when it is dropped, whatever happened
+//! before. What a process holds of the memory is closed then too, and the last one to close gives it
+//! back to the system, which fills it with zeros before anybody else gets it. While it exists it is
+//! kept out of the swap as far as the system allows; how far is in `memory/<system>.rs`.
 //!
 //! These calls copy up to 8 MiB and make system calls: inside a runtime, anything larger than a
 //! password belongs into `spawn_blocking`.
@@ -50,7 +54,6 @@ impl SecretMemory {
         let secret = OutgoingSecret {
             pages: SecretPages::create(bytes.len())?,
             len: bytes.len(),
-            to_wipe: true,
         };
         // If this fails halfway, the drop wipes what was written.
         secret.pages.write(bytes)?;
@@ -66,22 +69,18 @@ impl SecretMemory {
         check_size(capacity, MAX_SECRET_BYTES)?;
         let pages = SecretPages::create(capacity)?;
         let handle = pages.for_worker()?;
-        let expected = ExpectedSecret {
-            pages,
-            capacity,
-            to_wipe: capacity,
-        };
-        Ok((expected, handle))
+        Ok((ExpectedSecret { pages, capacity }, handle))
     }
 }
 
-/// A secret on its way to a worker. Overwritten when dropped, unless it was
-/// [handed over](Self::handed_over).
+/// A secret on its way to a worker. Overwritten when dropped, always: **keep it until the worker
+/// has read the secret**, which the worker's next message shows that needs it (an answer, a result,
+/// a failure), or until the worker ended. Dropped earlier, the worker reads zeros; forgotten, and
+/// the worker ended before it read, the secret would stay in memory that was given back.
 #[derive(Debug)]
 pub struct OutgoingSecret {
     pages: SecretPages,
     len: usize,
-    to_wipe: bool,
 }
 
 impl OutgoingSecret {
@@ -98,19 +97,11 @@ impl OutgoingSecret {
     pub fn handle(&self) -> Result<OwnedRaw, Error> {
         Ok(self.pages.for_worker()?)
     }
-
-    /// The handle was sent: the worker reads the secret and overwrites it. Closes it here without
-    /// touching it.
-    pub fn handed_over(mut self) {
-        self.to_wipe = false;
-    }
 }
 
 impl Drop for OutgoingSecret {
     fn drop(&mut self) {
-        if self.to_wipe {
-            self.pages.wipe(self.len);
-        }
+        self.pages.wipe(self.len);
     }
 }
 
@@ -119,31 +110,29 @@ impl Drop for OutgoingSecret {
 pub struct ExpectedSecret {
     pages: SecretPages,
     capacity: usize,
-    to_wipe: usize,
 }
 
 impl ExpectedSecret {
-    /// Takes the answer the helper says is `len` bytes long: copies it once and overwrites it.
+    /// Takes the answer the helper says is `len` bytes long: copies it once and overwrites the room.
     /// The length comes from the helper and is checked; what the bytes are, is for the caller to
     /// find out from the copy.
     ///
     /// # Errors
     ///
     /// [`Error::SecretSize`]; [`Error::Io`].
-    pub fn take(mut self, len: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    pub fn take(self, len: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
         check_size(len, self.capacity)?;
         let mut copy = Zeroizing::new(vec![0; len]);
         self.pages.read(&mut copy)?;
-        self.to_wipe = len;
+        // The drop overwrites the room.
         Ok(copy)
     }
 }
 
 impl Drop for ExpectedSecret {
     fn drop(&mut self) {
-        // After `take`, what it took; otherwise everything, as the helper may have written and
-        // then failed to say so.
-        self.pages.wipe(self.to_wipe);
+        // All of it: the helper may have written more than it said, or said nothing.
+        self.pages.wipe(self.capacity);
     }
 }
 
@@ -251,11 +240,8 @@ mod tests {
         let sent = SecretMemory::holding(TOKEN)?;
         assert_eq!(sent.size(), TOKEN.len());
         let look = observer(&sent.pages, TOKEN.len())?;
-        let handle = sent.handle()?;
-        sent.handed_over();
-        // The sender is done, and the secret is there to be read.
+        let received = ReceivedSecret::receive(sent.handle()?, TOKEN.len())?;
         assert_eq!(seen(&look, TOKEN.len())?, TOKEN);
-        let received = ReceivedSecret::receive(handle, TOKEN.len())?;
         assert_eq!(received.read_and_wipe()?.as_slice(), TOKEN);
         assert_eq!(seen(&look, TOKEN.len())?, [0; 11]);
         Ok(())
@@ -273,10 +259,32 @@ mod tests {
             let sent = SecretMemory::holding(bytes)?;
             let look = observer(&sent.pages, bytes.len())?;
             let received = ReceivedSecret::receive(sent.handle()?, bytes.len())?;
-            sent.handed_over();
             drop(received);
             assert!(seen(&look, bytes.len())?.iter().all(|byte| *byte == 0));
+            drop(sent);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_whose_worker_ended_before_it_read_is_wiped() -> Result<(), Error> {
+        let sent = SecretMemory::holding(TOKEN)?;
+        let look = observer(&sent.pages, TOKEN.len())?;
+        // A worker that is ended runs no destructor: its handle is closed and nothing else.
+        drop(sent.handle()?);
+        assert_eq!(seen(&look, TOKEN.len())?, TOKEN);
+        drop(sent);
+        assert_eq!(seen(&look, TOKEN.len())?, [0; 11]);
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_helper_wrote_beyond_the_length_it_said_is_wiped_too() -> Result<(), Error> {
+        let (expected, handle) = SecretMemory::empty(200_000)?;
+        let helper = SecretPages::receive(handle, 200_000)?;
+        helper.write(&[9; 200_000])?;
+        assert_eq!(expected.take(7)?.as_slice(), [9; 7]);
+        assert!(seen(&helper, 200_000)?.iter().all(|byte| *byte == 0));
         Ok(())
     }
 
@@ -369,9 +377,7 @@ mod tests {
         fn any_secret_round_trips(bytes in proptest::collection::vec(any::<u8>(), 1..4096)) {
             let crossed = (|| {
                 let sent = SecretMemory::holding(&bytes)?;
-                let handle = sent.handle()?;
-                sent.handed_over();
-                ReceivedSecret::receive(handle, bytes.len())?.read_and_wipe()
+                ReceivedSecret::receive(sent.handle()?, bytes.len())?.read_and_wipe()
             })();
             let crossed = crossed.map_err(|e: Error| TestCaseError::fail(e.to_string()))?;
             prop_assert_eq!(crossed.as_slice(), bytes.as_slice());

@@ -189,11 +189,17 @@ impl<H> Reader<H> {
     pub fn took(&mut self, count: usize, came: Vec<H>) -> Result<Progress<H>, FramingError> {
         let result = self.advance(count, came);
         if result.is_err() {
-            self.broken = true;
-            self.beside = Vec::new();
-            self.payload = Vec::new();
+            self.give_up();
         }
         result
+    }
+
+    /// Breaks the reader: the other side did what no channel allows, and what it sent was left
+    /// where it is.
+    pub fn give_up(&mut self) {
+        self.broken = true;
+        self.beside = Vec::new();
+        self.payload = Vec::new();
     }
 
     fn advance(&mut self, count: usize, came: Vec<H>) -> Result<Progress<H>, FramingError> {

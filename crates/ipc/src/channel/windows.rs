@@ -419,24 +419,44 @@ mod tests {
 
     #[test]
     fn a_handle_that_was_not_sent_is_taken_back() -> Result<(), Error> {
+        // The "other" process is this one. What is given is one end of a pipe: its other end says
+        // whether any handle of it is open, whatever the numbers are used for by other tests.
         let peer = Arc::new(raw::this_process()?);
-        let (given, numbers) = give_all(Some(&peer), vec![a_handle()?])?;
-        // It is open in the "other" process, which is this one.
-        let number = numbers.first().copied().unwrap_or_default();
-        assert!(raw::is_open_for_test(number));
+        let event = raw::event()?;
+        let is_open = |end: &OwnedHandle| -> io::Result<bool> {
+            let shortly = Instant::now() + Duration::from_millis(20);
+            let read = raw::read_by(end.as_handle(), &mut [0], &event, Some(shortly))?;
+            assert_ne!(read, Some(1), "nobody writes here");
+            Ok(read.is_none())
+        };
+        let (end, goes) = raw::pipe_pair()?;
+        let (given, _) = give_all(Some(&peer), vec![goes])?;
+        assert!(is_open(&end)?);
         drop(given);
-        // Another test may have got the same number for a handle of its own since then, so only
-        // the call is looked at: taking back closes what `is_open_for_test` saw.
-        let (given, numbers) = give_all(Some(&peer), vec![a_handle()?])?;
+        assert!(!is_open(&end)?, "it stayed open in the other process");
+
+        let (end, goes) = raw::pipe_pair()?;
+        let (given, numbers) = give_all(Some(&peer), vec![goes])?;
         for handle in given {
             handle.delivered();
         }
-        let number = numbers.first().copied().unwrap_or_default();
-        assert!(
-            raw::is_open_for_test(number),
-            "a delivered handle was closed"
+        assert!(is_open(&end)?, "a delivered handle was closed");
+        drop(raw::adopt(numbers.first().copied().unwrap_or_default())?);
+        assert!(!is_open(&end)?);
+        Ok(())
+    }
+
+    #[test]
+    fn of_handles_that_do_not_all_go_none_stays_in_the_other_process() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let event = raw::event()?;
+        let (end, goes) = raw::pipe_pair()?;
+        drop(worker);
+        assert!(main.send(b"x", vec![a_handle()?, goes], soon()).is_err());
+        assert_eq!(
+            raw::read_by(end.as_handle(), &mut [0], &event, Some(soon()))?,
+            Some(0)
         );
-        drop(raw::adopt(number)?);
         Ok(())
     }
 
