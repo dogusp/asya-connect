@@ -1,0 +1,25 @@
+// E5: pieces of the editor that no approved picture shows.
+import { btn, btns, choice, cols, editor, field, gap, group, hint, icon, item, message, note, pageList, ring, row, seg, sheet, toggle, two } from "../kit/kit.mjs";
+import { encryption } from "../kit/vnc.mjs";
+
+const pane = (w, inner) => `<div class="onpane" style="width:${w}px;padding:15px 19px 19px">${inner}</div>`;
+const test = (mark, words, end = "") => `<div class="onpane" style="width:552px;background:var(--win);padding:14px 19px">${row([btn("Test connection"), mark, `<span class="ui t">${words}</span>`, end], { gap: 10 })}</div>`;
+const shut = (v, o = {}) => field({ v, off: false, ro: true, style: "border-radius:6px", ...o });
+const bad = ["General", "Tunnels", "Terminal", "Files", "Advanced"].map((p, n) => p + (n ? "" : icon("tri", { size: 14, cls: "neg" })));
+
+export default sheet("Pieces of the editor", "For SSH's General page, every editor's footer, and VNC.", cols([
+  item("A key file, the fifth way to sign in: not chosen, and chosen", pane(363, `<div class="lab">Sign in with</div>${choice(false, "Keys in my SSH agent", "Whatever ssh-agent offers (hardware keys too)")}${gap(7)}${choice(false, "A key file on this computer", "~/.ssh/id_ed25519")}${gap(7)}${choice(false, "Ask every time", "Nothing is saved")}${gap(20)}${choice(true, "A key file on this computer", "", { more: `<div class="row" style="gap:8px;margin:8px 0 0"><div class="grow">${field({ v: "~/.ssh/id_ed25519", mono: true, style: "background:var(--pane)" })}</div>${btn("Choose…", { style: "height:32px;background:var(--pane)" })}</div><div class="small s" style="margin-top:6px">Only the path is saved. In a shared source, everyone needs a key at this path.</div><div class="row small s" style="gap:6px;margin-top:6px"><span class="pos">${icon("check", { size: 14 })}</span>Its passphrase is in your vault</div>` })}`)),
+  item("VNC: the encryption card's other states", pane(363, `${encryption.tls()}${gap(8)}${encryption.none()}${gap(8)}${encryption.unknown()}`)),
+  item("VNC: a display number typed as the port", pane(363, `${two(group("Host", field({ v: "kiosk-lobby.example.internal" })), group("Port", field({ v: "1", focus: true, caret: true })), { gap: 10, b: "width:88px" })}<div class="row" style="gap:10px;margin-top:8px"><span class="small m">Did you mean display 1? That is port 5901.</span>${btn("Use 5901", { size: "sm" })}</div>`)),
+], [
+  item("Field errors: Save goes to the first one, and its page is marked", `<div class="dialog" style="width:552px;display:flex;overflow:hidden">${pageList(160, bad, 0)}<div style="padding:18px 22px;flex:1">${group("Name", field({ v: "web-01", err: true }), "", { err: "Production has a connection called web-01." })}${gap(14)}${group("Host", field({ v: "web 01", err: true }), "", { err: "A host is a name like web-01.example.internal or an address like 192.0.2.7." })}${gap(14)}${group("Port", field({ v: "70000", err: true, w: 88 }), "", { err: "1 to 65535." })}${gap(14)}${group("Through a jump host", field({ v: "bastion-01", list: true, err: true }), "", { err: "web-01 already goes through this one." })}</div></div>`),
+  item("Test connection", `<div class="col" style="gap:8px">${test(ring("s14"), "Connecting…")}${test(`<span class="pos">${icon("check")}</span>`, "Works: signed in as deploy in 0.8 s")}${test(`<span class="neg">${icon("tri")}</span>`, '<span class="neg">Sign-in refused</span>', '<span class="ui link">Show</span>')}${test(`<span class="m">${icon("info")}</span>`, "Not signed in: it asks every time")}</div>`),
+  item("RDP's Performance page with Least data", pane(552, `<div class="row" style="gap:24px;align-items:flex-start"><div style="width:224px">${choice(true, "Least data", "For a slow or paid line: fewer colours, no effects")}</div><div class="grow"><div class="lab sec">What the remote desktop draws</div>${["Wallpaper", "Window contents while dragging", "Animations", "Window shadows and see-through"].map((t) => toggle(false, t, "", { off: true, style: "margin-bottom:10px" })).join("")}${hint("Off with Least data", { style: "margin-top:2px" })}</div></div>`)),
+  item("Closed with changes", message("Your changes to web-01 weren't saved.", ["<span>Go back to them</span>"], { style: "box-shadow:none" })),
+]), cols([item("A connection in a read-only source", editor({ proto: "ssh", page: "General", title: "web-01", crumb: "Customer A › Web", footer: ['<span class="grow"></span>', btn("Close", { kind: "accent", key: "Enter" })], gap: 14, head: note("lock", "", "Customer A is read-only. Duplicate it to another source to change it.", { style: "margin-bottom:16px" }) }, [
+  group("Protocol", shut("SSH")), group("Name", shut("web-01")), group("Folder", shut("Customer A › Web")),
+  two(group("Host", shut("web-01.example.internal")), group("Port", shut("22")), { gap: 10, b: "width:88px" }), group("User name", shut("deploy")),
+], [
+  group("Sign in with", shut("ca-deploy · My vault")), group("Through a jump host", shut("None")),
+]).replace(" shadow", ""))], [
+  ]));

@@ -1,0 +1,283 @@
+/* The tokens of docs/DESIGN.md and the controls of Asya Connect, for the boards.
+   The theme is a switch: data-theme on any element ("dark", "light"), data-contrast="more" beside it.
+   render.mjs compares these tokens with app/qml/Theme.qml and stops when they differ. */
+
+@font-face { font-family: "Ubuntu Sans"; font-weight: 400; src: url(../../../../app/resources/fonts/UbuntuSans-Regular.ttf); }
+@font-face { font-family: "Ubuntu Sans"; font-weight: 500; src: url(../../../../app/resources/fonts/UbuntuSans-Medium.ttf); }
+@font-face { font-family: "Ubuntu Sans"; font-weight: 600; src: url(../../../../app/resources/fonts/UbuntuSans-SemiBold.ttf); }
+@font-face { font-family: "Ubuntu Sans Mono"; font-weight: 400; src: url(../../../../app/resources/fonts/UbuntuSansMono-Regular.ttf); }
+@font-face { font-family: "Ubuntu Sans Mono"; font-weight: 500; src: url(../../../../app/resources/fonts/UbuntuSansMono-Medium.ttf); }
+
+/* ---- Tokens: colour -------------------------------------------------------------------- */
+[data-theme="dark"] {
+  --win: #14171c; --pane: #1a1e24; --raised: #232830; --term: #0d0f12; --tfg: #d7dce4;
+  --border: #2c323b; --bstrong: #4a5361;
+  --text: #e6e9ef; --soft: #c9cfd8; --muted: #9aa3b2; --faint: #6b7381;
+  --accent: #62a9ef; --on: #0d0f12; --sel: #203f5f; --seli: #262e3a;
+  --pos: #36c888; --warn: #feca6e; --neg: #f15e5f; --hl: #5c4a14;
+  --tint: rgba(20,23,28,.45); --scrim: rgba(0,0,0,.40);
+  --focus: 2px; --edge: 1px;
+}
+[data-theme="light"] {
+  --win: #e1e4ea; --pane: #e9ecf0; --raised: #e9ecf0; --term: #f8f9fb; --tfg: #232831;
+  --border: #c5ccd6; --bstrong: #a3adba;
+  --text: #232831; --soft: #3a414c; --muted: #565d6a; --faint: #7d8592;
+  --accent: #005db9; --on: #ffffff; --sel: #bfd2e6; --seli: #d6dce4;
+  --pos: #146c43; --warn: #84550b; --neg: #a11620; --hl: #f3dfa6;
+  --tint: rgba(225,228,234,.45); --scrim: rgba(35,40,49,.20);
+  --focus: 2px; --edge: 1px;
+}
+/* More contrast: proposed on board G3, not in Theme.qml yet. */
+[data-theme="dark"][data-contrast="more"] {
+  --win: #000000; --pane: #000000; --raised: #000000; --term: #000000; --tfg: #ffffff;
+  --border: #9aa3b2; --bstrong: #9aa3b2; --faint: #9aa3b2;
+  --text: #ffffff; --soft: #ffffff; --muted: #c9cfd8;
+  --accent: #62a9ef; --on: #000000; --sel: #203f5f; --seli: #203f5f;
+  --pos: #36c888; --warn: #feca6e; --neg: #ff8080;
+  --tint: transparent; --scrim: rgba(0,0,0,.60); --focus: 3px; --edge: 2px;
+}
+[data-theme="light"][data-contrast="more"] {
+  --win: #ffffff; --pane: #ffffff; --raised: #ffffff; --term: #ffffff; --tfg: #000000;
+  --border: #565d6a; --bstrong: #565d6a; --faint: #565d6a;
+  --text: #000000; --soft: #232831; --muted: #3a414c;
+  --accent: #004a94; --on: #ffffff; --sel: #bfd2e6; --seli: #bfd2e6;
+  --pos: #0b5232; --warn: #663f00; --neg: #a11620;
+  --tint: transparent; --scrim: rgba(0,0,0,.60); --focus: 3px; --edge: 2px;
+}
+
+/* A Windows contrast theme: every colour comes from the system. Here "Night sky", with the values Windows 11 gives it. */
+[data-theme="night-sky"] {
+  --win: #000000; --pane: #000000; --raised: #000000; --term: #000000; --tfg: #ffffff;
+  --border: #ffffff; --bstrong: #ffffff; --faint: #ffffff; --text: #ffffff; --soft: #ffffff; --muted: #ffffff;
+  --accent: #d6b4fd; --on: #2b2b2b; --sel: #d6b4fd; --seli: #000000; --pos: #ffffff; --warn: #ffffff; --neg: #ffffff;
+  --tint: transparent; --scrim: rgba(0,0,0,.60); --focus: 3px; --edge: 2px;
+}
+[data-theme="night-sky"] .sel, [data-theme="night-sky"] .sel * { color: #2b2b2b; }
+[data-theme="night-sky"] .sel .badge { background: #d6b4fd; border: 1px solid #2b2b2b; line-height: 13px; }
+[data-theme="night-sky"] .sel .mark { background: #2b2b2b; }
+[data-theme="night-sky"] .btn:not(.accent) { color: #ffee32; }
+[data-theme="night-sky"] .badge { border: 1px solid #ffffff; line-height: 13px; }
+/* More contrast: a selection has an edge, dialogs are told apart by it. */
+[data-contrast="more"] .tr.sel, [data-contrast="more"] .tab.on { box-shadow: inset 0 0 0 1px var(--accent); }
+[data-contrast="more"] .badge { border: 1px solid var(--border); line-height: 13px; }
+
+/* ---- Base ------------------------------------------------------------------------------ */
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { width: 1280px; background: #fff; }
+[data-theme] { color: var(--text); font: 400 13px/18px "Ubuntu Sans"; -webkit-font-smoothing: antialiased; }
+p { margin: 0; }
+svg { display: block; flex: none; }
+.row { display: flex; align-items: center; }
+.col { display: flex; flex-direction: column; }
+.grow { flex: 1; min-width: 0; }
+.sign { display: inline-block; width: 1em; height: 1em; vertical-align: -.14em; margin: 0 .5px; }
+.sign.dot1 { width: .56em; margin: 0; }
+.cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.nw { white-space: nowrap; }
+.wrap { overflow-wrap: anywhere; }
+
+/* ---- Type ------------------------------------------------------------------------------ */
+.title-l { font: 600 20px/26px "Ubuntu Sans"; }
+.title-m { font: 600 18px/24px "Ubuntu Sans"; }
+.title-s { font: 600 16px/20px "Ubuntu Sans"; }
+.body { font: 400 14px/21px "Ubuntu Sans"; }
+.body-strong { font: 500 14px/20px "Ubuntu Sans"; }
+.ui { font: 400 13px/18px "Ubuntu Sans"; }
+.ui-strong { font: 500 13px/18px "Ubuntu Sans"; }
+.small { font: 400 12px/17px "Ubuntu Sans"; }
+.small-strong { font: 500 12px/16px "Ubuntu Sans"; }
+.mono { font-family: "Ubuntu Sans Mono"; }
+.m13 { font: 400 13px/18px "Ubuntu Sans Mono"; }
+.m12 { font: 400 12px/17px "Ubuntu Sans Mono"; }
+.t { color: var(--text); } .s { color: var(--soft); } .m { color: var(--muted); } .f { color: var(--faint); }
+.pos { color: var(--pos); } .warn { color: var(--warn); } .neg { color: var(--neg); } .acc { color: var(--accent); }
+.link { color: var(--accent); font-weight: 500; }
+
+/* ---- Window ---------------------------------------------------------------------------- */
+.window { position: relative; width: 1280px; height: 800px; background: var(--win); border: 1px solid var(--bstrong); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+.strip { height: 44px; flex: none; border-bottom: 1px solid var(--border); position: relative; display: flex; align-items: center; }
+.tabs { position: absolute; left: 46px; top: 8px; height: 36px; display: flex; gap: 2px; }
+.tab { width: 176px; height: 35px; padding: 0 7px 0 11px; display: flex; align-items: center; border-radius: 6px 6px 0 0; border-top: 2px solid transparent; color: var(--soft); font: 400 13px/18px "Ubuntu Sans"; }
+.tab.on { background: var(--pane); border-top-color: var(--accent); color: var(--text); height: 36px; padding-bottom: 1px; }
+.tab > * { position: relative; top: -.5px; }
+.tab .badge { margin: 0 7px 0 9px; }
+.tab .x { margin-left: auto; width: 16px; }
+.qc { height: 30px; width: 280px; border: 1px solid var(--border); border-radius: 6px; background: var(--pane); color: var(--muted); display: flex; align-items: center; padding: 0 6px 0 10px; gap: 8px; }
+.ib { width: 30px; height: 30px; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--muted); flex: none; }
+.ib.t { color: var(--text); }
+.ib.hover { background: var(--seli); color: var(--text); }
+.main { flex: 1; display: flex; min-height: 0; }
+.cpane { width: 264px; border-right: 1px solid var(--border); flex: none; display: flex; flex-direction: column; min-height: 0; }
+.filter { margin: 10px 8px 0; height: 30px; flex: none; border: 1px solid var(--border); border-radius: 6px; background: var(--pane); color: var(--faint); display: flex; align-items: center; gap: 10px; padding: 0 10px; }
+.filter svg { color: var(--muted); }
+.tree { padding: 4px 6px 0; flex: 1; overflow: hidden; }
+.src { height: 24px; margin-top: 10px; padding: 0 8px; display: flex; align-items: center; justify-content: space-between; font: 500 12px/16px "Ubuntu Sans"; color: var(--soft); }
+.src .kind { font-weight: 400; color: var(--muted); display: flex; gap: 4px; align-items: center; }
+.tr { height: 28px; display: flex; align-items: center; border-radius: 6px; padding-right: 9px; font: 400 13px/18px "Ubuntu Sans"; color: var(--soft); }
+.tr .lead { width: 28px; flex: none; display: flex; justify-content: center; padding-left: 2px; color: var(--muted); }
+.tr .ic { color: var(--muted); margin-right: 6px; }
+.tr .badge { margin-right: 6px; }
+.tr.open { font-weight: 500; color: var(--text); }
+.tr.sel { background: var(--sel); border-left: 3px solid var(--accent); color: var(--text); }
+.tr.sel .lead { margin-left: -3px; }
+.tr.off { color: var(--muted); }
+.tr .end { margin-left: auto; display: flex; padding-left: 8px; }
+.pfoot { height: 47px; flex: none; border-top: 1px solid var(--border); display: flex; align-items: center; padding: 0 8px; gap: 6px; }
+.status { height: 28px; flex: none; border-top: 1px solid var(--border); display: flex; align-items: center; padding: 0 12px; color: var(--muted); font: 400 12px/16px "Ubuntu Sans"; }
+.sess { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; background: var(--term); }
+.shead { height: 40px; flex: none; background: var(--pane); border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 8px 0 14px; }
+.shead .tb { height: 30px; padding: 0 12px; margin-left: 12px; font: 500 13px/30px "Ubuntu Sans"; color: var(--soft); white-space: nowrap; display: flex; align-items: center; gap: 4px; }
+.term { padding: 10px 14px; font: 400 13px/18px "Ubuntu Sans Mono"; color: var(--tfg); white-space: pre; }
+.term .d { color: var(--muted); } .term .g { color: var(--pos); } .term .b { color: var(--accent); } .term .y { color: var(--warn); }
+.term .cur { display: inline-block; width: 7px; height: 15px; background: var(--tfg); border-radius: 2px; vertical-align: -3px; }
+.veil { position: absolute; inset: 0; background: linear-gradient(var(--scrim), var(--scrim)), var(--tint); }
+.over { position: absolute; }
+.shadow { box-shadow: 0 18px 48px rgba(0,0,0,.35); }
+
+/* ---- Marks, badges, keys --------------------------------------------------------------- */
+.badge { font: 500 11px/15px "Ubuntu Sans Mono"; width: 32px; height: 15px; border-radius: 4px; background: var(--seli); color: var(--soft); text-align: center; flex: none; }
+.sel > .badge { background: var(--seli); }
+.mark { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--pos); flex: none; }
+.mark.ring { width: 8px; height: 8px; background: none; border: 2px solid var(--accent); }
+.mark.tri { width: 8px; height: 8px; border-radius: 0; background: var(--warn); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.mark.tri.neg { background: var(--neg); }
+.mark.warn { background: var(--warn); } .mark.off { background: none; border: 1.5px solid var(--muted); }
+.key { font: 500 11px/14px "Ubuntu Sans"; height: 18px; padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--soft); background: none; white-space: nowrap; display: inline-block; flex: none; }
+.tag { font: 500 11px/14px "Ubuntu Sans"; height: 18px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--soft); white-space: nowrap; display: inline-block; flex: none; }
+.tag.new { border-color: var(--warn); color: var(--warn); }
+.spin { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent); flex: none; }
+.spin.s14 { width: 14px; height: 14px; }
+.prog { height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.prog i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+.circle { width: 36px; height: 36px; border-radius: 50%; background: var(--sel); color: var(--accent); display: flex; align-items: center; justify-content: center; flex: none; }
+.circle.quiet { background: var(--seli); }
+.circle.warn { background: var(--seli); color: var(--warn); } .circle.neg { background: var(--seli); color: var(--neg); }
+.tile { width: 36px; height: 36px; border-radius: 8px; background: var(--seli); color: var(--soft); display: flex; align-items: center; justify-content: center; flex: none; }
+.logo { width: 56px; height: 56px; border-radius: 14px; background: var(--accent); color: var(--on); display: flex; align-items: center; justify-content: center; flex: none; }
+
+/* ---- Buttons and inputs ---------------------------------------------------------------- */
+.btn { height: 30px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--border); font: 500 13px/18px "Ubuntu Sans"; color: var(--text); display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap; flex: none; }
+.btn.sm { height: 26px; padding: 0 10px; }
+.btn.md { height: 28px; padding: 0 10px; }
+.btn.accent { background: var(--accent); border-color: var(--accent); color: var(--on); }
+.btn.accent .key { border-color: var(--on); color: var(--on); margin-left: -1px; }
+.btn.plain { border-color: transparent; color: var(--soft); }
+.btn.plain.flush { padding-left: 0; }
+.btn.neg { color: var(--neg); }
+.btn.off, .btn.accent.off { background: none; border-color: var(--border); color: var(--faint); }
+.btn.plain.off { border-color: transparent; }
+.btn.off .key { border-color: var(--border); color: var(--faint); }
+.btn.focus, .field.focus { outline: var(--focus) solid var(--accent); outline-offset: -1px; }
+.btn.accent.focus { outline-offset: 2px; }
+.onnote .btn:not(.accent):not(.plain) { border-color: var(--bstrong); }
+.btn .key { color: var(--muted); }
+.field { min-height: 32px; border: 1px solid var(--faint); border-radius: 6px; padding: 6px 11px; display: flex; align-items: center; gap: 8px; font: 400 13px/18px "Ubuntu Sans"; color: var(--text); background: transparent; }
+.field.mono { font-family: "Ubuntu Sans Mono"; }
+.field .ph { color: var(--muted); }
+.field .suf { margin-left: auto; color: var(--muted); font-family: "Ubuntu Sans"; flex: none; }
+.field.err { border-color: var(--neg); }
+.field.off { border-color: var(--border); color: var(--faint); } .field.off .ph, .field.off .suf { color: var(--faint); }
+.field.ro { border-color: var(--border); border-radius: 8px; }
+.field .caret { width: 1px; height: 16px; background: var(--text); margin-left: -7px; }
+.field .hi { background: var(--sel); border-radius: 2px; }
+.lab { font: 500 12px/16px "Ubuntu Sans"; color: var(--soft); margin-bottom: 7px; }
+.lab.sec { margin-bottom: 9px; }
+.hint { font: 400 12px/17px "Ubuntu Sans"; color: var(--muted); margin-top: 6px; }
+.hint.err { color: var(--neg); display: flex; gap: 6px; }
+.hint.err svg { margin-top: 2px; }
+.seg { display: flex; border: 1px solid var(--border); border-radius: 6px; height: 32px; }
+.seg > span { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--soft); white-space: nowrap; padding: 0 12px; margin: -1px; height: 32px; border-radius: 6px; border: 1px solid transparent; }
+.seg > span.on { background: var(--sel); border-color: var(--accent); color: var(--text); }
+.seg > span > i { font-style: normal; color: var(--muted); } .seg > span.on > i { color: var(--soft); }
+.seg.off > span { color: var(--faint); } .seg.off > span.on { background: none; border-color: var(--faint); }
+.cb { width: 16px; height: 16px; border-radius: 4px; border: 1px solid var(--faint); flex: none; display: flex; align-items: center; justify-content: center; }
+.cb.on { background: var(--accent); border-color: var(--accent); color: var(--on); }
+.cb.focus, .sw.focus { outline: var(--focus) solid var(--accent); outline-offset: 2px; }
+.rb { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--faint); flex: none; }
+.rb.on { border: 5px solid var(--accent); background: transparent; }
+.sw { width: 34px; height: 20px; border-radius: 10px; border: 1px solid var(--faint); padding: 2px; flex: none; }
+.sw i { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); }
+.sw.on { background: var(--accent); border-color: var(--accent); } .sw.on i { background: var(--on); margin-left: 14px; }
+.sw.off { border-color: var(--border); } .sw.off i { background: var(--faint); }
+.opt { display: flex; gap: 12px; align-items: flex-start; }
+.opt .cb { margin-top: 1px; margin-right: -2px; }
+.opt .hint { margin-top: 0; }
+.opt .sw + div { padding-top: 1px; }
+.opt.off .ol { color: var(--faint); }
+.choice { display: flex; gap: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px 10px; align-items: flex-start; }
+.choice .rb { margin-top: 2px; }
+.choice.on { background: var(--sel); border-color: var(--accent); }
+.choice .hint { margin-top: 2px; } .choice.on .hint, .choice.on .m { color: var(--soft); }
+
+/* ---- Cards, notes, tables, menus ------------------------------------------------------- */
+.card { background: var(--win); border: 1px solid var(--border); border-radius: 8px; padding: 15px; }
+.note { background: var(--seli); border-radius: 8px; padding: 11px 14px 12px; display: flex; gap: 10px; font: 400 13px/19px "Ubuntu Sans"; color: var(--text); }
+.note > svg { margin-top: 2px; color: var(--muted); } .note > svg.warn { color: var(--warn); } .note > svg.neg { color: var(--neg); } .note > svg.acc { color: var(--accent); } .note > svg.pos { color: var(--pos); }
+.raised .note { background: var(--term); }
+[data-theme="light"] .raised .note { background: var(--seli); }
+.note.c { align-items: center; } .note.c > svg { margin-top: 0; }
+.sepl { height: 1px; background: var(--border); flex: none; }
+.table { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.table .th, .table .td { display: flex; align-items: center; padding: 0 14px 0 12px; gap: 12px; }
+.table .th { background: var(--win); height: 32px; font: 500 12px/16px "Ubuntu Sans"; color: var(--muted); }
+.table .td { border-top: 1px solid var(--border); min-height: 44px; }
+.table .td:first-child { border-top: 0; }
+.table .td.sel { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+.table .td.sel .m { color: var(--text); }
+.menu { width: 270px; background: var(--raised); border: 1px solid var(--bstrong); border-radius: 8px; padding: 4px; }
+.mi { min-height: 32px; border-radius: 6px; padding: 0 10px; display: flex; align-items: center; gap: 8px; font: 400 14px/20px "Ubuntu Sans"; color: var(--text); white-space: nowrap; }
+.mi .ck { width: 16px; flex: none; color: var(--accent); }
+.mi .end { margin-left: auto; padding-left: 16px; font: 400 12px/16px "Ubuntu Sans"; color: var(--muted); display: flex; align-items: center; }
+.mi.sel { background: var(--sel); } .mi.sel .end { color: var(--soft); } .mi.sel .small { color: var(--soft); }
+.mi.off, .mi.off .end { color: var(--faint); }
+.mi.neg { color: var(--neg); }
+.mi.two { padding-top: 5px; padding-bottom: 6px; align-items: flex-start; }
+.ms { height: 1px; margin: 4px 6px; background: var(--border); }
+
+/* ---- Frames ---------------------------------------------------------------------------- */
+.dialog { background: var(--pane); border: var(--edge) solid var(--bstrong); border-radius: 12px; }
+.frame { display: flex; flex-direction: column; overflow: hidden; }
+.fh { height: 56px; flex: none; border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 12px 0 20px; }
+.fb { flex: 1; display: flex; min-height: 0; }
+.ff { height: 60px; flex: none; border-top: 1px solid var(--border); background: var(--win); display: flex; align-items: center; padding: 0 20px; gap: 8px; }
+.pl { background: var(--win); border-right: 1px solid var(--border); padding: 12px 8px; flex: none; }
+.pl > div { height: 32px; margin-bottom: 2px; border-radius: 6px; padding: 0 12px; display: flex; align-items: center; font: 400 14px/20px "Ubuntu Sans"; color: var(--text); }
+.pl > div.sel { background: var(--sel); border-left: 3px solid var(--accent); padding-left: 9px; font-weight: 500; }
+.pl.two > div.sel { font-weight: 500; } .pl .small { margin-top: 1px; } .pl .sel .small { color: var(--soft); }
+.pl > div svg { margin-left: auto; }
+.pl.two > div { height: 51px; flex-direction: column; align-items: flex-start; justify-content: center; }
+.page { flex: 1; min-width: 0; padding: 20px 28px; position: relative; }
+.q { padding: 27px 31px; }
+.q .title-m { min-width: 0; }
+.scard { width: 500px; background: var(--raised); border: 1px solid var(--bstrong); border-radius: 12px; padding: 27px 31px; }
+.raised { background: var(--raised); }
+.btns { display: flex; align-items: center; gap: 8px; }
+.btns > .sp { flex: 1; }
+.step { display: flex; gap: 10px; padding-bottom: 10px; }
+.step .dot { width: 18px; height: 18px; border-radius: 50%; flex: none; display: flex; align-items: center; justify-content: center; border: 1px solid var(--faint); }
+.step .dot.ok { background: var(--pos); border: 0; color: var(--on); } .step .dot.now { border: 2px solid var(--accent); } .step .dot.bad { background: var(--neg); border: 0; color: var(--on); }
+.step .m12 { color: var(--muted); }
+.msg { min-height: 48px; background: var(--raised); border: 1px solid var(--bstrong); border-radius: 8px; padding: 0 12px 0 16px; display: inline-flex; align-items: center; gap: 24px; font: 400 14px/20px "Ubuntu Sans"; box-shadow: 0 8px 24px rgba(0,0,0,.30); }
+.msg .acts { display: flex; align-items: center; gap: 16px; font: 500 13px/18px "Ubuntu Sans"; color: var(--accent); white-space: nowrap; }
+.scrollb { position: absolute; width: 6px; border-radius: 3px; background: var(--faint); }
+
+/* ---- Sheets ---------------------------------------------------------------------------- */
+.sheet { width: 1280px; background: var(--win); border: 1px solid var(--bstrong); border-radius: 8px; padding: 32px 36px 36px; }
+.sheet > .cols { display: flex; gap: 32px; align-items: flex-start; justify-content: space-between; margin-top: 26px; }
+.sheet > .cols > .c { display: flex; flex-direction: column; gap: 26px; min-width: 0; }
+.item > .cap { font: 400 12px/16px "Ubuntu Sans"; color: var(--muted); margin-bottom: 8px; }
+.onpane { background: var(--pane); border: 1px solid var(--border); border-radius: 8px; padding: 19px 20px; }
+.grp { font: 600 16px/20px "Ubuntu Sans"; }
+
+/* Words that name the theme in force. */
+html[data-theme="light"] .when-dark, html[data-theme="dark"] .when-light { display: none; }
+
+/* ---- A part of a window, panels and lists of the last boards --- */
+[data-part] .sess { overflow: hidden; }
+.odd { border: 1px solid var(--warn); color: var(--warn); border-radius: 3px; padding: 0 3px; font-size: 11px; margin: 0 2px; }
+.bigc { width: 44px; height: 44px; border-radius: 50%; background: var(--sel); color: var(--accent); display: flex; align-items: center; justify-content: center; margin-bottom: 16px; }
+.bigc.neg { background: var(--seli); color: var(--neg); } .bigc.warn { background: var(--seli); color: var(--warn); }
+.toast { background: var(--raised); border: 1px solid var(--bstrong); border-radius: 8px; padding: 11px 15px; display: flex; gap: 12px; align-items: center; }
+/* Tabs at their narrowest (110): no badge, and the cross only on the open one. */
+.strip.narrow .tab { padding: 0 8px; } .strip.narrow .tab .badge { display: none; } .strip.narrow .tab .cut { margin-left: 8px; } .strip.narrow .tab:not(.on) .x { display: none; }
