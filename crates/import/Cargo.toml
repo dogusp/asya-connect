@@ -34,7 +34,8 @@ serde_json = { workspace = true, features = ["std"] }
 secrecy.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
 thiserror.workspace = true
-# NFC and NFD for the name rule (DESIGN "Names"); the case folding is ours (src/fold_table.rs).
+# NFC for names and notes as they are read; the name rule itself is the model's
+# (crates/model/src/names.rs).
 unicode-normalization = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

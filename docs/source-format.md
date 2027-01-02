@@ -59,7 +59,7 @@ added, and no other folder is touched.
 - **File names Asya Connect makes** come from the item's name: lower-case ASCII letters, digits and
   `_` kept, everything else (spaces, punctuation, other scripts) turned into `-`, runs of `-` made
   one, at most 64 bytes, then `.toml` for a connection. `Home lab` becomes `home-lab`, `Web 01`
-  becomes `web-01.toml`. A name with nothing left becomes `connection` or `folder`. If the name is
+  becomes `web-01.toml`. A name with nothing left becomes `connection` or `folder`. If the file name is
   taken, `-2`, `-3`… is added (`web-01-2.toml`). A connection never gets `folder.toml`. Lower
   case, so two names never differ only in case on a case-insensitive share (SMB).
 - File names do not have to follow this: a file named by hand keeps its name until the
@@ -103,12 +103,12 @@ enabled = true
 | --- | --- | --- | --- |
 | `format` | integer | yes | `1`. A file with a higher number is not read and never rewritten ("written by a newer Asya Connect"). |
 | `id` | string | yes | The connection's stable id: a UUID, 36 characters, `8-4-4-4-12` hexadecimal digits with hyphens. Asya Connect makes version 7 ids; any version is read, but never the nil (`000…`) or max (`fff…`) UUID. Local state (recent connections, pinned certificates, approved powers) is kept by (source, id), never by the id alone, so a rename or a move keeps it and a copy of a source does not share it. |
-| `name` | string | yes | The name in the tree: 1 to 128 characters, one line, no spaces at the ends. |
+| `name` | string | yes | The name in the tree: 1 to 128 characters, one line, no spaces at the ends. Used once per folder (see Names). |
 | `protocol` | string | yes | `ssh`, `rdp` or `vnc`. |
 | `host` | string | yes | A DNS name, an IPv4 address or an IPv6 address (see Hosts). |
 | `port` | integer | no | 1 to 65535. Absent: 22, 3389 or 5900 by protocol. |
 | `user` | string | no | The user to sign in as: 1 to 256 characters, one line (`@` and `\` allowed). No whitespace, none of `` ' ` " $ ; & < > \| ( ) { } ``, no `-` first and no `\` last: a user name is expanded into commands (`%r` in a `ProxyCommand`), and these are the characters OpenSSH 9.6 refuses there for that reason (CVE-2023-51385), plus `$` and whitespace. |
-| `jump` | string | no | The id of the SSH connection to go through. Its own `jump`, if any, comes before it; at most 8 hops, no cycles, every hop SSH (checked when connecting, since hops may be in other sources). For RDP and VNC the session runs in an SSH tunnel through it. |
+| `jump` | string | no | The id of the SSH connection to go through, in this source or, if this source has none with that id, in another one (see Jump hosts). Its own `jump`, if any, comes before it; at most 8 hops, no cycles, every hop SSH (checked when connecting, since hops may be in other sources). For RDP and VNC the session runs in an SSH tunnel through it. |
 | `notes` | string | no | 1 to 2,048 characters; new lines and tabs allowed, otherwise as Text says. CRLF line ends are read as LF. Notes that look like they hold a secret (a private key block, `password=…`, a password given to a command) load with a warning. |
 | `ssh`, `rdp`, `vnc` | table | no | The protocol's settings; absent means all defaults. Only the table of `protocol` is read; Asya Connect removes the others when it rewrites the file. |
 
@@ -123,7 +123,16 @@ enabled = true
 | `forward_agent` | boolean | `false` | Forward the user's ssh-agent. |
 | `forward_x11` | boolean | `false` | Forward X11 windows. |
 | `proxy_command` | string | | A `ProxyCommand` kept from an import, 1 to 1,024 characters, one line. **It never runs because a file says so**: it is a power (see Powers). A command that looks like it holds a secret (`sshpass -p`, `-pw`, `--password`) loads with a warning. |
+| `host_key_alias` | string | | `HostKeyAlias`: the name the server's key is looked up and saved under instead of the host's, 1 to 255 characters, without case. No whitespace and none of `` @ ? * # [ ] \| ' " \ , ! ``, which mean something else in a `known_hosts` line. |
+| `user_known_hosts` | array of strings | OpenSSH's files | `UserKnownHostsFile`: the files of trusted keys read, each path starting with `/` or `~/`, 1 to 1,024 characters. An empty array means none (`none` in an `ssh_config`), which is not the same as leaving the key out. |
+| `global_known_hosts` | array of strings | OpenSSH's files | `GlobalKnownHostsFile`: the same. |
+| `revoked_host_keys` | array of strings | none | `RevokedHostKeys`: files of revoked keys, paths as above. One that cannot be read stops the connection. |
 | `tunnels` | array of tables | none | At most 32, see below. |
+
+The four host-key keys belong to this connection alone: a jump host is a connection with its own.
+They are powers (see Powers). The three lists hold at most 32 files each, OpenSSH's own limit, and
+at most 2,048 characters together. The files are only read; a key the user trusts is saved in Asya
+Connect's own file, which is read as well whatever these say.
 
 `credential`, `vault_role` and `key_file` are ignored unless `sign_in` names them; Asya Connect
 removes them when it rewrites the file with another `sign_in`.
@@ -188,7 +197,7 @@ and line rules, none may hold
 - the characters that change the direction of text: U+061C, U+200E, U+200F, U+202A to U+202E,
   U+2066 to U+2069 ("Trojan Source");
 - characters that draw nothing: all of General Category Cf and all of
-  Default_Ignorable_Code_Point, as of Unicode 16 (among them U+00AD soft hyphen, U+034F
+  Default_Ignorable_Code_Point, as of Unicode 18 (among them U+00AD soft hyphen, U+034F
   combining grapheme joiner, U+115F, U+1160, U+3164 and U+FFA0 Hangul fillers, U+17B4 and U+17B5
   Khmer inherent vowels, U+180B to U+180F Mongolian variation selectors, U+200B zero-width
   space, U+2060 to U+206F word joiner and invisible operators, U+FE00 to U+FE0F variation
@@ -211,6 +220,52 @@ A few of these are needed by real writing, and are allowed only where they do th
 Anywhere else they would only hide a difference: `пр\u200Cод` is refused while `прод` is not. The
 properties are the Unicode Character Database's, generated into
 `crates/model/src/unicode_tables.rs` by `crates/model/tools/unicode_tables.py`.
+
+### Names
+
+A name is used **once per folder**, by a connection or a folder alike (DESIGN "Names"). Two names
+are the same when Unicode's canonical caseless match holds (the Unicode Standard, D145):
+`NFD(fold(NFD(a))) = NFD(fold(NFD(b)))` with the full case folding of `CaseFolding.txt` (statuses C
+and F), Unicode 18. It depends on no language: `Web`, `WEB` and `web` are one name everywhere, `é` is
+one name however it is written, and under it `I` is `i`, while the Turkish `ı` is a letter of its
+own and `İ` is `i` with a dot above. The rule is `crates/model/src/names.rs`, for everything that
+compares names.
+
+- Asya Connect writes names in **NFC**. A name in another form is read and shown as it is, and
+  becomes NFC when Asya Connect next saves a change of that item. (The few names that would grow
+  past 128 characters in NFC stay as they are.)
+- A new item, a new name and a move are **refused** when the folder has the name already; nothing is
+  written. Changing only the case of an item's own name is no clash.
+- A duplicate is named `web-02 (copy)`, then `web-02 (copy 2)`, `web-02 (copy 3)`…; an import adds
+  ` (2)`, ` (3)`… to a name that is taken. A name too long for its suffix is cut.
+- **A name that is there twice** (written by someone else, or at the same moment on two computers)
+  is not an error: every item is loaded and the tree marks each of them "same name". Nothing is
+  renamed or left out. Each can be edited and saved as it is; renaming one takes the mark away. An
+  Undo is never refused for a name either: it brings the item back, and both are marked.
+
+### Jump hosts
+
+`jump` holds only an id, and ids are unique only inside a source: a source copied to another folder
+holds the same ones. The file cannot say which source it means either, because a source has no
+identity of its own in the format: the id Asya Connect knows it by is local to each computer, and
+its name and folder differ from user to user. So the id is looked up:
+
+1. in the connection's **own source**: what is there is the jump host;
+2. only if nothing is there, in the user's other sources: when exactly one connection has the id, it
+   is the jump host;
+3. when several have it, none is taken, and the user is asked to choose the jump host again; when
+   none has it, the jump host is **not found**.
+
+A hop's own `jump` is looked up the same way, starting from the source the hop is in. A jump host
+that is not found or not clear is marked on the connections that name it ("no jump host") and stops
+their connecting: it is never skipped, and never replaced by another connection of the same name.
+
+Reasons: a copied source keeps going through its own bastions, not through the original's; a
+shared source can go through a bastion that each user keeps in a source of their own, under the
+same id; and nothing is guessed. Somebody who can write the shared source can add a connection with
+the id of a bastion of the user's, and the shared connections then go through that one. That is
+why the source and the id found are part of what the user approves (see Powers): Asya Connect asks
+again.
 
 ### Tables in other forms
 
@@ -240,21 +295,26 @@ Connect that adds them keeps format 1 readable by this one, through unknown keys
 
 ## Powers
 
-A few settings act on the user's own computer, not only on the server (ARCHITECTURE section
-10.3): `jump`, `ssh.forward_agent`, `ssh.forward_x11`, `ssh.key_file` (with
-`sign_in = "key-file"`), `ssh.proxy_command`, every enabled tunnel, and `rdp.share_folder`,
-`rdp.share_printers`, `rdp.share_smart_cards`, and `vnc.clipboard`. Whoever can write a shared
-source could set them, so **a connection uses its powers only after the user approved them on
-their own computer**. The approval is local state, kept by (source, connection id, digest of
-exactly those settings and of whom they go to), never written to a source. Powers are given to a
-server, so the digest covers the connection's protocol, host, effective port (the protocol's
-default when `port` is absent) and user too, whenever there is at least one power: when any power
-changes, or the same powers point at another server or user, Asya Connect asks again. Until a
-connection's powers are approved its tunnels start only by hand, and nothing else of the list is
-used. The digest is BLAKE2b-256 over a canonical encoding, specified in
+A few settings act on the user's own computer, not only on the server (ARCHITECTURE section 10.3):
+`jump`, `ssh.forward_agent`, `ssh.forward_x11`, `ssh.key_file` (with `sign_in = "key-file"`),
+`ssh.proxy_command`, the four host-key keys (`ssh.host_key_alias` lets another host's saved key
+vouch for this server; `ssh.user_known_hosts`, `ssh.global_known_hosts` and `ssh.revoked_host_keys`
+decide which keys are trusted), every enabled tunnel, and `rdp.share_folder`, `rdp.share_printers`,
+`rdp.share_smart_cards`, and `vnc.clipboard`. Whoever can write a shared source could set them, so
+**a connection uses its powers only after the user approved them on their own computer**. The
+approval is local state, kept by (source, connection id, digest of exactly those settings and of
+whom they go to), never written to a source. Powers are given to a server, so the digest covers the
+connection's protocol, host, effective port (the protocol's default when `port` is absent) and user
+too, whenever there is at least one power. For `jump` it covers the whole route as it is found now
+(see Jump hosts): of each hop the source and the id, its host, port and user, and its host-key
+keys; what else a hop may do here is approved for the hop itself. When any power changes, the same
+powers point at another server or user, or a jump host is now another connection or elsewhere, Asya
+Connect asks again. Until a connection's powers are approved its tunnels start only by hand, and
+nothing else of the list is used. The digest is BLAKE2b-256 over a canonical encoding, specified in
 `crates/model/src/powers.rs`: it does not change with key order, comments, tunnel order, ids or
-descriptions, or the case of a host name, and changes with any change to a power or to whom they
-go. A host name's final dot counts (`db` and `db.` are different names under search domains).
+descriptions, or the case of a host name or an alias, and changes with any change to a power or to
+whom they go. A host name's final dot counts (`db` and `db.` are different names under search
+domains).
 
 When a `proxy_command` is run (M3), an expanded value can never become shell syntax
 (CVE-2023-51385): the command is split into words and run without a shell, each `%h`, `%p`,
@@ -262,7 +322,7 @@ When a `proxy_command` is run (M3), an expanded value can never become shell syn
 a shell gives meaning to is refused, as OpenSSH 9.6 and later do.
 
 A key file named here is read only as a regular file of bounded size, opened non-blocking, so a
-FIFO or a device put at its path cannot stall Asya Connect.
+FIFO or a device put at its path cannot stall Asya Connect. The same holds for the host-key files.
 
 ## Unknown keys
 
@@ -277,7 +337,8 @@ double quotes, as TOML writes it, unless it is made only of ASCII letters, digit
 (`ssh."a.b"` is one key named `a.b`; `ssh.a.b` would be two).
 
 A rewrite changes only the keys it knows: an unchanged value stays byte for byte as written
-(including its formatting and the comment after it), a changed value keeps the comment after it,
+(including its formatting and the comment after it), a changed value keeps the comment after it
+(a changed list is written on one line, without the comments inside it),
 and a key that no longer applies (a `credential` after `sign_in` changed) is removed. Saving a
 connection that did not change writes nothing at all.
 
@@ -300,6 +361,7 @@ source can read it. Its value is never shown.
 | Entries looked at (of any kind) | 1,000,000 per source | the rest of the source is not read |
 | String values | as each key says above | the file is not read |
 | Tunnels | 32 per connection | the file is not read |
+| Host-key files | 32 per list, 2,048 characters in all three together | the file is not read |
 | TOML nesting | the parser's limit (`toml_edit`, bounded by default) | the file is not read |
 | A path inside the source | 4,096 bytes | what the folder holds is not read |
 | Problems reported | 1,000 per refresh | counted, not listed |
@@ -370,6 +432,9 @@ instead of writing.
   Renaming a folder works the same way (its `folder.toml` first, then the directory).
 - **Moving** an item within a source is a rename (keeping its file name if it is free in the
   target folder). Copying to another source is a new item with a new id.
+- **A name the folder has already** is refused before anything is written (see Names). The check
+  is against what was last read, so it cannot see a name another computer takes in the same
+  moment; both items then stay, marked.
 
 ## Deleting
 
@@ -379,7 +444,8 @@ During those seconds the item is kept **in its own folder under a hidden name**,
 
 - it is gone for everyone at once (hidden names are never read), and nothing was copied: a rename
   in the same folder is atomic and cannot fail for lack of space or cross a file system;
-- **Undo** renames it back (to a free name like it if the old one was taken meanwhile). If a
+- **Undo** renames it back (to a free file name like it if the old one was taken meanwhile; the
+  item's own name stays, see Names). If a
   folder above it was renamed or moved meanwhile, it is found by its hidden name, which is
   unique (it carries a UUID), in whichever folder of the source holds it, and comes back there.
   Undo of several deletes brings the newest back first, so a folder deleted after an item in it

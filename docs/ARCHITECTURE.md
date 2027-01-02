@@ -414,14 +414,30 @@ per-user overrides in local state, so one person's choices never change a team's
   in both or in neither; the user is told to try again.
 - **Names** (2026-12-22): a name is used once per folder (connections and folders together) and
   once among the sources, compared after NFC normalisation under Unicode's full, locale-free
-  case folding; Asya Connect writes names in NFC. Imports add " (2)" to a colliding name. A
-  duplicate someone else wrote into a shared folder is loaded, marked and left to the user to
-  rename, never refused or renamed silently (DESIGN "Names").
+  case folding; Asya Connect writes names in NFC. New, rename and move refuse a taken name; a
+  duplicate is "(copy)", "(copy 2)"…; imports add " (2)" to a colliding name. One
+  implementation, `crates/model/src/names.rs`, with the folding and the character tables at one
+  Unicode version (18.0). A duplicate someone else wrote into a shared folder is loaded, marked
+  and left to the user to rename, never refused or renamed silently (DESIGN "Names").
 - **A source is known by a local id** (UUID v7, in the settings with its folder and name), not
   by its path, so local state keyed by (source, id) survives moving the source (2026-12-22).
   Adding a folder that is already a source, inside one or holding one is refused. Moving a
   source copies everything to an empty folder, verifies each copy by content, then switches;
   the old folder is never deleted by Asya Connect (DESIGN "Adding and moving a source").
+- **A jump names an id, looked up in its own source first** (2027-01-02). Ids are unique only
+  inside a source, and a file cannot name a source: its id is local to each computer, its name and
+  folder differ per user. So a jump means the connection with that id in the connection's own
+  source; only if there is none, the one in the user's other sources, when exactly one has it;
+  several are ambiguous and none is taken. Reasons: a copied source keeps using its own bastions, a
+  shared source can go through a bastion each user keeps themselves, and nothing is guessed. What
+  was found, (source, id) of every hop with its host, port, user and host-key settings, is part of
+  the powers digest (10.3), so a planted connection with a bastion's id, or a hop that moved, asks
+  again. `ConnectionIndex` (`crates/model/src/jump.rs`) resolves, walks the route and answers which
+  connections use an item as their jump host (format: `docs/source-format.md` "Jump hosts").
+- **The SSH host-key settings are connection fields** (2027-01-02): `HostKeyAlias`,
+  `UserKnownHostsFile`, `GlobalKnownHostsFile` and `RevokedHostKeys`, of the connection and, as each
+  jump host is a connection, of every hop. Leaving an alias out of an import would show a false
+  "key changed". All four are powers.
 - **A jump host that is not found** (moved to another source, deleted, changed by someone else)
   is reported on every connection that names it and stops their connecting at that step; a jump
   is never skipped and never resolved to another connection of the same name (2026-12-22).
@@ -472,7 +488,7 @@ they open no file, reach no network, log nothing and run nothing.
 
 | Format | Read | Not read (the import says so) |
 | --- | --- | --- |
-| `~/.ssh/config` | every concrete `Host` name, resolved by `crates/ssh-config` as `ssh` would: `HostName`, `Port`, `User` (empty when it is the local user), the first `IdentityFile` by path (home written `~/`), `ProxyJump` and `ProxyCommand` | patterns; the keywords `crates/ssh-config` reads but does not carry (`NOT_CARRIED`: agent and X11 forwarding, forwardings, algorithms…); the host-key settings (`HostKeyAlias`, known-hosts files, `RevokedHostKeys`: ROADMAP M2); unevaluated `Match` criteria, which are listed |
+| `~/.ssh/config` | every concrete `Host` name, resolved by `crates/ssh-config` as `ssh` would: `HostName`, `Port`, `User` (empty when it is the local user), the first `IdentityFile` by path (home written `~/`), `ProxyJump`, `ProxyCommand`, and the host-key settings (`HostKeyAlias`, the known-hosts files, `RevokedHostKeys`) | patterns; the keywords `crates/ssh-config` reads but does not carry (`NOT_CARRIED`: agent and X11 forwarding, forwardings, algorithms…); a host-key setting a connection cannot hold; unevaluated `Match` criteria, which are listed |
 | `.rdp` (one connection per file, named after it) | UTF-16LE with its byte order mark, or UTF-8; `full address`, `alternate full address`, `server port`, `username`, `domain`, the gateway (`gatewayusagemethod` 1, or 2 always used), the screen, `use multimon`, clipboard, sound, printers, smart cards, drives as a chosen folder | `password 51` (DPAPI, one Windows account), commands and RemoteApp, the redirections Asya Connect lacks, unknown settings (each listed), display and performance settings (one note); a signature is not checked |
 | Remmina `.remmina` (one connection per file) and `remmina.pref` | SSH, SFTP (as SSH), RDP, VNC; `group` as folders; SSH sign-in (password, identity file with passphrase, agent); the SSH tunnel as a jump host shared by the profiles that use it; RDP and VNC settings; passwords (3DES-CBC under `remmina.pref`'s `secret`) | SPICE, X2Go, web, commands, local sockets (`unix://`); passwords kept in the desktop keyring (`.`) |
 | mRemoteNG `confCons.xml`, format 2.6 to 2.9 (mRemoteNG 1.75 and later) | folders, RDP, VNC and SSH-2 connections, inheritance, `SSHTunnelConnectionName` as the jump host; passwords (AES-256-GCM, PBKDF2-HMAC-SHA1) under mRemoteNG's built-in password or the user's; full-file encryption with the user's password | Telnet, rlogin, raw, SSH-1, web, PowerShell and the other protocols; passwords under a Windows (DPAPI) key, Twofish, Serpent, CCM, EAX, or the encryption of files older than 2.6 (the connections are imported without them) |
@@ -517,11 +533,8 @@ they open no file, reach no network, log nothing and run nothing.
   (`NFD(fold(NFD(x)))`, full case folding without the Turkic mappings), written in NFC; a name
   taken in the import gets " (2)", " (3)"…, and `Import::place_into` does the same against the
   folder the import goes into. `Import::skip_present` leaves out connections Asya Connect has (same
-  protocol, host, port and user) and points jump hosts at them. The comparison lives in
-  `crates/import/src/names.rs` with its folding table generated from `CaseFolding.txt` at the
-  Unicode version of `unicode-normalization` (18.0, checked by a test); it moves to
-  `crates/model` when rename, move and copy follow the rule (ROADMAP M2), and the model's own
-  character tables (Unicode 16) move to the same version then.
+  protocol, host, port and user) and points jump hosts at them. The comparison is the
+  model's (3.1, "Names").
 - **The import helper** (2.3) runs these readers. Planned messages, in `crates/ipc` beside the
   vault-client role (`ImportRequest`, `ImportAnswer`):
   - main → helper: one request naming the format, the files' names and, for `ssh_config`, the
@@ -748,8 +761,8 @@ that Asya Connect does not carry (`SendEnv`, `SetEnv`, `RemoteCommand`, forwardi
 `ProxyCommand` and `Match exec` run only after the user approved that exact command on this
 computer, whether it comes from `~/.ssh/config`, an import or a shared source; the approval is
 local state keyed by the source, the connection and a digest of the command, and any change asks
-again (10.3). `HostKeyAlias`, the known-hosts and revocation file options and every expansion are
-powers too: an alias makes another host's saved key vouch for this server, so the host-key
+again (10.3). `HostKeyAlias`, the known-hosts and revocation file options (fields of the
+connection since 2027-01-02) and every expansion are powers too: an alias makes another host's saved key vouch for this server, so the host-key
 screens show the alias next to the real host.
 
 russh had 40 GitHub advisories, 36 of them in 2026, found by audits: exact version pins,
@@ -1546,7 +1559,7 @@ nothing in `crates/` depends on the interface toolkit).
 | A server or network attacker impersonates a host | host keys and certificates checked against our stores, no way to switch the check off; a changed key cannot be accepted in one click (DESIGN principle 6) |
 | Terminal output acts outside the screen | dangerous sequences off or filtered (untrusted-remote skill): no clipboard write by default, no reports that echo input, links only on click |
 | A shared source or import carries a command | nothing in a source or import runs by itself; a command such as `ProxyCommand` runs only after the user approved that exact command on this computer |
-| A shared source turns on settings that act on the user's computer (2026-12-22, from the review of `crates/sources`) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, a jump host that is one of the user's own connections, RDP printer and smart card sharing, and commands are **powers**: a connection from a shared source uses them only after the user approved them locally, keyed by (source, connection id, digest of exactly those settings) and asked again whenever the digest changes; until then its tunnels start by hand. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
+| A shared source turns on settings that act on the user's computer (2026-12-22, from the review of `crates/sources`) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP printer and smart card sharing, and commands are **powers**: a connection from a shared source uses them only after the user approved them locally, keyed by (source, connection id, digest of exactly those settings) and asked again whenever the digest changes; until then its tunnels start by hand. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
 | A shared source names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a shared connection uses a credential name with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |

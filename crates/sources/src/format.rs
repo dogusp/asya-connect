@@ -12,11 +12,12 @@ use std::str::FromStr;
 
 use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, FieldProblem, Folder,
-    FolderId, Forward, Host, KeyPath as KeyFilePath, Name, Notes, Port, Protocol, ProxyCommand,
-    RdpGateway, RdpScreen, RdpSettings, RdpShare, ScreenSize, Settings, SshSettings, SshSignIn,
-    Tunnel, TunnelId, TunnelStart, UserName, VaultRole, VncSettings,
+    FolderId, Forward, Host, HostKeyAlias, HostKeyFile, HostKeySettings, KeyPath as KeyFilePath,
+    Name, Notes, Port, Protocol, ProxyCommand, RdpGateway, RdpScreen, RdpSettings, RdpShare,
+    ScreenSize, Settings, SshSettings, SshSignIn, Tunnel, TunnelId, TunnelStart, UserName,
+    VaultRole, VncSettings,
 };
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::error::{FileError, FileWarning, KeyPath};
 
@@ -53,6 +54,10 @@ const SSH_KEYS: &[&str] = &[
     "forward_agent",
     "forward_x11",
     "proxy_command",
+    "host_key_alias",
+    "user_known_hosts",
+    "global_known_hosts",
+    "revoked_host_keys",
     "tunnels",
 ];
 const TUNNEL_KEYS: &[&str] = &[
@@ -497,6 +502,32 @@ impl<'t> Reader<'t> {
         }
     }
 
+    /// The files of a list of paths; `None` when the key is absent, which is not an empty list.
+    fn files(&self, key: &str) -> Result<Option<Vec<HostKeyFile>>, FileError> {
+        let path = self.path.child(key);
+        let expected = "a list of paths in quotes";
+        let Some(item) = self.get(key) else {
+            return Ok(None);
+        };
+        let array = item.as_array().ok_or_else(|| FileError::WrongType {
+            key: path.clone(),
+            expected,
+        })?;
+        array
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let key = path.index(i);
+                match value.as_str().map(HostKeyFile::new) {
+                    Some(Ok(file)) => Ok(file),
+                    Some(Err(problem)) => Err(FileError::Invalid { key, problem }),
+                    None => Err(FileError::WrongType { key, expected }),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
     /// The tables of an array of tables (`[[ssh.tunnels]]`) or an array of inline tables.
     fn tables(&self, key: &str) -> Result<Vec<Reader<'t>>, FileError> {
         let path = self.path.child(key);
@@ -568,6 +599,12 @@ fn read_ssh(root: &Reader<'_>, found: &mut Found) -> Result<SshSettings, FileErr
         forward_x11: ssh.bool("forward_x11", false)?,
         tunnels,
         proxy_command,
+        host_keys: HostKeySettings {
+            alias: ssh.optional("host_key_alias", HostKeyAlias::new)?,
+            user_known_hosts: ssh.files("user_known_hosts")?,
+            global_known_hosts: ssh.files("global_known_hosts")?,
+            revoked: ssh.files("revoked_host_keys")?.unwrap_or_default(),
+        },
     })
 }
 
@@ -709,6 +746,9 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::String(_), Value::String(_)) => a.as_str() == b.as_str(),
         (Value::Integer(_), Value::Integer(_)) => a.as_integer() == b.as_integer(),
         (Value::Boolean(_), Value::Boolean(_)) => a.as_bool() == b.as_bool(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same(a, b))
+        }
         _ => false,
     }
 }
@@ -740,6 +780,11 @@ fn set_int(table: &mut Table, key: &str, value: Option<i64>) {
 
 fn set_bool(table: &mut Table, key: &str, value: bool) {
     set(table, key, Some(Value::from(value)));
+}
+
+fn set_files(table: &mut Table, key: &str, files: Option<&[HostKeyFile]>) {
+    let array = files.map(|files| files.iter().map(HostKeyFile::as_str).collect::<Array>());
+    set(table, key, array.map(Value::Array));
 }
 
 /// The table under `key`, made a standard table: an inline one is turned into one (keeping its
@@ -782,6 +827,30 @@ fn write_ssh(ssh: &mut Table, settings: &SshSettings) {
         "proxy_command",
         settings.proxy_command.as_ref().map(ProxyCommand::as_str),
     );
+    let host_keys = &settings.host_keys;
+    set_str(
+        ssh,
+        "host_key_alias",
+        host_keys.alias.as_ref().map(HostKeyAlias::as_str),
+    );
+    set_files(
+        ssh,
+        "user_known_hosts",
+        host_keys.user_known_hosts.as_deref(),
+    );
+    set_files(
+        ssh,
+        "global_known_hosts",
+        host_keys.global_known_hosts.as_deref(),
+    );
+    // No revocation file is the default and is not written, but an empty list that is there
+    // already says the same and stays.
+    let empty_already = ssh
+        .get("revoked_host_keys")
+        .and_then(Item::as_array)
+        .is_some_and(Array::is_empty);
+    let revoked = (!host_keys.revoked.is_empty() || empty_already).then_some(&host_keys.revoked);
+    set_files(ssh, "revoked_host_keys", revoked.map(Vec::as_slice));
     write_tunnels(ssh, &settings.tunnels);
 }
 
@@ -1033,6 +1102,106 @@ enabled = false
         assert_eq!(
             reread.unknown_keys,
             ["colour", "ssh.future_option", "ssh.tunnels[1].priority"]
+        );
+    }
+
+    #[test]
+    fn host_key_settings_are_read_kept_as_written_and_changed_one_by_one() {
+        let text = WEB_01.replacen(
+            "[ssh]\n",
+            r#"[ssh]
+host_key_alias = "web" # behind the load balancer
+user_known_hosts = [
+  "~/.ssh/known_hosts",
+  '/srv/team/known_hosts', # the team's
+]
+global_known_hosts = [] # none
+revoked_host_keys = []
+"#,
+            1,
+        );
+        let parsed = parse_connection(text.as_bytes(), MAX).unwrap();
+        let file = |path: &str| HostKeyFile::new(path).unwrap();
+        let mut c = parsed.value;
+        let host_keys = |c: &mut Connection, edit: &dyn Fn(&mut HostKeySettings)| {
+            let Settings::Ssh(ssh) = &mut c.settings else {
+                unreachable!()
+            };
+            edit(&mut ssh.host_keys);
+            ssh.host_keys.clone()
+        };
+        assert_eq!(
+            host_keys(&mut c, &|_| {}),
+            HostKeySettings {
+                alias: Some(HostKeyAlias::new("web").unwrap()),
+                user_known_hosts: Some(vec![
+                    file("~/.ssh/known_hosts"),
+                    file("/srv/team/known_hosts")
+                ]),
+                global_known_hosts: Some(Vec::new()),
+                revoked: Vec::new(),
+            }
+        );
+        assert!(!parsed.unknown_keys.iter().any(|key| key.contains("host")));
+        assert_eq!(render_connection(&c, Some(&text)), text);
+
+        host_keys(&mut c, &|h| {
+            h.user_known_hosts = None;
+            h.global_known_hosts = Some(vec![file("/etc/ssh/team \"hosts\"")]);
+            h.revoked = vec![file("~/.ssh/revoked"), file("/etc/ssh/revoked")];
+        });
+        let written = render_connection(&c, Some(&text));
+        assert_eq!(parse_connection(written.as_bytes(), MAX).unwrap().value, c);
+        assert!(written.contains("host_key_alias = \"web\" # behind the load balancer\n"));
+        assert!(!written.contains("user_known_hosts"), "{written}");
+        assert!(written.contains("team \"hosts\"") && written.contains("# none\n"));
+        assert!(written.contains(r#"revoked_host_keys = ["~/.ssh/revoked", "/etc/ssh/revoked"]"#));
+    }
+
+    #[test]
+    fn host_key_settings_are_checked() {
+        let read = |line: &str| {
+            let text = WEB_01.replacen("[ssh]\n", &format!("[ssh]\n{line}\n"), 1);
+            parse_connection(text.as_bytes(), MAX).unwrap_err()
+        };
+        let ssh = |key: &str| KeyPath::top("ssh").child(key);
+        assert!(matches!(
+            read("host_key_alias = \"*.example.org\""),
+            FileError::Invalid { key, problem: FieldProblem::InvalidCharacter { .. } }
+                if key == ssh("host_key_alias")
+        ));
+        assert_eq!(
+            read("user_known_hosts = [\"/a\", \"none\"]"),
+            FileError::Invalid {
+                key: ssh("user_known_hosts").index(1),
+                problem: FieldProblem::NotAbsolutePath,
+            }
+        );
+        let expected = "a list of paths in quotes";
+        assert_eq!(
+            read("global_known_hosts = \"/a\""),
+            FileError::WrongType {
+                key: ssh("global_known_hosts"),
+                expected,
+            }
+        );
+        assert_eq!(
+            read("revoked_host_keys = [\"/a\", 1]"),
+            FileError::WrongType {
+                key: ssh("revoked_host_keys").index(1),
+                expected,
+            }
+        );
+        let max = asya_connect_model::MAX_HOST_KEY_FILES;
+        assert_eq!(
+            read(&format!(
+                "revoked_host_keys = [{}]",
+                "\"/a\", ".repeat(max + 1)
+            )),
+            FileError::Check(vec![asya_connect_model::FieldError::new(
+                asya_connect_model::Field::RevokedHostKeys,
+                FieldProblem::TooMany { max },
+            )])
         );
     }
 

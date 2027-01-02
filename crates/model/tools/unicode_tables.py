@@ -3,9 +3,12 @@
 
 The text rules of crates/model (src/text.rs) need a few Unicode properties the Rust standard
 library does not expose. They are generated from the UCD, so the tables say exactly what the
-standard says and can be regenerated for a new Unicode version:
+standard says and can be regenerated for a new Unicode version. They are kept at the version of
+`unicode-normalization` and of the case-folding table (case_folding.py), so one Unicode version
+decides every question about a name; a test (`names::tests::the_tables_and_the_normaliser_agree`)
+fails when they drift apart:
 
-    UCD=https://www.unicode.org/Public/16.0.0/ucd
+    UCD=https://www.unicode.org/Public/18.0.0/ucd
     mkdir ucd && cd ucd
     for f in DerivedCoreProperties.txt PropList.txt extracted/DerivedJoiningType.txt \
              extracted/DerivedCombiningClass.txt extracted/DerivedGeneralCategory.txt \
@@ -21,7 +24,7 @@ https://www.unicode.org/license.txt).
 import os
 import sys
 
-VERSION = "16.0.0"
+VERSION = "18.0.0"
 
 
 def read(path, wanted):
@@ -38,6 +41,15 @@ def read(path, wanted):
             first, _, last = fields[0].partition("..")
             ranges.append((int(first, 16), int(last or first, 16)))
     return merge(ranges)
+
+
+def check_version(path):
+    """Stops unless the file says it is of `VERSION` (emoji-data.txt names major.minor only)."""
+    with open(path, encoding="utf-8") as lines:
+        header = "".join(line for _, line in zip(range(12), lines))
+    short = VERSION.rsplit(".", 1)[0]
+    if f"-{VERSION}.txt" not in header and f"Version: {short}" not in header:
+        raise SystemExit(f"{path} is not of Unicode {VERSION}")
 
 
 def merge(ranges):
@@ -61,6 +73,10 @@ def table(name, doc, ranges):
 def main():
     ucd = sys.argv[1]
     path = lambda name: os.path.join(ucd, name)
+    for name in ("DerivedCoreProperties.txt", "DerivedGeneralCategory.txt",
+                 "DerivedCombiningClass.txt", "DerivedJoiningType.txt", "emoji-data.txt",
+                 "PropList.txt"):
+        check_version(path(name))
     tables = [
         ("DEFAULT_IGNORABLE", "Default_Ignorable_Code_Point (DerivedCoreProperties.txt).",
          read(path("DerivedCoreProperties.txt"), {"Default_Ignorable_Code_Point"})),
@@ -128,6 +144,9 @@ def main():
 //! not be used in advertising or otherwise to promote the sale, use or other
 //! dealings in these Data Files or Software without prior written
 //! authorization of the copyright holder.
+
+/// The Unicode version of the tables.
+pub(crate) const UNICODE_VERSION: (u8, u8, u8) = ({VERSION.replace(".", ", ")});
 
 /// Whether `c` is in one of the sorted, non-overlapping ranges of `table`.
 pub(crate) fn contains(table: &[(u32, u32)], c: char) -> bool {{

@@ -387,32 +387,6 @@ async fn rename_and_duplicate_save_to_the_source() {
     harness.shutdown().await;
 }
 
-#[test]
-fn a_copys_name_fits_and_counts_on() {
-    let none = HashSet::new();
-    let long = Name::new("x".repeat(Name::MAX_CHARS)).unwrap();
-    let copy = copy_name(&long, &none);
-    assert_eq!(copy.as_str().chars().count(), Name::MAX_CHARS);
-    assert!(copy.as_str().ends_with(" (copy)"));
-    let web = Name::new("web-02").unwrap();
-    assert_eq!(copy_name(&web, &none).as_str(), "web-02 (copy)");
-    let taken: HashSet<String> = ["web-02 (copy)".to_owned(), "web-02 (copy 2)".to_owned()]
-        .into_iter()
-        .collect();
-    assert_eq!(copy_name(&web, &taken).as_str(), "web-02 (copy 3)");
-    // A copy of a copy counts on from the original's name.
-    let copy = Name::new("web-02 (copy)").unwrap();
-    assert_eq!(copy_name(&copy, &taken).as_str(), "web-02 (copy 3)");
-    let copy = Name::new("web-02 (copy 2)").unwrap();
-    assert_eq!(copy_name(&copy, &taken).as_str(), "web-02 (copy 3)");
-    // Only our own suffix is taken off.
-    let other = Name::new("web (copy of prod)").unwrap();
-    assert_eq!(
-        copy_name(&other, &none).as_str(),
-        "web (copy of prod) (copy)"
-    );
-}
-
 /// What the tree sends to delete `connection`.
 fn delete_of(connection: &crate::view::snapshot::ConnectionNode) -> DeleteRequest {
     DeleteRequest {

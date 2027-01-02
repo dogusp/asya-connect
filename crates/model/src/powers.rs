@@ -7,7 +7,8 @@
 //!
 //! | Power | What it hands over |
 //! | --- | --- |
-//! | `jump` | a session through one of the user's own connections |
+//! | `jump` | a session through one of the user's own connections, and through its jump hosts |
+//! | `ssh.host_key_alias`, `ssh.user_known_hosts`, `ssh.global_known_hosts`, `ssh.revoked_host_keys` | which keys vouch for the server: an alias lets another host's saved key do it, and a file named by the writer may hold the writer's key or leave a revoked one out |
 //! | `ssh.forward_agent` | the use of the user's SSH keys while the session is open |
 //! | `ssh.forward_x11` | a window on the user's display, and its input |
 //! | `ssh.key_file` (sign in with a key file) | the reading of a file of the user's |
@@ -21,6 +22,15 @@
 //! user), and the digest covers it whenever there is a power: a shared source that keeps the
 //! approved agent forwarding but points the connection at another host asks again.
 //!
+//! A connection names its jump host by an id that is unique only in its source, so what it goes
+//! through depends on the other connections (`crate::jump`). [`Connection::powers`] therefore
+//! takes the [`ConnectionIndex`] and lists the whole route as it is now: each hop's source and
+//! id, where it is, and how its host key is looked up. A hop that starts to mean another
+//! connection, moves to another host or gets another alias is asked about again. What else a hop
+//! does on the user's computer (its key file, its proxy command) is a power of the hop's own,
+//! approved for the hop under its own (source, id): a connection is opened only when it and every
+//! hop of its route are approved or need no approval.
+//!
 //! [`Connection::powers`] lists exactly these. The core (not this crate) uses a connection's
 //! powers only after the user approved them on this computer, keyed by (source, connection id,
 //! [`PowersDigest`]), and asks again whenever the digest changes; until then the connection's
@@ -33,17 +43,26 @@
 //! *mean* and on nothing else: not the order of keys or tunnels in the file, its comments, the
 //! case of a host name, a tunnel's id or description, or any setting that is neither a power nor
 //! says whom the powers go to. Any change to a power, or to whom they go, changes it. The
-//! encoding, version 1:
+//! encoding, version 2:
 //!
-//! - the 15 bytes `asya-connect-powers-v1`;
+//! - the 22 bytes `asya-connect-powers-v2`;
 //! - if there is at least one power, the recipient, in this order: `0x10` and the protocol (one
 //!   byte: `s` SSH, `r` RDP, `v` VNC); `0x11` and the host; `0x12` and the effective port (the
 //!   protocol's default when none is set); `0x13` and the user as text, or `0x14` alone when the
 //!   connection names no user;
 //! - then, in this order, a record for each power that is set: one tag byte, then its value;
-//!   - `0x01` jump: the 16 bytes of the connection id;
+//!   - `0x01` one record per hop of the route, outermost first: the length of the hop's encoding
+//!     (4 bytes, big-endian) and the encoding: the 16 bytes of the source's id, the 16 bytes of
+//!     the connection's id, its recipient as above, and its host-key settings as `0x0B` to
+//!     `0x0E` below;
+//!   - `0x0F` instead, when there is no usable route (a jump host not found, a circle): the 16
+//!     bytes of the connection's own `jump`;
 //!   - `0x02` agent forwarding on; `0x03` X11 forwarding on (no value);
 //!   - `0x04` key file and `0x05` proxy command: the text, as below;
+//!   - `0x0B` host-key alias: text, in ASCII lower case, as OpenSSH looks it up;
+//!   - `0x0C` user known hosts, `0x0D` global known hosts, `0x0E` revoked host keys: how many
+//!     files (4 bytes, big-endian), then each as text, in order; the first two are written when
+//!     set, also with no file, the third when there is a file;
 //!   - `0x06` one record per enabled tunnel, sorted by the bytes of their values: the length of
 //!     the tunnel's encoding (4 bytes, big-endian) and the encoding: its kind (`L` local, `R`
 //!     remote, `S` SOCKS), its start (`W` with the session, `H` by hand), the listening host and
@@ -55,7 +74,7 @@
 //! canonical form (a name in lower case, its final dot kept, since `db` and `db.` are different
 //! names under a resolver's search domains; an address as Rust's standard library writes it; an
 //! IPv6 zone after `%`); a port is 2 bytes, big-endian. Every record is either of fixed size or
-//! carries its length, so no two different sets of powers encode alike.
+//! carries its length or its count, so no two different sets of powers encode alike.
 
 use std::fmt;
 
@@ -63,19 +82,21 @@ use blake2::{Blake2b256, Digest};
 
 use crate::connection::{Connection, Forward, Protocol, Settings, SshSignIn, Tunnel, TunnelStart};
 use crate::host::{Endpoint, Host, Port};
-use crate::id::{ConnectionId, TunnelId};
-use crate::text::{KeyPath, ProxyCommand, UserName};
+use crate::host_keys::HostKeySettings;
+use crate::id::{ConnectionId, SourceId, TunnelId};
+use crate::jump::{ConnectionIndex, ConnectionRef, JumpError};
+use crate::text::{HostKeyFile, KeyPath, ProxyCommand, UserName};
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
-const DOMAIN: &[u8] = b"asya-connect-powers-v1";
+const DOMAIN: &[u8] = b"asya-connect-powers-v2";
 
 /// The power-bearing settings of one connection (the module's table).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Powers {
     /// Whom the powers go to.
     pub recipient: Recipient,
-    /// The connection it goes through.
-    pub jump: Option<ConnectionId>,
+    /// What it goes through.
+    pub jump: Option<JumpPower>,
     /// SSH agent forwarding.
     pub forward_agent: bool,
     /// X11 forwarding.
@@ -84,6 +105,8 @@ pub struct Powers {
     pub key_file: Option<KeyPath>,
     /// The command it connects through.
     pub proxy_command: Option<ProxyCommand>,
+    /// How its host key is looked up, where that differs from OpenSSH's defaults.
+    pub host_keys: HostKeySettings,
     /// Its enabled tunnels, in the editor's order (a disabled tunnel never starts).
     pub tunnels: Vec<TunnelPower>,
     /// RDP: a folder shared with the remote computer.
@@ -94,6 +117,44 @@ pub struct Powers {
     pub share_smart_cards: bool,
     /// VNC: the clipboard.
     pub vnc_clipboard: bool,
+}
+
+/// What a connection goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpPower {
+    /// Its jump hosts, outermost first; never empty.
+    Through(Vec<HopPower>),
+    /// Its jump host cannot be used now, so neither can the connection; it is never opened
+    /// without it.
+    Unusable {
+        /// The id it names.
+        jump: ConnectionId,
+        /// Why; not part of the digest.
+        error: JumpError,
+    },
+}
+
+/// One jump host of a route, as a power of the connection that goes through it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopPower {
+    /// Which connection it is.
+    pub connection: ConnectionRef,
+    /// Where it is, and as whom the user signs in there.
+    pub recipient: Recipient,
+    /// How its host key is looked up.
+    pub host_keys: HostKeySettings,
+}
+
+impl HopPower {
+    /// The canonical encoding of the module's documentation.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(self.connection.source.as_uuid().as_bytes());
+        out.extend_from_slice(self.connection.id.as_uuid().as_bytes());
+        self.recipient.encode(&mut out);
+        push_host_keys(&mut out, &self.host_keys);
+        out
+    }
 }
 
 /// The server a connection's powers are given to.
@@ -107,6 +168,38 @@ pub struct Recipient {
     pub port: Port,
     /// The user it signs in as, if the connection names one.
     pub user: Option<UserName>,
+}
+
+impl Recipient {
+    fn of(connection: &Connection) -> Self {
+        Self {
+            protocol: connection.protocol(),
+            host: connection.host.clone(),
+            port: connection.effective_port(),
+            user: connection.user.clone(),
+        }
+    }
+
+    /// The canonical encoding of the module's documentation.
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(0x10);
+        out.push(match self.protocol {
+            Protocol::Ssh => b's',
+            Protocol::Rdp => b'r',
+            Protocol::Vnc => b'v',
+        });
+        out.push(0x11);
+        push_text(out, &canonical_host(&self.host));
+        out.push(0x12);
+        out.extend_from_slice(&self.port.get().to_be_bytes());
+        match &self.user {
+            Some(user) => {
+                out.push(0x13);
+                push_text(out, user.as_str());
+            }
+            None => out.push(0x14),
+        }
+    }
 }
 
 /// One enabled tunnel, as a power.
@@ -185,6 +278,7 @@ impl Powers {
             && !self.forward_x11
             && self.key_file.is_none()
             && self.proxy_command.is_none()
+            && self.host_keys.is_default()
             && self.tunnels.is_empty()
             && !self.share_folder
             && !self.share_printers
@@ -197,28 +291,22 @@ impl Powers {
     pub fn digest(&self) -> PowersDigest {
         let mut out = DOMAIN.to_vec();
         if !self.is_empty() {
-            let recipient = &self.recipient;
-            out.push(0x10);
-            out.push(match recipient.protocol {
-                Protocol::Ssh => b's',
-                Protocol::Rdp => b'r',
-                Protocol::Vnc => b'v',
-            });
-            out.push(0x11);
-            push_text(&mut out, &canonical_host(&recipient.host));
-            out.push(0x12);
-            out.extend_from_slice(&recipient.port.get().to_be_bytes());
-            match &recipient.user {
-                Some(user) => {
-                    out.push(0x13);
-                    push_text(&mut out, user.as_str());
-                }
-                None => out.push(0x14),
-            }
+            self.recipient.encode(&mut out);
         }
-        if let Some(jump) = self.jump {
-            out.push(0x01);
-            out.extend_from_slice(jump.as_uuid().as_bytes());
+        match &self.jump {
+            Some(JumpPower::Through(hops)) => {
+                for hop in hops {
+                    out.push(0x01);
+                    let hop = hop.encode();
+                    push_len(&mut out, hop.len());
+                    out.extend_from_slice(&hop);
+                }
+            }
+            Some(JumpPower::Unusable { jump, .. }) => {
+                out.push(0x0F);
+                out.extend_from_slice(jump.as_uuid().as_bytes());
+            }
+            None => {}
         }
         if self.forward_agent {
             out.push(0x02);
@@ -234,6 +322,7 @@ impl Powers {
             out.push(0x05);
             push_text(&mut out, command.as_str());
         }
+        push_host_keys(&mut out, &self.host_keys);
         let mut tunnels: Vec<Vec<u8>> = self.tunnels.iter().map(TunnelPower::encode).collect();
         tunnels.sort();
         for tunnel in tunnels {
@@ -255,16 +344,38 @@ impl Powers {
     }
 }
 
+/// The host-key settings that are set, as the module's documentation says.
+fn push_host_keys(out: &mut Vec<u8>, host_keys: &HostKeySettings) {
+    if let Some(alias) = &host_keys.alias {
+        out.push(0x0B);
+        push_text(out, &alias.as_str().to_ascii_lowercase());
+    }
+    let revoked = (!host_keys.revoked.is_empty()).then_some(&host_keys.revoked);
+    let lists: [(u8, Option<&Vec<HostKeyFile>>); 3] = [
+        (0x0C, host_keys.user_known_hosts.as_ref()),
+        (0x0D, host_keys.global_known_hosts.as_ref()),
+        (0x0E, revoked),
+    ];
+    for (tag, files) in lists {
+        let Some(files) = files else { continue };
+        out.push(tag);
+        push_len(out, files.len());
+        for file in files {
+            push_text(out, file.as_str());
+        }
+    }
+}
+
 /// Text: its length, then its bytes.
 fn push_text(out: &mut Vec<u8>, text: &str) {
     push_len(out, text.len());
     out.extend_from_slice(text.as_bytes());
 }
 
-/// A length, 4 bytes big-endian. Every length written here is a few KiB at most (the longest
-/// text is 1,024 characters, at most 4 KiB of UTF-8, and a tunnel's encoding holds two hosts and
-/// two ports), so it always fits; the saturating conversion only keeps this function free of a
-/// panic.
+/// A length, 4 bytes big-endian. Every length written here is far below 4 GiB (the longest text is
+/// 1,024 characters, at most 4 KiB of UTF-8; a tunnel's encoding holds two hosts and two ports, a
+/// hop's a host, a user and at most three lists of 32 paths), so it always fits; the saturating
+/// conversion only keeps this function free of a panic.
 fn push_len(out: &mut Vec<u8>, len: usize) {
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
@@ -312,20 +423,34 @@ impl fmt::Debug for PowersDigest {
 }
 
 impl Connection {
-    /// The settings of this connection that act on the user's computer (the module's table).
-    pub fn powers(&self) -> Powers {
+    /// The settings of this connection of `source` that act on the user's computer (the module's
+    /// table); `index` holds the connections of every open source, for the jump hosts.
+    pub fn powers(&self, source: SourceId, index: &ConnectionIndex<'_>) -> Powers {
+        let jump = self.jump.map(|jump| match index.route(source, self) {
+            Ok(route) => JumpPower::Through(
+                route
+                    .into_iter()
+                    .map(|hop| HopPower {
+                        connection: hop.at,
+                        recipient: Recipient::of(hop.connection),
+                        host_keys: match &hop.connection.settings {
+                            Settings::Ssh(ssh) => ssh.host_keys.clone(),
+                            // A hop is always SSH: the route refuses every other.
+                            Settings::Rdp(_) | Settings::Vnc(_) => HostKeySettings::default(),
+                        },
+                    })
+                    .collect(),
+            ),
+            Err(error) => JumpPower::Unusable { jump, error },
+        });
         let mut powers = Powers {
-            recipient: Recipient {
-                protocol: self.protocol(),
-                host: self.host.clone(),
-                port: self.effective_port(),
-                user: self.user.clone(),
-            },
-            jump: self.jump,
+            recipient: Recipient::of(self),
+            jump,
             forward_agent: false,
             forward_x11: false,
             key_file: None,
             proxy_command: None,
+            host_keys: HostKeySettings::default(),
             tunnels: Vec::new(),
             share_folder: false,
             share_printers: false,
@@ -340,6 +465,7 @@ impl Connection {
                     powers.key_file = Some(path.clone());
                 }
                 powers.proxy_command = ssh.proxy_command.clone();
+                powers.host_keys = ssh.host_keys.clone();
                 powers.tunnels = ssh
                     .tunnels
                     .iter()
@@ -362,7 +488,23 @@ impl Connection {
 mod tests {
     use super::*;
     use crate::connection::{Protocol, RdpSettings};
-    use crate::text::{Description, Name};
+    use crate::text::{Description, HostKeyAlias, Name};
+
+    /// The powers of a connection whose jump host, if any, is in no source.
+    fn alone(c: &Connection) -> Powers {
+        c.powers(source(1), &ConnectionIndex::default())
+    }
+
+    fn source(n: u8) -> SourceId {
+        SourceId::parse(&format!("0193b2c4-0000-7000-8000-0000000000{n:02x}")).unwrap()
+    }
+
+    fn files(paths: &[&str]) -> Vec<HostKeyFile> {
+        paths
+            .iter()
+            .map(|p| HostKeyFile::new(*p).unwrap())
+            .collect()
+    }
 
     fn ssh() -> Connection {
         Connection::new(
@@ -428,27 +570,27 @@ mod tests {
 
     #[test]
     fn a_plain_connection_has_no_powers() {
-        assert!(ssh().powers().is_empty());
+        assert!(alone(&ssh()).is_empty());
         let mut c = ssh();
         ssh_mut(&mut c).sign_in = SshSignIn::Agent;
-        assert!(c.powers().is_empty());
+        assert!(alone(&c).is_empty());
         let mut rdp = Connection::new(
             Name::new("desk").unwrap(),
             Host::parse("192.0.2.10").unwrap(),
             Protocol::Rdp,
         );
         // Clipboard and sound are shared by default and are not powers.
-        assert!(rdp.powers().is_empty());
+        assert!(alone(&rdp).is_empty());
         if let Settings::Rdp(RdpSettings { share, .. }) = &mut rdp.settings {
             share.printers = true;
         }
-        assert!(rdp.powers().share_printers && !rdp.powers().is_empty());
+        assert!(alone(&rdp).share_printers && !alone(&rdp).is_empty());
     }
 
     #[test]
     fn every_power_is_listed_and_disabled_tunnels_are_not() {
         let mut c = powerful();
-        let powers = c.powers();
+        let powers = alone(&c);
         assert!(powers.jump.is_some() && powers.forward_agent && powers.forward_x11);
         assert!(powers.key_file.is_some() && powers.proxy_command.is_some());
         let reach: Vec<_> = powers.tunnels.iter().map(TunnelPower::reach).collect();
@@ -461,13 +603,13 @@ mod tests {
             ]
         );
         ssh_mut(&mut c).tunnels[1].enabled = false;
-        assert_eq!(c.powers().tunnels.len(), 2);
+        assert_eq!(alone(&c).tunnels.len(), 2);
     }
 
     #[test]
     fn the_digest_ignores_what_is_not_a_power() {
         let c = powerful();
-        let digest = c.powers().digest();
+        let digest = alone(&c).digest();
         let mut same = c.clone();
         same.name = Name::new("renamed").unwrap();
         same.host = Host::parse("Web-01.EXAMPLE.org").unwrap();
@@ -487,13 +629,13 @@ mod tests {
         let mut off = tunnel("0.0.0.0", 2222, Forward::Socks);
         off.enabled = false;
         s.tunnels.push(off);
-        assert_eq!(same.powers().digest(), digest);
+        assert_eq!(alone(&same).digest(), digest);
     }
 
     #[test]
     fn any_change_of_a_power_changes_the_digest() {
         let base = powerful();
-        let digest = base.powers().digest();
+        let digest = alone(&base).digest();
         type Edit = Box<dyn Fn(&mut Connection)>;
         let changes: Vec<Edit> = vec![
             Box::new(|c| c.jump = None),
@@ -529,6 +671,17 @@ mod tests {
             Box::new(|c| {
                 c.settings = Settings::Rdp(RdpSettings::default());
             }),
+            // How the host key is looked up; no file at all is not the default files.
+            Box::new(|c| {
+                ssh_mut(c).host_keys.alias = Some(HostKeyAlias::new("bastion").unwrap());
+            }),
+            Box::new(|c| ssh_mut(c).host_keys.user_known_hosts = Some(Vec::new())),
+            Box::new(|c| ssh_mut(c).host_keys.user_known_hosts = Some(files(&["/a"]))),
+            Box::new(|c| ssh_mut(c).host_keys.user_known_hosts = Some(files(&["/a", "/b"]))),
+            Box::new(|c| ssh_mut(c).host_keys.user_known_hosts = Some(files(&["/b", "/a"]))),
+            Box::new(|c| ssh_mut(c).host_keys.global_known_hosts = Some(Vec::new())),
+            Box::new(|c| ssh_mut(c).host_keys.global_known_hosts = Some(files(&["/a"]))),
+            Box::new(|c| ssh_mut(c).host_keys.revoked = files(&["/a"])),
             // Whom the powers go to.
             Box::new(|c| c.host = Host::parse("attacker.example.net").unwrap()),
             Box::new(|c| c.port = Some(Port::new(2222).unwrap())),
@@ -544,7 +697,7 @@ mod tests {
         for (index, change) in changes.iter().enumerate() {
             let mut c = base.clone();
             change(&mut c);
-            let changed = c.powers().digest();
+            let changed = alone(&c).digest();
             // Tunnel 1 is already SOCKS: that change is no change.
             if index == 14 {
                 assert_eq!(changed, digest);
@@ -558,7 +711,7 @@ mod tests {
             Host::parse("192.0.2.10").unwrap(),
             Protocol::Rdp,
         );
-        let mut digests = vec![rdp.powers().digest()];
+        let mut digests = vec![alone(&rdp).digest()];
         for flip in 0..3 {
             if let Settings::Rdp(RdpSettings { share, .. }) = &mut rdp.settings {
                 match flip {
@@ -567,25 +720,126 @@ mod tests {
                     _ => share.smart_cards = true,
                 }
             }
-            let digest = rdp.powers().digest();
+            let digest = alone(&rdp).digest();
             assert!(!digests.contains(&digest));
             digests.push(digest);
         }
     }
 
     #[test]
+    fn host_key_settings_are_powers_and_the_alias_is_without_case() {
+        let mut c = ssh();
+        ssh_mut(&mut c).host_keys.alias = Some(HostKeyAlias::new("Bastion").unwrap());
+        assert!(!alone(&c).is_empty(), "an alias alone needs approval");
+        let digest = alone(&c).digest();
+        ssh_mut(&mut c).host_keys.alias = Some(HostKeyAlias::new("bastion").unwrap());
+        assert_eq!(alone(&c).digest(), digest);
+    }
+
+    #[test]
+    fn the_digest_covers_the_route_as_it_is_found_now() {
+        let (team, other) = (source(1), source(2));
+        let outer = ssh();
+        let mut bastion = ssh();
+        bastion.jump = Some(outer.id);
+        let mut web = ssh();
+        web.jump = Some(bastion.id);
+        let digest = |hops: &[(SourceId, &Connection)]| {
+            let index = ConnectionIndex::new(hops.iter().copied());
+            web.powers(team, &index).digest()
+        };
+        let approved = digest(&[(other, &outer), (other, &bastion)]);
+
+        // What does not change the route changes nothing.
+        let mut renamed = bastion.clone();
+        renamed.name = Name::new("renamed").unwrap();
+        ssh_mut(&mut renamed).sign_in = SshSignIn::Agent;
+        let unrelated = ssh();
+        assert_eq!(
+            digest(&[(other, &outer), (other, &renamed), (team, &unrelated)]),
+            approved
+        );
+
+        // Somebody adds a connection with the jump host's id to the shared source: the jump host
+        // is now that one, and the user is asked again. Even when it is the same in all but the
+        // source.
+        let mut seen = vec![approved];
+        let mut differs = |digest: PowersDigest, what: &str| {
+            assert!(!seen.contains(&digest), "{what}");
+            seen.push(digest);
+        };
+        differs(
+            digest(&[(other, &outer), (other, &bastion), (team, &bastion)]),
+            "the same connection in another source",
+        );
+        // A hop that is somewhere else, signs in as somebody else or is vouched for otherwise;
+        // the outer one as well as the next.
+        let edits: [(&str, fn(&mut Connection)); 4] = [
+            ("host", |c| c.host = Host::parse("192.0.2.99").unwrap()),
+            ("port", |c| c.port = Some(Port::new(2222).unwrap())),
+            ("user", |c| c.user = Some(UserName::new("root").unwrap())),
+            ("alias", |c| {
+                ssh_mut(c).host_keys.alias = Some(HostKeyAlias::new("web").unwrap());
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut changed = bastion.clone();
+            edit(&mut changed);
+            differs(digest(&[(other, &outer), (other, &changed)]), what);
+            let mut changed = outer.clone();
+            edit(&mut changed);
+            differs(digest(&[(other, &changed), (other, &bastion)]), what);
+        }
+        // One hop less, and a route that cannot be used.
+        let mut direct = bastion.clone();
+        direct.jump = None;
+        differs(digest(&[(other, &direct)]), "one hop less");
+        differs(digest(&[(other, &bastion)]), "the outer hop is missing");
+        // Why it cannot be used is for the user to read, not a power.
+        let index = ConnectionIndex::new([(other, &bastion)]);
+        let powers = web.powers(team, &index);
+        assert_eq!(
+            powers.jump,
+            Some(JumpPower::Unusable {
+                jump: bastion.id,
+                error: JumpError::Missing(outer.id)
+            })
+        );
+        assert_eq!(digest(&[]), powers.digest());
+        assert!(!powers.is_empty());
+    }
+
+    #[test]
+    fn an_alias_of_the_last_hop_is_not_one_of_the_connection() {
+        let set = |c: &mut Connection| {
+            ssh_mut(c).host_keys.alias = Some(HostKeyAlias::new("a").unwrap());
+        };
+        let bastion = ssh();
+        let mut web = ssh();
+        web.jump = Some(bastion.id);
+        let (mut bastion_with, mut web_with) = (bastion.clone(), web.clone());
+        set(&mut bastion_with);
+        set(&mut web_with);
+        let digest = |web: &Connection, bastion: &Connection| {
+            web.powers(source(1), &ConnectionIndex::new([(source(1), bastion)]))
+                .digest()
+        };
+        assert_ne!(digest(&web_with, &bastion), digest(&web, &bastion_with));
+    }
+
+    #[test]
     fn the_recipient_counts_only_when_there_are_powers() {
         let mut c = ssh();
-        let empty = c.powers().digest();
+        let empty = alone(&c).digest();
         c.host = Host::parse("other.example.org").unwrap();
-        assert!(c.powers().is_empty());
-        assert_eq!(c.powers().digest(), empty);
+        assert!(alone(&c).is_empty());
+        assert_eq!(alone(&c).digest(), empty);
         ssh_mut(&mut c).forward_agent = true;
-        let approved = c.powers().digest();
-        assert_eq!(c.powers().recipient.port, Port::SSH);
+        let approved = alone(&c).digest();
+        assert_eq!(alone(&c).recipient.port, Port::SSH);
         // The approved agent forwarding, pointed at another server, is asked again.
         c.host = Host::parse("attacker.example.net").unwrap();
-        assert_ne!(c.powers().digest(), approved);
+        assert_ne!(alone(&c).digest(), approved);
     }
 
     #[test]
@@ -595,13 +849,13 @@ mod tests {
             Host::parse("192.0.2.20").unwrap(),
             Protocol::Vnc,
         );
-        assert!(vnc.powers().is_empty());
-        let before = vnc.powers().digest();
+        assert!(alone(&vnc).is_empty());
+        let before = alone(&vnc).digest();
         if let Settings::Vnc(settings) = &mut vnc.settings {
             settings.clipboard = true;
         }
-        assert!(vnc.powers().vnc_clipboard && !vnc.powers().is_empty());
-        assert_ne!(vnc.powers().digest(), before);
+        assert!(alone(&vnc).vnc_clipboard && !alone(&vnc).is_empty());
+        assert_ne!(alone(&vnc).digest(), before);
     }
 
     #[test]
@@ -609,10 +863,23 @@ mod tests {
         // The encoding is a contract with approvals kept on disk: this value may only change
         // with a new version of the encoding.
         let mut c = ssh();
-        c.jump = Some(ConnectionId::parse("0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0d").unwrap());
+        let mut bastion = ssh();
+        bastion.id = ConnectionId::parse("0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0d").unwrap();
+        bastion.host = Host::parse("192.0.2.1").unwrap();
+        bastion.port = Some(Port::new(2222).unwrap());
+        bastion.user = Some(UserName::new("ops").unwrap());
+        ssh_mut(&mut bastion).host_keys.global_known_hosts = Some(files(&["/etc/hosts_a"]));
+        c.jump = Some(bastion.id);
+        let index = ConnectionIndex::new([(source(2), &bastion)]);
         ssh_mut(&mut c).forward_agent = true;
+        ssh_mut(&mut c).host_keys = HostKeySettings {
+            alias: Some(HostKeyAlias::new("Alias").unwrap()),
+            user_known_hosts: Some(Vec::new()),
+            global_known_hosts: None,
+            revoked: files(&["~/.ssh/revoked"]),
+        };
         let hex: String = c
-            .powers()
+            .powers(source(1), &index)
             .digest()
             .as_bytes()
             .iter()
@@ -620,14 +887,16 @@ mod tests {
             .collect();
         assert_eq!(hex, EXPECTED);
         assert_eq!(
-            PowersDigest::from_bytes(*c.powers().digest().as_bytes()),
-            c.powers().digest()
+            PowersDigest::from_bytes(*alone(&c).digest().as_bytes()),
+            alone(&c).digest()
         );
     }
 
-    /// BLAKE2b-256 of `asya-connect-powers-v1`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
-    /// `web-01.example.org`; 0x12 and port 22 in 2 bytes; 0x14 (no user); 0x01 and the id's 16
-    /// bytes; 0x02. Computed with Python's `hashlib.blake2b(digest_size=32)`, independently of
-    /// this code.
-    const EXPECTED: &str = "aa387a1d6d9f770454dbfae23d4ed730ea86e3ec6392e275fafc4e7d75da6965";
+    /// BLAKE2b-256 of: `asya-connect-powers-v2`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
+    /// `web-01.example.org`; 0x12 and port 22 in 2 bytes; 0x14 (no user); 0x01, the length 80 of
+    /// the hop in 4 bytes, the source's and the connection's 16 bytes, 0x10 `s`, 0x11 and
+    /// `192.0.2.1`, 0x12 and port 2222, 0x13 and `ops`, 0x0D, one file, `/etc/hosts_a`; 0x02;
+    /// 0x0B and `alias`; 0x0C and no file; 0x0E, one file, `~/.ssh/revoked`. Computed with
+    /// Python's `hashlib.blake2b(digest_size=32)`, independently of this code.
+    const EXPECTED: &str = "81b43dc2e9b0e80bc155e88d54550d6a703bcfee986d1424c161b8775ba4ea09";
 }

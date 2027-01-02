@@ -39,6 +39,14 @@ pub enum Field {
     ForwardX11,
     /// An SSH `ProxyCommand` kept from an import.
     ProxyCommand,
+    /// The name an SSH host key is looked up under (`HostKeyAlias`).
+    HostKeyAlias,
+    /// The files of the user's trusted host keys (`UserKnownHostsFile`).
+    UserKnownHosts,
+    /// The files of the computer's trusted host keys (`GlobalKnownHostsFile`).
+    GlobalKnownHosts,
+    /// The files of revoked host keys (`RevokedHostKeys`).
+    RevokedHostKeys,
     /// The tunnel list as a whole (its length, duplicate listeners).
     Tunnels,
     /// One part of one tunnel.
@@ -111,6 +119,10 @@ impl fmt::Display for Field {
             Self::ForwardAgent => "Forward my SSH agent",
             Self::ForwardX11 => "Forward X11 windows",
             Self::ProxyCommand => "Proxy command",
+            Self::HostKeyAlias => "Host key alias",
+            Self::UserKnownHosts => "Known hosts files",
+            Self::GlobalKnownHosts => "Global known hosts files",
+            Self::RevokedHostKeys => "Revoked host keys files",
             Self::Tunnels => "Tunnels",
             Self::Tunnel { index, part } => {
                 let part = match part {
@@ -203,7 +215,7 @@ pub enum FieldProblem {
     /// An id that is not a UUID, or is the nil or max UUID.
     #[error("This is not a valid id (a UUID such as 0193b2c4-…).")]
     InvalidId,
-    /// A key path that is neither absolute nor starts with `~/`.
+    /// A path that is neither absolute nor starts with `~/`.
     #[error("Enter a full path, starting with / or ~/.")]
     NotAbsolutePath,
     /// A screen side outside what the protocol allows.
@@ -227,6 +239,12 @@ pub enum FieldProblem {
     #[error("Use at most {max} entries.")]
     TooMany {
         /// The maximum number of entries.
+        max: usize,
+    },
+    /// The paths of a connection's host-key files are longer together than allowed.
+    #[error("Use fewer or shorter paths: at most {max} characters together.")]
+    PathsTooLong {
+        /// The maximum, in characters, of all the connection's host-key files together.
         max: usize,
     },
 }

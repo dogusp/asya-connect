@@ -25,12 +25,12 @@
 //! each failure up to [`INOTIFY_RETRY_MAX`], so a source never uses up the user's watches in a
 //! loop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use asya_connect_model::{ConnectionId, Folder, Name};
+use asya_connect_model::{ConnectionId, Folder, copy_name};
 use asya_connect_sources::{
     Conflict, Deleted, Item, ItemPath, POLL_INTERVAL, Source, WatchMethod, Watcher, WriteError,
 };
@@ -1090,17 +1090,11 @@ impl Task {
                 }
                 let mut copy = item.connection.clone();
                 let parent = path.parent();
-                let taken: HashSet<String> = source
-                    .items()
-                    .filter_map(|item| match item {
-                        Item::Connection(c) if c.path.parent() == parent => {
-                            Some(c.connection.name.as_str().to_owned())
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                let Some(name) = copy_name(&copy.name, &mut source.names_in(&parent)) else {
+                    return Err(Refused::NoName(shown));
+                };
                 copy.id = ConnectionId::generate();
-                copy.name = copy_name(&copy.name, &taken);
+                copy.name = name;
                 source
                     .create_connection(&parent, &copy)
                     .map(|saved| saved.path)
@@ -1206,6 +1200,8 @@ enum Refused {
     Gone(String),
     /// The item changed since the tree showed it; its name as shown.
     Changed(String),
+    /// Every name a copy could take is taken; the item's name as shown.
+    NoName(String),
     /// The source refused; the item's name.
     Write(String, WriteError),
 }
@@ -1215,6 +1211,11 @@ impl Refused {
         match self {
             Self::Gone(name) => gone_meanwhile(name, done),
             Self::Changed(name) => changed_meanwhile(name, done),
+            Self::NoName(name) => format!(
+                "{} was not {done}: its folder holds too many copies of it. Rename or delete some \
+                 of them first.",
+                isolate(name)
+            ),
             Self::Write(name, error) => not_done(name, done, error),
         }
     }
@@ -1266,49 +1267,6 @@ fn not_done(name: &str, done: &str, error: &WriteError) -> String {
             )
         }
         other => format!("{} was not {done}. {other}", isolate(name)),
-    }
-}
-
-/// The name of a copy of `name` among the names `taken` next to it: "web-02 (copy)", then
-/// "web-02 (copy 2)", "web-02 (copy 3)"…; a copy of a copy counts on from the original's name.
-/// Shortened to fit the longest name.
-fn copy_name(name: &Name, taken: &HashSet<String>) -> Name {
-    let base = strip_copy(name.as_str());
-    for n in 1..=1000u32 {
-        let suffix = if n == 1 {
-            " (copy)".to_owned()
-        } else {
-            format!(" (copy {n})")
-        };
-        let room = Name::MAX_CHARS.saturating_sub(suffix.chars().count());
-        let kept: String = base.chars().take(room).collect();
-        let Ok(candidate) = Name::new(format!("{}{suffix}", kept.trim_end())) else {
-            continue;
-        };
-        if !taken.contains(candidate.as_str()) {
-            return candidate;
-        }
-    }
-    // A thousand copies side by side: one more with the same name, which the file name tells
-    // apart.
-    name.clone()
-}
-
-/// `name` without a copy suffix: "web (copy 3)" is "web".
-fn strip_copy(name: &str) -> &str {
-    let Some(open) = name.rfind(" (copy") else {
-        return name;
-    };
-    let rest = &name[open + " (copy".len()..];
-    let plain = rest == ")";
-    let numbered = rest
-        .strip_prefix(' ')
-        .and_then(|r| r.strip_suffix(')'))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    if (plain || numbered) && open > 0 {
-        &name[..open]
-    } else {
-        name
     }
 }
 

@@ -23,7 +23,6 @@
 pub mod csv;
 pub mod limits;
 pub mod mremoteng;
-pub mod names;
 pub mod rdm;
 pub mod rdp;
 pub mod remmina;
@@ -31,7 +30,6 @@ pub mod ssh_config;
 
 mod build;
 mod error;
-mod fold_table;
 mod ini;
 mod report;
 mod secret;
@@ -45,8 +43,9 @@ use asya_connect_model::{
     SshSignIn, jump_chain,
 };
 
+pub use asya_connect_model::{NameSet, names};
+
 pub use crate::error::{ImportError, XmlProblem};
-pub use crate::names::NameSet;
 pub use crate::report::{
     Adjustment, CredentialProblem, CredentialRole, FileNote, FileProblem, Label, NotCarriedReason,
     Note, RenameReason, SkipReason, Skipped,

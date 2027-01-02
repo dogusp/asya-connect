@@ -16,18 +16,28 @@
 //! none of which held it, are all ignored until one gets a new id: a copy never takes the
 //! original's place, nor its local state. A new item is never given an id an ignored file holds.
 //!
+//! **Names.** A name is used once per folder, by a connection or a folder alike, compared by the
+//! model's one rule (`asya_connect_model::names`): creating, renaming or moving an item onto a name
+//! its folder has is refused ([`WriteError::NameTaken`]), and names are written in NFC. The check is
+//! against what was last read: two people who take one name at the same moment both keep theirs.
+//! Such a duplicate, and any other that somebody else wrote, is loaded as it is and told by
+//! [`Source::same_names`]; it is never refused, renamed or left out. Bringing a deleted item back
+//! is never refused for its name either: an Undo loses nothing, and the two are then marked.
+//!
 //! **Blocking.** Every method does file-system calls and may block, on a network file system for
 //! as long as the server takes (a hard NFS mount that is down blocks until it is back). Call them
 //! from a blocking thread (`tokio::task::spawn_blocking`), never on an async runtime's own
 //! threads, and do not start a second call on a source whose last one has not returned.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use asya_connect_model::{Connection, ConnectionId, Folder, FolderId};
+use asya_connect_model::{
+    Connection, ConnectionId, Folder, FolderId, NameSet, name_key, same_name, to_nfc,
+};
 use blake2::{Blake2b256, Digest};
 use rustix::fs::{Access, FileType, StatVfsMountFlags};
 use rustix::io::Errno;
@@ -175,6 +185,14 @@ impl Item {
         match self {
             Self::Folder(f) => &f.path,
             Self::Connection(c) => &c.path,
+        }
+    }
+
+    /// The name the tree shows.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Folder(f) => f.name(),
+            Self::Connection(c) => c.connection.name.as_str(),
         }
     }
 }
@@ -452,6 +470,66 @@ impl Source {
             Item::Connection(c) if c.connection.id == id => Some(&**c),
             _ => None,
         })
+    }
+
+    /// Every connection, in path order: what the source gives to
+    /// [`asya_connect_model::ConnectionIndex`], which finds jump hosts among all sources.
+    pub fn connections(&self) -> impl Iterator<Item = &Connection> {
+        self.items().filter_map(|item| match item {
+            Item::Connection(c) => Some(&c.connection),
+            Item::Folder(_) => None,
+        })
+    }
+
+    /// The items directly in `folder`.
+    fn items_in<'s>(&'s self, folder: &'s ItemPath) -> impl Iterator<Item = &'s Item> {
+        self.items()
+            .filter(|item| parent_str(item.path()) == folder.as_str())
+    }
+
+    /// The names of the items directly in `folder`, connections and folders: what the editor
+    /// checks a name against before it is saved, and what a copy or an import finds a free name
+    /// among ([`asya_connect_model::copy_name`], [`asya_connect_model::unique_name`]).
+    pub fn names_in(&self, folder: &ItemPath) -> NameSet {
+        NameSet::from_names(self.items_in(folder).map(Item::name))
+    }
+
+    /// The items that have the same name as another one of their folder: what the tree marks
+    /// "same name". Asya Connect writes none, so each was written by someone else, or came back by
+    /// an Undo after its name was given to another item.
+    pub fn same_names(&self) -> BTreeSet<ItemPath> {
+        let mut by_name: HashMap<(&str, String), Vec<&ItemPath>> = HashMap::new();
+        for item in self.items() {
+            by_name
+                .entry((parent_str(item.path()), name_key(item.name())))
+                .or_default()
+                .push(item.path());
+        }
+        by_name
+            .into_values()
+            .filter(|paths| paths.len() > 1)
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Refuses `name` when an item of `folder` other than `except` has it.
+    fn check_name(
+        &self,
+        folder: &ItemPath,
+        name: &str,
+        except: Option<&ItemPath>,
+    ) -> Result<(), WriteError> {
+        let key = name_key(name);
+        match self
+            .items_in(folder)
+            .find(|item| Some(item.path()) != except && name_key(item.name()) == key)
+        {
+            Some(other) => Err(WriteError::NameTaken {
+                by: other.path().clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Every folder read, the source's own folder first (to watch them).
@@ -881,7 +959,8 @@ impl Source {
     }
 
     /// Saves a new connection in `folder` (the root for the top level), under a file name made
-    /// from its name. Returns where it was saved.
+    /// from its name, which is written in NFC. A name the folder has already is refused
+    /// ([`WriteError::NameTaken`]). Returns where it was saved.
     pub fn create_connection(
         &mut self,
         folder: &ItemPath,
@@ -889,7 +968,9 @@ impl Source {
     ) -> Result<Saved, WriteError> {
         connection.check().map_err(WriteError::Invalid)?;
         self.check_new_connection_id(connection.id, None)?;
+        self.check_name(folder, connection.name.as_str(), None)?;
         self.check_room()?;
+        let connection = &with_nfc_name(connection);
         let names: Vec<String> = connection_file_names(connection.name.as_str())
             .take(MAX_NAME_TRIES)
             .collect();
@@ -919,7 +1000,7 @@ impl Source {
             }
         }
         Err(WriteError::Io(io::Error::other(
-            "no free file name: a thousand files already have this connection's name",
+            "no free file name: a thousand files already have names like this connection's",
         )))
     }
 
@@ -931,6 +1012,10 @@ impl Source {
     /// the file to match, after the content is written: a crash in between, or a rename that
     /// fails, leaves the new content under the old file name, never two files; the file name is
     /// only a convenience, the connection is saved either way.
+    ///
+    /// A new name that another item of the folder has is refused ([`WriteError::NameTaken`]). A
+    /// connection that shares its name with another one already (someone else wrote it) can still
+    /// be saved while it keeps that name.
     pub fn save_connection(
         &mut self,
         path: &ItemPath,
@@ -992,6 +1077,14 @@ impl Source {
                 synced: true,
             });
         }
+        let old_name = old_name.map(|name| name.to_nfc());
+        if !old_name
+            .as_ref()
+            .is_some_and(|old| same_name(old.as_str(), connection.name.as_str()))
+        {
+            self.check_name(&parent, connection.name.as_str(), Some(path))?;
+        }
+        let connection = &with_nfc_name(connection);
         let text = render_connection(connection, Some(&previous_text));
         self.check_size(&text)?;
         let written = fsops::write_atomic(dir.as_fd(), name, text.as_bytes(), Replace::Existing)
@@ -1037,7 +1130,8 @@ impl Source {
     }
 
     /// Makes a folder in `parent` with a `folder.toml`, atomically: it is built under a hidden
-    /// name and renamed into place, so others never see it half made.
+    /// name and renamed into place, so others never see it half made. Its name is written in NFC;
+    /// one that `parent` has already is refused ([`WriteError::NameTaken`]).
     pub fn create_folder(
         &mut self,
         parent: &ItemPath,
@@ -1056,7 +1150,9 @@ impl Source {
         if id_taken {
             return Err(WriteError::DuplicateId);
         }
+        self.check_name(parent, folder.name.as_str(), None)?;
         self.check_room()?;
+        let folder = &folder_with_nfc_name(folder);
         let names: Vec<String> = folder_dir_names(folder.name.as_str())
             .take(MAX_NAME_TRIES)
             .collect();
@@ -1082,7 +1178,7 @@ impl Source {
                 }
             }
             Err(io::Error::other(
-                "no free folder name: a thousand folders already have this name",
+                "no free folder name: a thousand folders already have names like it",
             ))
         })();
         let name = match built {
@@ -1102,7 +1198,8 @@ impl Source {
     /// Saves a folder's name and notes into its `folder.toml` (made if it has none), over the
     /// version `base` it was read as (`None`: it had no file). A new name renames the folder,
     /// after the file is written; if that rename fails, the folder keeps its directory name and
-    /// the new name is still saved. Returns where the folder is.
+    /// the new name is still saved. A new name that another item beside it has is refused
+    /// ([`WriteError::NameTaken`]), as for [`Source::save_connection`]. Returns where the folder is.
     pub fn save_folder(
         &mut self,
         path: &ItemPath,
@@ -1128,6 +1225,10 @@ impl Source {
         if let Some(bytes) = &current {
             check_rewritable(bytes, self.limits.max_file_bytes).map_err(WriteError::Unreadable)?;
         }
+        if !same_name(&old_name, folder.name.as_str()) {
+            self.check_name(&path.parent(), folder.name.as_str(), Some(path))?;
+        }
+        let folder = &folder_with_nfc_name(folder);
         let previous_text = current.as_deref().map(String::from_utf8_lossy);
         let text = render_folder(folder, previous_text.as_deref());
         self.check_size(&text)?;
@@ -1151,7 +1252,7 @@ impl Source {
 
         // The file is saved; from here on nothing fails the save.
         let mut new_path = path.clone();
-        if old_name != folder.name.as_str()
+        if to_nfc(&old_name) != folder.name.as_str()
             && let Ok(parent_dir) = open_path(root.as_fd(), &path.parent())
         {
             new_path = self.rename_folder(parent_dir.as_fd(), path, folder);
@@ -1260,7 +1361,9 @@ impl Source {
     }
 
     /// Moves a connection or a folder into `new_parent` in the same source, keeping its file
-    /// name when it is free there. (To another source is a copy with a new id and a delete.)
+    /// name when it is free there. (To another source is a copy with a new id and a delete.) When
+    /// `new_parent` has the item's name already, nothing is moved ([`WriteError::NameTaken`]): the
+    /// item gets another name first. Moving it to where it is changes nothing.
     pub fn move_item(
         &mut self,
         path: &ItemPath,
@@ -1272,6 +1375,10 @@ impl Source {
         if new_parent.starts_with(path) {
             return Err(WriteError::IntoItself);
         }
+        if parent_str(path) == new_parent.as_str() {
+            return Ok(path.clone());
+        }
+        self.check_name(new_parent, item.name(), None)?;
         let candidates: Vec<String> = match item {
             Item::Connection(c) => std::iter::once(path.file_name().to_owned())
                 .chain(connection_file_names(c.connection.name.as_str()))
@@ -1511,11 +1618,12 @@ impl Source {
         })
     }
 
-    /// Brings a deleted item back, under its old name, or a free one like it if that was taken
-    /// meanwhile. Returns where it is. It takes the item by reference: when it fails (the source
-    /// is offline or read-only, no free name is left), the caller still holds it, to try again
-    /// or to [`Source::keep_for_restore`] it. If someone renamed or moved a folder above it
-    /// meanwhile, it is found by its hidden name, which is unique, and comes back there;
+    /// Brings a deleted item back, under its old file name, or a free one like it if that was taken
+    /// meanwhile. Its own name does not change, also when another item has it by now: both are then
+    /// told by [`Source::same_names`]. Returns where it is. It takes the item by reference: when it
+    /// fails (the source is offline or read-only, no free name is left), the caller still holds it,
+    /// to try again or to [`Source::keep_for_restore`] it. If someone renamed or moved a folder
+    /// above it meanwhile, it is found by its hidden name, which is unique, and comes back there;
     /// [`WriteError::NotFound`] means it is nowhere in the source any more.
     pub fn undo_delete(&mut self, deleted: &Deleted) -> Result<ItemPath, WriteError> {
         match self.undo_in_place(deleted) {
@@ -2009,6 +2117,29 @@ fn dropped_with_reasons(
                 .map(|(path, other)| (path, ProblemKind::IdConflict { other }))
                 .collect()
         }
+    }
+}
+
+/// The path of the folder `path` is in, as [`ItemPath::parent`] gives it, without a copy.
+fn parent_str(path: &ItemPath) -> &str {
+    path.as_str()
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent)
+}
+
+/// `connection` with its name in NFC, as it is written.
+fn with_nfc_name(connection: &Connection) -> Connection {
+    Connection {
+        name: connection.name.to_nfc(),
+        ..connection.clone()
+    }
+}
+
+/// `folder` with its name in NFC, as it is written.
+fn folder_with_nfc_name(folder: &Folder) -> Folder {
+    Folder {
+        name: folder.name.to_nfc(),
+        ..folder.clone()
     }
 }
 

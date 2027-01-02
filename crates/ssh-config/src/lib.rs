@@ -702,6 +702,12 @@ pub enum Power {
 /// [`ResolvedHost`] (every one but `Host`, `Match`, `Include`, the values [`ResolvedHost`]
 /// holds, `Tag` and `IgnoreUnknown`, which only steer the reading, and `RefuseConnection`,
 /// which is an error); each one set for a host is listed in [`ResolvedHost::unsupported`].
+///
+/// The settings that say how a host key is looked up (`HostKeyAlias`, `UserKnownHostsFile`,
+/// `GlobalKnownHostsFile`, `RevokedHostKeys`) are carried, by [`ResolvedHost`] and by a saved
+/// connection. Of the others about host keys, these are not: `CheckHostIP`, `HashKnownHosts`,
+/// `KnownHostsCommand`, `NoHostAuthenticationForLocalhost`, `UpdateHostKeys`, `VerifyHostKeyDNS`
+/// and `VisualHostKey`.
 pub const NOT_CARRIED: &[&str] = &[
     "addkeystoagent",
     "addressfamily",

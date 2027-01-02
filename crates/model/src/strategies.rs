@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use crate::{
     Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, Folder, FolderId,
-    Forward, Host, KeyPath, Name, Notes, Port, ProxyCommand, RdpGateway, RdpScreen, RdpSettings,
-    RdpShare, ScreenSize, Settings, SourceId, SshSettings, SshSignIn, Tunnel, TunnelId,
-    TunnelStart, UserName, VaultRole, VncSettings,
+    Forward, Host, HostKeyAlias, HostKeyFile, HostKeySettings, KeyPath, Name, Notes, Port,
+    ProxyCommand, RdpGateway, RdpScreen, RdpSettings, RdpShare, ScreenSize, Settings, SourceId,
+    SshSettings, SshSignIn, Tunnel, TunnelId, TunnelStart, UserName, VaultRole, VncSettings,
 };
 
 /// Printable text, any script, with the characters TOML must escape or quote.
@@ -141,6 +141,34 @@ fn ssh_sign_in() -> impl Strategy<Value = SshSignIn> {
     ]
 }
 
+fn host_key_files() -> impl Strategy<Value = Vec<HostKeyFile>> {
+    vec(
+        "(~/|/)[\\PC\"'\\\\#]{1,30}".prop_filter_map("valid path", |t| HostKeyFile::new(t).ok()),
+        0..4,
+    )
+}
+
+/// Host-key settings that pass [`HostKeySettings::check`]; the default ones as often as not.
+fn host_key_settings() -> impl Strategy<Value = HostKeySettings> {
+    let alias =
+        option::of("[^\\s]{1,20}".prop_filter_map("valid alias", |t| HostKeyAlias::new(t).ok()));
+    let set = (
+        alias,
+        option::of(host_key_files()),
+        option::of(host_key_files()),
+        host_key_files(),
+    )
+        .prop_map(
+            |(alias, user_known_hosts, global_known_hosts, revoked)| HostKeySettings {
+                alias,
+                user_known_hosts,
+                global_known_hosts,
+                revoked,
+            },
+        );
+    prop_oneof![Just(HostKeySettings::default()), set]
+}
+
 fn ssh_settings() -> impl Strategy<Value = SshSettings> {
     let proxy = option::of(TEXT.prop_filter_map("valid command", |t| ProxyCommand::new(t).ok()));
     (
@@ -149,14 +177,18 @@ fn ssh_settings() -> impl Strategy<Value = SshSettings> {
         any::<bool>(),
         tunnels(),
         proxy,
+        host_key_settings(),
     )
         .prop_map(
-            |(sign_in, forward_agent, forward_x11, tunnels, proxy_command)| SshSettings {
-                sign_in,
-                forward_agent,
-                forward_x11,
-                tunnels,
-                proxy_command,
+            |(sign_in, forward_agent, forward_x11, tunnels, proxy_command, host_keys)| {
+                SshSettings {
+                    sign_in,
+                    forward_agent,
+                    forward_x11,
+                    tunnels,
+                    proxy_command,
+                    host_keys,
+                }
             },
         )
 }

@@ -7,12 +7,11 @@ use std::collections::HashMap;
 
 use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Field, FieldProblem, Folder, Host, MAX_JUMP_HOPS,
-    Name, Notes, Port, Protocol, Settings, UserName, sanitize_line,
+    Name, NameSet, Notes, Port, Protocol, Settings, UserName, name_key, sanitize_line, unique_name,
 };
 use unicode_normalization::UnicodeNormalization;
 
 use crate::limits::{MAX_FOLDER_DEPTH, MAX_ITEMS, MAX_NOTES_PER_ITEM, MAX_SKIPPED_LISTED};
-use crate::names::{NameSet, name_key, unique_name};
 use crate::report::{
     CredentialProblem, CredentialRole, FileNote, Label, Note, RenameReason, SkipReason, Skipped,
 };

@@ -17,10 +17,12 @@
 )]
 
 use asya_connect_model::{
-    Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, Folder, FolderId,
-    Forward, Host, KeyPath, Name, Notes, Port, Powers, Protocol, ProxyCommand, RdpGateway,
-    RdpScreen, RdpSettings, RdpShare, Recipient, ScreenSize, Settings, SshSettings, SshSignIn,
-    Tunnel, TunnelId, TunnelPower, TunnelStart, UserName, VaultRole, VncSettings,
+    Connection, ConnectionId, ConnectionIndex, ConnectionRef, CredentialName, Description, Domain,
+    Endpoint, Folder, FolderId, Forward, HopPower, Host, HostKeyAlias, HostKeyFile,
+    HostKeySettings, JumpError, JumpPower, KeyPath, Name, Notes, Port, Powers, Protocol,
+    ProxyCommand, RdpGateway, RdpScreen, RdpSettings, RdpShare, Recipient, ScreenSize, Settings,
+    SourceId, SshSettings, SshSignIn, Tunnel, TunnelId, TunnelPower, TunnelStart, UserName,
+    VaultRole, VncSettings,
 };
 
 /// Field names that would mean a secret is stored.
@@ -59,6 +61,12 @@ fn sample_connections() -> Vec<Connection> {
                 enabled: true,
             }],
             proxy_command: Some(ProxyCommand::new("nc %h %p").unwrap()),
+            host_keys: HostKeySettings {
+                alias: Some(HostKeyAlias::new("web").unwrap()),
+                user_known_hosts: Some(vec![HostKeyFile::new("~/.ssh/known_hosts").unwrap()]),
+                global_known_hosts: Some(Vec::new()),
+                revoked: vec![HostKeyFile::new("/etc/ssh/revoked").unwrap()],
+            },
         }),
         ..Connection::new(Name::new("web-01").unwrap(), host.clone(), Protocol::Ssh)
     };
@@ -108,7 +116,9 @@ fn walk(connection: &Connection) {
             forward_x11,
             tunnels,
             proxy_command,
+            host_keys,
         }) => {
+            walk_host_keys(host_keys);
             let _: (&bool, &bool, &Option<ProxyCommand>) =
                 (forward_agent, forward_x11, proxy_command);
             match sign_in {
@@ -190,6 +200,29 @@ fn walk(connection: &Connection) {
     }
 }
 
+fn walk_host_keys(host_keys: &HostKeySettings) {
+    let HostKeySettings {
+        alias,
+        user_known_hosts,
+        global_known_hosts,
+        revoked,
+    } = host_keys;
+    let _: &Option<HostKeyAlias> = alias;
+    let _: (&Option<Vec<HostKeyFile>>, &Option<Vec<HostKeyFile>>) =
+        (user_known_hosts, global_known_hosts);
+    let _: &Vec<HostKeyFile> = revoked;
+}
+
+fn walk_recipient(recipient: &Recipient) {
+    let Recipient {
+        protocol,
+        host,
+        port,
+        user,
+    } = recipient;
+    let _: (&Protocol, &Host, &Port, &Option<UserName>) = (protocol, host, port, user);
+}
+
 fn walk_folder(folder: &Folder) {
     let Folder { id, name, notes } = folder;
     let _: (&FolderId, &Name, &Option<Notes>) = (id, name, notes);
@@ -203,26 +236,36 @@ fn walk_powers(powers: &Powers) {
         forward_x11,
         key_file,
         proxy_command,
+        host_keys,
         tunnels,
         share_folder,
         share_printers,
         share_smart_cards,
         vnc_clipboard,
     } = powers;
-    let Recipient {
-        protocol,
-        host,
-        port,
-        user,
-    } = recipient;
-    let _: (&Protocol, &Host, &Port, &Option<UserName>) = (protocol, host, port, user);
-    let _: (
-        &Option<ConnectionId>,
-        &bool,
-        &bool,
-        &Option<KeyPath>,
-        &Option<ProxyCommand>,
-    ) = (jump, forward_agent, forward_x11, key_file, proxy_command);
+    walk_recipient(recipient);
+    walk_host_keys(host_keys);
+    match jump {
+        Some(JumpPower::Through(hops)) => {
+            for HopPower {
+                connection,
+                recipient,
+                host_keys,
+            } in hops
+            {
+                let ConnectionRef { source, id } = connection;
+                let _: (&SourceId, &ConnectionId) = (source, id);
+                walk_recipient(recipient);
+                walk_host_keys(host_keys);
+            }
+        }
+        Some(JumpPower::Unusable { jump, error }) => {
+            let _: (&ConnectionId, &JumpError) = (jump, error);
+        }
+        None => {}
+    }
+    let _: (&bool, &bool, &Option<KeyPath>, &Option<ProxyCommand>) =
+        (forward_agent, forward_x11, key_file, proxy_command);
     let _: (&bool, &bool, &bool, &bool) = (
         share_folder,
         share_printers,
@@ -242,9 +285,14 @@ fn walk_powers(powers: &Powers) {
 
 #[test]
 fn every_field_is_a_name_an_address_a_path_a_flag_or_an_id() {
-    for connection in sample_connections() {
-        walk(&connection);
-        walk_powers(&connection.powers());
+    let (source, mut connections) = (SourceId::generate(), sample_connections());
+    let bastion = connections[0].id;
+    connections[1].jump = Some(bastion);
+    connections[2].jump = Some(ConnectionId::generate());
+    let index = ConnectionIndex::new(connections.iter().map(|c| (source, c)));
+    for connection in &connections {
+        walk(connection);
+        walk_powers(&connection.powers(source, &index));
     }
     walk_folder(&Folder::new(Name::new("Production").unwrap()));
 }

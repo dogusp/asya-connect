@@ -512,7 +512,7 @@ fn create_and_save_are_atomic_and_keep_unknown_keys_and_comments() {
 }
 
 #[test]
-fn a_new_name_renames_the_file_and_a_taken_name_gets_a_suffix() {
+fn a_new_name_renames_the_file_and_a_taken_file_name_gets_a_suffix() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = Source::open(dir.path());
     source
@@ -520,7 +520,8 @@ fn a_new_name_renames_the_file_and_a_taken_name_gets_a_suffix() {
         .unwrap();
     let mut c = connection("web");
     let saved = source.create_connection(&ItemPath::root(), &c).unwrap();
-    c.name = Name::new("DB").unwrap();
+    // Another name that gives the same file name.
+    c.name = Name::new("DB!").unwrap();
     let renamed = source
         .save_connection(&saved.path, &saved.revision, &c)
         .unwrap();
@@ -528,6 +529,271 @@ fn a_new_name_renames_the_file_and_a_taken_name_gets_a_suffix() {
     assert!(!dir.path().join("web.toml").exists());
     assert_eq!(connections(&source), ["db-2.toml", "db.toml"]);
     assert_eq!(source.refresh(), []);
+    assert!(source.same_names().is_empty());
+}
+
+fn folder(name: &str) -> Folder {
+    Folder::new(Name::new(name).unwrap())
+}
+
+/// The path that has the name a write was refused for; stops when it was not refused so.
+fn taken_by<T>(result: Result<T, WriteError>) -> String {
+    match result {
+        Err(WriteError::NameTaken { by }) => Some(by.to_string()),
+        _ => None,
+    }
+    .unwrap()
+}
+
+/// Every file and folder under `dir` with its bytes, to show that a refusal wrote nothing.
+fn tree(dir: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.push((path.clone(), None));
+            found.extend(tree(&path));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            found.push((path, Some(bytes)));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_name_is_used_once_per_folder_by_connections_and_folders_alike() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let top = ItemPath::root();
+    let lab = source.create_folder(&top, &folder("Lab")).unwrap();
+    let cafe = source
+        .create_connection(&top, &connection("Caf\u{e9}"))
+        .unwrap();
+    // A folder somebody made by hand has its directory's name.
+    fs::create_dir(dir.path().join("by-hand")).unwrap();
+    source.refresh();
+    // The same name is free in another folder.
+    let inner = source.create_connection(&lab, &connection("LAB")).unwrap();
+    let other = source
+        .create_connection(&top, &connection("other"))
+        .unwrap();
+    let before = tree(dir.path());
+
+    // New: in another case, written another way, held by a folder or by a connection.
+    for (name, by) in [
+        ("lab", "lab"),
+        ("CAFE\u{301}", cafe.path.as_str()),
+        ("By-Hand", "by-hand"),
+    ] {
+        assert_eq!(
+            taken_by(source.create_connection(&top, &connection(name))),
+            by
+        );
+        assert_eq!(taken_by(source.create_folder(&top, &folder(name))), by);
+    }
+    // Rename, of a connection and of a folder.
+    let mut renamed = connection("LAB");
+    renamed.id = match source.item(&other.path) {
+        Some(Item::Connection(c)) => c.connection.id,
+        _ => panic!("no connection"),
+    };
+    assert_eq!(
+        taken_by(source.save_connection(&other.path, &other.revision, &renamed)),
+        "lab"
+    );
+    let Some(Item::Folder(item)) = source.item(&lab) else {
+        panic!("no folder");
+    };
+    let (mut properties, revision) = (item.folder.clone().unwrap(), item.revision);
+    properties.name = Name::new("OTHER").unwrap();
+    assert_eq!(
+        taken_by(source.save_folder(&lab, revision.as_ref(), &properties)),
+        other.path.as_str()
+    );
+    // Move.
+    assert_eq!(taken_by(source.move_item(&inner.path, &top)), "lab");
+    assert_eq!(tree(dir.path()), before, "a refusal writes nothing");
+    assert!(source.same_names().is_empty());
+
+    // What a copy and the editor ask.
+    let mut names = source.names_in(&top);
+    assert_eq!(names.len(), 4);
+    assert!(names.contains("LAB") && !source.names_in(&lab).contains("other"));
+    let copy = asya_connect_model::copy_name(&Name::new("other").unwrap(), &mut names).unwrap();
+    source
+        .create_connection(&top, &connection(copy.as_str()))
+        .unwrap();
+}
+
+#[test]
+fn an_item_keeps_its_own_name_in_another_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let top = ItemPath::root();
+    let mut c = connection("web");
+    let saved = source.create_connection(&top, &c).unwrap();
+    c.name = Name::new("WEB").unwrap();
+    let saved = source
+        .save_connection(&saved.path, &saved.revision, &c)
+        .unwrap();
+    assert_eq!(saved.path, path("web.toml"));
+    let lab = source.create_folder(&top, &folder("lab")).unwrap();
+    let Some(Item::Folder(item)) = source.item(&lab) else {
+        panic!("no folder");
+    };
+    let (mut properties, revision) = (item.folder.clone().unwrap(), item.revision);
+    properties.name = Name::new("Lab").unwrap();
+    assert_eq!(
+        source
+            .save_folder(&lab, revision.as_ref(), &properties)
+            .unwrap(),
+        lab
+    );
+    // Moved to where it is: nothing happens.
+    assert_eq!(source.move_item(&saved.path, &top).unwrap(), saved.path);
+    assert_eq!(connections(&source), ["web.toml"]);
+}
+
+#[test]
+fn names_are_written_in_nfc_and_others_are_shown_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let decomposed = "Cafe\u{301}";
+    let mut theirs = connection(decomposed);
+    write_connection(dir.path(), "theirs.toml", &theirs);
+    let mut source = Source::open(dir.path());
+    let name_of = |source: &Source, at: &ItemPath| source.item(at).unwrap().name().to_owned();
+    let at = path("theirs.toml");
+    assert_eq!(name_of(&source, &at), decomposed);
+    let Some(Item::Connection(item)) = source.item(&at) else {
+        panic!("no connection");
+    };
+    let revision = item.revision;
+    // Saved without a change: not a byte is written.
+    let bytes = fs::read(dir.path().join("theirs.toml")).unwrap();
+    source.save_connection(&at, &revision, &theirs).unwrap();
+    assert_eq!(fs::read(dir.path().join("theirs.toml")).unwrap(), bytes);
+    // Saved with one: the name is written in NFC, and the file keeps its name.
+    theirs.port = Some(Port::new(2222).unwrap());
+    let saved = source.save_connection(&at, &revision, &theirs).unwrap();
+    assert_eq!(saved.path, at);
+    assert_eq!(name_of(&source, &at), "Caf\u{e9}");
+    // New items.
+    let top = ItemPath::root();
+    let new = source
+        .create_connection(&top, &connection("U\u{308}nlu\u{308}"))
+        .unwrap();
+    assert_eq!(name_of(&source, &new.path), "\u{dc}nl\u{fc}");
+    let made = source.create_folder(&top, &folder("o\u{308}rnek")).unwrap();
+    assert_eq!(name_of(&source, &made), "\u{f6}rnek");
+}
+
+#[test]
+fn a_duplicate_on_a_share_is_loaded_marked_and_can_be_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    // Written by others: two connections and a folder of one name, another pair in a folder, and
+    // the Turkish letters, which are two names under the default folding.
+    write_connection(dir.path(), "a.toml", &connection("db-replica"));
+    write_connection(dir.path(), "b.toml", &connection("DB-Replica"));
+    fs::create_dir(dir.path().join("db-replica")).unwrap();
+    let inner = dir.path().join("db-replica");
+    write_connection(&inner, "x.toml", &connection("caf\u{e9}"));
+    write_connection(&inner, "y.toml", &connection("cafe\u{301}"));
+    write_connection(&inner, "z.toml", &connection("db-replica"));
+    write_connection(dir.path(), "i1.toml", &connection("I"));
+    write_connection(dir.path(), "i2.toml", &connection("\u{131}"));
+    let mut source = Source::open(dir.path());
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    assert_eq!(source.items().count(), 8, "every one is loaded");
+    let marked = |source: &Source| -> Vec<String> {
+        source
+            .same_names()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    assert_eq!(
+        marked(&source),
+        [
+            "a.toml",
+            "b.toml",
+            "db-replica",
+            "db-replica/x.toml",
+            "db-replica/y.toml"
+        ]
+    );
+
+    // One of them can be saved while it keeps its name.
+    let (mut b, revision) = match source.item(&path("b.toml")) {
+        Some(Item::Connection(c)) => (c.connection.clone(), c.revision),
+        _ => panic!("no connection"),
+    };
+    b.port = Some(Port::new(2222).unwrap());
+    let saved = source
+        .save_connection(&path("b.toml"), &revision, &b)
+        .unwrap();
+    assert_eq!(saved.path, path("b.toml"));
+    // A third one is refused; renaming takes the mark away.
+    assert_eq!(
+        taken_by(source.create_connection(&ItemPath::root(), &connection("db-replica"))),
+        "a.toml"
+    );
+    b.name = Name::new("db-replica-2").unwrap();
+    source
+        .save_connection(&saved.path, &saved.revision, &b)
+        .unwrap();
+    assert_eq!(
+        marked(&source),
+        [
+            "a.toml",
+            "db-replica",
+            "db-replica/x.toml",
+            "db-replica/y.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_jump_host_is_found_across_sources() {
+    use asya_connect_model::{ConnectionIndex, ConnectionRef, JumpError, SourceId};
+    let (mine_dir, team_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let bastion = connection("bastion-01");
+    write_connection(team_dir.path(), "bastion.toml", &bastion);
+    let mut web = connection("web");
+    web.jump = Some(bastion.id);
+    write_connection(mine_dir.path(), "web.toml", &web);
+    let mine = Source::open(mine_dir.path());
+    let mut team = Source::open(team_dir.path());
+    let (mine_id, team_id) = (SourceId::generate(), SourceId::generate());
+    let at = ConnectionRef {
+        source: team_id,
+        id: bastion.id,
+    };
+    {
+        let index = ConnectionIndex::new(
+            mine.connections()
+                .map(|c| (mine_id, c))
+                .chain(team.connections().map(|c| (team_id, c))),
+        );
+        assert_eq!(index.resolve(mine_id, bastion.id).unwrap().at, at);
+        let dependents = index.dependents(at);
+        assert_eq!(dependents.len(), 1);
+        assert_eq!((dependents[0].source, dependents[0].id), (mine_id, web.id));
+    }
+    // Deleted by someone: not found, and nothing else is taken for it.
+    fs::remove_file(team_dir.path().join("bastion.toml")).unwrap();
+    write_connection(team_dir.path(), "bastion.toml", &connection("bastion-01"));
+    team.refresh();
+    let index = ConnectionIndex::new(
+        mine.connections()
+            .map(|c| (mine_id, c))
+            .chain(team.connections().map(|c| (team_id, c))),
+    );
+    assert_eq!(
+        index.resolve(mine_id, bastion.id),
+        Err(JumpError::Missing(bastion.id))
+    );
 }
 
 #[test]
@@ -636,6 +902,8 @@ fn undo_after_the_name_was_taken_uses_a_free_one() {
         .unwrap();
     assert_eq!(source.undo_delete(&deleted).unwrap(), path("web-2.toml"));
     assert_eq!(source.items().count(), 2);
+    // Undo loses nothing and renames nothing: the two are marked.
+    assert_eq!(source.same_names().len(), 2);
 }
 
 /// An Undo that cannot be done (the folder is read-only now) loses nothing: the item is still
@@ -958,7 +1226,7 @@ fn items_are_saved_and_deleted_only_as_what_they_are() {
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
         .unwrap();
     let saved = source
-        .create_connection(&ItemPath::root(), &connection("web"))
+        .create_connection(&ItemPath::root(), &connection("web-01"))
         .unwrap();
     assert!(matches!(
         source.save_connection(&folder, &saved.revision, &connection("x")),

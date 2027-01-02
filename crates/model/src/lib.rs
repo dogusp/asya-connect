@@ -13,7 +13,10 @@
 //!   and lengths beyond its maximum, because a connection may come from a shared source or an
 //!   import written by someone else;
 //! - errors that name the field they belong to ([`FieldError`]), the checks that span fields
-//!   ([`Connection::check`]) and jump-host chains ([`jump_chain`]);
+//!   ([`Connection::check`]);
+//! - the name rule: one name once per folder ([`names`]);
+//! - every open source's connections together ([`ConnectionIndex`]): which connection a jump host
+//!   means, the route through it, and who goes through a connection;
 //! - the order of the tree ([`natural_cmp`]) and the field-by-field comparison of the conflict
 //!   screen ([`Connection::differences`], [`Connection::take`]);
 //! - the settings that act on the user's own computer ([`Connection::powers`]), which a
@@ -27,10 +30,13 @@
 
 mod connection;
 mod error;
+mod fold_table;
 mod folder;
 mod host;
+mod host_keys;
 mod id;
 mod jump;
+pub mod names;
 mod order;
 mod powers;
 #[cfg(feature = "proptest")]
@@ -45,11 +51,15 @@ pub use connection::{
 pub use error::{Field, FieldError, FieldProblem, TunnelField};
 pub use folder::Folder;
 pub use host::{Endpoint, Host, Port};
+pub use host_keys::{HostKeySettings, MAX_HOST_KEY_FILES, MAX_HOST_KEY_FILES_CHARS};
 pub use id::{ConnectionId, FolderId, SourceId, TunnelId};
-pub use jump::{JumpError, JumpHop, MAX_JUMP_HOPS, jump_chain};
+pub use jump::{
+    ConnectionIndex, ConnectionRef, JumpError, JumpHop, MAX_JUMP_HOPS, RouteHop, jump_chain,
+};
+pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
-pub use powers::{Powers, PowersDigest, Recipient, TunnelPower, TunnelReach};
+pub use powers::{HopPower, JumpPower, Powers, PowersDigest, Recipient, TunnelPower, TunnelReach};
 pub use text::{
-    CredentialName, Description, Domain, KeyPath, Name, Notes, ProxyCommand, UserName, VaultRole,
-    is_plain_line, looks_like_secret, sanitize_line,
+    CredentialName, Description, Domain, HostKeyAlias, HostKeyFile, KeyPath, Name, Notes,
+    ProxyCommand, UserName, VaultRole, is_plain_line, looks_like_secret, sanitize_line,
 };

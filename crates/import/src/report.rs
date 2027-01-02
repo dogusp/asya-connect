@@ -142,7 +142,8 @@ pub enum Note {
 pub enum NotCarriedReason {
     /// Asya Connect has no such setting.
     NotSupported,
-    /// Asya Connect has no field for it yet (ROADMAP M2: the SSH host-key settings).
+    /// Asya Connect does not carry it from this format yet: SSH certificate files, and the agent,
+    /// X11 and port forwardings of an `ssh_config`.
     NotYet,
     /// A command run on this computer or the server (pre-connection scripts, start programs):
     /// never imported.

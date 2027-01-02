@@ -298,6 +298,13 @@ pub enum WriteError {
     /// Another item in the source already has this id.
     #[error("Another connection or folder in this source already has this id.")]
     DuplicateId,
+    /// Another item of the folder has this name already (the name rule,
+    /// `asya_connect_model::names`).
+    #[error("Another connection or folder here already has this name. Choose another name.")]
+    NameTaken {
+        /// The item that has it.
+        by: ItemPath,
+    },
     /// The edited connection has another id than the file it is saved over.
     #[error("A connection's id cannot change.")]
     IdChanged,

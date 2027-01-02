@@ -19,6 +19,9 @@ proptest = ["dep:proptest"]
 blake2.workspace = true
 proptest = { workspace = true, features = ["std"], optional = true }
 thiserror.workspace = true
+# NFC and NFD for the name rule (DESIGN "Names", src/names.rs), at the Unicode version of our
+# case-folding table.
+unicode-normalization = { workspace = true, features = ["std"] }
 uuid = { workspace = true, features = ["std", "v7"] }
 
 [dev-dependencies]

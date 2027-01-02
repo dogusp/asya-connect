@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::error::{Field, FieldError, FieldProblem, TunnelField};
 use crate::host::{Endpoint, Host, Port};
+use crate::host_keys::HostKeySettings;
 use crate::id::{ConnectionId, TunnelId};
 use crate::text::{
     CredentialName, Description, Domain, KeyPath, Name, Notes, ProxyCommand, UserName, VaultRole,
@@ -126,6 +127,8 @@ pub struct SshSettings {
     /// A `ProxyCommand` kept from an import; it never runs without the user's approval on their
     /// own computer ([`ProxyCommand`]).
     pub proxy_command: Option<ProxyCommand>,
+    /// Under which name and in which files the server's key is looked up.
+    pub host_keys: HostKeySettings,
 }
 
 /// How an SSH connection signs in (`editor.png`, "Sign in with").
@@ -365,11 +368,12 @@ impl Connection {
 
     /// The checks that span more than one field. Each field is already valid by its type; this
     /// finds what only the whole connection shows: a connection that is its own jump host, too
-    /// many tunnels, two tunnels with one id or one listening address. Every error is returned,
-    /// not only the first, so the editor can mark them all.
+    /// many tunnels, two tunnels with one id or one listening address, too many or too long
+    /// host-key files. Every error is returned, not only the first, so the editor can mark them
+    /// all.
     ///
     /// Jump-host cycles through other connections need the other connections: see
-    /// [`crate::jump_chain`].
+    /// [`crate::jump_chain`] and [`crate::ConnectionIndex::route`].
     pub fn check(&self) -> Result<(), Vec<FieldError>> {
         let mut errors = Vec::new();
         if self.jump == Some(self.id) {
@@ -377,6 +381,7 @@ impl Connection {
         }
         if let Settings::Ssh(ssh) = &self.settings {
             check_tunnels(&ssh.tunnels, &mut errors);
+            errors.extend(ssh.host_keys.check());
         }
         if errors.is_empty() {
             Ok(())
@@ -409,6 +414,17 @@ impl Connection {
                 push(a.forward_x11 != b.forward_x11, Field::ForwardX11);
                 push(a.tunnels != b.tunnels, Field::Tunnels);
                 push(a.proxy_command != b.proxy_command, Field::ProxyCommand);
+                let (a, b) = (&a.host_keys, &b.host_keys);
+                push(a.alias != b.alias, Field::HostKeyAlias);
+                push(
+                    a.user_known_hosts != b.user_known_hosts,
+                    Field::UserKnownHosts,
+                );
+                push(
+                    a.global_known_hosts != b.global_known_hosts,
+                    Field::GlobalKnownHosts,
+                );
+                push(a.revoked != b.revoked, Field::RevokedHostKeys);
             }
             (Settings::Rdp(a), Settings::Rdp(b)) => {
                 push(a.domain != b.domain, Field::RdpDomain);
@@ -462,6 +478,18 @@ impl Connection {
             }
             (Field::ProxyCommand, Settings::Ssh(a), Settings::Ssh(b)) => {
                 a.proxy_command = b.proxy_command.clone();
+            }
+            (Field::HostKeyAlias, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.host_keys.alias = b.host_keys.alias.clone();
+            }
+            (Field::UserKnownHosts, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.host_keys.user_known_hosts = b.host_keys.user_known_hosts.clone();
+            }
+            (Field::GlobalKnownHosts, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.host_keys.global_known_hosts = b.host_keys.global_known_hosts.clone();
+            }
+            (Field::RevokedHostKeys, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.host_keys.revoked = b.host_keys.revoked.clone();
             }
             (Field::RdpDomain, Settings::Rdp(a), Settings::Rdp(b)) => a.domain = b.domain.clone(),
             (Field::RdpCredential, Settings::Rdp(a), Settings::Rdp(b)) => {
@@ -771,6 +799,37 @@ mod tests {
         merged.take(Field::Jump, &theirs);
         assert_eq!(merged.differences(&theirs), vec![Field::Notes]);
         assert_eq!(merged.differences(&mine), vec![Field::Port, Field::Jump]);
+    }
+
+    #[test]
+    fn host_key_settings_are_compared_taken_and_checked_one_by_one() {
+        let mine = ssh("web-01");
+        let mut theirs = mine.clone();
+        let file = |text: &str| crate::text::HostKeyFile::new(text).unwrap();
+        ssh_settings(&mut theirs).host_keys = HostKeySettings {
+            alias: Some(crate::text::HostKeyAlias::new("bastion").unwrap()),
+            user_known_hosts: Some(Vec::new()),
+            global_known_hosts: Some(vec![file("/etc/ssh/team_hosts")]),
+            revoked: vec![file("~/.ssh/revoked")],
+        };
+        let fields = [
+            Field::HostKeyAlias,
+            Field::UserKnownHosts,
+            Field::GlobalKnownHosts,
+            Field::RevokedHostKeys,
+        ];
+        assert_eq!(mine.differences(&theirs), fields);
+        let mut merged = mine.clone();
+        for (at, field) in fields.into_iter().enumerate() {
+            merged.take(field, &theirs);
+            assert_eq!(merged.differences(&theirs), fields[at + 1..]);
+        }
+        assert_eq!(merged, theirs);
+        let many = vec![file("/a"); crate::host_keys::MAX_HOST_KEY_FILES + 1];
+        ssh_settings(&mut merged).host_keys.revoked = many;
+        let errors = merged.check().unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].field, Field::RevokedHostKeys);
     }
 
     #[test]

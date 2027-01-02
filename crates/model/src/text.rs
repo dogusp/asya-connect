@@ -12,7 +12,7 @@
 //!   word joiner, byte order mark, invisible operators, tags, the format controls of some
 //!   scripts) and the whole of Default_Ignorable_Code_Point (soft hyphen, the combining grapheme
 //!   joiner, the Hangul fillers, the Khmer inherent vowels, the Mongolian free variation
-//!   selectors, the variation selectors), as of Unicode 16.
+//!   selectors, the variation selectors), as of Unicode 18.
 //!
 //! A few of those are needed by real writing, and are allowed only where they do that, so they
 //! can never be what tells two names apart:
@@ -383,10 +383,44 @@ text_type!(
     Rule::line(1024)
 );
 
+text_type!(
+    /// The name an SSH host key is looked up and saved under instead of the host's own
+    /// (`HostKeyAlias`): 1 to 255 characters on one line, compared without case as OpenSSH does.
+    ///
+    /// It holds no whitespace and none of `@ ? * # [ ] | ' " \ , !`, the characters that mean
+    /// something else in a `known_hosts` line: a key could never be saved under such a name.
+    HostKeyAlias,
+    Rule::line(255),
+    extra = check_alias
+);
+
+text_type!(
+    /// The path of a file of trusted or revoked host keys (`UserKnownHostsFile`,
+    /// `GlobalKnownHostsFile`, `RevokedHostKeys`): absolute, or starting with `~/`, 1 to 1,024
+    /// characters on one line.
+    ///
+    /// As with a [`KeyPath`], a shared source could name any file of the user's: whoever reads it
+    /// does so only after the user approved the connection's powers ([`crate::Powers`]), opens it
+    /// so that a FIFO or a device cannot block, and reads at most a bounded size.
+    HostKeyFile,
+    Rule::line(1024),
+    extra = check_key_path
+);
+
 fn check_user(text: &str) -> Result<(), FieldProblem> {
     let shell = |c: char| c.is_whitespace() || "'`\"$;&<>|(){}".contains(c);
     if text.starts_with('-') || text.ends_with('\\') || text.chars().any(shell) {
         return Err(FieldProblem::UnsafeUserName);
+    }
+    Ok(())
+}
+
+fn check_alias(text: &str) -> Result<(), FieldProblem> {
+    let special = |c: char| c.is_whitespace() || "@?*#[]|'\"\\,!".contains(c);
+    if text.chars().any(special) {
+        return Err(FieldProblem::InvalidCharacter {
+            allowed: "characters other than spaces and @ ? * # [ ] | ' \" \\ , !",
+        });
     }
     Ok(())
 }
@@ -703,6 +737,52 @@ mod tests {
             KeyPath::new("~user/.ssh/id"),
             Err(FieldProblem::NotAbsolutePath)
         );
+    }
+
+    #[test]
+    fn host_key_files_are_absolute_or_home_relative() {
+        assert!(HostKeyFile::new("~/.ssh/known_hosts").is_ok());
+        assert!(HostKeyFile::new("/etc/ssh/ssh known hosts").is_ok());
+        // `none` is an empty list, not a file.
+        for text in ["none", "known_hosts", "~user/known_hosts"] {
+            assert_eq!(
+                HostKeyFile::new(text),
+                Err(FieldProblem::NotAbsolutePath),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_key_alias_is_one_name_of_a_known_hosts_line() {
+        for good in ["bastion.example.org", "Web_01", "2001:db8::1", "düğüm"] {
+            assert!(HostKeyAlias::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "a b",
+            "a\u{a0}b",
+            "a,b",
+            "*.example.org",
+            "web?",
+            "!web",
+            "|1|salt",
+            "[web]:22",
+            "@revoked",
+            "#web",
+            "a'b",
+            "a\"b",
+            "a\\b",
+        ] {
+            assert!(
+                matches!(
+                    HostKeyAlias::new(bad),
+                    Err(FieldProblem::InvalidCharacter { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        // The longest one is within the 1,024 bytes the host-key store takes.
+        assert!(HostKeyAlias::MAX_CHARS * 4 <= 1024);
     }
 
     #[test]

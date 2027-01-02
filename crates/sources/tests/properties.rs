@@ -10,9 +10,10 @@
 
 use asya_connect_model::strategies;
 use asya_connect_model::{
-    Connection, CredentialName, Description, Domain, Endpoint, Forward, Host, KeyPath, MAX_TUNNELS,
-    Name, Notes, Port, Protocol, ProxyCommand, RdpGateway, RdpSettings, Settings, SshSettings,
-    SshSignIn, Tunnel, TunnelId, TunnelStart, UserName,
+    Connection, CredentialName, Description, Domain, Endpoint, Forward, Host, HostKeyAlias,
+    HostKeyFile, HostKeySettings, KeyPath, MAX_HOST_KEY_FILES, MAX_HOST_KEY_FILES_CHARS,
+    MAX_TUNNELS, Name, Notes, Port, Protocol, ProxyCommand, RdpGateway, RdpSettings, Settings,
+    SshSettings, SshSignIn, Tunnel, TunnelId, TunnelStart, UserName,
 };
 use asya_connect_sources::{
     FileError, Limits, parse_connection, parse_folder, render_connection, render_folder,
@@ -59,7 +60,7 @@ proptest! {
     #[test]
     fn toml_like_text_never_panics(
         lines in proptest::collection::vec(
-            "(format|id|name|protocol|host|port|user|jump|notes|\\[ssh\\]|\\[rdp\\]|\\[vnc\\]|\\[\\[ssh\\.tunnels\\]\\]|kind|listen_port|target_host|screen|sign_in|credential)( = )?(\"[^\"\\n]{0,20}\"|[0-9-]{1,6}|true|\\{|\\[)?",
+            "(format|id|name|protocol|host|port|user|jump|notes|\\[ssh\\]|\\[rdp\\]|\\[vnc\\]|\\[\\[ssh\\.tunnels\\]\\]|kind|listen_port|target_host|screen|sign_in|credential|host_key_alias|user_known_hosts|global_known_hosts|revoked_host_keys)( = )?(\"[^\"\\n]{0,20}\"|[0-9-]{1,6}|true|\\{|\\[|\\[\"[^\"\\n]{0,20}\"\\])?",
             0..30,
         )
     ) {
@@ -110,6 +111,12 @@ fn the_largest_connection_fits_the_file_limit() {
             enabled: true,
         })
         .collect();
+    // Every list with the most files, and together the most characters there is room for.
+    let chars = MAX_HOST_KEY_FILES_CHARS / (3 * MAX_HOST_KEY_FILES);
+    let files = || {
+        let file = HostKeyFile::new(format!("/{}", wide(chars - 1))).unwrap();
+        Some(vec![file; MAX_HOST_KEY_FILES])
+    };
     let mut connection = Connection::new(
         Name::new(wide(Name::MAX_CHARS)).unwrap(),
         host.clone(),
@@ -127,7 +134,14 @@ fn the_largest_connection_fits_the_file_limit() {
         forward_x11: true,
         tunnels,
         proxy_command: Some(ProxyCommand::new(wide(ProxyCommand::MAX_CHARS)).unwrap()),
+        host_keys: HostKeySettings {
+            alias: Some(HostKeyAlias::new(wide(HostKeyAlias::MAX_CHARS)).unwrap()),
+            user_known_hosts: files(),
+            global_known_hosts: files(),
+            revoked: files().unwrap(),
+        },
     });
+    connection.check().unwrap();
     let text = render_connection(&connection, None);
     assert!(
         text.len() as u64 <= Limits::default().max_file_bytes,
