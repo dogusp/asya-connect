@@ -43,6 +43,9 @@ asya-connect-broker = { path = "../broker" }
 asya-connect-ipc = { path = "../ipc" }
 # Confinement: `lock` with the role, before anything is read from a server.
 asya-connect-sandbox = { path = "../sandbox" }
+# The session role for SSH: the client, and its messages.
+asya-connect-ssh = { path = "../ssh" }
+asya-connect-ssh-wire = { path = "../ssh-wire" }
 # The libraries that ask the system for random numbers, asked once before the lock: afterwards some of
 # them could not begin any more. Both are in the tree through `asya-connect-hashivault`.
 getrandom.workspace = true
@@ -55,6 +58,8 @@ tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync"] }
 zeroize = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
+# The mark of a download on what a session writes into its folders.
+asya-connect-fs = { path = "../fs" }
 # `_exit` in the panic hook, which must end the process without running any more of its code
 # (rustix offers it only in its unstable `runtime` module), and `fcntl` on a bare descriptor
 # number before it may be borrowed.

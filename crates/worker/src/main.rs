@@ -25,7 +25,8 @@
 //!    and exits when the main process asks, or when the channel closes.
 //!
 //! The runtime is current-thread: the lock needs a single thread, a session's work is I/O
-//! that one thread serves, and fewer threads mean less to reason about inside the sandbox. A
+//! that one thread serves, and fewer threads mean less to reason about inside the sandbox. SSH
+//! ([`asya_connect_ssh`]) runs on it too, and writes a saved output on the runtime's blocking thread. A
 //! session kind with CPU-heavy decoding (RDP codecs, M5) revisits this.
 //!
 //! This binary contains no test behaviour: the misbehaving workers the tests need are the

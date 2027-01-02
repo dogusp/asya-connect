@@ -15,6 +15,7 @@ mod helpers;
 pub(crate) mod panic;
 pub(crate) mod report;
 pub(crate) mod session;
+mod ssh;
 #[cfg_attr(unix, path = "system/unix.rs")]
 #[cfg_attr(windows, path = "system/windows.rs")]
 mod system;
@@ -30,7 +31,7 @@ use asya_connect_ipc::{
     WorkerEndpoint,
 };
 use asya_connect_sandbox::{GrantedFolder, LockRole, Lockdown};
-use asya_connect_worker::{Invocation, exit_code, folder};
+use asya_connect_worker::{Invocation, Role, exit_code, folder};
 
 /// The points where a test worker misbehaves, or does what a protocol will do. Every method does
 /// nothing by default.
@@ -126,8 +127,7 @@ pub(crate) fn lock_in(
         channel,
         folders,
         allow_reduced: invocation.allow_reduced_isolation,
-        // No session knows its kind yet; SSH brings it in the start line (docs/SSH.md 10.1).
-        session: asya_connect_sandbox::SessionKind::default(),
+        session: invocation.role.session_kind(),
     })?;
     Ok(report::to_ipc(&facts))
 }
@@ -194,7 +194,8 @@ fn session_worker(hooks: &impl Hooks, invocation: &Invocation, channel: Channel)
         }
     };
     let (folders, requests) = folder::session_folders(&invocation.folders, granted);
-    runtime.block_on(session::serve(endpoint, hooks, &folders, requests))
+    let ssh = matches!(invocation.role, Role::Ssh | Role::SshHop);
+    runtime.block_on(session::serve(endpoint, hooks, &folders, requests, ssh))
 }
 
 /// One thread: a session's work is I/O that one thread serves, and the lock wants the process to have

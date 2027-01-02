@@ -1,10 +1,11 @@
 //! The session role after the lock: the lifecycle every session kind shares.
 //!
-//! No protocol runs here yet (SSH arrives in M3, RDP in M5, VNC in M6). What runs is what they will
-//! be added to: answer liveness checks, pass the questions for the session's folders on, end when asked,
-//! end when the channel closes. A session cannot be started without a protocol, so what starts one, a
-//! connection from the broker, is answered with a fatal "no protocol" report and the worker ends; it
-//! never pretends to run a session.
+//! That is: answer liveness checks, pass the questions for the session's folders on, end when asked, end
+//! when the channel closes. SSH runs beside it ([`super::ssh`]) where the command line says so.
+//!
+//! For a remote screen no protocol runs here yet (RDP and VNC). A session cannot be started without one,
+//! so what starts it, a connection from the broker, is answered with a fatal "no protocol" report and the
+//! worker ends; it never pretends to run a session.
 
 use asya_connect_ipc::{BoundedString, Error, FatalKind, FatalReport, MainCommand, WorkerEndpoint};
 use asya_connect_worker::exit_code;
@@ -12,6 +13,7 @@ use asya_connect_worker::folder::{Folder, Requests};
 
 use super::Hooks;
 use super::report;
+use super::ssh::{self, Ssh, Turn};
 
 /// The report for a connection that no protocol can use.
 pub(crate) const NO_PROTOCOL: &str = "no protocol for this session kind: this build of the worker \
@@ -74,12 +76,13 @@ pub(crate) fn exit_after_send_error(error: &Error) -> u8 {
     }
 }
 
-/// Serves the session until it ends; returns the exit status.
+/// Serves the session until it ends; returns the exit status. With `is_ssh` it speaks SSH.
 pub(crate) async fn serve(
     endpoint: WorkerEndpoint,
     hooks: &impl Hooks,
     folders: &[Folder],
     mut requests: Requests,
+    is_ssh: bool,
 ) -> u8 {
     // Inside `block_on` the only failure (no runtime) cannot happen; the endpoint is gone with
     // it, so the exit status is the report.
@@ -91,9 +94,25 @@ pub(crate) async fn serve(
     }
     let mut work = std::pin::pin!(hooks.work(folders));
     let mut working = true;
+    let mut client = is_ssh.then(Ssh::new);
     loop {
+        // Held for as long as the client needs to take one command, never for a server.
+        let has_room = client.as_ref().is_none_or(Ssh::has_room);
         let received = tokio::select! {
-            received = endpoint.recv() => received,
+            received = endpoint.recv(), if has_room => received,
+            turn = ssh::turn(&mut client) => {
+                match turn {
+                    Turn::Again => {}
+                    Turn::Say(message) => if let Err(error) = endpoint.protocol(message).await {
+                        return exit_after_send_error(&error);
+                    },
+                    Turn::Broken(report) => {
+                        let _ = endpoint.fatal(report).await;
+                        return exit_code::FATAL;
+                    }
+                }
+                continue;
+            }
             request = requests.next() => {
                 if let Err(error) = endpoint.request_folder(request).await {
                     return exit_after_send_error(&error);
@@ -117,6 +136,18 @@ pub(crate) async fn serve(
             },
             Err(error) => Err(error),
         };
+        let left = match (left, &mut client) {
+            (Ok(command), Some(client)) => match client.take(command) {
+                Ok(Some(command)) => Ok(command),
+                Ok(None) => continue,
+                Err(report) => {
+                    let _ = endpoint.fatal(report).await;
+                    return exit_code::FATAL;
+                }
+            },
+            (left, _) => left,
+        };
+        let asked_to_end = matches!(left, Ok(MainCommand::Shutdown));
         match step(left) {
             Step::Pong(nonce) => {
                 hooks.on_ping();
@@ -135,7 +166,13 @@ pub(crate) async fn serve(
                     return exit_code::FATAL;
                 }
             }
-            Step::End => return exit_code::SUCCESS,
+            Step::End => {
+                // With the channel closed there is nobody to wait for it.
+                if asked_to_end && let Some(client) = client.take() {
+                    client.leave(&mut endpoint).await;
+                }
+                return exit_code::SUCCESS;
+            }
             Step::Fatal(report) => {
                 let _ = endpoint.fatal(report).await;
                 return exit_code::FATAL;

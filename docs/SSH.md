@@ -182,7 +182,7 @@ pub enum ReceivedExtra { Nothing, Secret(ReceivedSecret), File(File) }
   `StreamKind`: on Linux and macOS a `Server` must be a TCP socket and a `Relayed` one a Unix socket, on Windows both are two pipes.
 - A file handle is checked where it arrives (Linux and macOS: a regular file; Windows: `GetFileType` is a disk).
 - **Back-pressure.** To the worker: the main process never waits, and a worker that does not read is ended (`PeerBacklogged`), so the main process
-  itself bounds what it sends: bytes of a paste wait for `Pasted`, files go through handles, at most 64 connections are on their way.
+  itself bounds what it sends: 32 MiB of a paste that the server does not take end that shell, as a part left out could make another command of the rest, files go through handles, at most 64 connections are on their way.
   From the worker: `core/session.rs` reads nothing while nobody takes its events, as today.
 - A secret beside a message has at least one byte. A missing one is a mistake and is never read as an empty secret. Only where the message itself gives the length (`SecretOf`) does 0 mean that nothing comes.
 - A key or a signature of no bytes is refused in every message; that there is none is said with `None`.
@@ -655,7 +655,7 @@ Terminal, files and tunnels share one connection and one worker. SFTP is opened 
 - A server without a shell (a tunnel-only account): `TerminalFailed(Prohibited)` is shown in the terminal's place; files and tunnels go on.
 
 Requests for a terminal (RFC 4254 section 6.2): `pty-req` with the type (default `xterm-256color`), size in cells and pixels, no terminal modes but `VERASE` 127 and `IUTF8` 1; `env` `LANG` is not sent (OpenSSH sends it only by configuration, `SendEnv`), only `COLORTERM=truecolor`; then
-`auth-agent-req@openssh.com` and `x11-req` if given; then `shell`. With `want_reply` on all but `env`; a refused `pty-req` is an error.
+`auth-agent-req@openssh.com` and `x11-req` if given; then `shell`. With `want_reply` on all but `env`; a refused `pty-req` is an error, and its answer is waited for before the shell or command starts, which could otherwise run without its terminal.
 
 ### 7.2 Limits of time
 
@@ -716,7 +716,7 @@ What ended decides:
   What is left: somebody who took a worker over and then only closes the connection is still in it at the next attempt (10.5 of ARCHITECTURE). Starting anew each time would lose the scrollback at every loss of the network.
 - **Nothing pops up.** A try that needs the user (password, code, passphrase, locked vault, touch) stops with the banner: "web-01 is there again. Sign in." and the question opens when the tab is in front or its button pressed.
 - All hops before the lost one that still stand are used again; the ones behind it are new. A hop has no terminal to keep, so a lost hop always gets a new worker.
-- After signing in, every terminal gets a new shell. `Terminal::restart` (8.6) leaves the other screen, switches every mode off, and writes a line: `── Connection lost 10:41 · connected again 10:42 ──`. What ran on the server has ended; `tmux` is the answer to that, and the guide says so.
+- After signing in, every terminal gets a new shell. `Terminal::restart` (8.6) leaves the other screen, switches every mode off, and writes a line: `── Connection lost · connected again after 45 s ──` (the worker knows no time zone). What ran on the server has ended; `tmux` is the answer to that, and the guide says so.
 - Tunnels that were open open again under the same ports: their listeners stay open during the tries, and a program that connects meanwhile is closed at once. Transfers go on (9.4).
 - An added tunnel, "trust once" and the split stay, as they belong to the tab.
 
@@ -1174,7 +1174,7 @@ Once the count is above a program's own limit, that program can send none: brows
 | `SshHop` | 128 | 32 ways (6.1) |
 | `Remote` (RDP, VNC) | 128 | as before |
 
-`SessionKind` goes into the worker's start line and `Lockdown`. ARCHITECTURE 2.2 and 10.5 and PORT 5.3 and 10 say the same. The rustdoc of `policy.rs`, `lock.rs` and `macos/hygiene.rs`, and `memory.rs`, which counts its threads "by the 128 open files", follow with A6. **[measure: S3]**
+The session's kind is the worker's role on its command line: `ssh`, `ssh-hop` or `session` (a remote screen). Both sides take `SessionKind` from `Role::session_kind()`. ARCHITECTURE 2.2 and 10.5 and PORT 5.3 and 10 say the same. The rustdoc of `policy.rs`, `lock.rs` and `macos/hygiene.rs`, and `memory.rs`, which counts its threads "by the 128 open files", follow with A6. **[measure: S3]**
 
 **Windows** has relays in the place of descriptors: `MAX_RELAYS` (`broker/src/relay.rs`) becomes **320** for a session: 256 connections, 32 of X11, the server, 31 to spare. Each holds 256 KiB at most in the main process, so 80 MiB for a session that uses all.
 
@@ -1495,7 +1495,7 @@ At most five write at once. No file belongs to two parts that run together. `Car
 
 | Part | Writes | Needs | Agent |
 | --- | --- | --- | --- |
-| B1 | `crates/ssh/src/{lib,connection,counted,algorithms,auth,channels,terminal,ways}.rs`, with the keep-alive of 7.5; `crates/worker/**` but for `test_worker`: SSH in place of `NO_PROTOCOL`, `SessionKind` | A1, A6 | protocol-engineer |
+| B1 | `crates/ssh/src/{lib,session,streams,connection,counted,silence,algorithms,auth,channels,terminal,ways,now}.rs`, with the keep-alive of 7.5; `crates/worker/**` but for `test_worker`: SSH in place of `NO_PROTOCOL`, `SessionKind` | A1, A6 | protocol-engineer |
 | B2 | `crates/ssh/src/{tunnels,socks,agent,x11,files}.rs`, with the file thread of 7.3, and their three fuzz targets | A1, A2 | protocol-engineer |
 | B3 | `crates/core/src/{session,process}.rs` (`SessionKind` in the start line); `crates/core/src/ssh/{mod,types,resolved,session,hop,hops,peer,plan,hostkey,reconnect,test_run,notify,log,words}.rs`: with Test connection, "Connect without them", quick connect through `~/.ssh/config`, sharing hops, and which notification a change is worth | A1, A3, A4, A5, A8 | protocol-engineer |
 | B4 | `crates/core/src/ssh/{tunnels,forwarding,files,transfers,local}.rs`: with the start folder, rights of files, saving a tunnel | A1, A3 (`purpose`), A4, A5 | rust-core |

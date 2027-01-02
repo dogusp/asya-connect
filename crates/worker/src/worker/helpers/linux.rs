@@ -50,7 +50,9 @@ pub(crate) fn run(role: Role) -> ExitCode {
             Ok(channel) => asya_connect_platform::portal::run_portal_helper(channel),
             Err(_) => ExitCode::from(exit_code::USAGE),
         },
-        Role::Session | Role::VaultClient => ExitCode::from(exit_code::USAGE),
+        Role::Session | Role::Ssh | Role::SshHop | Role::VaultClient => {
+            ExitCode::from(exit_code::USAGE)
+        }
     }
 }
 

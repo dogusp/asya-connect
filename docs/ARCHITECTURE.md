@@ -260,7 +260,7 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   filters: `clone` only with thread flags, **no `PROT_EXEC` at all** (all code is mapped before
   confinement), no `memfd_create` (such memory is not counted by `RLIMIT_AS`; the main process
   makes everything that is shared), `fallocate` only with mode 0,
-  `madvise` except `MADV_REMOVE`, no file created with an execute, setuid or setgid bit
+  `madvise` except `MADV_REMOVE`, `mlock` and `munlock` (russh locks the pages of its secrets), no file created with an execute, setuid or setgid bit
   (`openat` with `O_CREAT`/`O_TMPFILE`, `fchmod`), `futex` only wait and wake (no PI or requeue),
   `getsockopt`/`setsockopt` only for listed (level, option) pairs (`SO_LINGER` is left out on purpose:
   with it a worker could make the main process's `close` of a shared socket wait), short allow-lists for `fcntl`,
@@ -2006,7 +2006,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `secrecy`, `zeroize` | 0.10, 1.9 | MIT/Apache-2.0 | vault, hashivault, import; `zeroize` also in ipc, worker, platform (later all) | secret types that print `[redacted]` and wipe on drop |
   | `serde_json` | 1 | MIT/Apache-2.0 | hashivault, import; vault, worker (tests only) | Vault's JSON answers (in the vault-client helper only; `raw_value` copies a KV field once into wiped memory); Remote Desktop Manager's JSON export (in the import helper only; its strings borrowed from the file or wiped; RUSTSEC-2026-0650, a stack overflow on deep nesting, fixed in 1.0.157, which the workspace requires); the vault's test vectors |
   | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault, credentials; with SSH also ssh; worker, state and fido (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses. `encryption` and `ppk` (key files) in credentials alone; `sha1` in hostkeys (and through russh), for the signature of an `ssh-rsa` host key in a connection that accepts one |
-  | `russh` | =0.67.1 | Apache-2.0 | ssh (worker only) | SSH (4.1); no default features: no compression, CBC, 3DES or DSA. Comes with SSH (docs/SSH.md) |
+  | `russh` | =0.67.1 | Apache-2.0 | ssh (worker only) | SSH (4.1); no default features: no compression, CBC, 3DES or DSA (docs/SSH.md) |
   | `pkcs1`, `pkcs8`, `sec1` | 0.8, 0.11, 0.8 | Apache-2.0/MIT | credentials | key files as cloud providers hand them out (RustCrypto; already under russh and `ssh-key`). Come with SSH |
   | `hmac`, `sha1` | 0.13, 0.11 | MIT/Apache-2.0 | hostkeys, ssh-config, import | hashed known-hosts names (HMAC-SHA1) and ssh's `%C`, both fixed by OpenSSH; mRemoteNG's PBKDF2-HMAC-SHA1 |
   | `base64ct` | 1 | MIT/Apache-2.0 | hostkeys, hashivault, import | constant-time Base64 of keys and fingerprints, and of the encrypted passwords other managers keep |
@@ -2297,7 +2297,8 @@ nothing in `crates/` depends on the interface toolkit).
   key of their own and come back later in between; the user is still asked, with the date.
 - **`ssh-rsa` host keys**, where the user accepts them, are proven with SHA-1, which somebody with much
   computing power may forge.
-- A password stays in russh's write buffer in the worker that used it, until the buffer is used again.
+- A password stays in russh's write buffer in the worker that used it, until the buffer is used again. The answers to
+  a server's questions (keyboard-interactive) are ordinary text inside russh and are not wiped there.
 - **Files that SSH brings.** On Linux and macOS a handle can't be taken back: a taken-over worker can change a
   file it downloaded for as long as the session lasts, also after it got its name. On Windows the main process waits until the handle is
   given back, so the file stays an ordinary one; its content can still be changed through a mapping made before. And a worker can fill the disk for about a second before its file is seen to be too large.

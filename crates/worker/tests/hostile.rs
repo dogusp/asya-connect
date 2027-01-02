@@ -10,10 +10,17 @@ mod common;
 use std::time::Duration;
 
 use asya_connect_broker::SharedFolder;
-use asya_connect_core::{EndCause, ProcessError, StartError, Timeouts, WorkerExit};
+use asya_connect_core::{
+    CheckError, EndCause, IsolationLevel, ProcessError, StartError, Timeouts, WorkerExit,
+    check_isolation_of,
+};
 use asya_connect_ipc::{FatalKind, PROTOCOL_VERSION};
+use asya_connect_sandbox::WorkerProgram;
 use asya_connect_worker::exit_code;
-use common::{ABORTED, ended, fast_timeouts, misbehaving, refused_as_reduced, start};
+use common::{
+    ABORTED, ended, fast_timeouts, misbehaving, refused_as_reduced, start, test_worker,
+    worker_program,
+};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -78,6 +85,40 @@ async fn a_worker_that_cannot_be_locked_in_gives_up() {
         WorkerExit::Failed {
             status: i32::from(exit_code::FATAL)
         }
+    );
+}
+
+/// The check of the isolation starts what a session starts: it has the same result, and a worker that
+/// cannot be locked in, or lies about it, has none.
+#[tokio::test]
+async fn the_check_says_what_a_session_would_get() {
+    let program = |path| WorkerProgram::open(path).expect("the worker program opens");
+
+    let isolation = check_isolation_of(program(worker_program()))
+        .await
+        .expect("a session would start");
+    assert_eq!(isolation.level(), IsolationLevel::Full);
+
+    let (_folder, path) = test_worker("cannot-lock");
+    let checked = check_isolation_of(program(path)).await;
+    assert!(
+        matches!(
+            checked,
+            Err(CheckError::Start(StartError::SandboxSetup { .. }))
+        ),
+        "{checked:?}"
+    );
+
+    let (_folder, path) = test_worker("claims-full");
+    let checked = check_isolation_of(program(path)).await;
+    assert!(
+        matches!(
+            checked,
+            Err(CheckError::Start(StartError::Process(
+                ProcessError::NotConfined(_)
+            )))
+        ),
+        "{checked:?}"
     );
 }
 

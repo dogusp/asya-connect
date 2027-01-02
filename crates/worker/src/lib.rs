@@ -15,8 +15,9 @@
 //! - the numbers that name a failed namespace step in a confinement report
 //!   ([`namespace_step`]).
 //!
-//! The worker itself is the `asya-connect-worker` binary of this package: a session worker, or the
-//! broker's resolver helper ([`Role::Resolver`]), the portal helper ([`Role::Portal`]) or the
+//! The worker itself is the `asya-connect-worker` binary of this package: a session worker
+//! ([`Role::Ssh`], [`Role::SshHop`], [`Role::Session`]), or the broker's resolver helper
+//! ([`Role::Resolver`]), the portal helper ([`Role::Portal`]) or the
 //! vault-client helper ([`Role::VaultClient`]), so a package ships one helper program, not four.
 //!
 //! # Tests
@@ -28,7 +29,7 @@
 
 use std::ffi::{OsStr, OsString};
 
-use asya_connect_sandbox::{DirAccess, LockRole, MAX_FOLDERS};
+use asya_connect_sandbox::{DirAccess, LockRole, MAX_FOLDERS, SessionKind};
 
 pub mod folder;
 
@@ -105,6 +106,10 @@ pub mod namespace_step {
 
 /// The command-line word for [`Role::Session`].
 const SESSION: &str = "session";
+/// The command-line word for [`Role::Ssh`].
+const SSH: &str = "ssh";
+/// The command-line word for [`Role::SshHop`].
+const SSH_HOP: &str = "ssh-hop";
 /// The command-line word for [`Role::Resolver`].
 const RESOLVER: &str = "resolver";
 /// The command-line word for [`Role::Portal`].
@@ -121,10 +126,17 @@ const FOLDER_WRITE: &str = "--folder=write";
 /// What a worker process is started to do: the first argument after `argv[0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
-    /// A session worker: one remote session (SSH, RDP, VNC from M3 on). Until a protocol
+    /// A session worker for a remote screen (RDP, VNC). Until one of these protocols
     /// arrives it serves the session's lifecycle only: it confines itself, reports, answers
     /// liveness checks and ends when asked or when the channel closes.
     Session,
+    /// A session worker that speaks SSH with the server itself, at the end of the way
+    /// (`asya_connect_ssh`): terminals, files and tunnels. Its files come to it open, so it has no
+    /// folders.
+    Ssh,
+    /// The same for a jump host on the way, which carries the connection to the next one
+    /// (docs/SSH.md section 6.1).
+    SshHop,
     /// The broker's resolver helper (`asya_connect_broker::run_resolver_helper`): one `getaddrinfo`
     /// lookup outside the main process, answered in its own wire format on its channel. It
     /// takes no flags. Linux only: elsewhere a worker asked for it ends with [`exit_code::USAGE`].
@@ -149,6 +161,10 @@ impl Role {
     pub fn from_arg(arg: &OsStr) -> Option<Self> {
         if arg == SESSION {
             Some(Self::Session)
+        } else if arg == SSH {
+            Some(Self::Ssh)
+        } else if arg == SSH_HOP {
+            Some(Self::SshHop)
         } else if arg == RESOLVER {
             Some(Self::Resolver)
         } else if arg == PORTAL {
@@ -164,6 +180,8 @@ impl Role {
     pub fn as_arg(self) -> &'static str {
         match self {
             Self::Session => SESSION,
+            Self::Ssh => SSH,
+            Self::SshHop => SSH_HOP,
             Self::Resolver => RESOLVER,
             Self::Portal => PORTAL,
             Self::VaultClient => VAULT_CLIENT,
@@ -175,15 +193,34 @@ impl Role {
     /// helpers of Linux, which have policies of their own.
     pub fn lock_role(self) -> Option<LockRole> {
         match self {
-            Self::Session => Some(LockRole::Session),
+            Self::Session | Self::Ssh | Self::SshHop => Some(LockRole::Session),
             Self::VaultClient => Some(LockRole::VaultClient),
             Self::Resolver | Self::Portal => None,
         }
     }
+
+    /// Which kind of session it is, which decides how many files the process may have open. What the
+    /// main process starts it as (`asya_connect_sandbox::WorkerCommand::session`) and later asks the
+    /// system about must be the same one. For what is no session it is the one nobody looks at.
+    pub fn session_kind(self) -> SessionKind {
+        match self {
+            Self::Ssh => SessionKind::Ssh,
+            Self::SshHop => SessionKind::SshHop,
+            Self::Session | Self::Resolver | Self::Portal | Self::VaultClient => {
+                SessionKind::default()
+            }
+        }
+    }
+
+    /// Whether it runs one remote session.
+    pub fn is_session(self) -> bool {
+        self.lock_role() == Some(LockRole::Session)
+    }
 }
 
 /// A worker's command line, after `argv[0]`:
-/// `session [--allow-reduced-isolation] [--folder=read|--folder=write]...`, `resolver`, `portal` or
+/// `session [--allow-reduced-isolation] [--folder=read|--folder=write]...`,
+/// `ssh [--allow-reduced-isolation]`, `ssh-hop [--allow-reduced-isolation]`, `resolver`, `portal` or
 /// `vault-client [--allow-reduced-isolation]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -216,11 +253,29 @@ pub enum UsageError {
 }
 
 impl Invocation {
-    /// A session worker that refuses reduced isolation.
+    /// A session worker for a remote screen that refuses reduced isolation.
     pub fn session() -> Self {
         Self {
             role: Role::Session,
             allow_reduced_isolation: false,
+            folders: Vec::new(),
+        }
+    }
+
+    /// A session worker for SSH, refusing reduced isolation unless the user allowed it.
+    pub fn ssh(allow_reduced_isolation: bool) -> Self {
+        Self {
+            role: Role::Ssh,
+            allow_reduced_isolation,
+            folders: Vec::new(),
+        }
+    }
+
+    /// A worker for SSH with a jump host, refusing reduced isolation unless the user allowed it.
+    pub fn ssh_hop(allow_reduced_isolation: bool) -> Self {
+        Self {
+            role: Role::SshHop,
+            allow_reduced_isolation,
             folders: Vec::new(),
         }
     }
@@ -255,7 +310,7 @@ impl Invocation {
 
     /// Whether the role takes `--allow-reduced-isolation`.
     fn takes_reduced_isolation(role: Role) -> bool {
-        matches!(role, Role::Session | Role::VaultClient)
+        role.lock_role().is_some()
     }
 
     /// The arguments to start the worker with, after `argv[0]`.
@@ -343,6 +398,10 @@ mod tests {
                 folders: vec![DirAccess::ReadWrite; MAX_FOLDERS],
                 ..Invocation::session()
             },
+            Invocation::ssh(false),
+            Invocation::ssh(true),
+            Invocation::ssh_hop(false),
+            Invocation::ssh_hop(true),
             Invocation::resolver(),
             Invocation::portal(),
             Invocation::vault_client(false),
@@ -356,6 +415,11 @@ mod tests {
     #[test]
     fn the_command_lines_are_stable() {
         assert_eq!(Invocation::session().to_args(), vec!["session"]);
+        assert_eq!(Invocation::ssh(false).to_args(), vec!["ssh"]);
+        assert_eq!(
+            Invocation::ssh_hop(true).to_args(),
+            vec!["ssh-hop", "--allow-reduced-isolation"]
+        );
         assert_eq!(Invocation::resolver().to_args(), vec!["resolver"]);
         assert_eq!(Invocation::portal().to_args(), vec!["portal"]);
         assert_eq!(
@@ -393,10 +457,28 @@ mod tests {
 
     #[test]
     fn every_role_that_every_system_has_is_one_of_the_lock_s() {
-        assert_eq!(Role::Session.lock_role(), Some(LockRole::Session));
+        for role in [Role::Session, Role::Ssh, Role::SshHop] {
+            assert_eq!(role.lock_role(), Some(LockRole::Session));
+            assert!(role.is_session());
+        }
+        assert!(!Role::VaultClient.is_session());
         assert_eq!(Role::VaultClient.lock_role(), Some(LockRole::VaultClient));
         assert_eq!(Role::Resolver.lock_role(), None);
         assert_eq!(Role::Portal.lock_role(), None);
+    }
+
+    #[test]
+    fn only_ssh_has_more_open_files_than_others() {
+        assert_eq!(Role::Ssh.session_kind(), SessionKind::Ssh);
+        assert_eq!(Role::SshHop.session_kind(), SessionKind::SshHop);
+        for role in [
+            Role::Session,
+            Role::Resolver,
+            Role::Portal,
+            Role::VaultClient,
+        ] {
+            assert_eq!(role.session_kind(), SessionKind::default());
+        }
     }
 
     #[test]
@@ -415,6 +497,10 @@ mod tests {
             &["session", "extra"],
             &["session", "--folder=/home/someone"],
             &["session", "--folder="],
+            &["ssh", "--folder=write"],
+            &["ssh-hop", "--folder=read"],
+            &["ssh", "ssh-hop"],
+            &["ssh", "host.example"],
             &["vault-client", "--folder=read"],
             &["resolver", "--folder=read"],
             &["resolver", "--allow-reduced-isolation"],
@@ -447,6 +533,8 @@ mod tests {
             args in proptest::collection::vec(
                 prop_oneof![
                     Just("session".to_owned()),
+                    Just("ssh".to_owned()),
+                    Just("ssh-hop".to_owned()),
                     Just("resolver".to_owned()),
                     Just("portal".to_owned()),
                     Just("vault-client".to_owned()),

@@ -1,0 +1,45 @@
+[package]
+name = "asya-connect-ssh"
+description = "Asya Connect's SSH client, as it runs inside a session's confined worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+asya-connect-ipc = { path = "../ipc" }
+asya-connect-ssh-wire = { path = "../ssh-wire" }
+asya-connect-terminal = { path = "../terminal" }
+# The protocol (docs/SSH.md section 2.1). Left out on purpose: `flate2` (compression), the CBC
+# ciphers, 3DES, DSA, `hash-sha1`, `key-encryption` (keys are read in the main process) and `ring`.
+russh = { workspace = true, features = [
+    "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-sntrup",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+] }
+thiserror.workspace = true
+# The worker's runtime: tasks, queues, time limits, and the blocking thread a saved output is
+# written on.
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+# Passwords, answers and what the user types.
+zeroize = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+# The keys of the tests, made while they run.
+getrandom.workspace = true
+proptest = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+# A clock that can be wound on.
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

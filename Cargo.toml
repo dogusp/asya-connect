@@ -103,6 +103,10 @@ rusqlite = { version = "0.44.0", default-features = false }
 toml_edit = { version = "0.25.22", default-features = false }
 uuid = { version = "1.29.3", default-features = false }
 
+# The SSH protocol (crates/ssh, in the worker alone), docs/SSH.md section 2.1. Pinned exactly: what it
+# reads before the sign-in, and what it does not check, was looked at in this version.
+russh = { version = "=0.67.1", default-features = false }
+
 # SSH trust and configuration (crates/hostkeys, crates/ssh-config), ARCHITECTURE section 4.1:
 # RustCrypto's `ssh-key` (the version russh 0.67.1 uses, pinned exactly like russh) parses and
 # verifies keys and host certificates; HMAC-SHA1 (`hmac`, `sha1`) matches hashed known_hosts

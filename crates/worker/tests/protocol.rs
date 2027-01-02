@@ -1,21 +1,26 @@
 //! The worker's side of the contract, driven directly through the sandbox's spawner and the IPC
 //! endpoint (no session manager): ping and pong, shutdown, the main side closing its channel,
-//! a connected socket without a protocol, a bad command line (refused before the channel is
-//! touched).
+//! a connected socket without a protocol and one for SSH, a bad command line (refused before the
+//! channel is touched).
 
 // Test helpers outside `#[test]` functions: failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::time::Duration;
 
 use asya_connect_broker::{Broker, BrokerConfig, Relays, SessionId, Target, hand_over};
 use asya_connect_ipc::{
-    AsyncMainEndpoint, Channel, Error, FatalKind, PeerProcess, SocketId, StreamKind, WorkerEvent,
+    AsyncMainEndpoint, BoundedVec, Channel, Error, Extra, FatalKind, PeerProcess, ProtocolBytes,
+    SocketId, StreamKind, WorkerEvent,
 };
 use asya_connect_sandbox::{LockRole, Worker, WorkerCommand, WorkerExit, WorkerProgram};
-use asya_connect_worker::exit_code;
+use asya_connect_ssh_wire::{Algorithm, Connect, HandshakeProblem, Lost, SshCommand, SshEvent};
+use asya_connect_worker::{Role, exit_code};
 use common::{fast_timeouts, manager, worker_program};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -24,8 +29,10 @@ const DEADLINE: Duration = Duration::from_secs(10);
 async fn spawn(args: &[&str]) -> (Worker, Channel) {
     let (mut main, worker_end) = Channel::pair().expect("a channel");
     let program = WorkerProgram::open(worker_program()).expect("the worker program opens");
+    let role = args.first().and_then(|arg| Role::from_arg(OsStr::new(arg)));
     let mut command = WorkerCommand::new(&program)
         .role(LockRole::Session)
+        .session(role.map(Role::session_kind).unwrap_or_default())
         .channel(worker_end.into_raw());
     for arg in args {
         command = command.arg(arg);
@@ -65,18 +72,23 @@ async fn ready(channel: Channel) -> AsyncMainEndpoint {
 
 #[tokio::test]
 async fn pings_are_answered_and_shutdown_exits_zero() {
-    let (worker, channel) = spawn(&["session"]).await;
-    let mut endpoint = ready(channel).await;
-    for nonce in [1, 2, u64::MAX] {
-        endpoint.ping(nonce).expect("ping");
-        match endpoint.recv().await.expect("an answer") {
-            WorkerEvent::Pong { nonce: answered } => assert_eq!(answered, nonce),
-            other => panic!("expected Pong, got {other:?}"),
+    for role in ["session", "ssh", "ssh-hop"] {
+        let (worker, channel) = spawn(&[role]).await;
+        let mut endpoint = ready(channel).await;
+        for nonce in [1, 2, u64::MAX] {
+            endpoint.ping(nonce).expect("ping");
+            match endpoint.recv().await.expect("an answer") {
+                WorkerEvent::Pong { nonce: answered } => assert_eq!(answered, nonce),
+                other => panic!("expected Pong, got {other:?}"),
+            }
         }
+        endpoint.shutdown().expect("shutdown");
+        assert!(
+            matches!(endpoint.recv().await, Err(Error::Closed)),
+            "{role}"
+        );
+        assert_eq!(exit_of(worker).await, WorkerExit::Exited(0), "{role}");
     }
-    endpoint.shutdown().expect("shutdown");
-    assert!(matches!(endpoint.recv().await, Err(Error::Closed)));
-    assert_eq!(exit_of(worker).await, WorkerExit::Exited(0));
 }
 
 #[tokio::test]
@@ -94,11 +106,8 @@ async fn closing_before_the_handshake_ends_the_worker() {
     assert_eq!(exit_of(worker).await, WorkerExit::Exited(0));
 }
 
-#[tokio::test]
-async fn a_connected_socket_is_refused_without_a_protocol() {
-    let (worker, channel) = spawn(&["session"]).await;
-    let mut endpoint = ready(channel).await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+/// Connects to `listener` through the broker and hands the connection to the worker.
+async fn give_connection(endpoint: &mut AsyncMainEndpoint, listener: &TcpListener) -> Relays {
     let port = listener.local_addr().expect("its address").port();
     let manager = manager(fast_timeouts());
     let broker = Broker::new(BrokerConfig::default(), manager.resolver())
@@ -116,6 +125,15 @@ async fn a_connected_socket_is_refused_without_a_protocol() {
     if let Some(relay) = handover.relay {
         relays.start(relay, |_| async {}).expect("there is room");
     }
+    relays
+}
+
+#[tokio::test]
+async fn a_connected_socket_is_refused_without_a_protocol() {
+    let (worker, channel) = spawn(&["session"]).await;
+    let mut endpoint = ready(channel).await;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let _relays = give_connection(&mut endpoint, &listener).await;
     let mut answer = endpoint.recv().await.expect("an answer");
     // It says first that it has the connection.
     if let WorkerEvent::Took { id } = answer {
@@ -156,6 +174,75 @@ async fn refused_without_a_word(args: &[&str]) {
     );
     let heard = AsyncMainEndpoint::handshake(channel, DEADLINE).await;
     assert!(matches!(heard, Err(Error::Closed)), "{args:?}: {heard:?}");
+}
+
+/// From inside its lock: it takes the connection, says who it is, and tells what it met.
+#[tokio::test]
+async fn an_ssh_worker_speaks_first_and_says_when_nobody_answers_in_ssh() {
+    let (worker, channel) = spawn(&["ssh"]).await;
+    let mut endpoint = ready(channel).await;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let _relays = give_connection(&mut endpoint, &listener).await;
+    let server = tokio::task::spawn_blocking(move || {
+        let (mut stream, _) = listener.accept().expect("the connection");
+        let mut first = [0; 8];
+        stream.read_exact(&mut first).expect("the client's line");
+        // More lines than may come before an SSH server's own.
+        let answer = "this is no SSH server\r\n".repeat(64);
+        let _ = stream.write_all(answer.as_bytes());
+        first
+    });
+    let connect = SshCommand::Connect(Connect {
+        attempt: 1,
+        stream: SocketId(1),
+        host_keys: BoundedVec::new(vec![Algorithm::new("ssh-ed25519").expect("a name")])
+            .expect("one name"),
+        certificates: BoundedVec::default(),
+        keep_alive: None,
+        handshake_seconds: 10,
+    });
+    endpoint
+        .send_protocol(connect.encode().expect("a message"), Extra::Nothing)
+        .expect("it is sent");
+    let lost = loop {
+        match endpoint.recv().await.expect("an event") {
+            WorkerEvent::Took { .. } => {}
+            WorkerEvent::Protocol { message } => {
+                break SshEvent::decode(&message).expect("an SSH event");
+            }
+            other => panic!("expected what SSH says, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        lost,
+        SshEvent::Lost {
+            attempt: 1,
+            why: Lost::Handshake(HandshakeProblem::NotSsh),
+        }
+    );
+    assert_eq!(&server.await.expect("the server"), b"SSH-2.0-");
+    // The worker lives on.
+    endpoint.shutdown().expect("shutdown");
+    assert!(matches!(endpoint.recv().await, Err(Error::Closed)));
+    assert_eq!(exit_of(worker).await, WorkerExit::Exited(0));
+}
+
+#[tokio::test]
+async fn what_is_no_ssh_message_ends_an_ssh_worker() {
+    let (worker, channel) = spawn(&["ssh"]).await;
+    let mut endpoint = ready(channel).await;
+    let garbage = ProtocolBytes::copy_from(b"\xffmade up").expect("it fits");
+    endpoint
+        .send_protocol(garbage, Extra::Nothing)
+        .expect("it is sent");
+    match endpoint.recv().await.expect("an answer") {
+        WorkerEvent::Fatal(report) => assert_eq!(report.kind, FatalKind::Protocol),
+        other => panic!("expected Fatal, got {other:?}"),
+    }
+    assert_eq!(
+        exit_of(worker).await,
+        WorkerExit::Exited(i32::from(exit_code::FATAL))
+    );
 }
 
 #[tokio::test]

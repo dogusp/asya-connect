@@ -333,6 +333,10 @@ fn base(list: &mut AllowList, spec: &FilterSpec) -> Result<(), BackendError> {
         SYS_brk,
         SYS_munmap,
         SYS_mremap,
+        // russh locks the pages that hold its secrets, and our filter would end the process for the question.
+        // Only the process's own pages, within `RLIMIT_MEMLOCK`.
+        SYS_mlock,
+        SYS_munlock,
         // Threads and synchronisation.
         SYS_set_robust_list,
         SYS_rseq,
@@ -1112,6 +1116,8 @@ mod tests {
             (SYS_mprotect, "mprotect"),
             (SYS_munmap, "munmap"),
             (SYS_mremap, "mremap"),
+            (SYS_mlock, "mlock"),
+            (SYS_munlock, "munlock"),
             (SYS_madvise, "madvise"),
             (SYS_fallocate, "fallocate"),
             (SYS_fcntl, "fcntl"),

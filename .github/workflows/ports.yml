@@ -51,6 +51,7 @@ env:
     -p asya-connect-settings
     -p asya-connect-sftp
     -p asya-connect-sources
+    -p asya-connect-ssh
     -p asya-connect-ssh-config
     -p asya-connect-ssh-wire
     -p asya-connect-state

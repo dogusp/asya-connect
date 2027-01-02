@@ -5,16 +5,21 @@
 //! is what keeps a session inside the folder where a lock has a wall missing.
 //!
 //! A file that is made or opened to be written is marked as downloaded before it is used, where the system
-//! has such a mark (macOS, `unix/mark_macos.rs`).
+//! has such a mark (macOS; `asya_connect_fs::mark_downloaded`). The worker does it, as the main process
+//! does not hear of these files. So it protects from a server that sends something harmful through an honest
+//! worker, and not from a worker that was taken over: that one can leave the mark out, or take it off again.
+//! On a disk that cannot keep the mark the file is used as any other. **To be measured (M1)**: that the mark
+//! can be set from inside the lock, and that macOS then asks.
 //!
 //! A disk can take its time, and a share on a network can take for ever: so nothing here runs on the
 //! session's own thread, which has to answer the main process.
 
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
+use asya_connect_fs::{FsError, mark_downloaded};
 use asya_connect_ipc::{
     EntryInfo, EntryKind, FolderEntry, FolderName, FolderPath, FolderProblem, OwnedRaw,
 };
@@ -23,13 +28,6 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
 
 use super::{Asker, FolderError, How, MAX_ENTRIES};
-
-#[cfg_attr(target_os = "linux", path = "unix/mark_linux.rs")]
-#[cfg_attr(target_os = "macos", path = "unix/mark_macos.rs")]
-mod mark;
-#[cfg(any(target_os = "macos", test))]
-#[path = "unix/quarantine.rs"]
-mod quarantine;
 
 /// How often a file is looked at and opened again when somebody else made or removed it in between.
 const TRIES: usize = 3;
@@ -231,22 +229,31 @@ fn open_once(parent: &OwnedFd, name: &str, how: How) -> Result<File, FolderProbl
                 other => problem(other),
             }
         })?;
+    let file = File::from(file);
     let ready = make_ready(&file, how.write || is_new);
     or_take_back((parent, name), &file, is_new, ready)?;
-    Ok(File::from(file))
+    Ok(file)
 }
 
 /// What is left to do with an open file before it is used.
-fn make_ready(file: &OwnedFd, is_marked: bool) -> Result<(), FolderProblem> {
+fn make_ready(file: &File, is_marked: bool) -> Result<(), FolderProblem> {
     only_a_file(&rustix::fs::fstat(file).map_err(problem)?)?;
-    if is_marked { mark::mark(file) } else { Ok(()) }
+    if is_marked {
+        // Whether the disk could keep it or not: an error is that it could and did not.
+        let _marked = mark_downloaded(file).map_err(not_marked)?;
+    }
+    Ok(())
+}
+
+fn not_marked(error: FsError) -> FolderProblem {
+    Errno::from_io_error(&io::Error::from(error)).map_or(FolderProblem::Other, problem)
 }
 
 /// Passes `result` on. If it is an error and the file was made for it, the file goes again: nobody gets
 /// it, and the next try would find it there.
 fn or_take_back(
     (parent, name): (&OwnedFd, &str),
-    file: &OwnedFd,
+    file: &impl AsFd,
     is_new: bool,
     result: Result<(), FolderProblem>,
 ) -> Result<(), FolderProblem> {
@@ -549,25 +556,34 @@ mod tests {
         assert!(!there.exists());
     }
 
+    #[test]
+    fn a_mark_that_could_not_be_set_says_why() {
+        let full = FsError::Io(Errno::NOSPC.into());
+        assert_eq!(not_marked(full), FolderProblem::Full);
+        assert_eq!(not_marked(FsError::NoRights), FolderProblem::Other);
+    }
+
     /// What a worker makes or may write is marked before it has the file, and nothing else is.
     #[cfg(target_os = "macos")]
     #[test]
     fn what_a_server_may_be_behind_is_marked_as_downloaded() {
+        const NAME: &str = "com.apple.quarantine";
         let folder = tempfile::tempdir().unwrap();
         let root = opened(folder.path());
         let marked = |name: &str| {
             let file = File::open(folder.path().join(name)).unwrap();
             let mut value = [0; 256];
-            rustix::fs::fgetxattr(&file, mark::NAME, &mut value)
+            rustix::fs::fgetxattr(&file, NAME, &mut value)
                 .ok()
                 .map(|length| value[..length].to_vec())
         };
         let set = |name: &str, value: &[u8]| {
             let file = File::open(folder.path().join(name)).unwrap();
             let flags = rustix::fs::XattrFlags::empty();
-            rustix::fs::fsetxattr(&file, mark::NAME, value, flags).unwrap();
+            rustix::fs::fsetxattr(&file, NAME, value, flags).unwrap();
         };
-        let asks = |name: &str| quarantine::asks(&marked(name).unwrap());
+        // Ours, which macOS asks about (`asya-connect-fs` has the tests of what that is).
+        let asks = |name: &str| marked(name).unwrap().starts_with(b"0081;");
         // Still open, and nothing written.
         let new = open(&root, &path(&["new"]), How::NEW).unwrap();
         assert!(asks("new"));
