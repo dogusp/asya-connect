@@ -1235,7 +1235,8 @@ What these screens need and the code or the documents do not have (read 2027-01-
 
 **Vault**
 
-15. FIDO2 is "a later version" in `docs/VAULT-FORMAT.md`: format 2 with a third kind of slot (several keys, each with name,
+15. (Answered 2027-01-02: format 1 has the slots, `docs/VAULT-FORMAT.md` 3.4; the client is our own, `crates/fido`. The PIN is
+    asked before the touch: the drawing follows.) FIDO2 was "a later version" in `docs/VAULT-FORMAT.md`: format 2 with a third kind of slot (several keys, each with name,
     credential id, salt), its vectors, and removal with a new vault key as 8.2 does. ARCHITECTURE names no crate for CTAP2;
     on Windows it must go through the system's WebAuthn service, whose use of `hmac-secret` is to be verified.
 16. Entries carry `hosts` in the vault while allowed servers are in local state, keyed with service and port: one of the two

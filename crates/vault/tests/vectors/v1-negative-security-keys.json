@@ -1,0 +1,269 @@
+{
+  "name": "v1-negative-security-keys",
+  "description": "Files with security key slots that a reader must refuse, each with the reason, built from v1-security-keys.json by the named change (check.mjs, negativeFile). A reader opens each with the base vector's password, or with the base's security key at the index security_key.",
+  "base": "v1-security-keys.json",
+  "cases": [
+    {
+      "name": "control: the contents as they are, with the password",
+      "change": {
+        "kind": "contents",
+        "change": "same"
+      },
+      "reason": "opened",
+      "file_hex": ""
+    },
+    {
+      "name": "control: the contents as they are, with a security key",
+      "change": {
+        "kind": "contents",
+        "change": "same"
+      },
+      "security_key": 1,
+      "reason": "opened",
+      "file_hex": ""
+    },
+    {
+      "name": "a slot of an unknown kind",
+      "change": {
+        "kind": "overwrite",
+        "offset": 216,
+        "bytes_hex": "04"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a second keyring slot",
+      "change": {
+        "kind": "overwrite",
+        "offset": 216,
+        "bytes_hex": "02"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a slot count beyond the limit",
+      "change": {
+        "kind": "overwrite",
+        "offset": 36,
+        "bytes_hex": "0b"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a credential id of no bytes",
+      "change": {
+        "kind": "overwrite",
+        "offset": 217,
+        "bytes_hex": "0030"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a credential id of 1024 bytes",
+      "change": {
+        "kind": "overwrite",
+        "offset": 217,
+        "bytes_hex": "0430"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "one slot id twice",
+      "change": {
+        "kind": "overwrite",
+        "offset": 424,
+        "bytes_hex": "11111111111111111111111111111111"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a name with a line break",
+      "change": {
+        "kind": "overwrite",
+        "offset": 417,
+        "bytes_hex": "0a"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a name that is not UTF-8",
+      "change": {
+        "kind": "overwrite",
+        "offset": 417,
+        "bytes_hex": "ff"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "a name that ends with a space",
+      "change": {
+        "kind": "overwrite",
+        "offset": 420,
+        "bytes_hex": "20"
+      },
+      "reason": "malformed",
+      "file_hex": ""
+    },
+    {
+      "name": "another name: the contents' associated data covers it, with the password",
+      "change": {
+        "kind": "overwrite",
+        "offset": 413,
+        "bytes_hex": "47"
+      },
+      "reason": "authentication_failed",
+      "file_hex": ""
+    },
+    {
+      "name": "another name: the contents' associated data covers it, with a security key",
+      "change": {
+        "kind": "overwrite",
+        "offset": 413,
+        "bytes_hex": "47"
+      },
+      "security_key": 0,
+      "reason": "authentication_failed",
+      "file_hex": ""
+    },
+    {
+      "name": "another salt, with the password",
+      "change": {
+        "kind": "overwrite",
+        "offset": 235,
+        "bytes_hex": "00"
+      },
+      "reason": "authentication_failed",
+      "file_hex": ""
+    },
+    {
+      "name": "another salt, with its security key",
+      "change": {
+        "kind": "overwrite",
+        "offset": 235,
+        "bytes_hex": "00"
+      },
+      "security_key": 0,
+      "reason": "wrong_security_key",
+      "file_hex": ""
+    },
+    {
+      "name": "another credential id, with its security key",
+      "change": {
+        "kind": "overwrite",
+        "offset": 267,
+        "bytes_hex": "01"
+      },
+      "security_key": 0,
+      "reason": "wrong_security_key",
+      "file_hex": ""
+    },
+    {
+      "name": "another encapsulated key",
+      "change": {
+        "kind": "overwrite",
+        "offset": 331,
+        "bytes_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "security_key": 0,
+      "reason": "wrong_security_key",
+      "file_hex": ""
+    },
+    {
+      "name": "another wrapped key",
+      "change": {
+        "kind": "overwrite",
+        "offset": 363,
+        "bytes_hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "security_key": 0,
+      "reason": "wrong_security_key",
+      "file_hex": ""
+    },
+    {
+      "name": "another vault's id",
+      "change": {
+        "kind": "overwrite",
+        "offset": 12,
+        "bytes_hex": "00"
+      },
+      "security_key": 0,
+      "reason": "wrong_security_key",
+      "file_hex": ""
+    },
+    {
+      "name": "the slot's id changed: the key finds no slot",
+      "change": {
+        "kind": "overwrite",
+        "offset": 219,
+        "bytes_hex": "33333333333333333333333333333333"
+      },
+      "security_key": 0,
+      "reason": "no_security_key_slot",
+      "file_hex": ""
+    },
+    {
+      "name": "the slot's id changed: the slot opens for nobody else",
+      "change": {
+        "kind": "overwrite",
+        "offset": 219,
+        "bytes_hex": "33333333333333333333333333333333"
+      },
+      "reason": "authentication_failed",
+      "file_hex": ""
+    },
+    {
+      "name": "no record of the slots' security keys",
+      "change": {
+        "kind": "contents",
+        "change": "no_security_keys"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "a record less than the slots",
+      "change": {
+        "kind": "contents",
+        "change": "security_key_less"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "a record more than the slots",
+      "change": {
+        "kind": "contents",
+        "change": "security_key_more"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "the records in another order than the slots",
+      "change": {
+        "kind": "contents",
+        "change": "security_keys_swapped"
+      },
+      "security_key": 0,
+      "reason": "invalid_contents",
+      "file_hex": ""
+    },
+    {
+      "name": "an empty list of records",
+      "change": {
+        "kind": "contents",
+        "change": "empty_security_keys"
+      },
+      "reason": "invalid_contents",
+      "file_hex": ""
+    }
+  ]
+}

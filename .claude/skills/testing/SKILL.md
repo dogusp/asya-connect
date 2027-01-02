@@ -16,6 +16,7 @@ build round is green, written code is "not built".
 | Property | invariants with random input (`proptest`) | part of `cargo test`; more cases with `PROPTEST_CASES=10000` |
 | Fuzz | parsers of untrusted input (`cargo fuzz`) | `cargo +nightly fuzz run <target> -- -max_total_time=120` |
 | Live | real servers in local containers (OpenSSH, xrdp, a VNC server, HashiCorp Vault, OpenBao…) | `ASYA_CONNECT_LIVE=1 cargo test --workspace -- --ignored --test-threads=1` |
+| Security key | a real FIDO2 key, touched by the owner, on each system | `ASYA_CONNECT_KEY=1 cargo test -p asya-connect-fido --test live -- --ignored --nocapture` |
 | App | the window, run and used, on this computer's screen | `ASYA_CONNECT_ON_SCREEN=1 cargo test -p asya-connect`; `cargo run` on GNOME and KDE Plasma |
 
 **Write first, build once** (the owner, 2026-12-25; CLAUDE.md). Agents write the tests with the

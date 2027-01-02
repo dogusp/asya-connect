@@ -88,7 +88,11 @@ system. What it does parse:
   because trusting it means checking it against the user's known hosts and certificate
   authorities, which a confined worker must not hold (2026-12-22). It is decoded by `ssh-key`
   under fixed bounds (32 KiB, 256 principals), the CA signature verified over the exact bytes
-  received, and fuzzed (`ssh_cert_parse`).
+  received, and fuzzed (`ssh_cert_parse`);
+- **what a security key answers** (2027-01-02, `crates/fido`, Linux and macOS; on Windows the system's
+  own service reads it): HID reports and small CBOR maps, read by our own bounded decoder without
+  `unsafe`, fuzzed (`fido_answers`). A helper would be a second process that holds the PIN and the
+  secret that opens the vault, and would protect neither.
 
 It disables core dumps and ptrace attachment (`PR_SET_DUMPABLE` 0) **at start, before it reads any
 secret, and never turns them back on**: a tracer that attached while a process was dumpable, or a
@@ -565,8 +569,11 @@ with test vectors in M2; the decisions:
 
 - **Key hierarchy**: a random 256-bit vault key encrypts the contents. It is stored wrapped by one
   or more key-encryption keys: one derived from the master password with **Argon2id**, one random
-  key kept in the Secret Service for "unlock automatically when I log in", later one from a FIDO2
-  authenticator (`hmac-secret`). **Changing the password also replaces the vault key** (and the
+  key kept in the Secret Service for "unlock automatically when I log in", and one for each FIDO2 security key
+  the user added (up to 8): the key's `hmac-secret` answer, given only with its PIN, makes an HPKE key
+  pair to which the vault key is sealed. The public keys are kept in the encrypted contents, so a new
+  vault key is sealed for every security key without any of them plugged in. A security key opens the
+  vault alone; the password keeps working. **Changing the password also replaces the vault key** (and the
   key in the Secret Service), 2026-12-22: rewrapping only would let any older copy of the file
   (a backup, a damaged copy kept after a recovery, a home-folder backup elsewhere) still yield the
   current vault key with the old password, which the vault review proved. Every save rewrites the
@@ -594,7 +601,7 @@ with test vectors in M2; the decisions:
   others could open are made the user's alone at opening, and the user is told. Vaults are small (thousands of entries at most); whole-file encryption keeps the format
   simple to specify and to audit.
 - **Crates**: RustCrypto `argon2`, `chacha20poly1305`, `blake2` (with `zeroize`), `zeroize`,
-  `secrecy`. The contents' CBOR is one fixed structure, written and read by our own code in its
+  `secrecy`; `hpke` (RFC 9180: X25519, HKDF-SHA256, ChaCha20-Poly1305) for the security keys' slots. The contents' CBOR is one fixed structure, written and read by our own code in its
   canonical form only (every length checked before anything is allocated, secrets copied once
   into wiped memory, the decoded value encoded again and compared byte for byte); `ciborium`
   builds hostile inputs in the tests only.
@@ -1780,6 +1787,7 @@ crates/
   model/        connections, folders, sources: types and validation
   sources/      source folders: file format, atomic writes, watching, conflicts
   vault/        the vault format and crypto
+  fido/         FIDO2 security keys: CTAP2 over USB, Windows' WebAuthn service
   credentials/  resolution of credential names: own vault, HashiCorp Vault, ask
   ipc/          main ⇄ worker messages, fds, shared buffers
   sandbox/      Landlock, seccomp, namespaces, fd hygiene
@@ -1860,12 +1868,15 @@ nothing in `crates/` depends on the interface toolkit).
   | `schannel` | 0.1 | MIT | core, Windows only | the certificate stores: whom the system trusts |
   | `security-framework-sys` | 2.17 | MIT/Apache-2.0 | core, macOS only | counts a certificate's trust settings, which the safe crate does not tell |
   | `objc2-core-foundation`, `objc2-core-services` | 0.3 | MIT/Apache-2.0/Zlib | sources, macOS only | declarations of Apple's headers for File System Events, from the project of `objc2` |
+  | `objc2-io-kit` | 0.3 | Zlib/Apache-2.0/MIT | fido, macOS only | declarations of Apple's headers for the HID manager, from the project of `objc2` |
   | `rcgen` | 0.14 | MIT/Apache-2.0 | hashivault, worker (tests only) | test CAs and certificates (unknown, impostor, wrong name, expired) |
   | `quick-xml` | 0.43 | MIT | import | mRemoteNG and Remote Desktop Manager XML (3.3): a pull reader by the `tafia/quick-xml` project (since 2016, released 2026), no default features (no serde, no encoding detection: the import decodes UTF-8 and UTF-16 itself); a document type declaration is refused and only XML's five entities are read. Its RustSec advisories (RUSTSEC-2026-0194, quadratic duplicate-attribute check; RUSTSEC-2026-0195, `NsReader` namespace allocation) are fixed from 0.41; the import also caps attributes per element and does not use `NsReader` |
   | `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | import | NFC and NFD of the name rule (DESIGN "Names"), at Unicode 18.0, by the `unicode-rs` project; no RustSec advisories. Its `tinyvec` (Zlib/Apache-2.0/MIT) comes with it. The case folding is our own table from `CaseFolding.txt` at the same version (checked by a test) |
   | `aes-gcm`, `pbkdf2` | 0.11, 0.13 | MIT/Apache-2.0 | import | open mRemoteNG's passwords: AES-256-GCM with a 128-bit nonce and PBKDF2-HMAC-SHA1, as mRemoteNG's BouncyCastle provider writes them (RustCrypto; `aes-gcm` is already in the tree through `ssh-key`, its RUSTSEC-2023-0096 fixed from 0.10.3) |
-  | `cbc`, `des` | 0.2, 0.9 | MIT/Apache-2.0 | import (`cbc`: platform too) | open Remmina's passwords, 3DES-CBC as `remmina_crypt.c` writes them (RustCrypto; `des` is already in the tree through `ssh-key`). `des` only reads what Remmina wrote and never protects anything of ours; `cbc` also carries the Secret Service session, whose specification asks for it |
-  | `aes`, `crypto-bigint`, `hkdf`, `sha2` | 0.9, 0.7, 0.13, 0.11 | MIT/Apache-2.0 | platform | the Secret Service's encrypted session (section 6); RustCrypto, all but `hkdf` already in the tree |
+  | `cbc`, `des` | 0.2, 0.9 | MIT/Apache-2.0 | import (`cbc`: platform and fido too) | open Remmina's passwords, 3DES-CBC as `remmina_crypt.c` writes them (RustCrypto; `des` is already in the tree through `ssh-key`). `des` only reads what Remmina wrote and never protects anything of ours; `cbc` also carries the Secret Service session, whose specification asks for it |
+  | `aes`, `crypto-bigint`, `hkdf`, `sha2` | 0.9, 0.7, 0.13, 0.11 | MIT/Apache-2.0 | platform; all but `crypto-bigint` in fido too | the Secret Service's encrypted session (section 6); RustCrypto, all but `hkdf` already in the tree |
+  | `hpke` | 0.15 | MIT/Apache-2.0 | vault | seals the vault key to a security key's key pair (RFC 9180); brings `x25519-dalek` 3 |
+  | `p256` | 0.14 | MIT/Apache-2.0 | fido | CTAP's key agreement; RustCrypto, already in the tree |
   | `subtle` | 2.6 | BSD-3-Clause | hashivault | compares two Vault tokens in constant time; already in the tree |
   | `rusqlite` with `libsqlite3-sys` (`bundled`) | 0.44, 0.41 (SQLite 3.55.0) | MIT; SQLite itself public domain | state | local state (3.4). The standard SQLite binding for Rust (first release 2014-11, latest 2026-12-10, both crates from the rusqlite project), safe API over the C library, no default features (no statement cache, no extension-loading API, no WebAssembly) and `limits` for `sqlite3_limit`. Extension loading is compiled into the bundled SQLite, off at runtime and switched off explicitly on every connection. The SQLite amalgamation is bundled and statically linked so every distribution runs one known version with `STRICT` tables, the defensive flag and `SQLITE_OPEN_NOFOLLOW`. RustSec has four advisories, all fixed long before these versions (rusqlite RUSTSEC-2020-0014 and 2021-0128; libsqlite3-sys RUSTSEC-2022-0090 and 2026-0459, SQLite CVEs); SQLite's own CVEs are filed against `libsqlite3-sys`, so `cargo-deny`'s daily advisory run flags a bundled SQLite that needs updating, and it is updated by raising `rusqlite` and `libsqlite3-sys` together. The file is our own, so a hostile database needs the user's own write access |
 
@@ -1925,6 +1936,8 @@ nothing in `crates/` depends on the interface toolkit).
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |
+| A found or stolen security key is used on the vault (2027-01-02) | its credentials need the key's PIN (`credProtect` 3, user verification always asked); the key locks itself after at most 8 wrong tries |
+| A hostile USB device poses as a security key (2027-01-02) | its answers are bounded and fuzzed, every wait ends, nothing it sends is shown; it can learn the PIN typed for it, which opens nothing without the real key |
 | Secrets leak to disk or other processes | zeroising types, no core dumps, `PR_SET_DUMPABLE` 0, no secrets in argv, environment, logs or files; clipboard copies cleared after 30 s and marked sensitive |
 | A network attacker between Asya Connect and HashiCorp Vault, or a hostile proxy or load balancer (2026-12-22) | TLS always verified (system CA store or the chosen CA; neither can be changed through the environment), plain `http://` only to this computer and `localhost` never resolved, redirects followed only to the same server under its API root, answers bounded and parsed only in the vault-client helper; a forged OIDC callback (another `state`, another `Host`, a page on the web posting to the loopback port) is refused, and a stolen code is useless without the client nonce (4.5) |
 | A program records the session bus (a bus monitor, a trace attached to a bug report) while a Vault token is stored or read (2027-01-02) | the token crosses the bus encrypted under a key of that session; unencrypted only with a keyring that supports nothing else (section 6, 10.5) |
@@ -2012,6 +2025,9 @@ nothing in `crates/` depends on the interface toolkit).
   forgotten host key is trusted again. The interface says so after such a change.
 - **Two programs that save one vault in the same moment**: the vault file is compared right before it
   is replaced, but no system replaces a file only if it has certain contents.
+- **Security keys.** A key's attestation is not checked, so a counterfeit is not noticed. The names,
+  credential ids and salts of the keys are readable in the vault file. On Windows, Windows' service
+  handles the PIN and the secret before we do.
 - A link another program opens is on the command line of the start that hands it over, where the
   user's other programs can read it. Asya Connect writes only its kind to the log.
 - On Linux a click on a notification does nothing after Asya Connect has quit, nor, outside a Flatpak
@@ -2186,3 +2202,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | Powers need approval in every source, for the connection and every jump host on its way; what the user types in the editor is approved by saving it | 3.1, 10.3 |
 | 2027-01-02 | Folders carry defaults (user, sign-in, jump host); the nearest folder that says something decides, "none" can be said too, and an unreadable folder stops what depends on it | 3.1 |
 | 2027-01-02 | Handles travel only from the main process to a worker, on every system; all shared memory is made by the main process, and a handed-over connection is kept until the worker's `Took` (protocol 3) | 2.4, `docs/PORT.md` 4 |
+| 2027-01-02 | A FIDO2 security key opens the vault alone, with its PIN; slots in format 1, sealed with HPKE; own CTAP2 client on Linux and macOS, `webauthn.dll` on Windows; in the main process | 2.1, 3.2, `docs/VAULT-FORMAT.md` 3.4 |

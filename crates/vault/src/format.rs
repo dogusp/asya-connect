@@ -1,15 +1,23 @@
 //! The vault file's bytes (docs/VAULT-FORMAT.md, "File layout").
 //!
-//! The parser borrows the file and allocates nothing but the (at most two) slot records, whatever
-//! the bytes are; every length it reads is checked against what is left before it is used.
+//! The parser borrows the file and allocates nothing but the slot records (at most two and
+//! [`MAX_SECURITY_KEYS`] small ones), whatever the bytes are; every length it reads is checked
+//! against its limit and what is left before it is used.
 
 use std::fmt;
 
 use crate::contents::SecretBuf;
-use crate::crypto::{self, CHECKSUM_LEN, NONCE_LEN, TAG_LEN, WRAPPED_LEN};
+use crate::crypto::{
+    self, CHECKSUM_LEN, NONCE_LEN, PUBLIC_KEY_LEN, SealedKey, TAG_LEN, WRAPPED_LEN,
+};
 use crate::error::{Damage, VaultError};
 use crate::kdf::{ARGON2_VERSION, KdfParams, Policy, SALT_LEN};
 use crate::secret::Key32;
+use crate::security_key::{
+    self, MAX_CREDENTIAL_ID_BYTES, MAX_SECURITY_KEY_NAME_CHARS, MAX_SECURITY_KEYS,
+    SECURITY_KEY_SALT_LEN, SecurityKeyId, SecurityKeySlot,
+};
+use crate::text::Rule;
 
 /// The first 8 bytes of every vault file, in every format version.
 pub const MAGIC: [u8; 8] = *b"ASYCVLT\0";
@@ -22,7 +30,20 @@ pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const PREFIX_LEN: usize = 8 + 2 + 2 + 16;
 pub(crate) const SLOT_PASSWORD: u8 = 1;
 pub(crate) const SLOT_KEYRING: u8 = 2;
+pub(crate) const SLOT_SECURITY_KEY: u8 = 3;
 const PASSWORD_PARAMS_LEN: usize = 1 + 4 + 4 + 4 + SALT_LEN;
+/// A security key slot's parameters before the credential id: the slot id and the salt.
+const SECURITY_PARAMS_LEN: usize = 16 + SECURITY_KEY_SALT_LEN;
+/// The longest name of a security key in bytes (four per character at most).
+const MAX_SECURITY_KEY_NAME_BYTES: usize = MAX_SECURITY_KEY_NAME_CHARS * 4;
+/// The most one security key slot takes: kind and length, parameters, sealed key, name.
+pub(crate) const MAX_SECURITY_SLOT_LEN: usize = 3
+    + SECURITY_PARAMS_LEN
+    + MAX_CREDENTIAL_ID_BYTES
+    + PUBLIC_KEY_LEN
+    + WRAPPED_LEN
+    + 2
+    + MAX_SECURITY_KEY_NAME_BYTES;
 /// The fixed part after the slots: body nonce and body length.
 const BODY_HEAD_LEN: usize = NONCE_LEN + 4;
 
@@ -68,6 +89,13 @@ pub(crate) struct KeyringSlot {
     pub(crate) wrapped: [u8; WRAPPED_LEN],
 }
 
+/// A security key slot: the vault key sealed to the public key that the security key's answer gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecuritySlot {
+    pub(crate) slot: SecurityKeySlot,
+    pub(crate) sealed: SealedKey,
+}
+
 /// The header: everything before the encrypted contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
@@ -75,6 +103,8 @@ pub(crate) struct Header {
     pub(crate) generation: u64,
     pub(crate) password: PasswordSlot,
     pub(crate) keyring: Option<KeyringSlot>,
+    /// At most [`MAX_SECURITY_KEYS`], in the order they were added.
+    pub(crate) security_keys: Vec<SecuritySlot>,
 }
 
 impl Header {
@@ -107,6 +137,32 @@ impl Header {
 
     fn keyring_descriptor() -> [u8; 3] {
         [SLOT_KEYRING, 0, 0]
+    }
+
+    /// A security key slot's descriptor: kind, length, slot id, salt, credential id. The name is not
+    /// in it, so renaming a key needs neither the key nor its public key; the contents' associated
+    /// data covers it.
+    fn security_key_descriptor(slot: &SecurityKeySlot) -> Result<Vec<u8>, VaultError> {
+        let len = SECURITY_PARAMS_LEN + slot.credential_id.len();
+        let mut out = Vec::with_capacity(3 + len);
+        out.push(SLOT_SECURITY_KEY);
+        out.extend_from_slice(
+            &u16::try_from(len)
+                .map_err(|_| VaultError::TooLarge)?
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(slot.id.as_bytes());
+        out.extend_from_slice(&slot.salt);
+        out.extend_from_slice(&slot.credential_id);
+        Ok(out)
+    }
+
+    /// What a security key slot's sealed key is bound to: this vault, and the slot but for its name.
+    pub(crate) fn security_key_info(&self, slot: &SecurityKeySlot) -> Result<Vec<u8>, VaultError> {
+        Ok(slot_aad(
+            &self.prefix(),
+            &Self::security_key_descriptor(slot)?,
+        ))
     }
 
     /// The associated data of the password slot's wrapped key.
@@ -233,8 +289,8 @@ pub(crate) fn parse(bytes: &[u8], policy: Policy) -> Result<Parsed<'_>, VaultErr
     let vault_id = VaultId(r.array()?);
     let generation = r.u64()?;
     let slot_count = r.u8()?;
-    if !(1..=2).contains(&slot_count) {
-        return Err(malformed("slot count is not 1 or 2"));
+    if !(1..=2 + MAX_SECURITY_KEYS).contains(&usize::from(slot_count)) {
+        return Err(malformed("slot count is zero or beyond the limit"));
     }
 
     // Slot 1: the password slot, always first.
@@ -256,21 +312,33 @@ pub(crate) fn parse(bytes: &[u8], policy: Policy) -> Result<Parsed<'_>, VaultErr
         wrapped: r.array()?,
     };
 
-    // Slot 2: the keyring slot, if present.
-    let keyring = if slot_count == 2 {
-        if r.u8()? != SLOT_KEYRING {
-            return Err(malformed("the second slot is not the keyring slot"));
+    // Then the keyring slot, if present, and after it the security keys' slots.
+    let mut keyring = None;
+    let mut security_keys: Vec<SecuritySlot> = Vec::new();
+    for _ in 1..slot_count {
+        match r.u8()? {
+            SLOT_KEYRING if keyring.is_none() && security_keys.is_empty() => {
+                if r.u16()? != 0 {
+                    return Err(malformed("keyring slot parameters of the wrong length"));
+                }
+                keyring = Some(KeyringSlot {
+                    nonce: r.array()?,
+                    wrapped: r.array()?,
+                });
+            }
+            SLOT_SECURITY_KEY => {
+                if security_keys.len() == MAX_SECURITY_KEYS {
+                    return Err(malformed("too many security key slots"));
+                }
+                let slot = parse_security_slot(&mut r)?;
+                if security_keys.iter().any(|s| s.slot.id == slot.slot.id) {
+                    return Err(malformed("a security key slot's id repeated"));
+                }
+                security_keys.push(slot);
+            }
+            _ => return Err(malformed("a slot of an unknown kind or out of its place")),
         }
-        if r.u16()? != 0 {
-            return Err(malformed("keyring slot parameters of the wrong length"));
-        }
-        Some(KeyringSlot {
-            nonce: r.array()?,
-            wrapped: r.array()?,
-        })
-    } else {
-        None
-    };
+    }
 
     let body_nonce = r.array()?;
     let body_len = usize::try_from(r.u32()?).map_err(|_| malformed("body length"))?;
@@ -293,11 +361,47 @@ pub(crate) fn parse(bytes: &[u8], policy: Policy) -> Result<Parsed<'_>, VaultErr
             generation,
             password,
             keyring,
+            security_keys,
         },
         body_aad,
         body_nonce,
         body,
         body_tag,
+    })
+}
+
+/// A security key slot after its kind. Its name is shown before the vault is open, so the text rule
+/// is applied here already.
+fn parse_security_slot(r: &mut Reader<'_>) -> Result<SecuritySlot, VaultError> {
+    let credential_len = usize::from(r.u16()?)
+        .checked_sub(SECURITY_PARAMS_LEN)
+        .filter(|len| (1..=MAX_CREDENTIAL_ID_BYTES).contains(len))
+        .ok_or(malformed(
+            "security key slot parameters of the wrong length",
+        ))?;
+    let id = SecurityKeyId::from_bytes(r.array()?);
+    let salt = r.array()?;
+    let credential_id = r.take(credential_len)?;
+    let sealed = SealedKey {
+        encapsulated: r.array()?,
+        wrapped: r.array()?,
+    };
+    let name_len = usize::from(r.u16()?);
+    if name_len > MAX_SECURITY_KEY_NAME_BYTES {
+        return Err(malformed("a security key's name beyond its limit"));
+    }
+    let name = std::str::from_utf8(r.take(name_len)?)
+        .ok()
+        .filter(|name| security_key::is_name(name, Rule::Read))
+        .ok_or(malformed("a security key's name that is not allowed"))?;
+    Ok(SecuritySlot {
+        slot: SecurityKeySlot {
+            id,
+            name: name.to_owned(),
+            salt,
+            credential_id: credential_id.to_vec(),
+        },
+        sealed,
     })
 }
 
@@ -316,6 +420,9 @@ pub(crate) fn encode(
         .checked_add(TAG_LEN)
         .ok_or(VaultError::TooLarge)?;
     let body_len_u32 = u32::try_from(body_len).map_err(|_| VaultError::TooLarge)?;
+    let slot_count = 1 + usize::from(header.keyring.is_some()) + header.security_keys.len();
+    let slot_count = u8::try_from(slot_count).map_err(|_| VaultError::TooLarge)?;
+    let security_slots = security_slots(header)?;
     let slots_len = 3
         + PASSWORD_PARAMS_LEN
         + NONCE_LEN
@@ -323,7 +430,8 @@ pub(crate) fn encode(
         + header
             .keyring
             .as_ref()
-            .map_or(0, |_| 3 + NONCE_LEN + WRAPPED_LEN);
+            .map_or(0, |_| 3 + NONCE_LEN + WRAPPED_LEN)
+        + security_slots.len();
     let total = PREFIX_LEN + 8 + 1 + slots_len + BODY_HEAD_LEN + body_len + CHECKSUM_LEN;
     if total > MAX_FILE_BYTES {
         return Err(VaultError::TooLarge);
@@ -334,7 +442,7 @@ pub(crate) fn encode(
         .map_err(|_| VaultError::TooLarge)?;
     out.extend_from_slice(&header.prefix());
     out.extend_from_slice(&header.generation.to_be_bytes());
-    out.push(if header.keyring.is_some() { 2 } else { 1 });
+    out.push(slot_count);
     out.extend_from_slice(&header.password_descriptor());
     out.extend_from_slice(&header.password.nonce);
     out.extend_from_slice(&header.password.wrapped);
@@ -343,6 +451,7 @@ pub(crate) fn encode(
         out.extend_from_slice(&keyring.nonce);
         out.extend_from_slice(&keyring.wrapped);
     }
+    out.extend_from_slice(&security_slots);
     out.extend_from_slice(body_nonce);
     out.extend_from_slice(&body_len_u32.to_be_bytes());
 
@@ -351,6 +460,20 @@ pub(crate) fn encode(
     out.extend_from_slice(&tag);
     let checksum = crypto::checksum(&out);
     out.extend_from_slice(&checksum);
+    Ok(out)
+}
+
+/// The bytes of the security keys' slots, one after the other.
+fn security_slots(header: &Header) -> Result<Vec<u8>, VaultError> {
+    let mut out = Vec::new();
+    for SecuritySlot { slot, sealed } in &header.security_keys {
+        out.extend_from_slice(&Header::security_key_descriptor(slot)?);
+        out.extend_from_slice(&sealed.encapsulated);
+        out.extend_from_slice(&sealed.wrapped);
+        let name_len = u16::try_from(slot.name.len()).map_err(|_| VaultError::TooLarge)?;
+        out.extend_from_slice(&name_len.to_be_bytes());
+        out.extend_from_slice(slot.name.as_bytes());
+    }
     Ok(out)
 }
 
@@ -366,6 +489,8 @@ pub struct VaultInfo {
     pub password_kdf: KdfParams,
     /// Whether the desktop keyring can unlock it.
     pub has_keyring_slot: bool,
+    /// The security keys that can unlock it, in the order they were added.
+    pub security_keys: Vec<SecurityKeySlot>,
 }
 
 /// Reads what a vault file says about itself without opening it: checks the structure, the
@@ -375,12 +500,22 @@ pub struct VaultInfo {
 /// The errors of opening that come before any key is needed: [`VaultError::Damaged`],
 /// [`VaultError::UnsupportedVersion`], [`VaultError::KdfParamsRejected`].
 pub fn inspect(bytes: &[u8]) -> Result<VaultInfo, VaultError> {
-    let parsed = parse(bytes, Policy::Production)?;
+    inspect_with(bytes, Policy::Production)
+}
+
+pub(crate) fn inspect_with(bytes: &[u8], policy: Policy) -> Result<VaultInfo, VaultError> {
+    let parsed = parse(bytes, policy)?;
     Ok(VaultInfo {
         vault_id: parsed.header.vault_id,
         generation: parsed.header.generation,
         password_kdf: parsed.header.password.params,
         has_keyring_slot: parsed.header.keyring.is_some(),
+        security_keys: parsed
+            .header
+            .security_keys
+            .into_iter()
+            .map(|slot| slot.slot)
+            .collect(),
     })
 }
 
@@ -403,6 +538,22 @@ pub(crate) mod tests {
                 nonce: [0x55; 24],
                 wrapped: [0x66; 48],
             }),
+            security_keys: Vec::new(),
+        }
+    }
+
+    pub(crate) fn sample_slot(byte: u8, name: &str, credential: usize) -> SecuritySlot {
+        SecuritySlot {
+            slot: SecurityKeySlot {
+                id: SecurityKeyId::from_bytes([byte; 16]),
+                name: name.to_owned(),
+                salt: [byte ^ 0x0f; 32],
+                credential_id: vec![byte ^ 0xf0; credential],
+            },
+            sealed: SealedKey {
+                encapsulated: [0x99; 32],
+                wrapped: [0xaa; 48],
+            },
         }
     }
 
@@ -411,6 +562,11 @@ pub(crate) mod tests {
         key.expose_mut().copy_from_slice(&[0x77; 32]);
         let mut plaintext = contents::encode(&Contents::default()).unwrap();
         encode(&sample_header(keyring), &[0x88; 24], &key, &mut plaintext).unwrap()
+    }
+
+    fn file_with(header: &Header) -> Vec<u8> {
+        let mut plaintext = contents::encode(&Contents::default()).unwrap();
+        encode(header, &[0x88; 24], &Key32::zeroed(), &mut plaintext).unwrap()
     }
 
     fn reseal(bytes: &mut [u8]) {
@@ -488,15 +644,126 @@ pub(crate) mod tests {
         flags[11] = 1;
         reseal(&mut flags);
         assert!(matches!(damage(&flags), Damage::Malformed(_)));
-        let mut count = good.clone();
-        count[36] = 3;
-        reseal(&mut count);
-        assert!(matches!(damage(&count), Damage::Malformed(_)));
+        for count in [0, 3, 11, 255] {
+            let mut counted = good.clone();
+            counted[36] = count;
+            reseal(&mut counted);
+            assert!(matches!(damage(&counted), Damage::Malformed(_)), "{count}");
+        }
         let mut trailing = good[..good.len() - CHECKSUM_LEN].to_vec();
         trailing.push(0);
         trailing.extend_from_slice(&[0; CHECKSUM_LEN]);
         reseal(&mut trailing);
         assert!(matches!(damage(&trailing), Damage::Malformed(_)));
+    }
+
+    #[test]
+    fn security_key_slots_round_trip() {
+        for keyring in [false, true] {
+            for count in 1..=MAX_SECURITY_KEYS {
+                let mut header = sample_header(keyring);
+                header.security_keys = (0..count)
+                    .map(|i| {
+                        let byte = u8::try_from(i).unwrap();
+                        sample_slot(byte, &format!("Key {i}"), 1 + i * 146)
+                    })
+                    .collect();
+                let bytes = file_with(&header);
+                let parsed = parse(&bytes, Policy::TestVectors).unwrap();
+                assert_eq!(parsed.header, header);
+                let info = inspect_with(&bytes, Policy::TestVectors).unwrap();
+                assert_eq!(info.security_keys.len(), count);
+                assert_eq!(info.security_keys[0].name(), "Key 0");
+            }
+        }
+        // The largest slot is what the vault's limit counts with.
+        let mut header = sample_header(false);
+        let name = "\u{1F511}".repeat(MAX_SECURITY_KEY_NAME_CHARS);
+        header.security_keys = vec![sample_slot(1, &name, MAX_CREDENTIAL_ID_BYTES)];
+        let bytes = file_with(&header);
+        assert_eq!(
+            bytes.len(),
+            sample_file(false).len() + MAX_SECURITY_SLOT_LEN
+        );
+        assert_eq!(parse(&bytes, Policy::TestVectors).unwrap().header, header);
+    }
+
+    /// What is sealed for a security key is bound to the vault and the slot, and not to the name.
+    #[test]
+    fn a_security_key_slot_is_bound_to_everything_but_its_name() {
+        let header = sample_header(false);
+        let slot = sample_slot(1, "Blue key", 64).slot;
+        let info = header.security_key_info(&slot).unwrap();
+        assert_eq!(info.len(), 28 + 3 + 48 + 64);
+        assert_eq!(info[28..31], [3, 0, 112]);
+        let mut renamed = slot.clone();
+        renamed.name = "Red key".into();
+        assert_eq!(header.security_key_info(&renamed).unwrap(), info);
+        let mut other = header.clone();
+        other.vault_id.0[0] ^= 1;
+        assert_ne!(other.security_key_info(&slot).unwrap(), info);
+        let mut other = slot.clone();
+        other.salt[0] ^= 1;
+        assert_ne!(header.security_key_info(&other).unwrap(), info);
+        let mut other = slot;
+        other.credential_id.push(0);
+        assert_ne!(header.security_key_info(&other).unwrap(), info);
+    }
+
+    #[test]
+    fn malformed_security_key_slots_are_refused() {
+        let refused = |bytes: &[u8], why: &str| {
+            assert!(
+                matches!(
+                    parse(bytes, Policy::TestVectors),
+                    Err(VaultError::Damaged {
+                        damage: Damage::Malformed(_) | Damage::Truncated,
+                        ..
+                    })
+                ),
+                "accepted: {why}"
+            );
+        };
+        let with = |slots: Vec<SecuritySlot>| {
+            let mut header = sample_header(true);
+            header.security_keys = slots;
+            file_with(&header)
+        };
+        refused(
+            &with(vec![sample_slot(1, "a", 8), sample_slot(1, "b", 8)]),
+            "one id twice",
+        );
+        refused(&with(vec![sample_slot(1, "a", 0)]), "no credential id");
+        refused(
+            &with(vec![sample_slot(1, "a", MAX_CREDENTIAL_ID_BYTES + 1)]),
+            "a credential id too long",
+        );
+        for name in ["", " a", "a\nb", "a\u{202e}b", "a\u{2028}b"] {
+            refused(&with(vec![sample_slot(1, name, 8)]), name);
+        }
+        refused(&with(vec![sample_slot(1, &"x".repeat(65), 8)]), "long name");
+        let many = (0..9).map(|i| sample_slot(i, "a", 8)).collect();
+        refused(&with(many), "nine keys");
+
+        // The slot starts after the keyring slot: 37 + 104 + 75 = 216.
+        let good = with(vec![sample_slot(1, "a", 8)]);
+        assert_eq!(good[216..219], [SLOT_SECURITY_KEY, 0, 56]);
+        let changed = |at: usize, value: u8, why: &str| {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            reseal(&mut bytes);
+            refused(&bytes, why);
+        };
+        changed(216, SLOT_KEYRING, "a second keyring slot");
+        changed(216, SLOT_PASSWORD, "a second password slot");
+        changed(216, 4, "a slot of an unknown kind");
+        changed(217, 0xff, "parameters longer than the file");
+        changed(218, 48, "parameters without a credential id");
+        let name = 216 + 3 + 56 + 80;
+        assert_eq!(good[name..name + 3], [0, 1, b'a']);
+        changed(name + 2, 0xff, "a name that is not UTF-8");
+        changed(name + 1, 0, "an empty name");
+        changed(name, 0xff, "a name longer than the file");
     }
 
     #[test]

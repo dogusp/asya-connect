@@ -8,22 +8,44 @@ use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
 use crate::contents::{
-    self, Contents, Entry, EntryId, MAX_ENTRIES, MAX_HOSTS, Secret, validate_host, validate_name,
-    validate_notes,
+    self, Contents, Entry, EntryId, MAX_ENTRIES, MAX_HOSTS, Secret, SecurityKeyRecord,
+    validate_host, validate_name, validate_notes,
 };
 use crate::crypto::{self, NONCE_LEN};
 use crate::error::{BackupOutcome, Damage, EntryError, VaultError};
-use crate::format::{self, Header, KeyringSlot, MAX_FILE_BYTES, PasswordSlot, VaultId};
+use crate::format::{
+    self, Header, KeyringSlot, MAX_FILE_BYTES, MAX_SECURITY_SLOT_LEN, PasswordSlot, SecuritySlot,
+    VaultId, VaultInfo,
+};
 use crate::kdf::{self, KdfParams, Policy};
 use crate::secret::{Key32, KeyringKey};
+use crate::security_key::{
+    self, MAX_CREDENTIAL_ID_BYTES, MAX_SECURITY_KEYS, NewSecurityKey, SecurityKeyId,
+    SecurityKeySecret, SecurityKeySlot,
+};
 use crate::store::{
     self, Aside, Backup, Before, Exposure, Folder, Found, Hook, KeptBackup, Lock, Mine, OldCopy,
     Outcome, Paths, Save, Saved, Standing, VaultFile,
 };
 
-/// The most a vault's header, tag and checksum can add to its contents (both slots present):
-/// the contents may be at most [`MAX_FILE_BYTES`] minus this.
-pub(crate) const MAX_OVERHEAD: usize = 28 + 8 + 1 + 104 + 75 + 28 + 16 + 32;
+/// The most a security key's record takes in the contents: a map of three fields, with an id of 16
+/// bytes, a time and a public key of 32.
+const MAX_RECORD_LEN: usize = 1 + (3 + 17) + (6 + 9) + (11 + 34);
+/// The most the security keys' list takes in the contents beside the records: its key and its head.
+const RECORDS_HEAD_LEN: usize = 14 + 1;
+/// The most a vault's header, tag and checksum can add to its entries, every slot present, with what the
+/// contents keep about the security keys: the entries may be at most [`MAX_FILE_BYTES`] minus this. So
+/// a vault full of entries can still be given any way in.
+pub(crate) const MAX_OVERHEAD: usize = 28
+    + 8
+    + 1
+    + 104
+    + 75
+    + MAX_SECURITY_KEYS * (MAX_SECURITY_SLOT_LEN + MAX_RECORD_LEN)
+    + RECORDS_HEAD_LEN
+    + 28
+    + 16
+    + 32;
 
 /// An unlocked vault.
 ///
@@ -148,6 +170,7 @@ pub struct Recovery {
 pub(crate) enum Unlock<'a> {
     Password(&'a SecretString),
     Keyring(&'a KeyringKey),
+    SecurityKey(SecurityKeyId, &'a SecurityKeySecret),
 }
 
 pub(crate) struct Unlocked {
@@ -218,6 +241,15 @@ pub(crate) fn unlock_bytes(
             crypto::unwrap_key(key.key(), &slot.nonce, &header.keyring_aad(), &slot.wrapped)
                 .map_err(|_| VaultError::WrongKeyringKey)?
         }
+        Unlock::SecurityKey(id, secret) => {
+            let SecuritySlot { slot, sealed } = header
+                .security_keys
+                .iter()
+                .find(|slot| slot.slot.id == *id)
+                .ok_or(VaultError::NoSecurityKeySlot)?;
+            crypto::open_key(secret.key(), &header.security_key_info(slot)?, sealed)
+                .map_err(|_| VaultError::WrongSecurityKey)?
+        }
     };
 
     let mut plaintext = Zeroizing::new(Vec::new());
@@ -234,6 +266,12 @@ pub(crate) fn unlock_bytes(
     )
     .map_err(|_| VaultError::damaged(Damage::AuthenticationFailed))?;
     let contents = contents::decode(&plaintext).map_err(VaultError::damaged)?;
+    let slots = header.security_keys.iter().map(|slot| slot.slot.id);
+    if !slots.eq(contents.security_keys.iter().map(|record| record.id)) {
+        return Err(VaultError::damaged(Damage::InvalidContents(
+            "the security keys are not those of the slots",
+        )));
+    }
     let mut entries_len = 0usize;
     for entry in &contents.entries {
         entries_len = entries_len.saturating_add(contents::entry_len(entry)?);
@@ -257,7 +295,11 @@ fn or_older_than_backup(
 ) -> VaultError {
     if !matches!(
         error,
-        VaultError::WrongPassword | VaultError::WrongKeyringKey | VaultError::NoKeyringSlot
+        VaultError::WrongPassword
+            | VaultError::WrongKeyringKey
+            | VaultError::NoKeyringSlot
+            | VaultError::WrongSecurityKey
+            | VaultError::NoSecurityKeySlot
     ) {
         return error;
     }
@@ -338,6 +380,7 @@ impl Vault {
                 wrapped: [0; crypto::WRAPPED_LEN],
             },
             keyring: None,
+            security_keys: Vec::new(),
         };
         let kek = kdf::derive_kek(password, &header.password.salt, &params)?;
         header.password.wrapped = crypto::wrap_key(
@@ -406,6 +449,60 @@ impl Vault {
     /// [`VaultError::NoKeyringSlot`] in place of the password errors.
     pub fn open_with_keyring_key(path: &Path, key: &KeyringKey) -> Result<Opened, VaultError> {
         Self::open_impl(path, &Unlock::Keyring(key), Policy::Production)
+    }
+
+    /// Opens the vault at `path` with a security key, without the password: `id` is the slot the key was
+    /// asked about ([`Vault::info`] lists them), `secret` its answer. Recovery works as in
+    /// [`Vault::open_with_password`].
+    ///
+    /// # Errors
+    /// As [`Vault::open_with_password`], with [`VaultError::WrongSecurityKey`] and
+    /// [`VaultError::NoSecurityKeySlot`] in place of the password errors.
+    pub fn open_with_security_key(
+        path: &Path,
+        id: SecurityKeyId,
+        secret: &SecurityKeySecret,
+    ) -> Result<Opened, VaultError> {
+        Self::open_impl(path, &Unlock::SecurityKey(id, secret), Policy::Production)
+    }
+
+    /// What the vault at `path` says about itself before it is opened, above all which security keys open
+    /// it. The vault file is read as opening reads it, without taking its lock, and nothing is changed;
+    /// when it is damaged or missing, the backup answers, as opening would fall back to it.
+    ///
+    /// None of it is proved until the vault is open: whoever can write the file can write this.
+    ///
+    /// # Errors
+    /// As [`Vault::open_with_password`], without the password errors and [`VaultError::InUse`].
+    pub fn info(path: &Path) -> Result<VaultInfo, VaultError> {
+        Self::info_impl(path, Policy::Production)
+    }
+
+    pub(crate) fn info_impl(path: &Path, policy: Policy) -> Result<VaultInfo, VaultError> {
+        let paths = Paths::open(path, Folder::Existing)?;
+        if !store::vault_exists(&paths)? {
+            return Err(VaultError::NotFound);
+        }
+        let inspect = |which| match store::read(&paths, which)? {
+            Found::Bytes(bytes) => format::inspect_with(&bytes, policy),
+            Found::Missing => Err(VaultError::damaged(Damage::Missing)),
+            Found::TooLarge => Err(VaultError::damaged(Damage::TooLarge)),
+        };
+        match inspect(VaultFile::Vault) {
+            Err(VaultError::Damaged { damage, .. }) => {
+                inspect(VaultFile::Backup).map_err(|error| VaultError::Damaged {
+                    damage,
+                    backup: match error {
+                        VaultError::Damaged {
+                            damage: Damage::Missing,
+                            ..
+                        } => BackupOutcome::Missing,
+                        error => BackupOutcome::Failed(Box::new(error)),
+                    },
+                })
+            }
+            found => found,
+        }
     }
 
     pub(crate) fn open_impl(
@@ -492,12 +589,12 @@ impl Vault {
 
     /// After a clean open: a backup that may hold what the vault file does not is moved aside, without
     /// a save. One that still has a way to open the vault that the vault file no longer has (a crash
-    /// came after a password change, a key rotation or a keyring slot's removal or replacement had
-    /// replaced the vault file, before it replaced the backup) is retired now by saving, and so is a
-    /// damaged one.
+    /// came after a password change, a key rotation, a keyring slot's removal or replacement or a security
+    /// key's removal had replaced the vault file, before it replaced the backup) is retired now by saving,
+    /// and so is a damaged one.
     ///
-    /// A keyring slot that the vault file has and the backup lacks is no reason: adding one
-    /// keeps the previous version as the backup.
+    /// A keyring slot or a security key that the vault file has and the backup lacks is no reason:
+    /// adding one keeps the previous version as the backup.
     fn settle_backup(&mut self) -> Result<(), VaultError> {
         let standing = store::standing(&self.paths, &self.mine())?;
         let stale = match standing {
@@ -505,6 +602,10 @@ impl Vault {
             Standing::Older(old) => {
                 old.password != self.header.password
                     || (old.keyring.is_some() && old.keyring != self.header.keyring)
+                    || old
+                        .security_keys
+                        .iter()
+                        .any(|slot| self.security_key_position(slot.slot.id).is_err())
             }
             Standing::Damaged => true,
             Standing::Keep(reason) => {
@@ -913,7 +1014,8 @@ impl Vault {
     ///
     /// The vault key is replaced too, and every slot rewrapped: the password's under the new
     /// password (with a new salt), the keyring's (if any) under a new random key, given to the
-    /// Secret Service after the save ([`Vault::keyring_update`]). So no copy of the vault file
+    /// Secret Service after the save ([`Vault::keyring_update`]), and the security keys' for the keys
+    /// they have, which keep working and are not needed for it. So no copy of the vault file
     /// made before (a backup the user kept, a damaged file moved aside) opens the current
     /// contents with the old password or the old keyring key: an old copy opens only its own,
     /// old contents. The next save also replaces the backup.
@@ -966,17 +1068,16 @@ impl Vault {
         self.verify_password(current)?;
         let salt = crypto::random()?;
         let kek = kdf::derive_kek(new, &salt, &params)?;
-        let mut copies = store::copies_aside(&self.paths, Aside::Kept)?;
-        copies.extend(store::copies_aside(&self.paths, Aside::Damaged)?);
-        self.rekey(&kek, params, salt, KeyringPlan::Rewrap)?;
+        let copies = self.copies_aside()?;
+        self.rekey(&kek, params, salt, KeyringPlan::Rewrap, None)?;
         Ok(copies)
     }
 
     /// Replaces the vault key itself, keeping the password, for when a password or a keyring key
     /// may have leaked together with an old copy of the vault file. Every slot is rewrapped: the
     /// password's under its present key, the keyring's (if any) under a new random key, given to
-    /// the Secret Service after the save ([`Vault::keyring_update`]). The next save also
-    /// replaces the backup.
+    /// the Secret Service after the save ([`Vault::keyring_update`]), the security keys' for the keys
+    /// they have. The next save also replaces the backup.
     ///
     /// # Errors
     /// [`VaultError::WrongPassword`] (nothing changes), [`VaultError::NotEnoughMemory`],
@@ -985,21 +1086,33 @@ impl Vault {
         let kek = self.verify_password(password)?;
         let slot = &self.header.password;
         let (params, salt) = (slot.params, slot.salt);
-        self.rekey(&kek, params, salt, KeyringPlan::Rewrap)
+        self.rekey(&kek, params, salt, KeyringPlan::Rewrap, None)
     }
 
     /// Makes a new vault key and wraps it in every slot: the password's under `password_kek`
-    /// (derived with `params` and `salt`), the keyring's as `keyring` says. A new keyring key is
-    /// kept until a save writes it ([`Vault::keyring_update`]). Nothing changes unless all of it
-    /// succeeds.
+    /// (derived with `params` and `salt`), the keyring's as `keyring` says, every security key's but the
+    /// one at `removed`, which is dropped. A new keyring key is kept until a save writes it
+    /// ([`Vault::keyring_update`]). Nothing changes unless all of it succeeds.
     fn rekey(
         &mut self,
         password_kek: &Key32,
         params: KdfParams,
         salt: [u8; kdf::SALT_LEN],
         keyring: KeyringPlan,
+        removed: Option<usize>,
     ) -> Result<(), VaultError> {
         let vault_key = Key32::random()?;
+        let security_keys = self
+            .header
+            .security_keys
+            .iter()
+            .zip(&self.contents.security_keys)
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != removed)
+            .map(|(_, (slot, record))| {
+                self.security_slot(slot.slot.clone(), &record.public_key, &vault_key)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let password_slot = self.password_slot(password_kek, params, salt, &vault_key)?;
         let wanted = match keyring {
             KeyringPlan::Rewrap => self.header.keyring.is_some(),
@@ -1024,6 +1137,10 @@ impl Vault {
                 self.header.keyring = None;
                 self.keyring_key = None;
             }
+        }
+        self.header.security_keys = security_keys;
+        if let Some(index) = removed {
+            self.contents.security_keys.remove(index);
         }
         self.vault_key = vault_key;
         self.retire_backup = true;
@@ -1067,7 +1184,7 @@ impl Vault {
         let kek = self.verify_password(password)?;
         let slot = &self.header.password;
         let (params, salt) = (slot.params, slot.salt);
-        self.rekey(&kek, params, salt, KeyringPlan::New)
+        self.rekey(&kek, params, salt, KeyringPlan::New, None)
     }
 
     /// Stops the desktop keyring from unlocking the vault, and replaces the vault key, as
@@ -1086,8 +1203,196 @@ impl Vault {
         }
         let slot = &self.header.password;
         let (params, salt) = (slot.params, slot.salt);
-        self.rekey(&kek, params, salt, KeyringPlan::Remove)?;
+        self.rekey(&kek, params, salt, KeyringPlan::Remove, None)?;
         Ok(true)
+    }
+
+    // ----- Security keys -----
+
+    /// The security keys that open the vault, in the order they were added.
+    pub fn security_keys(&self) -> impl ExactSizeIterator<Item = &SecurityKeySlot> {
+        self.header.security_keys.iter().map(|slot| &slot.slot)
+    }
+
+    /// When a security key was added, in seconds since the Unix epoch (UTC).
+    #[must_use]
+    pub fn security_key_added(&self, id: SecurityKeyId) -> Option<u64> {
+        self.contents
+            .security_keys
+            .iter()
+            .find(|record| record.id == id)
+            .map(|record| record.added)
+    }
+
+    fn security_key_position(&self, id: SecurityKeyId) -> Result<usize, VaultError> {
+        self.header
+            .security_keys
+            .iter()
+            .position(|slot| slot.slot.id == id)
+            .ok_or(VaultError::NoSecurityKeySlot)
+    }
+
+    /// A security key's slot with `vault_key` sealed to its public key.
+    fn security_slot(
+        &self,
+        slot: SecurityKeySlot,
+        public_key: &[u8; crypto::PUBLIC_KEY_LEN],
+        vault_key: &Key32,
+    ) -> Result<SecuritySlot, VaultError> {
+        let info = self.header.security_key_info(&slot)?;
+        let sealed = crypto::seal_key(public_key, &info, vault_key)?.map_err(|_| {
+            VaultError::damaged(Damage::InvalidContents(
+                "a security key's public key cannot be used",
+            ))
+        })?;
+        Ok(SecuritySlot { slot, sealed })
+    }
+
+    /// Checks that `name` can be given to the security key at `index` (to a new one without it).
+    fn check_security_key_name(&self, name: &str, index: Option<usize>) -> Result<(), VaultError> {
+        if !security_key::is_name(name, crate::text::Rule::Write) {
+            return Err(VaultError::InvalidSecurityKeyName);
+        }
+        let taken = self
+            .security_keys()
+            .enumerate()
+            .any(|(at, slot)| slot.name == name && Some(at) != index);
+        if taken {
+            return Err(VaultError::DuplicateSecurityKeyName);
+        }
+        Ok(())
+    }
+
+    /// Checks the password, as for the dialogs that ask for it before they ask for anything else. This
+    /// derives a key: call it off the interface thread.
+    ///
+    /// # Errors
+    /// [`VaultError::WrongPassword`], [`VaultError::EmptyPassword`], [`VaultError::NotEnoughMemory`],
+    /// [`VaultError::OutOfMemory`].
+    pub fn check_password(&self, password: &SecretString) -> Result<(), VaultError> {
+        self.verify_password(password).map(drop)
+    }
+
+    /// Checks everything about a new security key that can be checked before it is asked, so that nobody
+    /// touches a key for nothing: how many there are already, and the name.
+    ///
+    /// # Errors
+    /// [`VaultError::TooManySecurityKeys`], [`VaultError::InvalidSecurityKeyName`],
+    /// [`VaultError::DuplicateSecurityKeyName`].
+    pub fn check_new_security_key(&self, name: &str) -> Result<(), VaultError> {
+        if self.header.security_keys.len() >= MAX_SECURITY_KEYS {
+            return Err(VaultError::TooManySecurityKeys {
+                max: MAX_SECURITY_KEYS,
+            });
+        }
+        self.check_security_key_name(name, None)
+    }
+
+    /// Lets a security key open the vault alone, without the password. The password is asked because
+    /// this adds a way in that stays; it keeps working, as do the other ways in.
+    ///
+    /// Only adds: the vault key stays, because no earlier copy of the vault file has this key. The vault
+    /// key is sealed to a public key derived from the security key's answer, and that public key is kept
+    /// in the encrypted contents: later changes of the password or of other keys need this one neither
+    /// plugged in nor touched.
+    ///
+    /// # Errors
+    /// [`VaultError::WrongPassword`], those of [`Vault::check_new_security_key`],
+    /// [`VaultError::SecurityKeyPresent`], [`VaultError::InvalidCredential`],
+    /// [`VaultError::NotEnoughMemory`], [`VaultError::OutOfMemory`], [`VaultError::Random`]; nothing
+    /// changes then.
+    pub fn add_security_key(
+        &mut self,
+        password: &SecretString,
+        key: &NewSecurityKey<'_>,
+    ) -> Result<SecurityKeyId, VaultError> {
+        self.check_new_security_key(key.name)?;
+        if !(1..=MAX_CREDENTIAL_ID_BYTES).contains(&key.credential_id.len()) {
+            return Err(VaultError::InvalidCredential);
+        }
+        let public_key = crypto::public_key(key.secret.key());
+        let present = self
+            .security_keys()
+            .any(|slot| slot.credential_id == key.credential_id)
+            || self
+                .contents
+                .security_keys
+                .iter()
+                .any(|record| record.public_key == public_key);
+        if present {
+            return Err(VaultError::SecurityKeyPresent);
+        }
+        self.verify_password(password)?;
+        let slot = SecurityKeySlot {
+            id: SecurityKeyId::random()?,
+            name: key.name.to_owned(),
+            salt: key.salt,
+            credential_id: key.credential_id.to_vec(),
+        };
+        let id = slot.id;
+        let slot = self.security_slot(slot, &public_key, &self.vault_key)?;
+        self.header.security_keys.push(slot);
+        self.contents.security_keys.push(SecurityKeyRecord {
+            id,
+            added: now(),
+            public_key,
+        });
+        self.dirty = true;
+        Ok(id)
+    }
+
+    /// Gives a security key another name.
+    ///
+    /// # Errors
+    /// [`VaultError::NoSecurityKeySlot`], [`VaultError::InvalidSecurityKeyName`],
+    /// [`VaultError::DuplicateSecurityKeyName`].
+    pub fn rename_security_key(&mut self, id: SecurityKeyId, name: &str) -> Result<(), VaultError> {
+        let index = self.security_key_position(id)?;
+        self.check_security_key_name(name, Some(index))?;
+        let slot = self
+            .header
+            .security_keys
+            .get_mut(index)
+            .ok_or(VaultError::NoSecurityKeySlot)?;
+        if slot.slot.name != name {
+            name.clone_into(&mut slot.slot.name);
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Takes a security key's way into the vault away, and replaces the vault key, as
+    /// [`Vault::rotate_vault_key`] does: the removed key opens no version of the vault written from now
+    /// on, only copies made earlier, and those to their own old contents. The other security keys keep
+    /// working and are not needed for it; a keyring slot gets a new key
+    /// ([`Vault::keyring_update`]). The next save also replaces the backup.
+    ///
+    /// Returns the copies that were moved aside earlier and stay as they are, as
+    /// [`Vault::change_password`] does: those made while the key was there still open with it.
+    ///
+    /// # Errors
+    /// [`VaultError::NoSecurityKeySlot`], [`VaultError::WrongPassword`],
+    /// [`VaultError::NotEnoughMemory`], [`VaultError::OutOfMemory`], [`VaultError::Random`],
+    /// [`VaultError::Io`] when the folder cannot be listed; nothing changes then.
+    pub fn remove_security_key(
+        &mut self,
+        password: &SecretString,
+        id: SecurityKeyId,
+    ) -> Result<Vec<OldCopy>, VaultError> {
+        let index = self.security_key_position(id)?;
+        let kek = self.verify_password(password)?;
+        let copies = self.copies_aside()?;
+        let slot = &self.header.password;
+        let (params, salt) = (slot.params, slot.salt);
+        self.rekey(&kek, params, salt, KeyringPlan::Rewrap, Some(index))?;
+        Ok(copies)
+    }
+
+    /// Every copy moved aside, damaged ones too: the slots of a damaged file may still be whole.
+    fn copies_aside(&self) -> Result<Vec<OldCopy>, VaultError> {
+        let mut copies = store::copies_aside(&self.paths, Aside::Kept)?;
+        copies.extend(store::copies_aside(&self.paths, Aside::Damaged)?);
+        Ok(copies)
     }
 
     /// What the desktop keyring must be told because a save changed the vault file's keyring

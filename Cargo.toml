@@ -28,6 +28,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-core-foundation = { version = "0.3.2", default-features = false }
 objc2-core-services = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
+objc2-io-kit = { version = "0.3.2", default-features = false }
 objc2-user-notifications = { version = "0.3.2", default-features = false }
 schannel = "0.1.31"
 security-framework = { version = "3.7.0", default-features = false }
@@ -78,6 +79,10 @@ seccompiler = "0.5.0"
 argon2 = { version = "0.6.0", default-features = false }
 blake2 = { version = "0.11.0", default-features = false }
 chacha20poly1305 = { version = "0.11.0", default-features = false }
+# The vault's security key slots (crates/vault): HPKE, RFC 9180.
+hpke = { version = "0.15.3", default-features = false }
+# CTAP's key agreement with a security key (crates/fido).
+p256 = { version = "0.14.0", default-features = false }
 ciborium = { version = "0.2.2", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 secrecy = { version = "0.10.3", default-features = false }

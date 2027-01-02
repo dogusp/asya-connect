@@ -858,6 +858,10 @@ pub enum ParentWindow { None, Wayland(String), X11(u32), Windows(isize), MacosMa
 
 **Not designed here:** the window itself (own title bar, corners, snap layouts, the Mac's three buttons and its menu bar, Right Ctrl and ⌘). That belongs to DESIGN and is decided with the owner before P2's window is written.
 
+### 6.11 Security keys
+
+Linux: sysfs and `/dev/hidraw*`. macOS: `IOHIDDevice`, opened for ourselves alone. Windows: `webauthn.dll` from API version 4, with raw salts; below version 6 the credential is stored on the key. Windows shows its own windows for the PIN and the touch.
+
 ## 7. The crates
 
 "Split" names the modules that get one file per system. All others stay as they are, apart from the names of types.
@@ -873,6 +877,7 @@ pub enum ParentWindow { None, Wayland(String), X11(u32), Windows(isize), MacosMa
 | `platform` | `secrets`, `instance`, `desktop`, `agent/{unix,windows}`, `session_lock`; `bus`, `peer`, `portal`: Linux only | request types, limits, texts |
 | `sources` | `watch`, `raw` | all else, on `fs` |
 | `state`, `vault`, `hostkeys` | `vault/src/memory` (`available_memory`: `GlobalMemoryStatusEx`; `host_statistics64`) | all else, on `fs` |
+| `fido` (new) | `system/{linux,macos,windows}`, `raw/{macos,windows}` | client, channel, ctap, cbor, pin |
 | `ssh-config` | `sys/{unix,windows}`, `raw/{unix,windows}` | parser, tokens, matching |
 | `hashivault`, `import`, `model`, `terminal`, `terminal-wire` | – | all; `hashivault/tls.rs` reads the system's bundles on Linux only |
 | `app` | `process`, `desktop`, `cpp/activation_{linux,windows,macos}` | bridge, view, QML |
@@ -1000,6 +1005,7 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - A file it has mapped stays usable for it after it was closed.
 - It may be able to give a file it can write a tag that is no link (a cloud's, deduplication's, an unknown one). Such a file leads to no other place, but it can be unreadable afterwards, and no session opens it unless the tag is a cloud's.
 - It can make this computer fetch the cloud files of a folder that was shared with it.
+- Windows does not say whether a security key is plugged in, nor which one was added already.
 - **Files of a session, Windows.** When a worker is done with a file, the main process looks whether it became a name for another place, and takes that off. If the main process dies first, nobody looks again: such a file stays as it is until the user removes it. A session refuses to open it; other programs may follow it.
 - A tag that is no name for another place is left, as the file's only content can hang on it. So a worker that was taken over can leave a file that it could write with a tag it made up. No session opens it, and it may be unreadable.
 
@@ -1036,6 +1042,7 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 | **M4** `macos-memory` | `task_for_pid` and `lldb` by the same user against the signed bundle, with and without the hardened runtime | What the ad-hoc signature is worth | section 10 |
 | **M5** `macos-keychain` | Two versions of a signed bundle, one entry; also with the keychain locked. Also: the access list of a new entry names only this ad-hoc signed program; listing the attributes of foreign entries asks nothing; an entry prepared with `-A` is never written to and goes away without a question; whether `SecItemDelete` takes one entry or all; partition lists; the output form of `security dump-keychain -a`, also for an empty account; whether an empty account means "any" to `SecItemDelete` and `SecKeychainFindGenericPassword`; that adding an account that exists changes nothing (`errSecDuplicateItem`); that questions can be switched off in a row of reads | What the user is asked, and when | B5 |
 | **M6** `macos-desktop` | A signed bundle that sends a notification, listens for the lock of the screen by both ways, shows an open panel and looks which process draws it, and prints `SSH_AUTH_SOCK` when started from the Finder. Also: the lock's notice with another program in front and on the lock screen; whether the main queue runs while a panel or sheet is open | 6.10, 5.5, 6.7 | B5 |
+| **F1** `security-key` | `crates/fido/tests/live.rs`, with a real key on all three systems | Does one credential give the same secret on all three? Does Windows pass raw salts on unchanged? Does its API version 6 give a secret without storing the credential on the key? Does macOS let us open the key for ourselves alone without asking for a permission? | the release |
 | **N1** `silent-peer` | A connection whose packets are dropped (firewall rule), idle and while sending, and a server with a closed window that still answers probes, with the options of 6.1 | The time until it ends, on both systems | A5 |
 
 (There is no W4: it was about fetching handles out of a worker, and D5 made it unnecessary.)

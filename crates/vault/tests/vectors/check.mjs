@@ -4,8 +4,11 @@
 // deterministic CBOR encoder are written here from their specifications, each checked against
 // its published test vector before any vault vector is computed.
 //
-// The negative vectors (v1-negative.json) are files a reader must refuse, each with the reason.
-// They are built here from v1-password-only.json and a named change, and an independent reader
+// HPKE (RFC 9180) for the security keys' slots is written here too, from HMAC-SHA-256, X25519 and
+// ChaCha20-Poly1305 of Node's OpenSSL, and checked against the RFC's own vector.
+//
+// The negative vectors (v1-negative*.json) are files a reader must refuse, each with the reason.
+// They are built here from the vector each names as its base and a named change, and an independent reader
 // written here (the opening order of docs/VAULT-FORMAT.md section 5, and a generic CBOR decoder
 // with the contents' schema and deterministic encoding checked) must refuse each for that reason.
 //
@@ -15,7 +18,10 @@
 // Requires Node 24.7 or later (crypto.argon2Sync). CI runs it; the Rust test
 // `vectors::matches_the_vectors` checks the crate against the same files.
 
-import { argon2Sync, createCipheriv, createDecipheriv } from "node:crypto";
+import {
+  argon2Sync, createCipheriv, createDecipheriv, createHmac, createPrivateKey, createPublicKey,
+  diffieHellman,
+} from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -186,6 +192,87 @@ function xopen(key, nonce24, aad, sealed) {
   }
 }
 
+// ----- HPKE (RFC 9180): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305, base mode -----
+
+const KEM_SUITE = concat("KEM", u16(0x0020));
+const HPKE_SUITE = concat("HPKE", u16(0x0020), u16(0x0001), u16(0x0003));
+const hmac = (key, data) => createHmac("sha256", key).update(data).digest();
+
+function labeledExtract(suite, salt, label, ikm) {
+  return hmac(salt, concat("HPKE-v1", suite, label, ikm));
+}
+
+/** At most 32 bytes, so one round of HKDF-Expand. */
+function labeledExpand(suite, prk, label, info, length) {
+  return hmac(prk, concat(u16(length), "HPKE-v1", suite, label, info, [1])).subarray(0, length);
+}
+
+const x25519Private = (raw) => createPrivateKey({
+  key: concat(unhex("302e020100300506032b656e04220420"), raw), format: "der", type: "pkcs8",
+});
+const x25519Public = (raw) => createPublicKey({
+  key: concat(unhex("302a300506032b656e032100"), raw), format: "der", type: "spki",
+});
+const rawPublic = (privateKey) => createPublicKey(privateKey)
+  .export({ format: "der", type: "spki" }).subarray(-32);
+
+/** DeriveKeyPair (section 7.1.3). */
+function deriveKeyPair(ikm) {
+  const prk = labeledExtract(KEM_SUITE, "", "dkp_prk", ikm);
+  const privateKey = x25519Private(labeledExpand(KEM_SUITE, prk, "sk", "", 32));
+  return { privateKey, publicKey: rawPublic(privateKey) };
+}
+
+/** The key and the nonce of the first message (sections 4.1 and 5.1). */
+function hpkeContext(dh, encapsulated, publicKey, info) {
+  const eae = labeledExtract(KEM_SUITE, "", "eae_prk", dh);
+  const shared = labeledExpand(KEM_SUITE, eae, "shared_secret", concat(encapsulated, publicKey), 32);
+  const context = concat([0], labeledExtract(HPKE_SUITE, "", "psk_id_hash", ""),
+    labeledExtract(HPKE_SUITE, "", "info_hash", info));
+  const secret = labeledExtract(HPKE_SUITE, shared, "secret", "");
+  return {
+    key: labeledExpand(HPKE_SUITE, secret, "key", context, 32),
+    nonce: labeledExpand(HPKE_SUITE, secret, "base_nonce", context, 12),
+  };
+}
+
+/** Seals one message to `publicKey`; `ikmE` makes the message's own key pair. */
+function hpkeSeal(publicKey, ikmE, info, aad, plaintext) {
+  const ephemeral = deriveKeyPair(ikmE);
+  const dh = diffieHellman({ privateKey: ephemeral.privateKey, publicKey: x25519Public(publicKey) });
+  const { key, nonce } = hpkeContext(dh, ephemeral.publicKey, publicKey, info);
+  const cipher = createCipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
+  cipher.setAAD(aad, { plaintextLength: plaintext.length });
+  const sealed = concat(cipher.update(plaintext), cipher.final(), cipher.getAuthTag());
+  return { encapsulated: ephemeral.publicKey, sealed };
+}
+
+/** The message, or null when it was not sealed to this key pair with this `info`. */
+function hpkeOpen(pair, encapsulated, info, sealed) {
+  let dh;
+  // A point of small order: OpenSSL refuses the shared secret of zeros.
+  try { dh = diffieHellman({ privateKey: pair.privateKey, publicKey: x25519Public(encapsulated) }); } catch { return null; }
+  const { key, nonce } = hpkeContext(dh, encapsulated, pair.publicKey, info);
+  const decipher = createDecipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
+  const text = sealed.subarray(0, sealed.length - 16);
+  decipher.setAAD(Buffer.alloc(0), { plaintextLength: text.length });
+  decipher.setAuthTag(sealed.subarray(sealed.length - 16));
+  try { return concat(decipher.update(text), decipher.final()); } catch { return null; }
+}
+
+// RFC 9180 appendix A.2.1 and its first encryption.
+{
+  const pair = deriveKeyPair(unhex("1ac01f181fdf9f352797655161c58b75c656a6cc2716dcb66372da835542e1df"));
+  check("HPKE DeriveKeyPair", pair.publicKey, "4310ee97d88cc1f088a5576c77ab0cf5c3ac797f3d95139c6c84b5429c59662a");
+  const { encapsulated, sealed } = hpkeSeal(pair.publicKey,
+    unhex("909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b"),
+    unhex("4f6465206f6e2061204772656369616e2055726e"), unhex("436f756e742d30"),
+    Buffer.from("Beauty is truth, truth beauty"));
+  check("HPKE enc", encapsulated, "1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a");
+  check("HPKE ct", sealed,
+    "1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28");
+}
+
 // ----- The vault format, version 1 -----
 
 const MAGIC = Buffer.from("ASYCVLT\0", "latin1");
@@ -205,7 +292,17 @@ function secretValue(s) {
   }
 }
 
-function contents(entries) {
+/** The contents' record of each security key, or undefined when there is none. */
+function securityRecords(keys) {
+  if (!keys || keys.length === 0) return undefined;
+  return keys.map((k) => ({
+    id: new Bytes(unhex(k.id_hex)),
+    added: BigInt(k.added),
+    public_key: new Bytes(deriveKeyPair(unhex(k.secret_hex)).publicKey),
+  }));
+}
+
+function contents(entries, securityKeys) {
   const sorted = entries.slice().sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
   return cbor({ entries: sorted.map((e) => ({
     id: new Bytes(unhex(e.id_hex)),
@@ -215,7 +312,7 @@ function contents(entries) {
     secret: secretValue(e.secret),
     created: BigInt(e.created),
     modified: BigInt(e.modified),
-  })) });
+  })), security_keys: securityRecords(securityKeys) });
 }
 
 function compute(v) {
@@ -238,8 +335,27 @@ function compute(v) {
     const wrapped = xseal(unhex(v.keyring_key_hex), unhex(v.keyring_slot_nonce_hex), keyringAad, vaultKey);
     slots = concat(slots, descriptor, unhex(v.keyring_slot_nonce_hex), wrapped);
   }
-  const plaintext = contents(v.entries);
-  const bodyAad = concat(prefix, u64(v.generation), [v.keyring_key_hex ? 2 : 1], slots,
+  const securityKeys = v.security_keys ?? [];
+  const securityExpected = securityKeys.map((k) => {
+    const credential = unhex(k.credential_id_hex);
+    const descriptor = concat([3], u16(48 + credential.length), unhex(k.id_hex), unhex(k.salt_hex),
+      credential);
+    const info = concat(prefix, descriptor);
+    const { publicKey } = deriveKeyPair(unhex(k.secret_hex));
+    const { encapsulated, sealed } = hpkeSeal(publicKey, unhex(k.ephemeral_ikm_hex), info,
+      Buffer.alloc(0), vaultKey);
+    const name = Buffer.from(k.name, "utf8");
+    slots = concat(slots, descriptor, encapsulated, sealed, u16(name.length), name);
+    return {
+      public_key_hex: hex(publicKey),
+      info_hex: hex(info),
+      encapsulated_key_hex: hex(encapsulated),
+      wrapped_key_hex: hex(sealed),
+    };
+  });
+  const plaintext = contents(v.entries, securityKeys);
+  const slotCount = 1 + (v.keyring_key_hex ? 1 : 0) + securityKeys.length;
+  const bodyAad = concat(prefix, u64(v.generation), [slotCount], slots,
     unhex(v.body_nonce_hex), u32(plaintext.length + 16));
   const body = xseal(vaultKey, unhex(v.body_nonce_hex), bodyAad, plaintext);
   const covered = concat(bodyAad, body);
@@ -251,6 +367,7 @@ function compute(v) {
     file_hex: hex(file),
   };
   if (keyringAad) expected.keyring_slot_aad_hex = hex(keyringAad);
+  if (securityKeys.length) expected.security_keys = securityExpected;
   return expected;
 }
 
@@ -343,7 +460,7 @@ function checkContents(value) {
   const optionalText = (v, max) => (v === undefined ? undefined : (v === "" ? no() : text(v, max)));
   const secretBytes = (v) => (v instanceof Bytes && v.b.length >= 1 && v.b.length <= 16384 ? v : no());
   const int = (v) => (typeof v === "bigint" ? v : no());
-  const top = map(value, ["entries"], ["entries"]);
+  const top = map(value, ["entries", "security_keys"], ["entries"]);
   if (!Array.isArray(top.entries) || top.entries.length > 10000) no();
   const entries = top.entries.map((raw) => {
     const e = map(raw, ["id", "name", "hosts", "notes", "secret", "created", "modified"],
@@ -384,11 +501,23 @@ function checkContents(value) {
     if (Buffer.compare(Buffer.from(entries[i - 1].name), Buffer.from(entries[i].name)) >= 0) no();
   }
   if (new Set(entries.map((e) => hex(e.id.b))).size !== entries.length) no();
-  return { entries };
+  if (top.security_keys === undefined) return { entries };
+  if (!Array.isArray(top.security_keys) || top.security_keys.length < 1 || top.security_keys.length > 8) no();
+  const securityKeys = top.security_keys.map((raw) => {
+    const k = map(raw, ["id", "added", "public_key"], ["id", "added", "public_key"]);
+    if (!(k.id instanceof Bytes) || k.id.b.length !== 16) no();
+    if (!(k.public_key instanceof Bytes) || k.public_key.b.length !== 32) no();
+    int(k.added);
+    return k;
+  });
+  return { entries, security_keys: securityKeys };
 }
 
-/** Opens a version-1 file in the order of section 5; returns nothing or throws Refused(reason). */
-function read(file, password) {
+/**
+ * Opens a version-1 file in the order of section 5, with the password or with a security key
+ * ({ id, secret }); returns nothing or throws Refused(reason).
+ */
+function read(file, password, securityKey) {
   if (file.length < 8) refuse(MAGIC.subarray(0, file.length).equals(file) ? "truncated" : "not_a_vault");
   if (!file.subarray(0, 8).equals(MAGIC)) refuse("not_a_vault");
   if (file.length > 64 * 1024 * 1024) refuse("too_large");
@@ -409,7 +538,7 @@ function read(file, password) {
   const prefixEnd = pos + 16;
   take(16 + 8);
   const slots = take(1)[0];
-  if (slots < 1 || slots > 2) refuse("malformed");
+  if (slots < 1 || slots > 10) refuse("malformed");
   const descriptorStart = pos;
   if (take(1)[0] !== 1 || take(2).readUInt16BE() !== 29 || take(1)[0] !== 0x13) refuse("malformed");
   const memory = take(4).readUInt32BE();
@@ -419,9 +548,30 @@ function read(file, password) {
   const descriptor = covered.subarray(descriptorStart, pos);
   const slotNonce = take(24);
   const wrapped = take(48);
-  if (slots === 2) {
-    if (take(1)[0] !== 2 || take(2).readUInt16BE() !== 0) refuse("malformed");
-    take(24 + 48);
+  const securitySlots = [];
+  for (let i = 1; i < slots; i++) {
+    const start = pos;
+    const kind = take(1)[0];
+    const length = take(2).readUInt16BE();
+    if (kind === 2 && i === 1) {
+      if (length !== 0) refuse("malformed");
+      take(24 + 48);
+      continue;
+    }
+    if (kind !== 3 || securitySlots.length === 8 || length < 48 + 1 || length > 48 + 1023) refuse("malformed");
+    const id = take(16);
+    take(length - 16);
+    const descriptor = covered.subarray(start, pos);
+    const slot = { id, descriptor, encapsulated: take(32), sealed: take(48) };
+    const nameLength = take(2).readUInt16BE();
+    if (nameLength > 256) refuse("malformed");
+    let name;
+    try { name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(take(nameLength)); }
+    catch (e) { if (e instanceof Refused) throw e; refuse("malformed"); }
+    const chars = [...name].length;
+    if (chars < 1 || chars > 64 || name.trim() !== name || !fixedRule(name, false)) refuse("malformed");
+    if (securitySlots.some((s) => s.id.equals(id))) refuse("malformed");
+    securitySlots.push(slot);
   }
   const bodyNonce = take(24);
   const bodyLength = take(4).readUInt32BE();
@@ -431,18 +581,35 @@ function read(file, password) {
   if (pos !== covered.length) refuse("malformed");
   // The test policy's bounds (the vectors' parameters are below the product's floor).
   if (lanes !== 4 || memory < 32 || passes < 1) refuse("kdf_params_rejected");
-  const kek = argon2Sync("argon2id", {
-    message: Buffer.from(password, "utf8"), nonce: salt, parallelism: lanes, tagLength: 32,
-    memory, passes,
-  });
-  const vaultKey = xopen(kek, slotNonce, concat(covered.subarray(0, prefixEnd), descriptor), wrapped);
-  if (vaultKey === null) refuse("wrong_password");
+  const prefix = covered.subarray(0, prefixEnd);
+  let vaultKey;
+  if (securityKey) {
+    const slot = securitySlots.find((s) => s.id.equals(securityKey.id));
+    if (!slot) refuse("no_security_key_slot");
+    vaultKey = hpkeOpen(deriveKeyPair(securityKey.secret), slot.encapsulated,
+      concat(prefix, slot.descriptor), slot.sealed);
+    if (vaultKey === null) refuse("wrong_security_key");
+  } else {
+    const kek = argon2Sync("argon2id", {
+      message: Buffer.from(password, "utf8"), nonce: salt, parallelism: lanes, tagLength: 32,
+      memory, passes,
+    });
+    vaultKey = xopen(kek, slotNonce, concat(prefix, descriptor), wrapped);
+    if (vaultKey === null) refuse("wrong_password");
+  }
   const plaintext = xopen(vaultKey, bodyNonce, bodyAad, body);
   if (plaintext === null) refuse("authentication_failed");
   const contents = checkContents(decodeCbor(plaintext));
   // The deterministic encoding of what was read must be the bytes that were read.
   if (!cbor(contents).equals(plaintext)) refuse("invalid_contents");
+  // The contents' security keys are those of the slots, in their order.
+  const records = contents.security_keys ?? [];
+  if (records.length !== securitySlots.length
+    || !records.every((record, i) => record.id.b.equals(securitySlots[i].id))) refuse("invalid_contents");
 }
+
+/** One of a vector's security keys, as `read` takes it. */
+const securityKeyOf = (key) => ({ id: unhex(key.id_hex), secret: unhex(key.secret_hex) });
 
 // ----- The negative vectors -----
 
@@ -480,6 +647,18 @@ const CONTENT_CHANGES = {
   bidi_name: (base) => contents([{ ...base.entries[0], name: "web\u202eadmin" }]),
   // A byte after the contents.
   trailing_byte: (base) => concat(contents(base.entries), [0x00]),
+  // The contents as they are: a second control case, for a base with security keys.
+  same: (base) => contents(base.entries, base.security_keys),
+  // No record for the slots' security keys.
+  no_security_keys: (base) => contents(base.entries),
+  // A record less than the slots, and one more.
+  security_key_less: (base) => contents(base.entries, base.security_keys.slice(1)),
+  security_key_more: (base) => contents(base.entries,
+    [...base.security_keys, { ...base.security_keys[0], id_hex: "ee".repeat(16) }]),
+  // The records in another order than the slots.
+  security_keys_swapped: (base) => contents(base.entries, base.security_keys.slice().reverse()),
+  // An empty list of records (an encoder leaves it out).
+  empty_security_keys: () => concat(head(5, 2), cbor("entries"), head(4, 0), cbor("security_keys"), head(4, 0)),
 };
 
 /** Builds one negative case's file from the base vector. */
@@ -493,6 +672,12 @@ function negativeFile(base, change) {
       out[change.offset] ^= 0x01;
       return change.reseal ? reseal(out) : out;
     }
+    // Bytes written over the file at an offset, with the checksum made right again.
+    case "overwrite": {
+      const out = Buffer.from(good);
+      unhex(change.bytes_hex).copy(out, change.offset);
+      return reseal(out);
+    }
     case "truncate": return good.subarray(0, change.length);
     case "version": {
       const out = Buffer.from(good);
@@ -503,7 +688,7 @@ function negativeFile(base, change) {
       const plaintext = CONTENT_CHANGES[change.change](base);
       const bodyNonce = unhex(base.body_nonce_hex);
       // Everything before the body, with the body length of the new plaintext.
-      const headLength = 8 + 2 + 2 + 16 + 8 + 1 + 3 + 29 + 24 + 48;
+      const headLength = good.length - 32 - 16 - unhex(base.expected.contents_cbor_hex).length - 4 - 24;
       const bodyAad = concat(good.subarray(0, headLength + 24), u32(plaintext.length + 16));
       const body = xseal(unhex(base.vault_key_hex), bodyNonce, bodyAad, plaintext);
       const covered = concat(bodyAad, body);
@@ -522,7 +707,9 @@ function checkNegative(path, vector, write) {
   for (const c of vector.cases) {
     const file = negativeFile(base, c.change);
     let reason = "opened";
-    try { read(file, c.password ?? base.password); } catch (e) {
+    const securityKey = c.security_key === undefined
+      ? undefined : securityKeyOf(base.security_keys[c.security_key]);
+    try { read(file, c.password ?? base.password, securityKey); } catch (e) {
       if (!(e instanceof Refused)) throw e;
       reason = e.message;
     }
@@ -542,9 +729,11 @@ function checkNegative(path, vector, write) {
 const here = dirname(fileURLToPath(import.meta.url));
 const write = process.argv.includes("--write");
 let failed = false;
-for (const name of readdirSync(here).filter((f) => f.endsWith(".json")).sort()) {
-  const path = join(here, name);
-  const vector = JSON.parse(readFileSync(path, "utf8"));
+const vectors = readdirSync(here).filter((f) => f.endsWith(".json")).sort()
+  .map((name) => ({ name, path: join(here, name), vector: JSON.parse(readFileSync(join(here, name), "utf8")) }));
+// The negative vectors last: they are built from the files the others write.
+vectors.sort((a, b) => Number(Boolean(a.vector.cases)) - Number(Boolean(b.vector.cases)));
+for (const { name, path, vector } of vectors) {
   if (vector.cases) {
     const ok = checkNegative(path, vector, write);
     if (write) writeFileSync(path, JSON.stringify(vector, null, 2) + "\n");
@@ -554,6 +743,9 @@ for (const name of readdirSync(here).filter((f) => f.endsWith(".json")).sort()) 
   }
   const expected = compute(vector);
   read(unhex(expected.file_hex), vector.password);
+  for (const key of vector.security_keys ?? []) {
+    read(unhex(expected.file_hex), vector.password, securityKeyOf(key));
+  }
   if (write) {
     vector.expected = expected;
     writeFileSync(path, JSON.stringify(vector, null, 2) + "\n");

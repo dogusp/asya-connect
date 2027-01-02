@@ -1,0 +1,66 @@
+[package]
+name = "asya-connect-fido"
+description = "FIDO2 security keys on Linux, Windows and macOS: makes a credential on a key and asks the key for its secret (CTAP2, hmac-secret)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Exposes the reading of a key's answers to the cargo-fuzz target in `fuzz/` (`fuzzing`, hidden from the
+# documentation); never enabled by the application.
+fuzzing = []
+
+[dependencies]
+# The salt of an enrolment, the channel's nonce, the key agreement's private number.
+getrandom.workspace = true
+# The WebAuthn `prf` form of a salt; on Linux and macOS also the PIN's hash.
+sha2.workspace = true
+thiserror.workspace = true
+# CTAP sends a PIN in Unicode's NFC.
+unicode-normalization = { workspace = true, features = ["std"] }
+# PINs and secrets are wiped when dropped.
+zeroize = { workspace = true, features = ["alloc"] }
+
+# Linux and macOS speak to the key themselves. The cryptography is CTAP's (pinUvAuthProtocol one and two),
+# its primitives RustCrypto's. Windows' own service does all of it there; the same code is still built and
+# tested on Windows against the software key, hence not under `cfg(unix)`.
+aes = { workspace = true, features = ["zeroize"] }
+cbc = { workspace = true, features = ["block-padding", "zeroize"] }
+hkdf.workspace = true
+hmac = { workspace = true, features = ["zeroize"] }
+p256 = { workspace = true, features = ["ecdh"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# hidraw: opening, locking, waiting.
+rustix = { workspace = true, features = ["std", "event", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "CFDate",
+    "CFNumber",
+    "CFRunLoop",
+    "CFSet",
+    "CFString",
+] }
+# IOHIDManager and IOHIDDevice.
+objc2-io-kit = { workspace = true, features = ["std", "hid", "libc"] }
+
+[target.'cfg(windows)'.dependencies]
+# The declarations of webauthn.dll, which is loaded when it is first needed.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WindowsWebServices",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+tempfile.workspace = true

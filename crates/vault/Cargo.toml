@@ -25,6 +25,10 @@ argon2 = { workspace = true, features = ["zeroize"] }
 blake2 = { workspace = true, features = ["zeroize"] }
 # XChaCha20-Poly1305 for the contents and for every wrapped key; `zeroize` wipes cipher state.
 chacha20poly1305 = { workspace = true, features = ["zeroize"] }
+# HPKE (RFC 9180) seals the vault key to the key pair a security key's answer gives: DHKEM(X25519,
+# HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305. Without `getrandom`: its generator ends the program when
+# the kernel gives no random bytes, ours reports it.
+hpke = { workspace = true, features = ["chacha", "x25519"] }
 # Keys, salts, nonces and entry ids from the kernel (getrandom(2)).
 getrandom.workspace = true
 # The connection model's text rule, applied to what is written (src/text.rs): an entry's name is

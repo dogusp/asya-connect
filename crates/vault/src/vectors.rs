@@ -12,16 +12,18 @@
 
 use serde_json::Value;
 
-use crate::contents::{self, Contents, Entry, EntryId, Secret};
-use crate::crypto;
+use crate::contents::{self, Contents, Entry, EntryId, Secret, SecurityKeyRecord};
+use crate::crypto::tests::FixedRng;
+use crate::crypto::{self, SealedKey};
 use crate::error::{Damage, VaultError};
-use crate::format::{self, Header, KeyringSlot, PasswordSlot, VaultId};
+use crate::format::{self, Header, KeyringSlot, PasswordSlot, SecuritySlot, VaultId};
 use crate::kdf::{self, KdfParams, Policy};
 use crate::secret::{Key32, KeyringKey, SecretBytes};
+use crate::security_key::{SecurityKeyId, SecurityKeySecret, SecurityKeySlot};
 use crate::vault::{Unlock, unlock_bytes};
 use secrecy::SecretString;
 
-const VECTORS: [(&str, &str); 3] = [
+const VECTORS: [(&str, &str); 4] = [
     ("v1-empty", include_str!("../tests/vectors/v1-empty.json")),
     (
         "v1-password-only",
@@ -30,6 +32,22 @@ const VECTORS: [(&str, &str); 3] = [
     (
         "v1-password-and-keyring",
         include_str!("../tests/vectors/v1-password-and-keyring.json"),
+    ),
+    (
+        "v1-security-keys",
+        include_str!("../tests/vectors/v1-security-keys.json"),
+    ),
+];
+
+/// The negative vectors, each with the vector it is built from.
+const NEGATIVE: [(&str, &str); 2] = [
+    (
+        include_str!("../tests/vectors/v1-negative.json"),
+        include_str!("../tests/vectors/v1-password-only.json"),
+    ),
+    (
+        include_str!("../tests/vectors/v1-negative-security-keys.json"),
+        include_str!("../tests/vectors/v1-security-keys.json"),
     ),
 ];
 
@@ -120,7 +138,28 @@ fn contents_of(vector: &Value) -> Contents {
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Contents { entries }
+    let security_keys = security_keys(vector)
+        .iter()
+        .map(|k| SecurityKeyRecord {
+            id: SecurityKeyId::from_bytes(array(&k["id_hex"])),
+            added: time(&k["added"]),
+            public_key: crypto::public_key(security_secret(k).key()),
+        })
+        .collect();
+    Contents {
+        entries,
+        security_keys,
+    }
+}
+
+fn security_keys(vector: &Value) -> &[Value] {
+    vector["security_keys"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+
+fn security_secret(value: &Value) -> SecurityKeySecret {
+    SecurityKeySecret::copy_from(&array(&value["secret_hex"]))
 }
 
 fn check(name: &str, json: &str) {
@@ -163,6 +202,7 @@ fn check(name: &str, json: &str) {
             nonce: array(&v["keyring_slot_nonce_hex"]),
             wrapped: [0; crypto::WRAPPED_LEN],
         }),
+        security_keys: Vec::new(),
     };
     let password_aad = header.password_aad();
     assert_eq!(
@@ -181,6 +221,39 @@ fn check(name: &str, json: &str) {
         );
         let slot = header.keyring.as_mut().unwrap();
         slot.wrapped = crypto::wrap_key(keyring_key.key(), &slot.nonce, &aad, &vault_key).unwrap();
+    }
+
+    for (index, k) in security_keys(&v).iter().enumerate() {
+        let expected = &expected["security_keys"][index];
+        let slot = SecurityKeySlot {
+            id: SecurityKeyId::from_bytes(array(&k["id_hex"])),
+            name: k["name"].as_str().unwrap().to_owned(),
+            salt: array(&k["salt_hex"]),
+            credential_id: unhex(k["credential_id_hex"].as_str().unwrap()),
+        };
+        let public_key = crypto::public_key(security_secret(k).key());
+        assert_eq!(
+            hex(&public_key),
+            expected["public_key_hex"].as_str().unwrap(),
+            "{name}: security key {index}: public key"
+        );
+        let info = header.security_key_info(&slot).unwrap();
+        assert_eq!(
+            hex(&info),
+            expected["info_hex"].as_str().unwrap(),
+            "{name}: security key {index}: info"
+        );
+        let mut rng = FixedRng(array(&k["ephemeral_ikm_hex"]));
+        let sealed = crypto::seal_key_with(&public_key, &info, &vault_key, &mut rng).unwrap();
+        assert_eq!(
+            sealed,
+            SealedKey {
+                encapsulated: array(&expected["encapsulated_key_hex"]),
+                wrapped: array(&expected["wrapped_key_hex"]),
+            },
+            "{name}: security key {index}: sealed key"
+        );
+        header.security_keys.push(SecuritySlot { slot, sealed });
     }
 
     let contents = contents_of(&v);
@@ -207,6 +280,18 @@ fn check(name: &str, json: &str) {
     if let Some(keyring_key) = &keyring_key {
         unlocks.push(Unlock::Keyring(keyring_key));
     }
+    let secrets: Vec<_> = security_keys(&v)
+        .iter()
+        .map(|k| {
+            let id = SecurityKeyId::from_bytes(array(&k["id_hex"]));
+            (id, security_secret(k))
+        })
+        .collect();
+    unlocks.extend(
+        secrets
+            .iter()
+            .map(|(id, secret)| Unlock::SecurityKey(*id, secret)),
+    );
     for unlock in &unlocks {
         let unlocked = unlock_bytes(&file, unlock, Policy::TestVectors).unwrap();
         assert_eq!(unlocked.vault_key.expose(), vault_key.expose(), "{name}");
@@ -235,6 +320,8 @@ fn reason<T>(result: &Result<T, VaultError>) -> &'static str {
     match result {
         Ok(_) => "opened",
         Err(VaultError::WrongPassword) => "wrong_password",
+        Err(VaultError::WrongSecurityKey) => "wrong_security_key",
+        Err(VaultError::NoSecurityKeySlot) => "no_security_key_slot",
         Err(VaultError::UnsupportedVersion { .. }) => "unsupported_version",
         Err(VaultError::KdfParamsRejected { .. }) => "kdf_params_rejected",
         Err(VaultError::Damaged { damage, .. }) => match damage {
@@ -253,10 +340,18 @@ fn reason<T>(result: &Result<T, VaultError>) -> &'static str {
 
 #[test]
 fn refuses_the_negative_vectors_for_their_reasons() {
-    let v: Value = serde_json::from_str(include_str!("../tests/vectors/v1-negative.json")).unwrap();
-    assert_eq!(v["base"], "v1-password-only.json");
-    let base: Value =
-        serde_json::from_str(include_str!("../tests/vectors/v1-password-only.json")).unwrap();
+    for (negative, base) in NEGATIVE {
+        refuses(negative, base);
+    }
+}
+
+fn refuses(negative: &str, base: &str) {
+    let v: Value = serde_json::from_str(negative).unwrap();
+    let base: Value = serde_json::from_str(base).unwrap();
+    assert_eq!(
+        v["base"].as_str().unwrap(),
+        format!("{}.json", base["name"].as_str().unwrap())
+    );
     let cases = v["cases"].as_array().unwrap();
     assert!(cases.len() >= 20);
     for case in cases {
@@ -267,7 +362,17 @@ fn refuses_the_negative_vectors_for_their_reasons() {
             .unwrap();
         let password = SecretString::from(password);
         let file = unhex(case["file_hex"].as_str().unwrap());
-        let result = unlock_bytes(&file, &Unlock::Password(&password), Policy::TestVectors);
+        // A case may be opened with one of the base's security keys instead of the password.
+        let security_key = case["security_key"].as_u64().map(|index| {
+            let key = &security_keys(&base)[usize::try_from(index).unwrap()];
+            let id = SecurityKeyId::from_bytes(array(&key["id_hex"]));
+            (id, security_secret(key))
+        });
+        let unlock = match &security_key {
+            Some((id, secret)) => Unlock::SecurityKey(*id, secret),
+            None => Unlock::Password(&password),
+        };
+        let result = unlock_bytes(&file, &unlock, Policy::TestVectors);
         assert_eq!(
             reason(&result),
             case["reason"].as_str().unwrap(),

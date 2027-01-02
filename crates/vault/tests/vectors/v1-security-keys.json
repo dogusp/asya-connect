@@ -1,0 +1,56 @@
+{
+  "name": "v1-security-keys",
+  "description": "All three kinds of slot; two security keys with credential ids of different lengths and names beyond ASCII; one entry.",
+  "test_parameters": true,
+  "note": "The Argon2id parameters are far below the floor of docs/VAULT-FORMAT.md: for tests only, never accepted by the product. ephemeral_ikm_hex is RFC 9180's ikmE: 32 random bytes in a real file.",
+  "password": "two keys and a password",
+  "kdf": {
+    "argon2_version": 19,
+    "memory_kib": 64,
+    "passes": 2,
+    "lanes": 4
+  },
+  "salt_hex": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "vault_id_hex": "ffeeddccbbaa99887766554433221100",
+  "generation": 5,
+  "vault_key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "password_slot_nonce_hex": "101112131415161718191a1b1c1d1e1f2021222324252627",
+  "keyring_key_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "keyring_slot_nonce_hex": "606162636465666768696a6b6c6d6e6f7071727374757677",
+  "security_keys": [
+    {
+      "id_hex": "11111111111111111111111111111111",
+      "name": "Blue key",
+      "salt_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "credential_id_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "secret_hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+      "ephemeral_ikm_hex": "2121212121212121212121212121212121212121212121212121212121212121",
+      "added": 1767225600
+    },
+    {
+      "id_hex": "22222222222222222222222222222222",
+      "name": "şirket anahtarı",
+      "salt_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+      "credential_id_hex": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "secret_hex": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "ephemeral_ikm_hex": "4343434343434343434343434343434343434343434343434343434343434343",
+      "added": "18446744073709551615"
+    }
+  ],
+  "body_nonce_hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7",
+  "entries": [
+    {
+      "id_hex": "abababababab4bab8bababababababab",
+      "name": "kiosk",
+      "notes": "",
+      "hosts": [],
+      "created": 1767225600,
+      "modified": 1767225600,
+      "secret": {
+        "kind": "password",
+        "password_hex": "6b696f736b2d70617373776f7264"
+      }
+    }
+  ],
+  "expected": {}
+}

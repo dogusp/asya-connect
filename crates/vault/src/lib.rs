@@ -9,7 +9,10 @@
 //! - The vault key is stored **wrapped** in key slots: one under a key derived from the master
 //!   password with Argon2id (RFC 9106; 256 MiB, 3 passes, 4 lanes by default, never below
 //!   64 MiB / 3 passes), and optionally one under a random key the desktop keyring keeps
-//!   ([`KeyringKey`]; talking to the Secret Service is the platform crate's job).
+//!   ([`KeyringKey`]; talking to the Secret Service is the platform crate's job). Up to
+//!   [`MAX_SECURITY_KEYS`] FIDO2 security keys have a slot each: the vault key sealed with HPKE
+//!   (RFC 9180) to a key pair that only the security key's answer gives
+//!   ([`Vault::add_security_key`]; asking the key is `asya-connect-fido`'s job).
 //! - The contents are deterministic CBOR ([`Entry`], [`Secret`]), and only that encoding is
 //!   read.
 //! - Saving is atomic, keeps the previous version as `<vault>.bak`, and opening falls back to it
@@ -17,12 +20,13 @@
 //!   whether it is known to outlive a power cut ([`Saved`]); on Windows that is never known.
 //! - A backup that may hold what the vault file does not, as when an older vault file was put back
 //!   beside it, is never overwritten: it is moved aside and the user is told ([`KeptBackup`]).
-//! - Changing the password, or replacing or removing the keyring slot, replaces the vault key,
-//!   so an old copy of the file opens with the old password or keyring key only to its own old
-//!   contents. A new keyring key is handed over after the save that writes it
-//!   ([`Vault::keyring_update`]).
+//! - Changing the password, replacing or removing the keyring slot, or removing a security key
+//!   replaces the vault key, so an old copy of the file opens with the old way in only to its own
+//!   old contents. The security keys that stay open the new version without being plugged in for it.
+//!   A new keyring key is handed over after the save that writes it ([`Vault::keyring_update`]).
 //!
-//! Secrets live only in wiped types ([`SecretBytes`], [`KeyringKey`]) that print `[redacted]`;
+//! Secrets live only in wiped types ([`SecretBytes`], [`KeyringKey`], [`SecurityKeySecret`]) that
+//! print `[redacted]`;
 //! no error carries data from the vault ([`VaultError`]).
 //!
 //! # Example
@@ -86,6 +90,7 @@ mod memory;
 #[cfg(any(windows, target_os = "macos"))]
 mod raw;
 mod secret;
+mod security_key;
 mod store;
 mod text;
 mod vault;
@@ -104,5 +109,9 @@ pub use memory::available_memory;
 /// The password type the API takes, re-exported so callers use the same `secrecy` version.
 pub use secrecy::SecretString;
 pub use secret::{KEY_LEN, KeyringKey, SecretBytes};
+pub use security_key::{
+    MAX_CREDENTIAL_ID_BYTES, MAX_SECURITY_KEY_NAME_CHARS, MAX_SECURITY_KEYS, NewSecurityKey,
+    SECURITY_KEY_RP_ID, SECURITY_KEY_SALT_LEN, SecurityKeyId, SecurityKeySecret, SecurityKeySlot,
+};
 pub use store::{ByOthers, Exposure, KeptBackup, KeptReason, OldCopy, Saved, VaultFile};
 pub use vault::{KeyringUpdate, Opened, Recovery, Vault};

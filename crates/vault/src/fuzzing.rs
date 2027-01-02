@@ -4,6 +4,7 @@
 
 use crate::contents;
 use crate::error::VaultError;
+use crate::format::{self, VaultInfo};
 use crate::kdf::Policy;
 use crate::secret::KeyringKey;
 use crate::vault::{Unlock, unlock_bytes};
@@ -27,4 +28,20 @@ pub fn contents_round_trip(bytes: &[u8]) -> bool {
 pub fn open_with_keyring_key(bytes: &[u8], key: &KeyringKey) -> Result<usize, VaultError> {
     unlock_bytes(bytes, &Unlock::Keyring(key), Policy::Production)
         .map(|unlocked| unlocked.contents.entries.len())
+}
+
+/// Reads a file's header with the checksum made right first, so that a fuzzer reaches the slots behind it
+/// instead of guessing 32 bytes of BLAKE2b.
+///
+/// # Errors
+/// Whatever [`crate::inspect`] returns.
+pub fn inspect_resealed(bytes: &[u8]) -> Result<VaultInfo, VaultError> {
+    let mut bytes = bytes.to_vec();
+    let covered = bytes.len().saturating_sub(crate::crypto::CHECKSUM_LEN);
+    let (content, checksum) = bytes.split_at_mut(covered);
+    let right = crate::crypto::checksum(content);
+    for (byte, right) in checksum.iter_mut().zip(right) {
+        *byte = right;
+    }
+    format::inspect_with(&bytes, Policy::Production)
 }

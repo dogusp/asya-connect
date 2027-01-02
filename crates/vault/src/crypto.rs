@@ -1,8 +1,15 @@
-//! XChaCha20-Poly1305, BLAKE2b-256 and random bytes: thin wrappers around the RustCrypto crates,
-//! so the rest of the crate never touches a primitive directly.
+//! XChaCha20-Poly1305, BLAKE2b-256, HPKE and random bytes: thin wrappers around the RustCrypto
+//! crates and `hpke`, so the rest of the crate never touches a primitive directly.
+
+use std::convert::Infallible;
 
 use blake2::{Blake2b256, Digest};
 use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce};
+use hpke::aead::{AeadTag, ChaCha20Poly1305};
+use hpke::kdf::HkdfSha256;
+use hpke::kem::X25519HkdfSha256;
+use hpke::rand_core::{CryptoRng, TryCryptoRng, TryRng};
+use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
@@ -99,14 +106,172 @@ pub(crate) fn unwrap_key(
     Ok(key)
 }
 
+/// An X25519 public key, and HPKE's encapsulated key with it.
+pub(crate) const PUBLIC_KEY_LEN: usize = 32;
+
+/// A key sealed to a public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SealedKey {
+    /// HPKE's `enc`: the sender's public key, made for this one message.
+    pub(crate) encapsulated: [u8; PUBLIC_KEY_LEN],
+    /// The key encrypted, followed by its tag.
+    pub(crate) wrapped: [u8; WRAPPED_LEN],
+}
+
+/// A public key that nothing can be sealed to (a point of small order): never one that
+/// [`public_key`] gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnusablePublicKey;
+
+/// The public half of the key pair derived from `secret` (RFC 9180 section 7.1.3, `DeriveKeyPair`).
+pub(crate) fn public_key(secret: &Key32) -> [u8; PUBLIC_KEY_LEN] {
+    let (_private, public) = X25519HkdfSha256::derive_keypair(secret.expose());
+    public.to_bytes().into()
+}
+
+/// Seals `key` to `public_key`: HPKE's base mode, one message (RFC 9180 section 6.1), with DHKEM(X25519,
+/// HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305. What has to be authenticated with it goes into
+/// `info`, as the RFC's section 8.1 asks of a single message; the associated data is empty.
+pub(crate) fn seal_key(
+    public_key: &[u8; PUBLIC_KEY_LEN],
+    info: &[u8],
+    key: &Key32,
+) -> Result<Result<SealedKey, UnusablePublicKey>, VaultError> {
+    let mut rng = KernelRng { failed: false };
+    let sealed = seal_key_with(public_key, info, key, &mut rng);
+    // Looked at before the result: what was sealed without random bytes is thrown away.
+    if rng.failed {
+        return Err(VaultError::Random);
+    }
+    Ok(sealed)
+}
+
+/// [`seal_key`] with the random bytes of `rng`: 32 of them, the input of `DeriveKeyPair` for the
+/// message's own key pair (the RFC's `ikmE`).
+pub(crate) fn seal_key_with(
+    public_key: &[u8; PUBLIC_KEY_LEN],
+    info: &[u8],
+    key: &Key32,
+    rng: &mut impl CryptoRng,
+) -> Result<SealedKey, UnusablePublicKey> {
+    let public_key = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(public_key)
+        .map_err(|_| UnusablePublicKey)?;
+    // Encrypted in a buffer that is wiped, as in `wrap_key`.
+    let mut body = Zeroizing::new([0u8; KEY_LEN]);
+    body.copy_from_slice(key.expose());
+    let (encapsulated, tag) = hpke::single_shot_seal_inout_detached_with_rng::<
+        ChaCha20Poly1305,
+        HkdfSha256,
+        X25519HkdfSha256,
+    >(
+        &OpModeS::Base,
+        &public_key,
+        info,
+        body.as_mut_slice().into(),
+        &[],
+        rng,
+    )
+    .map_err(|_| UnusablePublicKey)?;
+    let mut wrapped = [0u8; WRAPPED_LEN];
+    let (ciphertext, tag_out) = wrapped.split_at_mut(KEY_LEN);
+    ciphertext.copy_from_slice(body.as_slice());
+    let tag: [u8; TAG_LEN] = tag.to_bytes().into();
+    tag_out.copy_from_slice(&tag);
+    Ok(SealedKey {
+        encapsulated: encapsulated.to_bytes().into(),
+        wrapped,
+    })
+}
+
+/// Opens a key that [`seal_key`] sealed to the public key of `secret`, with the same `info`. It is
+/// decrypted directly into its wiped heap home.
+pub(crate) fn open_key(
+    secret: &Key32,
+    info: &[u8],
+    sealed: &SealedKey,
+) -> Result<Key32, AuthenticationFailed> {
+    let (private_key, _public) = X25519HkdfSha256::derive_keypair(secret.expose());
+    let encapsulated = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&sealed.encapsulated)
+        .map_err(|_| AuthenticationFailed)?;
+    let (body, tag) = sealed.wrapped.split_at(KEY_LEN);
+    let tag = AeadTag::<ChaCha20Poly1305>::from_bytes(tag).map_err(|_| AuthenticationFailed)?;
+    let mut key = Key32::zeroed();
+    key.expose_mut().copy_from_slice(body);
+    hpke::single_shot_open_inout_detached::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
+        &OpModeR::Base,
+        &private_key,
+        &encapsulated,
+        info,
+        key.expose_mut().as_mut_slice().into(),
+        &[],
+        &tag,
+    )
+    .map_err(|_| AuthenticationFailed)?;
+    Ok(key)
+}
+
+/// The kernel's random bytes for `hpke`, which takes a generator that cannot fail. One that did says so
+/// in `failed`, and [`seal_key`] then throws away what was made with it; the crate's own generator would
+/// end the program.
+struct KernelRng {
+    failed: bool,
+}
+
+impl TryRng for KernelRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut bytes = [0; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut bytes = [0; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Infallible> {
+        if getrandom::fill(bytes).is_err() {
+            self.failed = true;
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for KernelRng {}
+
 /// BLAKE2b-256 of `bytes` (unkeyed): the file's checksum.
 pub(crate) fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_LEN] {
     Blake2b256::digest(bytes).into()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Gives the same 32 bytes each time: for the test vectors, which name them.
+    pub(crate) struct FixedRng(pub(crate) [u8; 32]);
+
+    impl TryRng for FixedRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            unreachable!("a key pair is made from bytes")
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            unreachable!("a key pair is made from bytes")
+        }
+
+        fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Infallible> {
+            bytes.copy_from_slice(&self.0);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for FixedRng {}
 
     fn unhex(text: &str) -> Vec<u8> {
         let text: String = text.split_whitespace().collect();
@@ -189,6 +354,91 @@ mod tests {
         assert_eq!(back.expose(), &[6; 32]);
         assert!(unwrap_key(&key(&[4; 32]), &[7; 24], b"slot", &wrapped).is_err());
         assert!(unwrap_key(&kek, &[7; 24], b"slot2", &wrapped).is_err());
+    }
+
+    /// RFC 9180, appendix A.2.1 (DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305, base
+    /// mode): the key pair a security key's answer gives, and the first message opened with it. The
+    /// published message is 29 bytes long, so it is opened through the same functions of `hpke`
+    /// that [`open_key`] calls.
+    #[test]
+    fn hpke_matches_the_rfc() {
+        let secret = key(&unhex(
+            "1ac01f181fdf9f352797655161c58b75c656a6cc2716dcb66372da835542e1df",
+        ));
+        assert_eq!(
+            public_key(&secret).to_vec(),
+            unhex("4310ee97d88cc1f088a5576c77ab0cf5c3ac797f3d95139c6c84b5429c59662a")
+        );
+        let (private_key, _) = X25519HkdfSha256::derive_keypair(secret.expose());
+        let encapsulated = <X25519HkdfSha256 as Kem>::EncappedKey::from_bytes(&unhex(
+            "1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a",
+        ))
+        .unwrap();
+        let mut message = unhex(
+            "1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28",
+        );
+        let tag = AeadTag::<ChaCha20Poly1305>::from_bytes(&message.split_off(29)).unwrap();
+        hpke::single_shot_open_inout_detached::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
+            &OpModeR::Base,
+            &private_key,
+            &encapsulated,
+            &unhex("4f6465206f6e2061204772656369616e2055726e"),
+            message.as_mut_slice().into(),
+            &unhex("436f756e742d30"),
+            &tag,
+        )
+        .unwrap();
+        assert_eq!(message, b"Beauty is truth, truth beauty");
+    }
+
+    #[test]
+    fn a_sealed_key_opens_only_with_its_secret_and_its_info() {
+        let secret = key(&[5; 32]);
+        let inner = key(&[6; 32]);
+        let public = public_key(&secret);
+        let sealed = seal_key(&public, b"slot", &inner).unwrap().unwrap();
+        assert_ne!(&sealed.wrapped[..32], &[6; 32]);
+        assert_eq!(
+            open_key(&secret, b"slot", &sealed).unwrap().expose(),
+            &[6; 32]
+        );
+        // Sealed again, nothing repeats.
+        let again = seal_key(&public, b"slot", &inner).unwrap().unwrap();
+        assert_ne!(again.encapsulated, sealed.encapsulated);
+        assert_ne!(again.wrapped, sealed.wrapped);
+
+        assert!(open_key(&key(&[4; 32]), b"slot", &sealed).is_err());
+        assert!(open_key(&secret, b"slot2", &sealed).is_err());
+        for at in 0..WRAPPED_LEN {
+            let mut changed = sealed.clone();
+            changed.wrapped[at] ^= 1;
+            assert!(open_key(&secret, b"slot", &changed).is_err(), "{at}");
+        }
+        for at in 0..PUBLIC_KEY_LEN {
+            let mut changed = sealed.clone();
+            changed.encapsulated[at] ^= 1;
+            assert!(open_key(&secret, b"slot", &changed).is_err(), "{at}");
+        }
+    }
+
+    /// A point of small order would give a shared secret anybody knows.
+    #[test]
+    fn a_useless_public_key_is_refused() {
+        for bytes in [[0; 32], {
+            let mut one = [0; 32];
+            one[0] = 1;
+            one
+        }] {
+            assert_eq!(
+                seal_key(&bytes, b"", &key(&[6; 32])).unwrap(),
+                Err(UnusablePublicKey)
+            );
+            let sealed = SealedKey {
+                encapsulated: bytes,
+                wrapped: [0; WRAPPED_LEN],
+            };
+            assert!(open_key(&key(&[5; 32]), b"", &sealed).is_err());
+        }
     }
 
     /// BLAKE2b-256 of the empty string (RFC 7693's BLAKE2b with a 32-byte digest).

@@ -18,8 +18,10 @@ use std::fmt;
 
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::crypto::PUBLIC_KEY_LEN;
 use crate::error::{Damage, EntryError, VaultError};
 use crate::secret::SecretBytes;
+use crate::security_key::{MAX_SECURITY_KEYS, SecurityKeyId};
 use crate::text::{self, CharProblem, Rule};
 
 /// The most entries a vault holds.
@@ -384,10 +386,23 @@ impl fmt::Debug for Entry {
     }
 }
 
-/// All the entries, sorted by name (bytewise), names unique.
+/// What the contents keep about a security key whose slot is in the header: what a later change of
+/// the vault key needs to seal the new one for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecurityKeyRecord {
+    pub(crate) id: SecurityKeyId,
+    /// When it was added, in seconds since the Unix epoch (UTC).
+    pub(crate) added: u64,
+    /// The public half of the key pair derived from the security key's answer.
+    pub(crate) public_key: [u8; PUBLIC_KEY_LEN],
+}
+
+/// What is encrypted: the entries, sorted by name (bytewise), names unique; and a record for every
+/// security key slot of the header, in the same order.
 #[derive(Default, Debug)]
 pub(crate) struct Contents {
     pub(crate) entries: Vec<Entry>,
+    pub(crate) security_keys: Vec<SecurityKeyRecord>,
 }
 
 impl Contents {
@@ -399,7 +414,7 @@ impl Contents {
     /// The length of the encoded contents, without encoding any secret into memory.
     pub(crate) fn encoded_len(&self) -> Result<usize, VaultError> {
         let mut counter = Counter(0);
-        encode_contents(&mut counter, &self.entries)?;
+        encode_contents(&mut counter, self)?;
         Ok(counter.0)
     }
 }
@@ -555,14 +570,37 @@ fn put_optional_text(
     value.map_or(Ok(()), |value| put_text_field(sink, key, value))
 }
 
-/// `{"entries": [entry...]}`.
-fn encode_contents(sink: &mut impl Sink, entries: &[Entry]) -> Result<(), VaultError> {
-    put_head(sink, MAJOR_MAP, 1)?;
+/// `{"entries": [entry...], "security_keys": [record...]}`, the second only when there are any.
+fn encode_contents(sink: &mut impl Sink, contents: &Contents) -> Result<(), VaultError> {
+    let Contents {
+        entries,
+        security_keys,
+    } = contents;
+    put_len(sink, MAJOR_MAP, 1 + usize::from(!security_keys.is_empty()))?;
     put_text(sink, "entries")?;
     put_len(sink, MAJOR_ARRAY, entries.len())?;
     entries
         .iter()
-        .try_for_each(|entry| encode_entry(sink, entry))
+        .try_for_each(|entry| encode_entry(sink, entry))?;
+    if security_keys.is_empty() {
+        return Ok(());
+    }
+    put_text(sink, "security_keys")?;
+    put_len(sink, MAJOR_ARRAY, security_keys.len())?;
+    security_keys
+        .iter()
+        .try_for_each(|record| encode_security_key(sink, record))
+}
+
+/// One security key's record; keys in canonical order: id, added, public_key.
+fn encode_security_key(sink: &mut impl Sink, record: &SecurityKeyRecord) -> Result<(), VaultError> {
+    put_head(sink, MAJOR_MAP, 3)?;
+    put_text(sink, "id")?;
+    put_bytes(sink, record.id.as_bytes())?;
+    put_text(sink, "added")?;
+    put_head(sink, MAJOR_UNSIGNED, record.added)?;
+    put_text(sink, "public_key")?;
+    put_bytes(sink, &record.public_key)
 }
 
 /// One entry; keys in canonical order: id, name, hosts, notes, secret, created, modified.
@@ -661,7 +699,7 @@ fn encode_secret(sink: &mut impl Sink, secret: &Secret) -> Result<(), VaultError
 /// Encodes the contents as deterministic CBOR into a wiped buffer of exactly their length.
 pub(crate) fn encode(contents: &Contents) -> Result<SecretBuf, VaultError> {
     let mut buffer = SecretBuf::with_capacity(contents.encoded_len()?)?;
-    encode_contents(&mut buffer, &contents.entries)?;
+    encode_contents(&mut buffer, contents)?;
     Ok(buffer)
 }
 
@@ -845,6 +883,43 @@ fn decode_entry(reader: &mut Reader<'_>) -> Result<Entry, Damage> {
     }
 }
 
+/// The keys a security key's record has, all of them required.
+const SECURITY_KEY_KEYS: [&str; 3] = ["id", "added", "public_key"];
+
+fn decode_security_key(reader: &mut Reader<'_>) -> Result<SecurityKeyRecord, Damage> {
+    let mut id = None;
+    let mut added = None;
+    let mut public_key = None;
+    reader.map(&SECURITY_KEY_KEYS, |reader, index| {
+        match index {
+            0 => {
+                let bytes = reader.bytes(16)?;
+                id = Some(SecurityKeyId::from_bytes(
+                    bytes.try_into().map_err(|_| invalid("an id is 16 bytes"))?,
+                ));
+            }
+            1 => added = Some(reader.integer()?),
+            _ => {
+                let bytes = reader.bytes(PUBLIC_KEY_LEN)?;
+                public_key = Some(
+                    bytes
+                        .try_into()
+                        .map_err(|_| invalid("a public key is 32 bytes"))?,
+                );
+            }
+        }
+        Ok(())
+    })?;
+    match (id, added, public_key) {
+        (Some(id), Some(added), Some(public_key)) => Ok(SecurityKeyRecord {
+            id,
+            added,
+            public_key,
+        }),
+        _ => Err(invalid("a security key without a required field")),
+    }
+}
+
 const KINDS: [&str; 4] = ["token", "ssh_key", "password", "key_passphrase"];
 
 fn decode_secret(reader: &mut Reader<'_>) -> Result<Secret, Damage> {
@@ -927,13 +1002,27 @@ fn decode_secret(reader: &mut Reader<'_>) -> Result<Secret, Damage> {
 /// Decodes and checks the contents. Every failure is a fixed text that never quotes the input.
 pub(crate) fn decode(plaintext: &[u8]) -> Result<Contents, Damage> {
     let mut reader = Reader { rest: plaintext };
-    if reader.len(MAJOR_MAP, 1)? != 1 || reader.key(&["entries"], None)? != 0 {
-        return Err(invalid("the contents are a map of one key, entries"));
-    }
-    let count = reader.len(MAJOR_ARRAY, MAX_ENTRIES)?;
     let mut entries = Vec::new();
-    for _ in 0..count {
-        entries.push(decode_entry(&mut reader)?);
+    let mut security_keys = Vec::new();
+    let present = reader.map(&["entries", "security_keys"], |reader, index| {
+        if index == 0 {
+            let count = reader.len(MAJOR_ARRAY, MAX_ENTRIES)?;
+            for _ in 0..count {
+                entries.push(decode_entry(reader)?);
+            }
+            return Ok(());
+        }
+        let count = reader.len(MAJOR_ARRAY, MAX_SECURITY_KEYS)?;
+        if count == 0 {
+            return Err(invalid("an optional field present but empty"));
+        }
+        for _ in 0..count {
+            security_keys.push(decode_security_key(reader)?);
+        }
+        Ok(())
+    })?;
+    if present & 1 == 0 {
+        return Err(invalid("contents without their entries"));
     }
     if !reader.rest.is_empty() {
         return Err(invalid("bytes after the contents"));
@@ -954,17 +1043,21 @@ pub(crate) fn decode(plaintext: &[u8]) -> Result<Contents, Damage> {
             return Err(invalid("hosts not sorted, or a host repeated"));
         }
     }
+    let contents = Contents {
+        entries,
+        security_keys,
+    };
     // The reader accepts the deterministic encoding only; encoding what it read again and
     // comparing proves it, byte for byte, without keeping a second copy.
     let mut compare = Compare {
         rest: plaintext,
         same: true,
     };
-    encode_contents(&mut compare, &entries).map_err(|_| invalid("not the canonical encoding"))?;
+    encode_contents(&mut compare, &contents).map_err(|_| invalid("not the canonical encoding"))?;
     if !compare.same || !compare.rest.is_empty() {
         return Err(invalid("not the canonical encoding"));
     }
-    Ok(Contents { entries })
+    Ok(contents)
 }
 
 #[cfg(test)]
@@ -1028,10 +1121,22 @@ pub(crate) mod tests {
             },
         ];
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Contents { entries }
+        Contents {
+            entries,
+            security_keys: Vec::new(),
+        }
+    }
+
+    pub(crate) fn sample_record(byte: u8) -> SecurityKeyRecord {
+        SecurityKeyRecord {
+            id: SecurityKeyId::from_bytes([byte; 16]),
+            added: 1_700_000_000,
+            public_key: [byte ^ 0xff; 32],
+        }
     }
 
     pub(crate) fn assert_same(a: &Contents, b: &Contents) {
+        assert_eq!(a.security_keys, b.security_keys);
         assert_eq!(a.entries.len(), b.entries.len());
         for (x, y) in a.entries.iter().zip(&b.entries) {
             assert_eq!(x.id, y.id);
@@ -1591,7 +1696,12 @@ pub(crate) mod tests {
                 any::<u64>(),
                 any::<u64>(),
             );
-            proptest::collection::btree_map(name(), entry, 0..8).prop_map(|map| {
+            let records = proptest::collection::vec(
+                (any::<[u8; 16]>(), any::<u64>(), any::<[u8; 32]>()),
+                0..=MAX_SECURITY_KEYS,
+            );
+            let entries = proptest::collection::btree_map(name(), entry, 0..8);
+            (entries, records).prop_map(|(map, records)| {
                 let entries = map
                     .into_iter()
                     .enumerate()
@@ -1609,7 +1719,18 @@ pub(crate) mod tests {
                         }
                     })
                     .collect();
-                Contents { entries }
+                let security_keys = records
+                    .into_iter()
+                    .map(|(id, added, public_key)| SecurityKeyRecord {
+                        id: SecurityKeyId::from_bytes(id),
+                        added,
+                        public_key,
+                    })
+                    .collect();
+                Contents {
+                    entries,
+                    security_keys,
+                }
             })
         }
 
@@ -1639,6 +1760,75 @@ pub(crate) mod tests {
                     .unwrap();
                 assert_same(&contents, &decode(&body).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn security_key_records() {
+        let contents = Contents {
+            entries: Vec::new(),
+            security_keys: vec![sample_record(1), sample_record(2)],
+        };
+        let encoded = encode(&contents).unwrap();
+        assert_same(&contents, &decode(encoded.as_slice()).unwrap());
+
+        let record = |id: usize, key: usize| {
+            vec![
+                (text("id"), Value::Bytes(vec![1; id])),
+                (text("added"), Value::Integer(1.into())),
+                (text("public_key"), Value::Bytes(vec![2; key])),
+            ]
+        };
+        let with = |records: Vec<Vec<(Value, Value)>>| {
+            value_bytes(&Value::Map(vec![
+                (text("entries"), Value::Array(vec![])),
+                (
+                    text("security_keys"),
+                    Value::Array(records.into_iter().map(Value::Map).collect()),
+                ),
+            ]))
+        };
+        assert!(decode(&with(vec![record(16, 32)])).is_ok());
+        assert!(decode(&with(vec![record(16, 32); MAX_SECURITY_KEYS])).is_ok());
+        let refused = |bytes: &[u8], why: &str| {
+            assert!(decode(bytes).is_err(), "accepted: {why}");
+        };
+        refused(&with(vec![]), "an empty list");
+        refused(
+            &with(vec![record(16, 32); MAX_SECURITY_KEYS + 1]),
+            "too many",
+        );
+        refused(&with(vec![record(15, 32)]), "a short id");
+        refused(&with(vec![record(16, 31)]), "a short public key");
+        refused(&with(vec![record(16, 33)]), "a long public key");
+        for missing in 0..3 {
+            let mut fields = record(16, 32);
+            fields.remove(missing);
+            refused(&with(vec![fields]), "a missing field");
+        }
+        let mut fields = record(16, 32);
+        fields.swap(0, 1);
+        refused(&with(vec![fields]), "fields out of order");
+        refused(
+            &value_bytes(&Value::Map(vec![(
+                text("security_keys"),
+                Value::Array(vec![Value::Map(record(16, 32))]),
+            )])),
+            "no entries",
+        );
+        refused(
+            &value_bytes(&Value::Map(vec![
+                (
+                    text("security_keys"),
+                    Value::Array(vec![Value::Map(record(16, 32))]),
+                ),
+                (text("entries"), Value::Array(vec![])),
+            ])),
+            "the keys before the entries",
+        );
+        let whole = with(vec![record(16, 32)]);
+        for len in 0..whole.len() {
+            refused(&whole[..len], "truncated");
         }
     }
 

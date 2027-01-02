@@ -44,6 +44,31 @@ pub enum VaultError {
     /// The vault has no keyring key slot ("unlock automatically" is off).
     #[error("this vault cannot be unlocked by the desktop keyring")]
     NoKeyringSlot,
+    /// The security key's answer did not open its slot: another key answered, the key was reset since it
+    /// was added, or the slot was changed on purpose.
+    #[error("this security key does not open this vault")]
+    WrongSecurityKey,
+    /// The vault has no security key slot with the id given: the key was removed, or never added.
+    #[error("this security key is not one of the vault's")]
+    NoSecurityKeySlot,
+    /// The security key's credential is in the vault already.
+    #[error("this security key was added to the vault already")]
+    SecurityKeyPresent,
+    /// The vault has as many security keys as it takes.
+    #[error("the vault takes at most {max} security keys")]
+    TooManySecurityKeys {
+        /// The limit, [`crate::MAX_SECURITY_KEYS`].
+        max: usize,
+    },
+    /// A security key's name is empty, too long, or holds a character that is not allowed.
+    #[error("this name cannot be given to a security key")]
+    InvalidSecurityKeyName,
+    /// Another security key of the vault has the name.
+    #[error("another security key has this name")]
+    DuplicateSecurityKeyName,
+    /// A security key's credential id is empty or longer than any key makes them.
+    #[error("the security key's credential has a length that is not allowed")]
+    InvalidCredential,
     /// An empty password was given; a vault always has a non-empty password.
     #[error("the password is empty")]
     EmptyPassword,
@@ -86,7 +111,7 @@ pub enum VaultError {
     /// it). Nothing was written; reopen the vault to see the other version.
     #[error("the vault file was changed on disk by something else since it was opened")]
     ChangedOnDisk,
-    /// The password, or the key from the desktop keyring, does not open the vault file (why is in
+    /// The password, the key from the desktop keyring or the security key does not open the vault file (why is in
     /// `error`), and the backup beside it, or one that was moved aside earlier, says that it is a **later**
     /// version of the same vault. So
     /// the vault file may be an older copy, put back by a restore or by a program that keeps folders
@@ -102,7 +127,8 @@ pub enum VaultError {
     )]
     OlderThanBackup {
         /// Why the vault file did not open: [`VaultError::WrongPassword`],
-        /// [`VaultError::WrongKeyringKey`] or [`VaultError::NoKeyringSlot`].
+        /// [`VaultError::WrongKeyringKey`], [`VaultError::NoKeyringSlot`],
+        /// [`VaultError::WrongSecurityKey`] or [`VaultError::NoSecurityKeySlot`].
         error: Box<VaultError>,
         /// The vault file's generation (save count).
         vault_generation: u64,

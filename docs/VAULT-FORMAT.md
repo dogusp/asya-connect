@@ -17,16 +17,20 @@ elsewhere, API tokens, each under a unique name that connections refer to.
 ```
 master password ──Argon2id──► password KEK ─┐
                                             ├─wraps─► vault key (random, 256 bits) ──encrypts─► contents (CBOR)
-Secret Service: random keyring KEK ─────────┘
+Secret Service: random keyring KEK ─────────┤
+security key + PIN ──► HPKE key pair ───────┘
 ```
 
 - The **vault key** is 32 random bytes. It encrypts the contents. It is replaced whenever the
-  password changes (section 8.3) and when the user rotates it (section 8.5).
+  password changes (section 8.3), when a security key is removed (section 8.6) and when the user
+  rotates it (section 8.5).
 - Each way to open the vault is a **key slot**: the vault key encrypted ("wrapped") under a
-  key-encryption key (KEK). Version 1 has two kinds: the password slot (always present) and the
-  keyring slot (present when "unlock automatically when I log in" is on). FIDO2 (`hmac-secret`)
-  will be a third kind in a later version.
-- Every encryption is XChaCha20-Poly1305 with a fresh random 192-bit nonce and associated data
+  key-encryption key (KEK), or sealed to a public key. Version 1 has three kinds: the password slot
+  (always present), the keyring slot (present when "unlock automatically when I log in" is on) and
+  a security key slot for each FIDO2 security key the user added (up to 8). Each opens the vault
+  alone.
+- Every encryption is XChaCha20-Poly1305 with a fresh random 192-bit nonce (HPKE in the security keys'
+  slots, with a key of its own for every message) and associated data
   that binds it to the file, so any change to any byte of the file is refused, never half-read.
 - A BLAKE2b-256 checksum ends the file. It is not a security measure (anyone can recompute it);
   it tells accidental damage (refused as *damaged*, and the backup is opened instead) apart from
@@ -38,6 +42,7 @@ Secret Service: random keyring KEK ─────────┘
 | --- | --- | --- |
 | Password KEK | Argon2id, version 0x13 (RFC 9106) | password = the UTF-8 bytes of the password as typed, no normalisation; salt 16 bytes; output 32 bytes; no secret, no associated data; memory, passes and lanes from the slot (section 6) |
 | Wrapping and contents | XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03: HChaCha20 subkey, then the ChaCha20-Poly1305 of RFC 8439) | 32-byte key, 24-byte nonce, 16-byte tag after the ciphertext |
+| Security key slot | HPKE (RFC 9180), base mode, one message | DHKEM(X25519, HKDF-SHA256) (0x0020), HKDF-SHA256 (0x0001), ChaCha20Poly1305 (0x0003); the key pair is `DeriveKeyPair` of the security key's 32-byte answer (section 3.4); `info` as in section 3.3, `aad` empty (the RFC's section 8.1 for single messages) |
 | Checksum | BLAKE2b (RFC 7693), unkeyed, 32-byte output ("BLAKE2b-256") | over every byte before it |
 | Random bytes | the kernel (`getrandom(2)`) | keys, salts, nonces, ids |
 
@@ -57,8 +62,8 @@ offset  size  field
     10     2  flags            0
     12    16  vault id         random, fixed for the vault's life
     28     8  generation       1 when created, +1 on every save
-    36     1  slot count       1 or 2
-    37     …  slots            the password slot, then the keyring slot if the count is 2
+    36     1  slot count       1 to 10
+    37     …  slots            the password slot, the keyring slot if there is one, the security keys' slots
      …    24  body nonce
      …     4  body length      L = length of the contents ciphertext + 16
      …     L  body             contents ciphertext, then its 16-byte tag
@@ -76,8 +81,9 @@ version field is reported as damage, not mistaken for a newer format.
 
 ### 3.2 Slots
 
-Every slot is a **descriptor** (kind, parameter length, parameters) followed by a 24-byte nonce
-and the 48-byte wrapped key (the 32-byte vault key encrypted, then its tag).
+Every slot is a **descriptor** (kind, parameter length, parameters) followed by what wraps the vault
+key: a 24-byte nonce (an encapsulated key in a security key's slot) and the 48-byte wrapped key (the
+32-byte vault key encrypted, then its tag).
 
 ```
 kind 1 (password), 104 bytes:
@@ -96,11 +102,24 @@ kind 2 (keyring), 75 bytes:
      1     2  parameter length 0
      3    24  nonce
     27    48  wrapped vault key
+
+kind 3 (security key), 133 + C + N bytes:
+     0     1  kind             3
+     1     2  parameter length 48 + C
+     3    16  slot id          random; unique in the file
+    19    32  salt             random
+    51     C  credential id    1 to 1023 bytes
+  51+C    32  encapsulated key HPKE's enc
+  83+C    48  wrapped vault key
+ 131+C     2  name length      N
+ 133+C     N  name             UTF-8, 1 to 64 characters
 ```
 
-A version-1 file MUST have exactly one password slot, first, and at most one keyring slot,
-second. A reader MUST refuse any other kind, order, count or parameter length (section 7). In a
-file with both slots the password slot's wrapped key ends at byte 141, the keyring slot's at 216.
+A version-1 file MUST have exactly one password slot, first, at most one keyring slot, directly
+after it, and then at most 8 security key slots, in the order they were added. A reader MUST refuse
+any other kind, order, count or parameter length (section 7), a slot id that is repeated, and a name
+that breaks the limits of section 4.1. In a file with a password and a keyring slot the password
+slot's wrapped key ends at byte 141, the keyring slot's at 216.
 
 ### 3.3 What is authenticated
 
@@ -108,14 +127,55 @@ file with both slots the password slot's wrapped key ends at byte 141, the keyri
 | --- | --- | --- |
 | password slot's wrapped key | password KEK | prefix ‖ the slot's descriptor (kind, length, the 29 parameter bytes) |
 | keyring slot's wrapped key | keyring KEK | prefix ‖ `02 00 00` |
+| security key slot's wrapped key | HPKE, to the slot's public key | `info` = prefix ‖ the slot's descriptor (kind, length, slot id, salt, credential id) |
 | body | vault key | every byte of the file before the body: prefix, generation, slot count, all slots, body nonce, body length |
 
 So a slot is bound to its vault id, its format version and its own parameters (raising or
 lowering the memory or swapping the salt makes it fail), and the body authenticates the whole
 header, every slot included. A slot's associated data deliberately leaves out the generation and
-the other slots: saving does not need any KEK (the vault key is enough), and adding or removing
-the keyring slot does not need the password. A slot keeps the format version it was wrapped
-under in its associated data; how a later version carries such a slot over is in section 7.
+the other slots: saving does not need any KEK (the vault key is enough), and wrapping the vault key
+in one slot does not need the others. A security key's name is outside its slot's `info`, so that
+renaming a key is only a save; the body authenticates it like the rest of the header. A slot keeps
+the format version it was wrapped under in its associated data; how a later version carries such a
+slot over is in section 7.
+
+### 3.4 The security key slots
+
+**What the security key does.** Each slot has a credential of its own, made by the security key for
+the relying party id `io.github.dogusp.AsyaConnect` (no web page can ask with it, as a browser
+accepts only the page's own domain). To open the slot, the key is asked for an assertion with that one
+credential, with user verification, and with the slot's salt for its `hmac-secret` extension (CTAP 2.1
+section 12.5). Its answer is the 32-byte secret:
+
+```
+salt1  = SHA-256("WebAuthn PRF" ‖ 0x00 ‖ slot's salt)
+secret = the key's first hmac-secret output for salt1, with user verification
+       = HMAC-SHA-256(the credential's CredRandomWithUV, salt1)
+```
+
+`salt1` is what WebAuthn's `prf` extension makes of an input, so the slot's salt is a `prf` input: a
+program that can only use `prf` gets the same secret from the same key as one that speaks to the key
+itself. All of this is the same on every system, so a vault file and its security key open on any of them.
+
+**The credential** MUST be made with user verification, and with `credProtect` at level 3
+(userVerificationRequired) confirmed by the key. An older key that knows neither `credProtect` nor
+separate secrets for verified and unverified use could give its secret to whoever holds it, without the
+PIN; such a key is refused. A slot therefore needs the key **and** its PIN (or its own fingerprint
+reader), which the key counts wrong tries of.
+
+**From the secret to the slot.** The secret is the input keying material of RFC 9180's `DeriveKeyPair`.
+The vault key is sealed to the public key with HPKE. The private key is never stored: the security key
+gives the secret again. The public key is kept only inside the encrypted contents (section 4), with
+the slot's id. So
+
+- a new vault key (8.3, 8.5, 8.6) can be sealed for every security key with none of them plugged in, by
+  anybody who has the vault open, and by nobody else;
+- a stranger with the file learns no public key, and cannot seal a vault key of their own to it;
+- what opening with one security key reveals about the others is their public keys, which open nothing.
+
+If the wrapped key were stored under a symmetric KEK, that would need either every security key at each
+password change, or the KEKs inside the contents. The second would undo section 8.3: an old copy and the
+old password would reveal KEKs that open every later version.
 
 ## 4. Contents
 
@@ -127,6 +187,15 @@ the item. In CDDL (RFC 8610):
 ```cddl
 contents = {
   "entries": [* entry],            ; sorted by name, bytewise on the UTF-8; names unique
+  ? "security_keys": [1*8 security-key],
+                                   ; one for each security key slot, in the slots' order;
+                                   ; absent when there is none
+}
+
+security-key = {
+  "id": bstr .size 16,             ; the slot's id
+  "added": uint,                   ; seconds since 1970-01-01 UTC
+  "public_key": bstr .size 32,     ; X25519, of the key pair of section 3.4
 }
 
 entry = {
@@ -173,11 +242,13 @@ The keys are listed above in their canonical order. Secret values (`password`, `
 
 A reader MUST refuse contents that are not exactly this: an unknown key or kind, a missing
 required key, a wrong type, a value over its limit, unsorted or repeated names, hosts or ids, an
-empty secret value, or bytes after the item. It MUST also refuse **every other encoding of the
+empty secret value, security keys whose ids are not those of the header's slots in the same order, or
+bytes after the item. It MUST also refuse **every other encoding of the
 same values**: keys out of canonical order or repeated, a key that is not a text string, an
 indefinite length, a head longer than its shortest form, a tag, a float or a bignum where an
 integer belongs, and an optional field that is present but empty (`hosts` as `[]`, `notes`,
-`user`, `public_key`, `certificate` or `key_file` as `""`: a writer leaves them out). The
+`user`, `public_key`, `certificate` or `key_file` as `""`, `security_keys` as `[]`: a writer leaves
+them out). The
 contents are therefore byte for byte the deterministic encoding of the values they decode to;
 Asya Connect's reader accepts only that form while it reads, and then encodes what it read again and
 compares the two. Version 1 is closed: any new field or kind is a new format version.
@@ -194,10 +265,14 @@ compares the two. Version 1 is closed: any new field or kind is a new format ver
 | notes | 16,384 bytes; the text rule, with line feed and tab allowed |
 | public key, certificate | 1 to 16,384 bytes each when present; the text rule |
 | key file | 1 to 4,096 bytes when present; the text rule |
+| security keys | 8 |
+| a security key's name | 1 to 64 characters; no white space at either end; the text rule |
+| credential id | 1 to 1,023 bytes |
 | approved hosts | 256 per entry, each 1 to 512 bytes; the text rule |
 
 A writer refuses a change that would break a limit (the vault stays as it was); a reader refuses
-a file that breaks one. Every text and byte string in the contents is at most 16,384 bytes, so a
+a file that breaks one. A writer also keeps the space of 8 security key slots free, so that a vault
+full of entries can still be given another way in. Every text and byte string in the contents is at most 16,384 bytes, so a
 reader can bound each one before it allocates anything for it.
 
 ### 4.2 The text rule
@@ -251,7 +326,9 @@ device) is *not a file*, which names the file and says to move the thing away.
    rejected**, before any derivation.
 7. Unwrap the vault key from the slot being used. With a password: derive the KEK (section 2) and
    decrypt the password slot; failure is **wrong password**. With a keyring key: no keyring slot
-   is **no keyring slot**; failure is **wrong keyring key**. A wrong password or key MUST NOT
+   is **no keyring slot**; failure is **wrong keyring key**. With a security key's answer and the id
+   of the slot it was asked about: no slot with this id is **no security key slot**; failure is
+   **wrong security key**. A wrong password or key MUST NOT
    fall back to the backup. When the backup's header names the same vault and a higher generation,
    the error also says that **the vault file is older than its backup**: it was probably put back
    from an old copy, so the password may be the one of a later version. The backups that were moved
@@ -259,6 +336,12 @@ device) is *not a file*, which names the file and says to move the thing away.
 8. Decrypt the body with the vault key; a failed tag is **damaged (authentication failed)**. The
    checksum passed, so the change was deliberate.
 9. Decode and check the contents (section 4); failure is **damaged (invalid contents)**.
+
+**Before opening with a security key**, a program has to know what to ask it. It reads the file up to step
+6 without a key and takes the slots' ids, salts, credential ids and names from it; when that gives
+**damaged** or **missing**, it reads the backup's. None of that is proved yet: a changed credential or
+salt only makes the security key's answer fail, and a changed name is shown until the body's tag
+refuses the file. That is why the text rule is applied to the names when the header is read.
 
 ### 5.1 Falling back to the backup
 
@@ -293,10 +376,11 @@ None of this keeps a vault that opened from opening; what fails is reported with
      rotation had replaced the vault file, before it replaced the backup);
    - it has a keyring slot that the vault file does not have, or a different one (a crash during the
      removal or the replacement of the keyring slot);
+   - it has a security key slot that the vault file does not have (a crash while one was removed);
    - it is damaged (a folder in its place is reported, since it cannot be replaced: *not a file*).
 
-A keyring slot that the vault file has and the backup lacks is no reason: adding the keyring slot
-keeps the previous version as the backup. If this save fails, the next save retires the backup.
+A keyring slot or a security key slot that the vault file has and the backup lacks is no reason: adding
+one keeps the previous version as the backup. If this save fails, the next save retires the backup.
 
 ## 6. Argon2id parameters
 
@@ -360,7 +444,7 @@ for a vault that must open on a machine with less memory; the interface says wha
 
 All changes are made in memory and written by a save (section 9). The vault key stays the same
 except when a way to open the vault is replaced or removed: 8.2 (replacing or removing the
-keyring slot), 8.3 and 8.5.
+keyring slot), 8.3, 8.5 and 8.6 (removing a security key).
 
 ### 8.1 Creating
 
@@ -410,7 +494,8 @@ platform crate's job.
 The current password is checked (its slot must open). Then a **new vault key** is drawn and
 wrapped under the KEK of the new password (or of the same password with new parameters) with a
 new salt and a new nonce; a keyring slot, if any, is rewrapped under a new random keyring KEK,
-which is handed over for the Secret Service once the vault file has it, as in 8.2. The backup is
+which is handed over for the Secret Service once the vault file has it, as in 8.2, and the new vault
+key is sealed to the public key of every security key, which keep working. The backup is
 retired (8.4). The new parameters may not be weaker than the present ones unless asked for
 explicitly (section 6).
 
@@ -424,7 +509,7 @@ Every save rewrites the whole file anyway, so the new key costs nothing more.
 ### 8.4 Retiring the backup
 
 When a way to open the vault is removed or replaced (password changed, parameters raised,
-keyring slot removed or replaced, vault key rotated), the backup would still open with the old
+keyring slot removed or replaced, security key removed, vault key rotated), the backup would still open with the old
 way. The save that follows therefore writes the new version to the backup too (after the vault
 file), so no copy that opens with the old way stays in the folder. A crash between replacing the
 vault file and replacing the backup leaves the old backup; the next open finds it and retires it
@@ -443,7 +528,22 @@ The same as 8.3 with the password unchanged, for when a keyring key may have lea
 with an old copy of the file: the current password is checked, a new vault key is drawn, the
 password slot is rewrapped under its present KEK (same salt) with a new nonce, and a keyring slot
 (if any) is rewrapped under a new random keyring KEK, handed over for the Secret Service as in
-8.2. The backup is retired.
+8.2, and the security keys' slots are sealed anew. The backup is retired.
+
+### 8.6 Security keys
+
+**Adding** needs the password, as it makes a way in that stays. The security key makes a credential and
+gives its secret for a new random salt (section 3.4); the present vault key is sealed to the key pair of
+that secret, and the public key joins the contents. The vault key stays: no earlier copy of the file has
+this slot. The same credential or public key is not added twice, nor is a name.
+
+**Renaming** changes the name in the header and nothing else.
+
+**Removing** needs the password and draws a new vault key, for the same reason as in 8.2: the password slot
+is rewrapped under its present KEK (same salt, new nonce), the other security keys' slots are sealed anew,
+a keyring slot is rewrapped under a new random keyring KEK (8.2). The security key itself is not needed:
+it may be lost. The backup is retired. What the key keeps of its credential (nothing, when the credential
+is not discoverable) opens no later version.
 
 ## 9. Saving
 
@@ -538,8 +638,8 @@ recovery), another fails each step in turn with `ENOSPC` and checks that the vau
 and the retry writes the new version, and a third crashes a password change before every step
 (with and without a recovery before it) and checks that once the new password is on disk, after
 the restart no file in the folder opens with the old one to the current vault key. The same
-crash test runs for a key rotation and for replacing and removing the keyring slot, and checks
-the old keyring key the same way.
+crash test runs for a key rotation, for replacing and removing the keyring slot and for removing a
+security key, and checks the old keyring key and the removed security key the same way.
 
 ### 9.3 A backup that is kept
 
@@ -584,6 +684,7 @@ prefer the backup to the vault file, to open it, or to call the vault file wrong
 | in use | another process holds the lock | — |
 | wrong password, empty password | the password does not open the password slot | no |
 | wrong keyring key, no keyring slot | the keyring key does not open the keyring slot, or there is none | no |
+| wrong security key, no security key slot | the security key's answer does not open the slot, or no slot has the id | no |
 | unsupported version | written by a newer Asya Connect; left untouched | no |
 | parameters rejected | the password slot's Argon2id parameters are outside the bounds | no |
 | damaged (missing, truncated, not a vault, too large, checksum, malformed, authentication failed, invalid contents) | the file cannot be used | yes |
@@ -596,6 +697,7 @@ prefer the backup to the vault file, to open it, or to call the vault file wrong
 | no private disk | the vault's disk does not keep who may open a file | — |
 | not a file | a folder, a link, a FIFO or a device is in the place of a vault file | the vault file: yes |
 | keyring slot present | adding a keyring slot to a vault that has one (replacing needs the password) | — |
+| security key present, too many security keys, name not allowed, name taken, credential not allowed | adding or renaming a security key; the vault is unchanged | — |
 | weaker parameters | a password change would lower the Argon2id parameters without asking for it | — |
 | too large | a change would break a limit; the vault is unchanged | — |
 | I/O (with the step) | the file system failed at that step | — |
@@ -606,7 +708,7 @@ carries the folder as a value of its own, for the interface to show.
 
 ## 11. Memory
 
-- The vault key, every KEK, every keyring key and every secret value live in heap allocations of
+- The vault key, every KEK, every keyring key, every security key's secret and every secret value live in heap allocations of
   their exact size that are wiped when dropped (`zeroize`, `secrecy`); their `Debug` prints
   `[redacted]` and they have no `Display`, `Clone` or `serde` implementation.
 - Transient plaintext is wiped too: the encoded contents (in a buffer that wipes every allocation
@@ -642,22 +744,36 @@ carries the folder as a value of its own, for the interface to show.
   replace the backup too. Such an attacker runs as the user and is out of scope (ARCHITECTURE
   10.4).
 - **What the file reveals without a key**: that it is an Asya Connect vault, its id, how often it
-  was saved, whether the keyring can open it, the Argon2id parameters, and the size of the contents
-  (so roughly how many credentials it holds). Nothing else: names, kinds, notes and hosts are
-  encrypted.
+  was saved, whether the keyring can open it, how many security keys can, the name the user gave each of
+  them, their credential ids and salts, the Argon2id parameters, and the size of the contents
+  (so roughly how many credentials it holds). Nothing else: the entries' names, kinds, notes and hosts are
+  encrypted. A credential id tells nothing about the key's maker or owner; somebody who holds the
+  file, a security key and its PIN can find out whether they belong together. The names are in the clear because
+  "Touch Blue key" is said before the vault is open.
+- **A stolen security key with its PIN** opens the vault file, like a stolen password. Without the PIN it
+  does not: the key blocks itself after 8 wrong tries at most.
+- **A key that lies.** A security key that gives its secret without a PIN, or a counterfeit, is not
+  noticed beyond what it says about itself: its attestation is not asked for, as it would identify the
+  user's key and need a list of makers.
+- **A future quantum computer** could compute a private key from an X25519 public key. The file's
+  strangers never see one: it is in the encrypted contents, and the encapsulated key alone does not
+  name it. Somebody who once opened an old copy has the public keys, and could with such a machine
+  open later versions; HPKE's post-quantum key encapsulation is still a draft.
 - **A removed way to open the vault** still opens any copy taken before it was removed (a backup
   of the home folder, an old disk), to the contents of then. A password change replaces the vault
   key (section 8.3), and so do replacing and removing the keyring slot (section 8.2), so such a
   copy is useless for anything saved afterwards. Adding a keyring slot keeps the vault key: no
-  earlier copy has that slot. A keyring key copied out of the Secret Service while it was in use
+  earlier copy has that slot. The same holds for removing and adding a security key (section 8.6). A
+  keyring key copied out of the Secret Service while it was in use
   opens every version written while its slot is in place; replacing or removing the slot ends
   that for later versions.
 
 ## 13. Test vectors
 
 `crates/vault/tests/vectors/*.json`, each with its inputs (password, Argon2id parameters, salt,
-vault id, generation, vault key, keyring key, every nonce, the entries) and the expected values:
-the password KEK, each slot's associated data, the contents' CBOR and the whole file.
+vault id, generation, vault key, keyring key, security keys, every nonce, the entries) and the expected
+values: the password KEK, each slot's associated data, each security key's public key and sealed key, the
+contents' CBOR and the whole file.
 
 | Vector | What it covers |
 | --- | --- |
@@ -665,20 +781,22 @@ the password KEK, each slot's associated data, the contents' CBOR and the whole 
 | `v1-password-only` | password slot only; a password and an SSH key with every optional field absent |
 | `v1-password-and-keyring` | both slots; every kind with every optional field, notes with a line break, approved hosts, a non-ASCII password and name, the largest timestamp |
 | `v1-negative` | files that must be refused, each with its reason (`wrong_password`, `checksum_mismatch`, `authentication_failed`, `unsupported_version`, `invalid_contents`…): built from `v1-password-only` by a named change (a flipped byte with or without the checksum recomputed, a cut, version 0 and 2, and contents encrypted properly but not canonical: keys out of order, an indefinite length, a long head, a tag, empty notes present, a direction override in a name, a trailing byte), with one control case that opens |
+| `v1-security-keys` | all three kinds of slot; two security keys with credential ids of 64 and 16 bytes and a name beyond ASCII; the secret of each and HPKE's `ikmE` are inputs |
+| `v1-negative-security-keys` | files with security key slots that must be refused, built from `v1-security-keys`: slots malformed or repeated, a name changed or not allowed, a salt, credential, encapsulated or wrapped key changed (`wrong_security_key`), a slot id changed (`no_security_key_slot`), records that are not those of the slots; some are opened with a security key instead of the password (`security_key`); two control cases open |
 
-The vectors use tiny Argon2id parameters (256 and 512 KiB) and are marked
+The vectors use tiny Argon2id parameters (64 to 512 KiB) and are marked
 `"test_parameters": true`. A real reader refuses them (*parameters rejected*); only the crate's
 own test accepts them, through a reading policy that exists only in its test build. Timestamps
 above 2^53 are written as decimal strings, which JavaScript would otherwise round.
 
 They were computed by `check.mjs` in the same folder, an implementation of this document that
-shares no code with the crate (Argon2id and ChaCha20-Poly1305 from Node's OpenSSL; HChaCha20,
-BLAKE2b and the deterministic CBOR encoder written from their specifications, each checked
+shares no code with the crate (Argon2id, ChaCha20-Poly1305, HMAC and X25519 from Node's OpenSSL; HChaCha20,
+BLAKE2b, HPKE and the deterministic CBOR encoder written from their specifications, each checked
 against its published test vector first). It also has its own reader, which follows section 5
 with a generic CBOR decoder, the contents' schema and the deterministic-encoding comparison: it
 opens every positive vector and refuses every negative one for the reason the vector names.
 `node crates/vault/tests/vectors/check.mjs` checks them again (Node 24.7 or later; CI runs it);
 the crate's tests `vectors::matches_the_vectors` (rebuilds every expected value from the inputs
-and opens each file with its password and its keyring key) and
+and opens each file with its password, its keyring key and its security keys) and
 `vectors::refuses_the_negative_vectors_for_their_reasons` check the crate against the same
 files.

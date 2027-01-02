@@ -128,6 +128,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect-fido"
+version = "1.0.0-dev"
+dependencies = [
+ "aes",
+ "cbc",
+ "getrandom 0.4.4",
+ "hkdf",
+ "hmac",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "p256",
+ "rustix",
+ "sha2",
+ "thiserror",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "asya-connect-fs"
 version = "1.0.0-dev"
 dependencies = [
@@ -143,6 +163,7 @@ name = "asya-connect-fuzz"
 version = "0.0.0"
 dependencies = [
  "asya-connect-broker",
+ "asya-connect-fido",
  "asya-connect-hashivault",
  "asya-connect-hostkeys",
  "asya-connect-import",
@@ -166,6 +187,7 @@ dependencies = [
  "asya-connect-hostkeys",
  "base64ct",
  "bytes",
+ "der",
  "getrandom 0.4.4",
  "http",
  "http-body-util",
@@ -357,6 +379,7 @@ dependencies = [
  "blake2",
  "chacha20poly1305",
  "getrandom 0.4.4",
+ "hpke",
  "libc",
  "secrecy",
  "thiserror",
@@ -696,6 +719,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -806,6 +830,7 @@ dependencies = [
  "digest",
  "ff",
  "group",
+ "hkdf",
  "hybrid-array",
  "rand_core",
  "sec1",
@@ -1023,6 +1048,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hpke"
+version = "0.15.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
+dependencies = [
+ "aead",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "hkdf",
+ "hybrid-array",
+ "rand_core",
+ "sha2",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -1350,6 +1393,17 @@ dependencies = [
  "bitflags",
  "block2",
  "objc2",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "bitflags",
+ "libc",
  "objc2-core-foundation",
 ]
 
@@ -2594,6 +2648,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core",
+ "zeroize",
+]
+
+[[package]]
 name = "zbus"
 version = "6.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2659,6 +2724,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zmij"

@@ -18,6 +18,7 @@ use crate::format::MAGIC;
 use crate::secret::SecretBytes;
 use crate::store::KeptReason;
 
+mod security_keys;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
