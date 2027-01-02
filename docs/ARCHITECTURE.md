@@ -37,9 +37,9 @@ port; each part's own section gains its Windows and macOS side when that part is
 
 | What | Linux (written) | Windows | macOS |
 | --- | --- | --- | --- |
-| Confining a worker | Landlock, seccomp, namespaces | AppContainer or a restricted token, in a job object | Seatbelt, by a profile of our own |
-| Starting it, its messages and the socket's handover | `clone3`, `SOCK_SEQPACKET`, `SCM_RIGHTS` | to be designed | to be designed |
-| Screens | sealed `memfd` | to be designed | to be designed |
+| Confining a worker | Landlock, seccomp, namespaces | AppContainer without capabilities, a restricted token that is allowed nothing, a job and the mitigations | Seatbelt, by a profile of our own |
+| Starting it, its messages and the server's connection | `clone3`, `SOCK_SEQPACKET`, `SCM_RIGHTS` | `CreateProcessAsUserW`, a pair of pipes, a relay in the main process | `posix_spawn`, a stream socket with our framing, `SCM_RIGHTS` |
+| Screens | sealed `memfd` | a section of the page file | POSIX shared memory, its name removed at once |
 | Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | to be designed | to be designed |
 | The vault's key and the Vault token | Secret Service | Credential Manager | Keychain |
 | SSH agent | the socket of `SSH_AUTH_SOCK` | OpenSSH's named pipe | the socket of `SSH_AUTH_SOCK` |
@@ -319,47 +319,87 @@ Short-lived confined processes with the same sandbox, for the other untrusted pa
 
 ### 2.4 Inter-process messages
 
-- A `socketpair(AF_UNIX, SOCK_SEQPACKET)` per worker; one message per packet, at most 64 KiB, so a
-  message boundary can never be lost or forged. Bulk data never goes through messages.
-- Encoding: `serde` + `postcard`, one `enum` per direction, with a protocol version checked in the
-  first message (version 2 since 2026-12-22: `Ready` carries the namespace facts). Every variable-length field has a stated maximum, enforced while decoding.
+`crates/ipc`, the same on the three systems but for one file per system behind each of its parts.
+Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reasons.
+
+- **One channel per worker, one message per packet, at most 64 KiB.** Bulk data never goes through
+  messages.
+
+  | | Linux | macOS | Windows |
+  | --- | --- | --- | --- |
+  | Channel | `socketpair(SOCK_SEQPACKET)` | `socketpair(SOCK_STREAM)` | a duplex byte pipe whose other end we opened ourselves |
+  | A packet's end | the kernel's | our frame | our frame |
+  | Handles | `SCM_RIGHTS` | `SCM_RIGHTS` on the frame's first byte | duplicated into the worker, their numbers in the frame |
+  | The worker finds it | on descriptor 3 | on descriptor 3 | by its number (`--channel=`) |
+
+  The frame is 8 bytes (`0xA5C0`, the number of handles, 0, the payload's length), on Windows the
+  handles' numbers, then the payload. Its reader is pure code, checks before it allocates, never
+  reads past the frame it is in, and stays broken after an error; it is fuzzed on every system
+  (`ipc_framed`).
+- **Encoding**: `serde` + `postcard`, one `enum` per direction, with the protocol version checked in
+  the first message. Every variable-length field has a stated maximum, enforced while decoding.
   Decoders are fuzzed (`cargo fuzz`) in both directions.
-- File descriptors (sockets, shared-memory buffers, credentials, folders) travel with
-  `SCM_RIGHTS` and are checked on arrival (type, flags, seals, size).
-- **Framebuffers**: a `memfd` created by the worker, sized for the remote screen, sealed against
-  shrinking and growing (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) before it is sent, so the
-  main process can map it without a shrink raising `SIGBUS`; the worker allocates every page
-  before sealing, the main process refuses a buffer with fewer allocated bytes than its size, and
-  the worker's seccomp filter allows `fallocate` only with mode 0 (no `PUNCH_HOLE`, no
-  `KEEP_SIZE` blocks past the end) and denies `madvise(MADV_REMOVE)`. Two buffers per session; the worker
-  writes into the one the main process released and sends its damage rectangles; the main process
-  uploads only those rectangles to the GPU, then releases it. A resize sends new buffers.
+- **Handles go to the worker only.** The main process makes everything that is shared, with a size
+  it knows, and hands it over; a packet with a handle from a worker is refused, on Linux before the
+  kernel puts it into the process, and on Windows its numbers are never looked at. Each message type
+  carries an exact number of handles, 4 at most in a packet.
+- **Framebuffers**: the worker sends `NeedBuffers` with the screen's geometry, the main process makes
+  two buffers and sends each with its handle. At most one request is open, no frame comes while it
+  is, and at most four buffers of a session exist in the main process (two old ones may still be on
+  their way to the GPU). The main process answers at most once per frame of the display. A resize is
+  another request. The worker draws into a buffer that is its own, sends the damage rectangles, and
+  the buffer is the main process's until it releases it. The main process maps its view for reading
+  only and uploads only those rectangles.
+- **Why that memory cannot fault**: its size never changes. Linux: a `memfd`, every page allocated,
+  sealed (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`); the worker's seccomp filter keeps it from
+  punching holes (`fallocate`, `madvise(MADV_REMOVE)`). macOS: POSIX shared memory whose name is
+  removed at once; the kernel allows one `ftruncate` in its life, and ours is done. Windows: a
+  section of the page file, committed when it is made, with an empty access list, so that the worker
+  cannot raise the rights of its handle. The pixels are another matter: the worker may change them
+  at any moment. They are copied out through raw pointers, never looked at through a reference, and
+  never parsed. They are `XRGB8888` (Qt `Format_RGB32`), rows packed.
+- **Connections** are made by the main process (the broker). On Linux and macOS the worker gets the
+  socket, and checks that it is a connected TCP socket; on Windows two pipes, one for each way, and
+  the main process copies. **What was handed over is kept until the worker says `Took`**: macOS
+  shuts down a socket that only a message on its way still holds, whenever any process closes a
+  local socket. `StreamEnded` says why a connection broke where the worker cannot see it. None is
+  sent before the worker reported `Ready`.
+- **Secrets** (a credential, the vault-client's answer) travel in memory of their own, 1 byte to
+  8 MiB, made by the main process for both directions and named in no message. It is read once into
+  wiped memory and overwritten; on macOS and Windows, where it must be mapped for that, it is kept
+  out of the page file as far as the system allows.
+- **Folders on Windows**, where a worker can open no file: `FolderRequest` and `FolderAnswer`, at most
+  32 waiting, each number used once at a time. The paths in them are bounded and **not** checked:
+  whoever answers checks every name. On Linux and macOS a request is a broken protocol.
 - **Terminal grids**: the worker sends changed rows (cells with text, attributes and colours) in
   batches at the display's refresh rate at most; scrollback stays in the worker and is asked for
   by range.
-- Back-pressure: a worker that produces faster than the window draws drops intermediate frames,
-  never queues them without bound.
-- **Limits** (`crates/ipc`, 2026-12-22): 64 KiB per packet, 4 fds per packet and exactly the
-  number each message type carries, 2 framebuffers per session, 256 damage rectangles per
-  message, sides of 1 to 16,384 pixels and at most 256 MiB per buffer, 1,024 bytes of text in a
-  worker's fatal report. Bounded strings and lists refuse a stated length above their limit
-  before allocating, and allocate once; decoding refuses trailing bytes.
+- **Nobody waits for a worker.** The main process tries each send once; what the system does not take
+  waits in a buffer of four of the largest frames, and beyond that the worker is ended. On macOS and
+  Windows that buffer is emptied while receiving, so an endpoint always has a receive waiting. A
+  worker that produces faster than the window draws drops intermediate frames, never queues them.
+- **Any error ends the session**, whichever it is. Only when a send says that the worker is gone does
+  the main process go on receiving, up to the end, as the last message may say why. A worker's last
+  message is sent so that it arrives although the process ends; the panic hook has a way of its own
+  that needs neither memory nor a runtime.
+- **Limits**: 2 framebuffers per session, 256 damage rectangles per message, sides of 1 to 16,384
+  pixels and at most 256 MiB per buffer, 64 connections on their way, 1,024 bytes of text in a
+  worker's fatal report. Bounded strings and lists refuse a stated length above their limit before
+  allocating, and allocate once; decoding refuses trailing bytes.
 - **The hello is frozen**: message 0 in both directions is "index 0, then a varint version" and is
   read by a prefix decoder that ignores anything appended, so two different builds always report
   a version mismatch, never a decode error.
-- **Arriving buffers** are checked in this order: a regular file, on tmpfs (a hugetlb memfd can
-  still raise `SIGBUS`), the three seals present, then the size (after the seals, so it cannot
-  change); only then mapped read-only. Pixels are `XRGB8888` (Qt `Format_RGB32`), rows packed.
-  Pixels are copied out through raw pointers, never through a reference into memory another
-  process writes.
+- **The worker's report** (`Ready`) has one variant per system and holds facts, never a verdict; a
+  report of another system is a broken protocol.
 - **No `SO_PEERCRED`**: on a socketpair it names the pair's creator at both ends, so it proves
   nothing; the channel is trusted because it is an unnamed pair whose ends only the two processes
-  hold.
+  hold, on Windows a pipe with a random name that only this user may open and that has one other end,
+  already taken.
 
 ### 2.5 Credentials in use
 
 - **Passwords** (SSH, RDP, VNC, keyboard-interactive answers) go to the worker that needs them
-  through a one-shot sealed `memfd`, at the moment of use; the worker reads, uses and zeroises.
+  through one-shot memory that the main process makes (2.4), at the moment of use; the worker reads, uses and zeroises.
 - **SSH private keys never leave the main process.** The worker asks the main process to sign the
   authentication challenge, as with an ssh-agent; the main process signs only for the session
   that is authenticating, only with the key that connection names, and only during
@@ -604,14 +644,14 @@ they open no file, reach no network, log nothing and run nothing.
   vault-client role (`ImportRequest`, `ImportAnswer`):
   - main → helper: one request naming the format, the files' names and, for `ssh_config`, the
     local context (user, uid, home, host name) the import is read with; the files' bytes, and
-    the mRemoteNG password or `remmina.pref` when given, arrive as sealed `memfd`s passed with the
+    the mRemoteNG password or `remmina.pref` when given, arrive in one-shot memory passed with the
     request (bulk data and secrets are never in a message, 2.4). The user's own `~/.ssh/config`
     is read by the main process with `crates/ssh-config` and imported there, since it reads
     files that the helper cannot.
   - helper → main: the folders, the connections (by index into the folders, with their notes
     and credential uses), the skipped items and the file notes, in as many bounded messages as
-    needed, then a done message with the counts; the found secrets' values in one sealed `memfd`
-    (length-prefixed, wiped by the main process after reading), never in a message.
+    needed, then a done message with the counts; the found secrets' values in memory the main
+    process gave it for that (`AnswerRoom`, 2.4; length-prefixed, wiped by the main process after reading), never in a message.
   - The main process decodes every record through the model's types again, rebuilds the
     `Import`, and takes it only if `Import::check` holds (indices, connection checks, every jump
     host there and its chain, names once per folder, ids, each secret's size, kind and use, and
@@ -1199,20 +1239,21 @@ parses nothing the server sent:
   every socket comes from the broker), non-dumpable, no core dumps; reduced isolation only when
   the user allowed it for sessions. Then `Ready` with the facts, one request, its answer, exit. A
   channel that closes ends it at once, whatever it was doing, and a panic is reported as `Fatal`.
-- **The messages** (`asya_connect_ipc::vault`, protocol version 2, each bounded and checked while it
-  is decoded): main → helper `Request` (address, namespace, trust, the two timeouts, the
-  operation and its names) with its descriptors in a fixed order (`VaultRequest::fd_layout`):
-  the broker's connected socket, the OIDC listeners, the token or password in a sealed one-shot
-  `memfd` (`SecretFd`: `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, read once into wiped memory
-  and zero-filled behind the reader; one that was never sent, or was accepted and never read, is
-  zero-filled when it is dropped, and one that is refused, which may be any file, is only closed;
-  the helper takes its secrets before it checks the sockets), the chosen CA file in another;
-  `Socket` with the second connection of an OIDC sign-in. Helper → main: `Ready`, `Fatal`, `OpenUrl`, `NeedSocket`,
-  `Failed` (the library's error kinds, server messages escaped and cut) and `Done` with the
-  answer in a sealed `memfd` of at most 8 MiB: KV fields as wiped text, a listing, metadata, a
-  certificate's wire bytes and fields, a CA key, a sign-in's token and lease, a token's lease,
-  a renewal. A message's descriptor count is part of its type; a packet with another count is
-  refused. The token, a password and a secret's fields never travel in a message.
+- **The messages** (`asya_connect_ipc::vault`, protocol version 3 since 2027-01-02, each bounded and
+  checked while it is decoded): main → helper `Request` (address, namespace, trust, the two timeouts,
+  the operation and its names) with its handles in a fixed order (`VaultRequest::receive_secrets`):
+  the token or password in one-shot memory, the chosen CA file in another, and an empty room for the
+  answer, all three made by the main process; then `Stream` with the connection to the server, a
+  second one during an OIDC sign-in, and each connection of the browser to the redirect URI, which
+  the main process accepts itself (at most 16). Helper → main: `Ready`, `Fatal`, `OpenUrl`,
+  `NeedStream`, `Took` for every connection it has, `Failed` (the library's error kinds, server
+  messages escaped and cut) and `Done` with the length of the answer it wrote into the room, at most
+  8 MiB: KV fields as wiped text, a listing, metadata, a certificate's wire bytes and fields, a CA key,
+  a sign-in's token and lease, a token's lease, a renewal. Handles travel only to the helper, and their
+  number is part of a message's type: another number is refused. A secret is read once into wiped
+  memory and zero-filled behind the reader; one that was never sent, or was accepted and never read,
+  is zero-filled when it is dropped. The token, a password and a secret's fields never travel in a
+  message.
 - **The broker** connects to exactly `VaultAddress::connect_target`: an IP literal, or for
   `localhost` both loopback addresses, raced without the resolver (`Broker::open_addresses`), so
   an `http://localhost` token never goes to DNS; any other name through the resolver helper (it
@@ -1227,12 +1268,12 @@ parses nothing the server sent:
   pass `check_auth_url` for **this** sign-in's redirect URI and be a `WebLink` (`https`, or
   `http` to this computer), then it goes to the portal helper (`UrlOpener` for
   `PortalHelper`); and once, after that, for the second connection, made exactly as the first.
-  The answer is read from its `memfd` into wiped memory, decoded with bounds, checked to answer
+  The answer is read from its room into wiped memory, decoded with bounds, checked to answer
   this operation, and every text in it made plain; names that become the same after that are
   refused. A signed certificate is decoded and checked again here (`UserCertificate::from_wire`
   and `check`: signature, key, principals, validity, extensions, the expected CA), and its
   fields must equal the helper's. Anything else from the helper (garbage, a second `Ready`, an
-  answer to another operation, an unsealed or oversized `memfd`, a page or connection out of
+  answer to another operation, an answer longer than its room, a page or connection out of
   turn) is a protocol break: the helper is killed. Every request has a deadline (its two server
   timeouts, the OIDC wait, and 10 s); a helper still there then is killed, one that answered is
   given 2 s to exit, and dropping the request kills and collects it.
@@ -1855,3 +1896,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | A Vault token is forgotten only on proof or at the end of its lease; a token from a sign-in is revoked when it is replaced or could not be kept | 4.5, 10.5 |
 | 2027-01-02 | Powers need approval in every source, for the connection and every jump host on its way; what the user types in the editor is approved by saving it | 3.1, 10.3 |
 | 2027-01-02 | Folders carry defaults (user, sign-in, jump host); the nearest folder that says something decides, "none" can be said too, and an unreadable folder stops what depends on it | 3.1 |
+| 2027-01-02 | Handles travel only from the main process to a worker, on every system; all shared memory is made by the main process, and a handed-over connection is kept until the worker's `Took` (protocol 3) | 2.4, `docs/PORT.md` 4 |

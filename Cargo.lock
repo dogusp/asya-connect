@@ -296,13 +296,14 @@ dependencies = [
 name = "asya-connect-ipc"
 version = "1.0.0-dev"
 dependencies = [
+ "getrandom 0.4.4",
  "postcard",
  "proptest",
  "rustix",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -391,11 +392,11 @@ dependencies = [
 name = "asya-connect-state"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-fs",
  "asya-connect-model",
  "asya-connect-sources",
  "proptest",
  "rusqlite",
- "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -435,17 +436,19 @@ name = "asya-connect-vault"
 version = "1.0.0-dev"
 dependencies = [
  "argon2",
+ "asya-connect-fs",
  "asya-connect-model",
  "blake2",
  "chacha20poly1305",
  "ciborium",
  "getrandom 0.4.4",
+ "libc",
  "proptest",
- "rustix",
  "secrecy",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

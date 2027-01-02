@@ -1,35 +1,51 @@
 //! The typed ends of a channel: [`AsyncMainEndpoint`] in the main process; [`WorkerEndpoint`]
-//! (blocking, for the worker's start) and [`AsyncWorkerEndpoint`] in a worker.
+//! (waiting, for the worker's start) and [`AsyncWorkerEndpoint`] in a worker.
 //!
 //! An endpoint exists only after the version handshake succeeded and sends only its own
-//! direction's messages, through one method per message, so a message that needs a descriptor
-//! cannot be sent without it. Every received descriptor is checked before it is handed out.
+//! direction's messages, through one method per message, so a message that needs a handle cannot
+//! be sent without it. Every received handle is checked before it is handed out.
 //!
 //! The handshake: the main process sends [`ToWorker::Hello`] with its version; the worker answers
 //! [`FromWorker::HelloAck`] with its own, also when they differ, so both sides can say which
 //! versions met; each side then refuses a different version with [`Error::VersionMismatch`].
 //!
 //! The main process's endpoint also keeps the order of the session: after the handshake only
-//! [`FromWorker::Ready`] or [`FromWorker::Fatal`]; then pongs that answer its pings, buffers and
-//! frames; nothing after `Fatal`. A frame is handed out only after it was checked against its
-//! buffer. The main process never waits on a worker: its sends are tried once
-//! ([`Error::PeerBacklogged`] if the worker is not reading), and the handshake has a deadline.
+//! [`FromWorker::Ready`] or [`FromWorker::Fatal`]; then what a running session may send; nothing
+//! after `Fatal`. A frame is handed out only after it was checked against its buffer. The main
+//! process never waits on a worker: its sends are tried once ([`Error::PeerBacklogged`] if the
+//! worker is not reading), and the handshake has a deadline.
+//!
+//! **An error ends the session, whichever it is.** A worker that broke the protocol once is not
+//! listened to again, and on macOS and Windows the channel itself may be out of step. One error
+//! says only that the worker is gone: after a *send* gave [`Error::Closed`], go on receiving until
+//! a receive says so too, as the worker's last message may say why.
+//!
+//! **Keep a receive waiting.** On macOS and Windows it also writes what a send could not write at
+//! once.
 
-use std::os::fd::{AsFd, OwnedFd};
-use std::time::Duration;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::PROTOCOL_VERSION;
 use crate::channel::{AsyncChannel, Channel, Packet};
 use crate::error::Error;
-use crate::fds::ConnectedSocket;
-use crate::frames::{FrameReceiver, FrameSender, FrameTarget, HeldFrame};
+use crate::folder::{FolderAnswer, FolderRequest, MAX_FOLDER_REQUESTS};
+use crate::frames::{BufferOrder, FrameReceiver, FrameSender, FrameTarget, HeldFrame, NewBuffers};
+use crate::handle::{BorrowedRaw, OwnedRaw};
 use crate::message::{
-    BufferId, DamageRect, FatalReport, FromWorker, SandboxReport, SocketId, ToWorker, hello_version,
+    BufferId, DamageRect, FatalReport, FromWorker, SandboxReport, SocketId, StreamEnd, ToWorker,
+    hello_version,
 };
-use crate::shm::{BufferGeometry, ReadOnlyBuffer};
+use crate::shm::BufferGeometry;
+use crate::stream::{ServerStream, StreamHandles, UntakenStreams};
+use crate::system;
 
-/// What the main process receives from a worker, checked: in protocol order, descriptors
-/// verified and mapped, frames checked against their buffers.
+/// How long a worker's waiting send gives the main process to read. It reads all the time, so this
+/// only ends a worker whose main process hangs.
+pub(crate) const SEND_LIMIT: Duration = Duration::from_secs(30);
+
+/// What the main process receives from a worker, checked: in protocol order, frames checked
+/// against their buffers.
 #[derive(Debug)]
 pub enum WorkerEvent {
     /// The worker confined itself ([`FromWorker::Ready`]); always the first event.
@@ -41,17 +57,21 @@ pub enum WorkerEvent {
     },
     /// The worker stopped ([`FromWorker::Fatal`]); nothing follows but the end of the channel.
     Fatal(FatalReport),
-    /// The worker sent a framebuffer (at the start, and on a resize); the endpoint mapped it.
-    /// The screen's size is now `geometry`.
-    BufferAttached {
-        /// Which buffer.
-        id: BufferId,
-        /// Its size and pixel format.
-        geometry: BufferGeometry,
-    },
+    /// The worker needs two framebuffers, at the start and when the remote screen changed its
+    /// size: make them ([`BufferOrder::make`]) and give them back
+    /// ([`AsyncMainEndpoint::give_buffers`]).
+    NeedBuffers(BufferOrder),
     /// A frame to draw. Copy its rectangles, then hand it back with
     /// [`AsyncMainEndpoint::release`]: until then the worker cannot reuse the buffer.
     Frame(HeldFrame),
+    /// The worker needs something from a folder of its session (only on Windows). Check every
+    /// name in it, then answer with [`AsyncMainEndpoint::answer_folder`].
+    FolderRequest(FolderRequest),
+    /// The worker has this connection; what was kept of it is closed.
+    Took {
+        /// The connection.
+        id: SocketId,
+    },
 }
 
 /// What a worker receives from the main process, checked.
@@ -64,12 +84,20 @@ pub enum MainCommand {
     },
     /// End the session and exit.
     Shutdown,
-    /// A connected TCP socket from the broker.
-    ConnectedSocket {
-        /// Names the socket.
+    /// A connection from the broker, checked and ready to use.
+    Stream {
+        /// Names the connection.
         id: SocketId,
-        /// The socket, checked.
-        socket: ConnectedSocket,
+        /// The connection.
+        stream: ServerStream,
+    },
+    /// A connection ended, and why. It may be one that was never seen as
+    /// [`MainCommand::Stream`]: the server ended it while it was being handed over.
+    StreamEnded {
+        /// The connection.
+        id: SocketId,
+        /// Why.
+        why: StreamEnd,
     },
     /// The main process handed this buffer back; the endpoint has already taken note, so the
     /// next [`AsyncWorkerEndpoint::present`] may use it.
@@ -77,35 +105,39 @@ pub enum MainCommand {
         /// The buffer.
         buffer: BufferId,
     },
+    /// One of the buffers asked for came; the endpoint has it. After the second,
+    /// [`AsyncWorkerEndpoint::present`] draws again.
+    BufferArrived {
+        /// The buffer.
+        buffer: BufferId,
+    },
+    /// The answer to a [`AsyncWorkerEndpoint::request_folder`].
+    FolderAnswer {
+        /// What came of it, with the request's number.
+        answer: FolderAnswer,
+        /// The open file, when that is the answer.
+        file: Option<OwnedRaw>,
+    },
 }
 
 /// What the protocol expects after the handshake, for [`Error::Unexpected`].
 const AFTER_HANDSHAKE: &str = "a message after the handshake";
 
-/// Refuses a packet whose descriptor count differs from what `message` carries (closing them);
-/// returns its single descriptor, if it carries one.
-fn take_fds(
+/// Refuses a packet whose handle count differs from what `message` carries (closing them).
+pub(crate) fn check_count(
     message: &'static str,
     expected: usize,
-    fds: Vec<OwnedFd>,
-) -> Result<Option<OwnedFd>, Error> {
-    if fds.len() != expected {
-        return Err(Error::FdCount {
+    handles: &[OwnedRaw],
+) -> Result<(), Error> {
+    if handles.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::HandleCount {
             message,
             expected,
-            actual: fds.len(),
-        });
+            actual: handles.len(),
+        })
     }
-    Ok(fds.into_iter().next())
-}
-
-/// The single descriptor of a message that carries exactly one, after `take_fds` checked it.
-fn the_fd(message: &'static str, fd: Option<OwnedFd>) -> Result<OwnedFd, Error> {
-    fd.ok_or(Error::FdCount {
-        message,
-        expected: 1,
-        actual: 0,
-    })
 }
 
 /// The name of whatever a packet holds, for an [`Error::Unexpected`].
@@ -120,7 +152,7 @@ fn packet_name<M>(
 }
 
 /// The main process's check of the worker's answer to its hello.
-fn check_hello_ack(packet: Packet) -> Result<(), Error> {
+fn check_hello_ack(packet: &Packet) -> Result<(), Error> {
     let Some(theirs) = hello_version(&packet.bytes) else {
         return Err(Error::Unexpected {
             expected: "HelloAck",
@@ -134,9 +166,7 @@ fn check_hello_ack(packet: Packet) -> Result<(), Error> {
         });
     }
     // Same version, so the whole packet must decode as exactly a hello acknowledgement.
-    let message = FromWorker::decode(&packet.bytes)?;
-    take_fds(message.name(), 0, packet.fds)?;
-    Ok(())
+    FromWorker::decode(&packet.bytes).map(drop)
 }
 
 /// The worker's reading of the main process's hello: the version it carries.
@@ -148,7 +178,7 @@ fn read_hello(packet: &Packet) -> Result<u32, Error> {
 }
 
 /// The worker's check of the hello, after answering it.
-fn check_hello(theirs: u32, packet: Packet) -> Result<(), Error> {
+fn check_hello(theirs: u32, packet: &Packet) -> Result<(), Error> {
     if theirs != PROTOCOL_VERSION {
         return Err(Error::VersionMismatch {
             ours: PROTOCOL_VERSION,
@@ -156,8 +186,7 @@ fn check_hello(theirs: u32, packet: Packet) -> Result<(), Error> {
         });
     }
     let message = ToWorker::decode(&packet.bytes)?;
-    take_fds(message.name(), 0, packet.fds)?;
-    Ok(())
+    check_count(message.name(), 0, &packet.handles)
 }
 
 fn hello_ack_bytes() -> Result<Vec<u8>, Error> {
@@ -182,7 +211,7 @@ impl Phase {
     fn expects(self) -> &'static str {
         match self {
             Phase::AwaitingReady => "Ready or Fatal",
-            Phase::Running => "Pong, Buffer, Damage or Fatal",
+            Phase::Running => "a message of a running session",
             Phase::Stopped => "nothing after Fatal",
         }
     }
@@ -198,12 +227,18 @@ pub struct AsyncMainEndpoint {
     channel: AsyncChannel,
     phase: Phase,
     frames: FrameReceiver,
+    streams: UntakenStreams,
     outstanding_ping: Option<u64>,
+    folder_requests: BTreeSet<u32>,
+    /// [`system::ANSWERS_FOLDERS`], apart from tests.
+    answers_folders: bool,
 }
 
 impl AsyncMainEndpoint {
     /// Does the main process's side of the handshake on `channel`: sends the hello, and waits at
     /// most `deadline` for the worker's answer ([`Error::Timeout`]).
+    ///
+    /// Give the channel the worker's process first ([`Channel::bind_peer`]).
     ///
     /// # Errors
     ///
@@ -219,51 +254,112 @@ impl AsyncMainEndpoint {
             version: PROTOCOL_VERSION,
         }
         .encode()?;
-        channel.try_send_packet(&hello, &[])?;
-        let answer = tokio::time::timeout(deadline, channel.recv_packet())
+        channel.try_send(&hello, Vec::new())?;
+        let answer = tokio::time::timeout(deadline, channel.recv())
             .await
             .map_err(|_| Error::Timeout)??;
-        check_hello_ack(answer)?;
+        check_hello_ack(&answer)?;
         Ok(Self {
             channel,
             phase: Phase::AwaitingReady,
             frames: FrameReceiver::default(),
+            streams: UntakenStreams::default(),
             outstanding_ping: None,
+            folder_requests: BTreeSet::new(),
+            answers_folders: system::ANSWERS_FOLDERS,
         })
     }
 
-    fn send(&self, message: &ToWorker) -> Result<(), Error> {
-        self.channel.try_send_packet(&message.encode()?, &[])
+    fn send(&self, message: &ToWorker, handles: Vec<OwnedRaw>) -> Result<(), Error> {
+        check_count(message.name(), message.handle_count(), &handles)?;
+        self.channel.try_send(&message.encode()?, handles)
     }
 
     /// Asks the worker whether it is alive; it answers [`WorkerEvent::Pong`] with `nonce`. A new
     /// ping replaces an unanswered one, whose pong is then refused.
     pub fn ping(&mut self, nonce: u64) -> Result<(), Error> {
-        self.send(&ToWorker::Ping { nonce })?;
+        self.send(&ToWorker::Ping { nonce }, Vec::new())?;
         self.outstanding_ping = Some(nonce);
         Ok(())
     }
 
     /// Asks the worker to end the session and exit.
     pub fn shutdown(&mut self) -> Result<(), Error> {
-        self.send(&ToWorker::Shutdown)
+        self.send(&ToWorker::Shutdown, Vec::new())
     }
 
-    /// Hands a connected socket to the worker (the broker's part). Only once the worker reported
-    /// [`WorkerEvent::Ready`]: before that it may not have confined itself, and a socket must
-    /// never reach an unconfined worker ([`Error::NotRunning`]).
-    pub fn send_socket(&mut self, id: SocketId, socket: impl AsFd) -> Result<(), Error> {
-        self.require_running("ConnectedSocket")?;
-        let bytes = ToWorker::ConnectedSocket { id }.encode()?;
-        self.channel.try_send_packet(&bytes, &[socket.as_fd()])
+    /// Hands a connection to the worker (the broker's part), which answers with
+    /// [`WorkerEvent::Took`]. Only once the worker reported [`WorkerEvent::Ready`]: before that it
+    /// may not have confined itself, and a connection must never reach an unconfined worker
+    /// ([`Error::NotRunning`]).
+    ///
+    /// # Errors
+    ///
+    /// Also those of [`UntakenStreams::hand_over`]. The connection is closed then.
+    pub fn send_stream(&mut self, id: SocketId, stream: StreamHandles) -> Result<(), Error> {
+        self.require_running("Stream")?;
+        let handles = self.streams.hand_over(id, stream)?;
+        self.send(&ToWorker::Stream { id }, handles)
+            .inspect_err(|_| {
+                self.streams.forget(id);
+            })
+    }
+
+    /// Tells the worker why a connection is about to end, where this process holds its socket
+    /// (Windows). Say it before the pipe is closed.
+    pub fn stream_ended(&mut self, id: SocketId, why: StreamEnd) -> Result<(), Error> {
+        self.require_running("StreamEnded")?;
+        self.send(&ToWorker::StreamEnded { id, why }, Vec::new())
+    }
+
+    /// Hands the worker the two buffers made for its [`WorkerEvent::NeedBuffers`]. The screen has
+    /// their size from now on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Frame`] when no request for this size is open; [`Error::NotRunning`].
+    pub fn give_buffers(&mut self, buffers: NewBuffers) -> Result<(), Error> {
+        self.require_running("Buffer")?;
+        for (message, handle) in self.frames.attach(buffers)? {
+            self.send(&message, vec![handle])?;
+        }
+        Ok(())
     }
 
     /// Hands a frame's buffer back to the worker, once its rectangles are copied. Only while the
-    /// session runs ([`Error::NotRunning`]).
+    /// session runs ([`Error::NotRunning`]). A frame of a buffer that was replaced meanwhile is
+    /// only let go of.
     pub fn release(&mut self, frame: HeldFrame) -> Result<(), Error> {
         self.require_running("BufferReleased")?;
-        let message = self.frames.release(frame)?;
-        self.send(&message)
+        match self.frames.release(frame)? {
+            Some(message) => self.send(&message, Vec::new()),
+            None => Ok(()),
+        }
+    }
+
+    /// Answers a [`WorkerEvent::FolderRequest`], with the open file when that is the answer. The
+    /// handle's rights must be exactly those the worker may have.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unexpected`] when no request with this number waits; [`Error::HandleCount`] for a
+    /// file without [`crate::FolderResult::Opened`], or the other way round.
+    pub fn answer_folder(
+        &mut self,
+        answer: FolderAnswer,
+        file: Option<OwnedRaw>,
+    ) -> Result<(), Error> {
+        self.require_running("FolderAnswer")?;
+        if !self.folder_requests.contains(&answer.id) {
+            return Err(Error::Unexpected {
+                expected: "the answer to a folder request that waits",
+                actual: "another FolderAnswer",
+            });
+        }
+        let id = answer.id;
+        self.send(&ToWorker::FolderAnswer(answer), file.into_iter().collect())?;
+        self.folder_requests.remove(&id);
+        Ok(())
     }
 
     fn require_running(&self, message: &'static str) -> Result<(), Error> {
@@ -277,15 +373,18 @@ impl AsyncMainEndpoint {
     /// Receives the next event from the worker, checked. Cancel safe: a dropped call has taken
     /// nothing from the channel.
     pub async fn recv(&mut self) -> Result<WorkerEvent, Error> {
-        let packet = self.channel.recv_packet().await?;
-        self.accept(packet)
+        let packet = self.channel.recv().await?;
+        self.accept(&packet)
     }
 
-    /// Checks a packet against the message types, its descriptors and the session's order.
-    /// A refused packet changes no state.
-    fn accept(&mut self, packet: Packet) -> Result<WorkerEvent, Error> {
+    /// Checks a packet against the message types and the session's order. A refused packet
+    /// changes no state.
+    fn accept(&mut self, packet: &Packet) -> Result<WorkerEvent, Error> {
+        // The channel lets no handle in; said once more where the message is looked at.
+        if !packet.handles.is_empty() {
+            return Err(Error::HandleFromWorker);
+        }
         let message = FromWorker::decode(&packet.bytes)?;
-        let fd = take_fds(message.name(), message.fd_count(), packet.fds)?;
         let unexpected = |phase: Phase, actual: &'static str| Error::Unexpected {
             expected: phase.expects(),
             actual,
@@ -301,6 +400,12 @@ impl AsyncMainEndpoint {
                 Ok(WorkerEvent::Fatal(report))
             }
             (Phase::AwaitingReady, FromWorker::Ready { sandbox }) => {
+                if !system::is_own_report(&sandbox) {
+                    return Err(Error::Unexpected {
+                        expected: "the report of this system's sandbox",
+                        actual: "another system's",
+                    });
+                }
                 self.phase = Phase::Running;
                 Ok(WorkerEvent::Ready(sandbox))
             }
@@ -318,88 +423,76 @@ impl AsyncMainEndpoint {
                 self.outstanding_ping = None;
                 Ok(WorkerEvent::Pong { nonce })
             }
-            (Phase::Running, FromWorker::Buffer { id, geometry }) => {
-                // Refuse before mapping: a buffer that cannot be attached is never mapped.
-                self.frames.check_attach(id)?;
-                let buffer = ReadOnlyBuffer::from_fd(the_fd("Buffer", fd)?, geometry)?;
-                self.frames.attach(id, buffer)?;
-                Ok(WorkerEvent::BufferAttached { id, geometry })
+            (Phase::Running, FromWorker::NeedBuffers { geometry }) => {
+                Ok(WorkerEvent::NeedBuffers(self.frames.asked(geometry)?))
             }
             (Phase::Running, FromWorker::Damage { buffer, rects }) => {
                 Ok(WorkerEvent::Frame(self.frames.damage(buffer, rects)?))
             }
+            (Phase::Running, FromWorker::FolderRequest(request)) => {
+                if !self.answers_folders {
+                    return Err(unexpected(Phase::Running, "FolderRequest"));
+                }
+                if self.folder_requests.len() >= MAX_FOLDER_REQUESTS {
+                    return Err(Error::Unexpected {
+                        expected: "no more folder requests than may wait",
+                        actual: "FolderRequest",
+                    });
+                }
+                if !self.folder_requests.insert(request.id) {
+                    return Err(Error::Unexpected {
+                        expected: "a folder request with a number of its own",
+                        actual: "FolderRequest",
+                    });
+                }
+                Ok(WorkerEvent::FolderRequest(request))
+            }
+            (Phase::Running, FromWorker::Took { id }) => {
+                self.streams.took(id)?;
+                Ok(WorkerEvent::Took { id })
+            }
         }
     }
 }
 
-/// Handles a received packet on the worker's side (both endpoints).
-fn main_command(frames: &mut FrameSender, packet: Packet) -> Result<MainCommand, Error> {
-    let message = ToWorker::decode(&packet.bytes)?;
-    let fd = take_fds(message.name(), message.fd_count(), packet.fds)?;
-    match message {
-        ToWorker::Hello { .. } => Err(Error::Unexpected {
-            expected: AFTER_HANDSHAKE,
-            actual: "Hello",
-        }),
-        ToWorker::Ping { nonce } => Ok(MainCommand::Ping { nonce }),
-        ToWorker::Shutdown => Ok(MainCommand::Shutdown),
-        ToWorker::ConnectedSocket { id } => {
-            let socket = ConnectedSocket::from_fd(the_fd("ConnectedSocket", fd)?)?;
-            Ok(MainCommand::ConnectedSocket { id, socket })
-        }
-        ToWorker::BufferReleased { buffer } => {
-            frames.released(buffer)?;
-            Ok(MainCommand::BufferReleased { buffer })
-        }
-    }
-}
-
-/// A worker's end of its channel, blocking: for the start of the worker, before it confines
-/// itself and starts a runtime. Frames are sent only through the async endpoint
+/// A worker's end of its channel, waiting: for the start of the worker, before it confines itself
+/// and starts a runtime. Everything else goes through the async endpoint
 /// ([`into_async`](Self::into_async)).
 #[derive(Debug)]
 pub struct WorkerEndpoint {
     channel: Channel,
-    frames: FrameSender,
 }
 
 impl WorkerEndpoint {
     /// Does the worker's side of the handshake on `channel`: reads the hello, answers with this
     /// worker's version (whatever the main process's), then refuses a mismatch.
     pub fn handshake(channel: Channel) -> Result<Self, Error> {
-        let packet = channel.recv_packet()?;
+        let packet = channel.recv(None)?;
         let theirs = read_hello(&packet)?;
-        channel.send_packet(&hello_ack_bytes()?, &[])?;
-        check_hello(theirs, packet)?;
-        Ok(Self {
-            channel,
-            frames: FrameSender::default(),
-        })
+        let this = Self { channel };
+        this.send_bytes(&hello_ack_bytes()?)?;
+        check_hello(theirs, &packet)?;
+        Ok(this)
     }
 
-    fn send(&self, message: &FromWorker) -> Result<(), Error> {
-        self.channel.send_packet(&message.encode()?, &[])
+    fn send_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.channel
+            .send(bytes, Vec::new(), Instant::now() + SEND_LIMIT)
+    }
+
+    /// The channel's handle: what the worker's lock must leave open.
+    pub fn raw_handle(&self) -> BorrowedRaw<'_> {
+        self.channel.raw_handle()
     }
 
     /// Reports the confinement achieved; the first message after the handshake.
     pub fn ready(&self, sandbox: SandboxReport) -> Result<(), Error> {
-        self.send(&FromWorker::Ready { sandbox })
-    }
-
-    /// Answers a ping.
-    pub fn pong(&self, nonce: u64) -> Result<(), Error> {
-        self.send(&FromWorker::Pong { nonce })
+        self.send_bytes(&FromWorker::Ready { sandbox }.encode()?)
     }
 
     /// Reports a fatal error; the worker exits after it.
     pub fn fatal(&self, report: FatalReport) -> Result<(), Error> {
-        self.send(&FromWorker::Fatal { report })
-    }
-
-    /// Receives the next command from the main process, checked.
-    pub fn recv(&mut self) -> Result<MainCommand, Error> {
-        let packet = self.channel.recv_packet()?;
-        main_command(&mut self.frames, packet)
+        self.send_bytes(&FromWorker::Fatal { report }.encode()?)
     }
 
     /// Turns this endpoint into an async one. Must be called inside a Tokio runtime with I/O
@@ -407,7 +500,8 @@ impl WorkerEndpoint {
     pub fn into_async(self) -> Result<AsyncWorkerEndpoint, Error> {
         Ok(AsyncWorkerEndpoint {
             channel: self.channel.into_async()?,
-            frames: self.frames,
+            frames: FrameSender::default(),
+            owed: VecDeque::new(),
         })
     }
 }
@@ -416,74 +510,168 @@ impl WorkerEndpoint {
 /// screen size ([`resize`](Self::resize)), reports what changed
 /// ([`add_damage`](Self::add_damage)) and draws when a buffer is free
 /// ([`present`](Self::present)); intermediate frames are dropped, never queued.
+///
+/// Every method may be dropped while it waits. What it had to say is then kept and goes, in its
+/// order, before whatever is sent next.
 #[derive(Debug)]
 pub struct AsyncWorkerEndpoint {
     channel: AsyncChannel,
     frames: FrameSender,
+    /// Encoded messages that must still be sent, in this order. At most a few: each is the answer
+    /// to one received message, or one call whose future was dropped.
+    owed: VecDeque<Vec<u8>>,
 }
 
 impl AsyncWorkerEndpoint {
     /// Does the worker's side of the handshake (as [`WorkerEndpoint::handshake`]).
     pub async fn handshake(channel: Channel) -> Result<Self, Error> {
         let channel = channel.into_async()?;
-        let packet = channel.recv_packet().await?;
+        let packet = channel.recv().await?;
         let theirs = read_hello(&packet)?;
-        channel.send_packet(&hello_ack_bytes()?, &[]).await?;
-        check_hello(theirs, packet)?;
+        channel.send(&hello_ack_bytes()?).await?;
+        check_hello(theirs, &packet)?;
         Ok(Self {
             channel,
             frames: FrameSender::default(),
+            owed: VecDeque::new(),
         })
     }
 
-    async fn send(&self, message: &FromWorker) -> Result<(), Error> {
-        let bytes = message.encode()?;
-        self.channel.send_packet(&bytes, &[]).await
+    fn owe(&mut self, message: &FromWorker) -> Result<(), Error> {
+        self.owed.push_back(message.encode()?);
+        Ok(())
     }
 
-    /// Reports the confinement achieved; the first message after the handshake.
-    pub async fn ready(&self, sandbox: SandboxReport) -> Result<(), Error> {
-        self.send(&FromWorker::Ready { sandbox }).await
-    }
-
-    /// Answers a ping.
-    pub async fn pong(&self, nonce: u64) -> Result<(), Error> {
-        self.send(&FromWorker::Pong { nonce }).await
-    }
-
-    /// Reports a fatal error; the worker exits after it.
-    pub async fn fatal(&self, report: FatalReport) -> Result<(), Error> {
-        self.send(&FromWorker::Fatal { report }).await
-    }
-
-    /// Receives the next command from the main process, checked. Cancel safe.
-    pub async fn recv(&mut self) -> Result<MainCommand, Error> {
-        let packet = self.channel.recv_packet().await?;
-        main_command(&mut self.frames, packet)
-    }
-
-    /// Sends the buffers made but not yet sent.
-    async fn announce(&mut self) -> Result<(), Error> {
-        for id in self.frames.unannounced() {
-            let Some(buffer) = self.frames.buffer(id) else {
-                continue;
-            };
-            let bytes = FromWorker::Buffer {
-                id,
-                geometry: buffer.geometry(),
-            }
-            .encode()?;
-            self.channel.send_packet(&bytes, &[buffer.fd()]).await?;
-            self.frames.mark_announced(id);
+    /// Sends everything owed, waiting for room. A message leaves the queue only once it was sent,
+    /// and a send that is dropped sent nothing: so none is lost and none goes twice.
+    async fn pay(&mut self) -> Result<(), Error> {
+        while let Some(next) = self.owed.front() {
+            self.channel.send(next).await?;
+            self.owed.pop_front();
         }
         Ok(())
     }
 
-    /// Sets the screen size: makes the framebuffers (the ones the main process holds are
-    /// replaced when it hands them back) and sends them. The whole screen becomes damage.
+    /// Sends what goes at once, for a caller that has something else to hand out.
+    fn pay_without_waiting(&mut self) {
+        while let Some(next) = self.owed.front() {
+            // No room, or an end that the next receive reports: either way it stays owed.
+            if self.channel.try_send(next, Vec::new()).is_err() {
+                return;
+            }
+            self.owed.pop_front();
+        }
+    }
+
+    async fn send(&mut self, message: &FromWorker) -> Result<(), Error> {
+        self.owe(message)?;
+        self.pay().await
+    }
+
+    /// The channel's handle.
+    pub fn raw_handle(&self) -> BorrowedRaw<'_> {
+        self.channel.raw_handle()
+    }
+
+    /// Reports the confinement achieved; the first message after the handshake.
+    pub async fn ready(&mut self, sandbox: SandboxReport) -> Result<(), Error> {
+        self.send(&FromWorker::Ready { sandbox }).await
+    }
+
+    /// Answers a ping.
+    pub async fn pong(&mut self, nonce: u64) -> Result<(), Error> {
+        self.send(&FromWorker::Pong { nonce }).await
+    }
+
+    /// Asks for something in a folder of this session. Its answer is a
+    /// [`MainCommand::FolderAnswer`] with the request's number, which no other request that
+    /// waits may have; at most [`MAX_FOLDER_REQUESTS`] may wait.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PacketSize`] for a rename whose two paths together are too long; the channel's.
+    pub async fn request_folder(&mut self, request: FolderRequest) -> Result<(), Error> {
+        self.send(&FromWorker::FolderRequest(request)).await
+    }
+
+    /// Reports a fatal error, the last message: when this returns, it reaches the main process
+    /// although the worker exits. On Windows this holds the thread, for a few seconds at most.
+    pub async fn fatal(&mut self, report: FatalReport) -> Result<(), Error> {
+        let last = FromWorker::Fatal { report }.encode()?;
+        let by = Instant::now() + LAST_MESSAGE_LIMIT;
+        // What is owed may matter to nobody any more, but the order is the protocol's.
+        for message in self.owed.drain(..) {
+            self.channel.send_last(&message, by).await?;
+        }
+        self.channel.send_last(&last, by).await
+    }
+
+    /// Receives the next command from the main process, checked. Cancel safe.
+    pub async fn recv(&mut self) -> Result<MainCommand, Error> {
+        // A queue that is full must not keep a worker from reading, so only what goes now.
+        self.pay_without_waiting();
+        let packet = self.channel.recv().await?;
+        let command = self.accept(packet)?;
+        self.pay_without_waiting();
+        Ok(command)
+    }
+
+    /// Takes a packet apart. No wait from here to the end of `recv`, so nothing is lost when that
+    /// is dropped.
+    fn accept(&mut self, packet: Packet) -> Result<MainCommand, Error> {
+        let message = ToWorker::decode(&packet.bytes)?;
+        check_count(message.name(), message.handle_count(), &packet.handles)?;
+        let mut handles = packet.handles;
+        match message {
+            ToWorker::Hello { .. } => Err(Error::Unexpected {
+                expected: AFTER_HANDSHAKE,
+                actual: "Hello",
+            }),
+            ToWorker::Ping { nonce } => Ok(MainCommand::Ping { nonce }),
+            ToWorker::Shutdown => Ok(MainCommand::Shutdown),
+            ToWorker::Stream { id } => {
+                // It is here, whatever it turns out to be: the other side may let go of it.
+                self.owe(&FromWorker::Took { id })?;
+                match StreamHandles::from_received(handles)?.into_stream() {
+                    Ok(stream) => Ok(MainCommand::Stream { id, stream }),
+                    Err(Error::ConnectionLost(reason)) => Ok(MainCommand::StreamEnded {
+                        id,
+                        why: StreamEnd::of(&reason),
+                    }),
+                    Err(error) => Err(error),
+                }
+            }
+            ToWorker::StreamEnded { id, why } => Ok(MainCommand::StreamEnded { id, why }),
+            ToWorker::BufferReleased { buffer } => {
+                self.frames.released(buffer)?;
+                Ok(MainCommand::BufferReleased { buffer })
+            }
+            ToWorker::Buffer { id, geometry } => {
+                let handle = handles.pop().ok_or(Error::HandleCount {
+                    message: "Buffer",
+                    expected: 1,
+                    actual: 0,
+                })?;
+                if let Some(request) = self.frames.arrived(id, geometry, handle)? {
+                    self.owe(&request)?;
+                }
+                Ok(MainCommand::BufferArrived { buffer: id })
+            }
+            ToWorker::FolderAnswer(answer) => Ok(MainCommand::FolderAnswer {
+                answer,
+                file: handles.pop(),
+            }),
+        }
+    }
+
+    /// Sets the screen size and asks for buffers of it, unless the ones here have it. Until they
+    /// came ([`MainCommand::BufferArrived`], twice) [`present`](Self::present) sends nothing. The
+    /// whole screen becomes damage.
     pub async fn resize(&mut self, geometry: BufferGeometry) -> Result<(), Error> {
-        self.frames.resize(geometry)?;
-        self.announce().await
+        if let Some(request) = self.frames.resize(geometry) {
+            self.owe(&request)?;
+        }
+        self.pay().await
     }
 
     /// Records that `rect` of the screen changed. It is sent with the next frame.
@@ -492,17 +680,34 @@ impl AsyncWorkerEndpoint {
     }
 
     /// If something changed and a buffer is free: calls `draw` to write the changed rectangles
-    /// into it and hands it to the main process; returns whether a frame was sent. Without a
+    /// into it and hands it to the main process; returns whether a frame was drawn. Without a
     /// free buffer the changes wait for the next call (call it again after
-    /// [`MainCommand::BufferReleased`]).
+    /// [`MainCommand::BufferReleased`] and [`MainCommand::BufferArrived`]).
+    ///
+    /// If this is dropped while it waits to send, the frame is not lost: it goes before the next
+    /// message.
     pub async fn present(&mut self, draw: impl FnOnce(FrameTarget<'_>)) -> Result<bool, Error> {
-        self.announce().await?;
-        match self.frames.present(draw)? {
-            Some(message) => {
-                self.send(&message).await?;
-                Ok(true)
-            }
-            None => Ok(false),
+        self.pay().await?;
+        let Some(message) = self.frames.present(draw)? else {
+            return Ok(false);
+        };
+        self.send(&message).await?;
+        Ok(true)
+    }
+}
+
+/// How long a worker that ends waits for its last message to be taken.
+pub(crate) const LAST_MESSAGE_LIMIT: Duration = Duration::from_secs(5);
+
+impl StreamEnd {
+    /// What an error of a connection's socket means.
+    pub fn of(error: &std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe => Self::Reset,
+            std::io::ErrorKind::TimedOut => Self::TimedOut,
+            _ => Self::Other,
         }
     }
 }
@@ -512,29 +717,29 @@ mod tests {
     use std::thread;
 
     use proptest::prelude::*;
+    use tokio::io::AsyncReadExt;
 
     use super::*;
     use crate::BoundedString;
     use crate::bounded::BoundedVec;
-    use crate::error::FdRejection;
-    use crate::message::{FatalKind, LandlockStatus, NamespaceStatus};
-    use crate::shm::{PixelFormat, WritableBuffer};
+    use crate::channel::{joined, soon};
+    use crate::error::{FrameError, HandleRejection};
+    use crate::folder::{FolderOp, FolderPath, FolderResult};
+    use crate::memory::SecretPages;
+    use crate::message::FatalKind;
+    use crate::shm::PixelFormat;
+    use crate::stream::connected_for_test;
+    use crate::system::{FOREIGN_REPORT, REPORT};
 
     const DEADLINE: Duration = Duration::from_secs(10);
 
-    const REPORT: SandboxReport = SandboxReport {
-        landlock: LandlockStatus::Enforced { abi: 6 },
-        seccomp: true,
-        namespaces: NamespaceStatus::NetworkOnly { step: 3, errno: 1 },
-    };
-
     /// A main endpoint after the handshake, and the worker's raw channel.
     async fn main_with_raw_worker() -> Result<(AsyncMainEndpoint, Channel), Error> {
-        let (main, worker) = Channel::pair()?;
+        let (main, worker) = joined()?;
         let worker = tokio::task::spawn_blocking(move || -> Result<Channel, Error> {
-            let hello = worker.recv_packet()?;
-            check_hello(read_hello(&hello)?, hello)?;
-            worker.send_packet(&hello_ack_bytes()?, &[])?;
+            let hello = worker.recv(Some(soon()))?;
+            check_hello(read_hello(&hello)?, &hello)?;
+            worker.send(&hello_ack_bytes()?, Vec::new(), soon())?;
             Ok(worker)
         });
         let main = AsyncMainEndpoint::handshake(main, DEADLINE).await?;
@@ -542,21 +747,65 @@ mod tests {
         Ok((main, worker))
     }
 
+    /// A raw worker whose session runs.
+    async fn running_with_raw_worker() -> Result<(AsyncMainEndpoint, Channel), Error> {
+        let (mut main, worker) = main_with_raw_worker().await?;
+        raw(&worker, &FromWorker::Ready { sandbox: REPORT })?;
+        assert!(matches!(main.recv().await?, WorkerEvent::Ready(_)));
+        Ok((main, worker))
+    }
+
+    /// A worker endpoint after the handshake, and the main process's raw channel.
+    async fn worker_with_raw_main() -> Result<(Channel, AsyncWorkerEndpoint), Error> {
+        let (main, worker) = joined()?;
+        let worker = tokio::spawn(AsyncWorkerEndpoint::handshake(worker));
+        let main = tokio::task::spawn_blocking(move || -> Result<Channel, Error> {
+            let hello = ToWorker::Hello {
+                version: PROTOCOL_VERSION,
+            };
+            main.send(&hello.encode()?, Vec::new(), soon())?;
+            check_hello_ack(&main.recv(Some(soon()))?)?;
+            Ok(main)
+        });
+        let main = main.await.map_err(|_| Error::Closed)??;
+        let worker = worker.await.map_err(|_| Error::Closed)??;
+        Ok((main, worker))
+    }
+
     /// A main endpoint and a worker endpoint, both async, after the handshake.
     async fn both() -> Result<(AsyncMainEndpoint, AsyncWorkerEndpoint), Error> {
-        let (main, worker) = Channel::pair()?;
+        let (main, worker) = joined()?;
         let worker = tokio::spawn(AsyncWorkerEndpoint::handshake(worker));
         let main = AsyncMainEndpoint::handshake(main, DEADLINE).await?;
         let worker = worker.await.map_err(|_| Error::Closed)??;
         Ok((main, worker))
     }
 
-    fn raw(
-        worker: &Channel,
-        message: &FromWorker,
-        fds: &[std::os::fd::BorrowedFd<'_>],
-    ) -> Result<(), Error> {
-        worker.send_packet(&message.encode()?, fds)
+    /// Both, with the session running.
+    async fn running() -> Result<(AsyncMainEndpoint, AsyncWorkerEndpoint), Error> {
+        let (mut main, mut worker) = both().await?;
+        worker.ready(REPORT).await?;
+        assert!(matches!(main.recv().await?, WorkerEvent::Ready(r) if r == REPORT));
+        Ok((main, worker))
+    }
+
+    /// Receives on both sides at the same time, as two processes do: on macOS and Windows a
+    /// message may leave only while its sender receives.
+    async fn command(
+        main: &mut AsyncMainEndpoint,
+        worker: &mut AsyncWorkerEndpoint,
+    ) -> Result<MainCommand, Error> {
+        tokio::select! {
+            command = worker.recv() => command,
+            event = main.recv() => {
+                event?;
+                Err(Error::Unexpected { expected: "no event", actual: "an event" })
+            }
+        }
+    }
+
+    fn raw(worker: &Channel, message: &FromWorker) -> Result<(), Error> {
+        worker.send(&message.encode()?, Vec::new(), soon())
     }
 
     fn id(index: u8) -> Result<BufferId, Error> {
@@ -567,14 +816,31 @@ mod tests {
         DamageRect::new(x, y, w, h).ok_or(Error::Closed)
     }
 
+    fn geometry(width: u32, height: u32) -> Result<BufferGeometry, Error> {
+        Ok(BufferGeometry::new(width, height, PixelFormat::Xrgb8888)?)
+    }
+
+    fn fatal(detail: &str) -> FatalReport {
+        FatalReport {
+            kind: FatalKind::Internal,
+            detail: BoundedString::truncating(detail),
+        }
+    }
+
+    /// Something that is no connection: memory, which every system can hand over.
+    fn no_connection() -> Result<StreamHandles, Error> {
+        let handles: std::io::Result<Vec<OwnedRaw>> = (0..StreamHandles::COUNT)
+            .map(|_| SecretPages::create(1)?.for_worker())
+            .collect();
+        StreamHandles::from_received(handles?)
+    }
+
     #[tokio::test]
     async fn a_session_both_ways() -> Result<(), Error> {
-        let (mut main, mut worker) = both().await?;
-        worker.ready(REPORT).await?;
-        assert!(matches!(main.recv().await?, WorkerEvent::Ready(r) if r == REPORT));
+        let (mut main, mut worker) = running().await?;
         main.ping(42)?;
         assert!(matches!(
-            worker.recv().await?,
+            command(&mut main, &mut worker).await?,
             MainCommand::Ping { nonce: 42 }
         ));
         worker.pong(42).await?;
@@ -583,56 +849,131 @@ mod tests {
             WorkerEvent::Pong { nonce: 42 }
         ));
 
-        let geometry = BufferGeometry::new(4, 2, PixelFormat::Xrgb8888)?;
-        worker.resize(geometry).await?;
+        let screen = geometry(4, 2)?;
+        worker.resize(screen).await?;
+        // Nothing is drawn before the buffers are there.
+        assert!(!worker.present(|_| {}).await?);
+        let WorkerEvent::NeedBuffers(order) = main.recv().await? else {
+            return Err(Error::Closed);
+        };
+        assert_eq!(order.geometry(), screen);
+        main.give_buffers(order.make()?)?;
         for expected in [id(0)?, id(1)?] {
-            assert!(matches!(main.recv().await?,
-                WorkerEvent::BufferAttached { id, geometry: g } if id == expected && g == geometry));
+            assert!(matches!(
+                command(&mut main, &mut worker).await?,
+                MainCommand::BufferArrived { buffer } if buffer == expected
+            ));
         }
         assert!(worker.present(|mut t| t.pixels_mut().fill(7)).await?);
         let WorkerEvent::Frame(frame) = main.recv().await? else {
             return Err(Error::Closed);
         };
-        assert_eq!(frame.rects(), &[geometry.full_rect()]);
-        let mut pixels = vec![0u8; geometry.byte_len()];
+        assert_eq!(frame.rects(), &[screen.full_rect()]);
+        let mut pixels = vec![0u8; screen.byte_len()];
         frame.buffer().copy_rect(&frame.rects()[0], &mut pixels)?;
         assert!(pixels.iter().all(|&b| b == 7));
         let held = frame.id();
         main.release(frame)?;
-        assert!(
-            matches!(worker.recv().await?, MainCommand::BufferReleased { buffer } if buffer == held)
-        );
+        assert!(matches!(
+            command(&mut main, &mut worker).await?,
+            MainCommand::BufferReleased { buffer } if buffer == held
+        ));
 
-        worker
-            .fatal(FatalReport {
-                kind: FatalKind::Internal,
-                detail: BoundedString::truncating("stopped"),
-            })
-            .await?;
+        worker.fatal(fatal("stopped")).await?;
         assert!(
             matches!(main.recv().await?, WorkerEvent::Fatal(r) if r.detail.as_str() == "stopped")
         );
         main.shutdown()?;
-        assert!(matches!(worker.recv().await?, MainCommand::Shutdown));
         drop(worker);
         assert!(matches!(main.recv().await, Err(Error::Closed)));
         Ok(())
     }
 
     #[tokio::test]
+    async fn a_connection_reaches_the_worker_and_is_let_go_of() -> Result<(), Error> {
+        let (mut main, mut worker) = running().await?;
+        let (handles, mut server) = connected_for_test()?;
+        main.send_stream(SocketId(3), handles)?;
+        // The number is in use until the worker has it.
+        let (again, _server) = connected_for_test()?;
+        assert!(matches!(
+            main.send_stream(SocketId(3), again),
+            Err(Error::StreamInUse { id: 3 })
+        ));
+        let (mut stream, event) = {
+            let (command, event) = tokio::join!(worker.recv(), main.recv());
+            let MainCommand::Stream {
+                id: SocketId(3),
+                stream,
+            } = command?
+            else {
+                return Err(Error::Closed);
+            };
+            (stream, event?)
+        };
+        assert!(matches!(event, WorkerEvent::Took { id: SocketId(3) }));
+        server.write(b"banner")?;
+        drop(server);
+        let mut read = String::new();
+        stream.read_to_string(&mut read).await?;
+        assert_eq!(read, "banner");
+        // The number is free again, and why a connection ended can be said.
+        let (next, _server) = connected_for_test()?;
+        main.send_stream(SocketId(3), next)?;
+        main.stream_ended(SocketId(3), StreamEnd::TimedOut)?;
+        let (next, _) = tokio::join!(worker.recv(), main.recv());
+        assert!(matches!(next?, MainCommand::Stream { .. }));
+        assert!(matches!(
+            command(&mut main, &mut worker).await?,
+            MainCommand::StreamEnded {
+                id: SocketId(3),
+                why: StreamEnd::TimedOut
+            }
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_that_was_reset_on_its_way_is_its_end_and_no_violation()
+    -> Result<(), Error> {
+        let (mut main, mut worker) = running().await?;
+        let (handles, server) = connected_for_test()?;
+        server.reset()?;
+        main.send_stream(SocketId(1), handles)?;
+        let (command, event) = tokio::join!(worker.recv(), main.recv());
+        assert!(matches!(
+            command?,
+            MainCommand::StreamEnded {
+                id: SocketId(1),
+                why: StreamEnd::Reset
+            }
+        ));
+        assert!(matches!(event?, WorkerEvent::Took { id: SocketId(1) }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_worker_never_got_is_not_taken() -> Result<(), Error> {
+        let (mut main, worker) = running_with_raw_worker().await?;
+        raw(&worker, &FromWorker::Took { id: SocketId(1) })?;
+        assert!(matches!(
+            main.recv().await,
+            Err(Error::Unexpected {
+                actual: "another Took",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_worker_that_dies_without_reading_still_delivers_its_last_message()
     -> Result<(), Error> {
-        let (mut main, worker) = both().await?;
-        worker.ready(REPORT).await?;
-        assert!(matches!(main.recv().await?, WorkerEvent::Ready(_)));
+        let (mut main, mut worker) = running().await?;
         // The worker never reads this ping: its end closes with it unread.
         main.ping(1)?;
-        worker
-            .fatal(FatalReport {
-                kind: FatalKind::SandboxSetup,
-                detail: BoundedString::truncating("last words"),
-            })
-            .await?;
+        worker.fatal(fatal("last words")).await?;
         drop(worker);
         assert!(matches!(main.recv().await?, WorkerEvent::Fatal(_)));
         assert!(matches!(main.recv().await, Err(Error::Closed)));
@@ -640,34 +981,30 @@ mod tests {
     }
 
     #[test]
-    fn a_blocking_worker_that_dies_without_reading_still_delivers_its_last_message()
+    fn a_waiting_worker_that_dies_without_reading_still_delivers_its_last_message()
     -> Result<(), Error> {
-        let (main, worker) = Channel::pair()?;
+        let (main, worker) = joined()?;
         let (pinged, wait_for_ping) = std::sync::mpsc::channel();
         let (closed, wait_for_close) = std::sync::mpsc::channel();
         let main_thread = thread::spawn(move || -> Result<(), Error> {
             let hello = ToWorker::Hello {
                 version: PROTOCOL_VERSION,
             };
-            main.send_packet(&hello.encode()?, &[])?;
-            check_hello_ack(main.recv_packet()?)?;
-            main.send_packet(&ToWorker::Ping { nonce: 1 }.encode()?, &[])?;
+            main.send(&hello.encode()?, Vec::new(), soon())?;
+            check_hello_ack(&main.recv(Some(soon()))?)?;
+            let ping = ToWorker::Ping { nonce: 1 }.encode()?;
+            main.send(&ping, Vec::new(), soon())?;
             pinged.send(()).map_err(|_| Error::Closed)?;
             // The worker closes with the ping unread before this side reads.
             wait_for_close.recv().map_err(|_| Error::Closed)?;
-            assert_eq!(
-                FromWorker::decode(&main.recv_packet()?.bytes)?.name(),
-                "Fatal"
-            );
-            assert!(matches!(main.recv_packet(), Err(Error::Closed)));
+            let last = main.recv(Some(soon()))?;
+            assert_eq!(FromWorker::decode(&last.bytes)?.name(), "Fatal");
+            assert!(matches!(main.recv(Some(soon())), Err(Error::Closed)));
             Ok(())
         });
         let worker = WorkerEndpoint::handshake(worker)?;
         wait_for_ping.recv().map_err(|_| Error::Closed)?;
-        worker.fatal(FatalReport {
-            kind: FatalKind::Internal,
-            detail: BoundedString::truncating("bye"),
-        })?;
+        worker.fatal(fatal("bye"))?;
         drop(worker);
         closed.send(()).map_err(|_| Error::Closed)?;
         main_thread.join().map_err(|_| Error::Closed)?
@@ -690,7 +1027,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_worker_misses_the_handshake_deadline() -> Result<(), Error> {
-        let (main, _worker) = Channel::pair()?;
+        let (main, _worker) = joined()?;
         assert!(matches!(
             AsyncMainEndpoint::handshake(main, Duration::from_millis(20)).await,
             Err(Error::Timeout)
@@ -701,32 +1038,38 @@ mod tests {
     #[tokio::test]
     async fn order_is_enforced() -> Result<(), Error> {
         let (mut main, worker) = main_with_raw_worker().await?;
-        let geometry = BufferGeometry::new(1, 1, PixelFormat::Xrgb8888)?;
-        let buffer = WritableBuffer::new(geometry)?;
-        // Before Ready: no buffer, no pong, no frame.
-        raw(
-            &worker,
-            &FromWorker::Buffer {
-                id: id(0)?,
-                geometry,
-            },
-            &[buffer.fd()],
-        )?;
+        // Before Ready: no request for buffers, no pong.
+        let need = FromWorker::NeedBuffers {
+            geometry: geometry(1, 1)?,
+        };
+        raw(&worker, &need)?;
         assert!(matches!(
             main.recv().await,
             Err(Error::Unexpected {
                 expected: "Ready or Fatal",
-                actual: "Buffer"
+                actual: "NeedBuffers"
             })
         ));
-        raw(&worker, &FromWorker::Pong { nonce: 0 }, &[])?;
+        raw(&worker, &FromWorker::Pong { nonce: 0 })?;
         assert!(matches!(
             main.recv().await,
             Err(Error::Unexpected { actual: "Pong", .. })
         ));
-        raw(&worker, &FromWorker::Ready { sandbox: REPORT }, &[])?;
+        // Another system's report does not start the session.
+        let foreign = FromWorker::Ready {
+            sandbox: FOREIGN_REPORT,
+        };
+        raw(&worker, &foreign)?;
+        assert!(matches!(
+            main.recv().await,
+            Err(Error::Unexpected {
+                actual: "another system's",
+                ..
+            })
+        ));
+        raw(&worker, &FromWorker::Ready { sandbox: REPORT })?;
         assert!(matches!(main.recv().await?, WorkerEvent::Ready(_)));
-        raw(&worker, &FromWorker::Ready { sandbox: REPORT }, &[])?;
+        raw(&worker, &FromWorker::Ready { sandbox: REPORT })?;
         assert!(matches!(
             main.recv().await,
             Err(Error::Unexpected {
@@ -735,31 +1078,33 @@ mod tests {
             })
         ));
         // A pong nobody asked for, and one with the wrong nonce.
-        raw(&worker, &FromWorker::Pong { nonce: 5 }, &[])?;
+        raw(&worker, &FromWorker::Pong { nonce: 5 })?;
         assert!(matches!(main.recv().await, Err(Error::Unexpected { .. })));
         main.ping(6)?;
-        raw(&worker, &FromWorker::Pong { nonce: 5 }, &[])?;
+        raw(&worker, &FromWorker::Pong { nonce: 5 })?;
         assert!(matches!(main.recv().await, Err(Error::Unexpected { .. })));
-        raw(&worker, &FromWorker::Pong { nonce: 6 }, &[])?;
+        raw(&worker, &FromWorker::Pong { nonce: 6 })?;
         assert!(matches!(main.recv().await?, WorkerEvent::Pong { nonce: 6 }));
-        // A frame for a buffer never sent.
+        // A frame for a buffer that was never made.
         let rects = BoundedVec::new(vec![rect(0, 0, 1, 1)?])?;
-        raw(
-            &worker,
-            &FromWorker::Damage {
-                buffer: id(0)?,
-                rects,
-            },
-            &[],
-        )?;
+        let damage = FromWorker::Damage {
+            buffer: id(0)?,
+            rects,
+        };
+        raw(&worker, &damage)?;
         assert!(matches!(main.recv().await, Err(Error::Frame(_))));
-        raw(
-            &worker,
-            &FromWorker::HelloAck {
-                version: PROTOCOL_VERSION,
-            },
-            &[],
-        )?;
+        // Two requests for buffers at once.
+        raw(&worker, &need)?;
+        assert!(matches!(main.recv().await?, WorkerEvent::NeedBuffers(_)));
+        raw(&worker, &need)?;
+        assert!(matches!(
+            main.recv().await,
+            Err(Error::Frame(FrameError::AlreadyAsked))
+        ));
+        let ack = FromWorker::HelloAck {
+            version: PROTOCOL_VERSION,
+        };
+        raw(&worker, &ack)?;
         assert!(matches!(
             main.recv().await,
             Err(Error::Unexpected {
@@ -768,13 +1113,9 @@ mod tests {
             })
         ));
         // After Fatal, nothing.
-        let report = FatalReport {
-            kind: FatalKind::Protocol,
-            detail: BoundedString::default(),
-        };
-        raw(&worker, &FromWorker::Fatal { report }, &[])?;
+        raw(&worker, &FromWorker::Fatal { report: fatal("") })?;
         assert!(matches!(main.recv().await?, WorkerEvent::Fatal(_)));
-        raw(&worker, &FromWorker::Pong { nonce: 0 }, &[])?;
+        raw(&worker, &FromWorker::Pong { nonce: 0 })?;
         assert!(matches!(
             main.recv().await,
             Err(Error::Unexpected {
@@ -786,90 +1127,166 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn descriptor_counts_are_enforced() -> Result<(), Error> {
-        let (mut main, worker) = main_with_raw_worker().await?;
-        let (stray, _keep) = std::io::pipe()?;
-        raw(
-            &worker,
-            &FromWorker::Ready { sandbox: REPORT },
-            &[stray.as_fd()],
-        )?;
+    async fn the_worker_counts_the_handles_of_each_message() -> Result<(), Error> {
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let stray = || SecretPages::create(1)?.for_worker();
+        let shutdown = ToWorker::Shutdown.encode()?;
+        main.send(&shutdown, vec![stray()?], soon())?;
         assert!(matches!(
-            main.recv().await,
-            Err(Error::FdCount {
-                message: "Ready",
+            worker.recv().await,
+            Err(Error::HandleCount {
+                message: "Shutdown",
                 expected: 0,
                 actual: 1
             })
         ));
-        raw(&worker, &FromWorker::Ready { sandbox: REPORT }, &[])?;
-        main.recv().await?;
-        let geometry = BufferGeometry::new(1, 1, PixelFormat::Xrgb8888)?;
-        raw(
-            &worker,
-            &FromWorker::Buffer {
-                id: id(0)?,
-                geometry,
-            },
-            &[],
-        )?;
+        let stream = ToWorker::Stream { id: SocketId(1) }.encode()?;
+        main.send(&stream, Vec::new(), soon())?;
         assert!(matches!(
-            main.recv().await,
-            Err(Error::FdCount {
-                message: "Buffer",
-                expected: 1,
+            worker.recv().await,
+            Err(Error::HandleCount {
+                message: "Stream",
+                expected: StreamHandles::COUNT,
                 actual: 0
             })
         ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_worker_refuses_a_non_socket_as_a_socket() -> Result<(), Error> {
-        let (mut main, worker) = both().await?;
-        let mut worker = worker;
-        worker.ready(REPORT).await?;
-        assert!(matches!(main.recv().await?, WorkerEvent::Ready(REPORT)));
-        let (pipe, _keep) = std::io::pipe()?;
-        main.send_socket(SocketId(1), &pipe)?;
+        // A buffer nobody asked for.
+        let buffer = ToWorker::Buffer {
+            id: id(0)?,
+            geometry: geometry(1, 1)?,
+        };
+        main.send(&buffer.encode()?, vec![stray()?], soon())?;
         assert!(matches!(
             worker.recv().await,
-            Err(Error::FdRejected(FdRejection::NotASocket))
+            Err(Error::Frame(FrameError::NotAsked))
         ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn no_socket_reaches_a_worker_before_it_is_ready() -> Result<(), Error> {
-        let (mut main, mut worker) = both().await?;
-        let (pipe, _keep) = std::io::pipe()?;
+    async fn the_worker_refuses_what_is_no_connection() -> Result<(), Error> {
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let stream = ToWorker::Stream { id: SocketId(1) }.encode()?;
+        main.send(&stream, no_connection()?.into_handles(), soon())?;
         assert!(matches!(
-            main.send_socket(SocketId(1), &pipe),
-            Err(Error::NotRunning {
-                message: "ConnectedSocket"
-            })
+            worker.recv().await,
+            Err(Error::HandleRejected(
+                HandleRejection::NotASocket | HandleRejection::NotAPipe
+            ))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_session_reaches_a_worker_that_is_not_running() -> Result<(), Error> {
+        let (mut main, mut worker) = both().await?;
+        assert!(matches!(
+            main.send_stream(SocketId(1), no_connection()?),
+            Err(Error::NotRunning { message: "Stream" })
+        ));
+        assert!(matches!(
+            main.stream_ended(SocketId(1), StreamEnd::Closed),
+            Err(Error::NotRunning { .. })
         ));
         // Nothing was sent: the worker's next message is the shutdown.
         main.shutdown()?;
-        assert!(matches!(worker.recv().await?, MainCommand::Shutdown));
+        assert!(matches!(
+            command(&mut main, &mut worker).await?,
+            MainCommand::Shutdown
+        ));
         // After a fatal report the session no longer runs either.
-        worker
-            .fatal(FatalReport {
-                kind: FatalKind::Internal,
-                detail: BoundedString::truncating("stop"),
-            })
-            .await?;
+        worker.fatal(fatal("stop")).await?;
         assert!(matches!(main.recv().await?, WorkerEvent::Fatal(_)));
         assert!(matches!(
-            main.send_socket(SocketId(1), &pipe),
+            main.send_stream(SocketId(1), no_connection()?),
             Err(Error::NotRunning { .. })
+        ));
+        Ok(())
+    }
+
+    fn folder_request(id: u32) -> FolderRequest {
+        FolderRequest {
+            id,
+            folder: 0,
+            path: FolderPath::default(),
+            what: FolderOp::Look,
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_requests_are_answered_once_each() -> Result<(), Error> {
+        let (mut main, mut worker) = running().await?;
+        main.answers_folders = true;
+        worker.request_folder(folder_request(7)).await?;
+        assert!(matches!(
+            main.recv().await?,
+            WorkerEvent::FolderRequest(request) if request == folder_request(7)
+        ));
+        let opened = |id| FolderAnswer {
+            id,
+            result: FolderResult::Opened,
+        };
+        let file = || SecretPages::create(1)?.for_worker();
+        // For another request, or without the file it speaks of.
+        assert!(matches!(
+            main.answer_folder(opened(8), Some(file()?)),
+            Err(Error::Unexpected { .. })
+        ));
+        assert!(matches!(
+            main.answer_folder(opened(7), None),
+            Err(Error::HandleCount { .. })
+        ));
+        main.answer_folder(opened(7), Some(file()?))?;
+        assert!(main.answer_folder(opened(7), Some(file()?)).is_err());
+        assert!(matches!(
+            command(&mut main, &mut worker).await?,
+            MainCommand::FolderAnswer { answer, file: Some(_) } if answer == opened(7)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_requests_are_bounded_and_numbered() -> Result<(), Error> {
+        let (mut main, worker) = running_with_raw_worker().await?;
+        main.answers_folders = true;
+        let most = u32::try_from(MAX_FOLDER_REQUESTS).unwrap_or(u32::MAX);
+        for id in 0..most {
+            raw(&worker, &FromWorker::FolderRequest(folder_request(id)))?;
+            assert!(matches!(main.recv().await?, WorkerEvent::FolderRequest(_)));
+        }
+        raw(&worker, &FromWorker::FolderRequest(folder_request(most)))?;
+        assert!(matches!(main.recv().await, Err(Error::Unexpected { .. })));
+        let answer = FolderAnswer {
+            id: 0,
+            result: FolderResult::Done,
+        };
+        main.answer_folder(answer, None)?;
+        // A number that still waits.
+        raw(&worker, &FromWorker::FolderRequest(folder_request(1)))?;
+        assert!(matches!(main.recv().await, Err(Error::Unexpected { .. })));
+        raw(&worker, &FromWorker::FolderRequest(folder_request(0)))?;
+        assert!(matches!(main.recv().await?, WorkerEvent::FolderRequest(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_folder_request_where_nobody_answers_is_a_violation() -> Result<(), Error> {
+        let (mut main, worker) = running_with_raw_worker().await?;
+        main.answers_folders = false;
+        raw(&worker, &FromWorker::FolderRequest(folder_request(1)))?;
+        assert!(matches!(
+            main.recv().await,
+            Err(Error::Unexpected {
+                actual: "FolderRequest",
+                ..
+            })
         ));
         Ok(())
     }
 
     #[tokio::test]
     async fn version_mismatch_is_reported_on_both_sides() -> Result<(), Error> {
-        let (main, worker) = Channel::pair()?;
+        let (main, worker) = joined()?;
         let worker = tokio::task::spawn_blocking(move || WorkerEndpoint::handshake(worker));
         // A main process of a future version, whose hello also carries a field this one lacks.
         let mut hello = ToWorker::Hello {
@@ -877,18 +1294,19 @@ mod tests {
         }
         .encode()?;
         hello.extend_from_slice(&[7, 7, 7]);
-        main.send_packet(&hello, &[])?;
-        let answer = main.recv_packet()?;
+        main.send(&hello, Vec::new(), soon())?;
+        let answer = main.recv(Some(soon()))?;
         assert_eq!(hello_version(&answer.bytes), Some(PROTOCOL_VERSION));
         assert!(matches!(
             worker.await.map_err(|_| Error::Closed)?,
             Err(Error::VersionMismatch { ours: PROTOCOL_VERSION, theirs }) if theirs == PROTOCOL_VERSION + 1
         ));
         // And the main side refuses a worker of another version.
-        let (main, worker) = Channel::pair()?;
-        let fake = tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            worker.recv_packet()?;
-            worker.send_packet(&FromWorker::HelloAck { version: 0 }.encode()?, &[])
+        let (main, worker) = joined()?;
+        let fake = tokio::task::spawn_blocking(move || -> Result<Channel, Error> {
+            worker.recv(Some(soon()))?;
+            raw(&worker, &FromWorker::HelloAck { version: 0 })?;
+            Ok(worker)
         });
         assert!(matches!(
             AsyncMainEndpoint::handshake(main, DEADLINE).await,
@@ -900,8 +1318,8 @@ mod tests {
 
     #[tokio::test]
     async fn anything_but_a_hello_first_is_refused() -> Result<(), Error> {
-        let (main, worker) = Channel::pair()?;
-        main.send_packet(&ToWorker::Shutdown.encode()?, &[])?;
+        let (main, worker) = joined()?;
+        main.send(&ToWorker::Shutdown.encode()?, Vec::new(), soon())?;
         assert!(matches!(
             AsyncWorkerEndpoint::handshake(worker).await,
             Err(Error::Unexpected {
@@ -909,10 +1327,11 @@ mod tests {
                 actual: "Shutdown"
             })
         ));
-        let (main, worker) = Channel::pair()?;
-        let fake = tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            worker.recv_packet()?;
-            worker.send_packet(&FromWorker::Pong { nonce: 1 }.encode()?, &[])
+        let (main, worker) = joined()?;
+        let fake = tokio::task::spawn_blocking(move || -> Result<Channel, Error> {
+            worker.recv(Some(soon()))?;
+            raw(&worker, &FromWorker::Pong { nonce: 1 })?;
+            Ok(worker)
         });
         assert!(matches!(
             AsyncMainEndpoint::handshake(main, DEADLINE).await,
@@ -927,13 +1346,68 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_receive_loses_nothing() -> Result<(), Error> {
-        let (mut main, worker) = both().await?;
-        tokio::select! {
-            _ = main.recv() => return Err(Error::Unexpected { expected: "nothing yet", actual: "an event" }),
-            () = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
+        let (mut main, mut worker) = both().await?;
+        let early = tokio::time::timeout(Duration::from_millis(20), main.recv()).await;
+        assert!(early.is_err());
         worker.ready(REPORT).await?;
         assert!(matches!(main.recv().await?, WorkerEvent::Ready(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_frame_whose_sending_was_given_up_still_goes_once_and_in_order() -> Result<(), Error>
+    {
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let screen = geometry(4, 2)?;
+        worker.resize(screen).await?;
+        let need = main.recv(Some(soon()))?;
+        assert_eq!(FromWorker::decode(&need.bytes)?.name(), "NeedBuffers");
+        for id in BufferId::all() {
+            let (_ours, handle) = crate::ReadOnlyBuffer::create(screen)?;
+            let message = ToWorker::Buffer {
+                id,
+                geometry: screen,
+            };
+            main.send(&message.encode()?, vec![handle], soon())?;
+            assert!(matches!(
+                worker.recv().await?,
+                MainCommand::BufferArrived { .. }
+            ));
+        }
+        // Fill the way to the main process, which does not read.
+        let mut pongs = 0_u32;
+        while tokio::time::timeout(Duration::from_millis(50), worker.pong(1))
+            .await
+            .is_ok()
+        {
+            pongs += 1;
+            assert!(pongs < 1_000_000, "the queue never filled");
+        }
+        // That one is owed now; it is forgotten here, so that the frame is the one that waits. It
+        // is drawn, there is no room for it, and its future is dropped.
+        worker.owed.clear();
+        let mut drawn = 0;
+        let given_up =
+            tokio::time::timeout(Duration::from_millis(50), worker.present(|_| drawn += 1)).await;
+        assert!(given_up.is_err());
+        assert_eq!(drawn, 1);
+        // The main process reads again, and everything comes, once.
+        let reader = tokio::task::spawn_blocking(move || -> Result<(u32, u32), Error> {
+            let (mut pongs, mut frames) = (0, 0);
+            loop {
+                match FromWorker::decode(&main.recv(Some(soon()))?.bytes)? {
+                    FromWorker::Pong { .. } => pongs += 1,
+                    FromWorker::Damage { .. } => frames += 1,
+                    _ => return Ok((pongs, frames)),
+                }
+            }
+        });
+        // Nothing new to draw; the frame from before goes.
+        assert!(!worker.present(|_| drawn += 1).await?);
+        worker.fatal(fatal("")).await?;
+        let (seen_pongs, seen_frames) = reader.await.map_err(|_| Error::Closed)??;
+        assert_eq!(seen_pongs, pongs);
+        assert_eq!((drawn, seen_frames), (1, 1));
         Ok(())
     }
 
@@ -943,9 +1417,10 @@ mod tests {
         Ready,
         Pong(u64),
         Fatal,
-        Buffer(u8),
+        Need,
         Damage(u8, bool),
         MainPing(u64),
+        MainGive,
         MainRelease(u8),
     }
 
@@ -954,9 +1429,10 @@ mod tests {
             Just(Step::Ready),
             (0u64..3).prop_map(Step::Pong),
             Just(Step::Fatal),
-            (0u8..2).prop_map(Step::Buffer),
+            Just(Step::Need),
             (0u8..2, any::<bool>()).prop_map(|(b, inside)| Step::Damage(b, inside)),
             (0u64..3).prop_map(Step::MainPing),
+            Just(Step::MainGive),
             (0u8..2).prop_map(Step::MainRelease),
         ]
     }
@@ -967,22 +1443,40 @@ mod tests {
         ready: bool,
         stopped: bool,
         ping: Option<u64>,
-        attached: [bool; 2],
+        /// The worker has buffers.
+        buffers: bool,
         held: [bool; 2],
     }
 
     async fn run_steps(steps: Vec<Step>) -> Result<(), TestCaseError> {
         let fail = |e: Error| TestCaseError::fail(e.to_string());
         let (mut main, worker) = main_with_raw_worker().await.map_err(fail)?;
-        let geometry =
-            BufferGeometry::new(4, 4, PixelFormat::Xrgb8888).map_err(|e| fail(e.into()))?;
+        let screen = geometry(4, 4).map_err(fail)?;
         let mut model = Model::default();
+        let mut order: Option<BufferOrder> = None;
         let mut frames: [Option<HeldFrame>; 2] = [None, None];
         for step in steps {
             let message = match step {
                 Step::MainPing(nonce) => {
                     main.ping(nonce).map_err(fail)?;
                     model.ping = Some(nonce);
+                    continue;
+                }
+                Step::MainGive => {
+                    let Some(open) = order.take() else { continue };
+                    // At most two frames are held and two buffers are the session's: there is
+                    // always room here, once the frames of the buffers before were dropped.
+                    for frame in &mut frames {
+                        if let Some(frame) = frame.take()
+                            && !model.stopped
+                        {
+                            main.release(frame).map_err(fail)?;
+                        }
+                    }
+                    model.held = [false; 2];
+                    let given = main.give_buffers(open.make().map_err(fail)?);
+                    prop_assert_eq!(given.is_ok(), !model.stopped);
+                    model.buffers |= given.is_ok();
                     continue;
                 }
                 Step::MainRelease(b) => {
@@ -1004,16 +1498,8 @@ mod tests {
                 }
                 Step::Ready => FromWorker::Ready { sandbox: REPORT },
                 Step::Pong(nonce) => FromWorker::Pong { nonce },
-                Step::Fatal => FromWorker::Fatal {
-                    report: FatalReport {
-                        kind: FatalKind::Internal,
-                        detail: BoundedString::default(),
-                    },
-                },
-                Step::Buffer(b) => FromWorker::Buffer {
-                    id: id(b).map_err(fail)?,
-                    geometry,
-                },
+                Step::Fatal => FromWorker::Fatal { report: fatal("") },
+                Step::Need => FromWorker::NeedBuffers { geometry: screen },
                 Step::Damage(b, inside) => {
                     let r = if inside {
                         rect(1, 1, 3, 3)
@@ -1033,20 +1519,13 @@ mod tests {
                 Step::Ready => !model.ready,
                 _ if !model.ready => false,
                 Step::Pong(nonce) => model.ping == Some(*nonce),
-                Step::Buffer(b) => !model.held[usize::from(*b)],
+                Step::Need => order.is_none(),
                 Step::Damage(b, inside) => {
-                    let b = usize::from(*b);
-                    model.attached[b] && !model.held[b] && *inside
+                    model.buffers && order.is_none() && !model.held[usize::from(*b)] && *inside
                 }
-                Step::MainPing(_) | Step::MainRelease(_) => true,
+                Step::MainPing(_) | Step::MainGive | Step::MainRelease(_) => true,
             };
-            let buffer = WritableBuffer::new(geometry).map_err(fail)?;
-            let fds: Vec<_> = if let FromWorker::Buffer { .. } = message {
-                vec![buffer.fd()]
-            } else {
-                vec![]
-            };
-            raw(&worker, &message, &fds).map_err(fail)?;
+            raw(&worker, &message).map_err(fail)?;
             let result = main.recv().await;
             prop_assert_eq!(result.is_ok(), expect_ok, "{:?} gave {:?}", step, result);
             if let Ok(event) = result {
@@ -1054,12 +1533,14 @@ mod tests {
                     (Step::Fatal, _) => model.stopped = true,
                     (Step::Ready, _) => model.ready = true,
                     (Step::Pong(_), _) => model.ping = None,
-                    (Step::Buffer(b), _) => model.attached[usize::from(b)] = true,
+                    (Step::Need, WorkerEvent::NeedBuffers(asked)) => order = Some(asked),
                     (Step::Damage(b, _), WorkerEvent::Frame(frame)) => {
                         model.held[usize::from(b)] = true;
                         frames[usize::from(b)] = Some(frame);
                     }
-                    (step, event) => prop_assert!(false, "{:?} gave {:?}", step, event),
+                    (step, event) => {
+                        return Err(TestCaseError::fail(format!("{step:?} gave {event:?}")));
+                    }
                 }
             }
         }

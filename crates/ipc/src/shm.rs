@@ -1,62 +1,31 @@
-//! Sealed shared-memory framebuffers (ARCHITECTURE section 2.4).
+//! Framebuffers in shared memory (ARCHITECTURE section 2.4).
 //!
-//! The worker creates a `memfd`, gives it the exact size of the remote screen, allocates every
-//! page of it (`fallocate`), seals it against shrinking, growing and further sealing, maps it
-//! writable and sends it. The main process checks the arriving descriptor (readable, shared
-//! memory, the three seals, the size its message states, at least as many allocated bytes as
-//! that size) and only then maps it read-only.
+//! The main process makes them, with the size the worker asked for, maps its own view of each for
+//! reading only ([`ReadOnlyBuffer`]) and hands the worker a handle to map it for writing
+//! ([`WritableBuffer`]). So the main process never maps anything a worker made, and never reads
+//! past what it made itself: the size comes from its own record and cannot change
+//! (`crate::memory`).
 //!
-//! # What the checks guarantee, and what they do not
-//!
-//! Reading a mapping past the end of its file raises `SIGBUS`. The size seals make that
-//! impossible: once they are checked, the worker can no longer shrink the file under the main
-//! process's mapping. A second way to `SIGBUS` remains: a read of a page that was never allocated
-//! (a hole) makes the kernel allocate it at that moment, and under strict overcommit
-//! (`vm.overcommit_memory = 2`) that allocation can fail with `SIGBUS`. Hence the worker
-//! allocates every page before sealing, and the main process refuses a buffer with fewer
-//! allocated bytes than its size. That count cannot see where the blocks are: a worker could
-//! allocate blocks past the end (`fallocate(FALLOC_FL_KEEP_SIZE)`) and leave the buffer itself
-//! sparse. The seals do not stop holes either (`fallocate(FALLOC_FL_PUNCH_HOLE)`,
-//! `madvise(MADV_REMOVE)`). So the worker's seccomp filter (`crates/sandbox`) allows
-//! `fallocate` only with mode 0 and denies `MADV_REMOVE`. The guarantee is: no `SIGBUS` from
-//! shrinking, ever; none from holes as long as the
-//! worker's sandbox holds; and under the default overcommit settings a hole is filled with a fresh
-//! zero page or the allocation goes to the OOM killer, not `SIGBUS`.
-//!
-//! The worker keeps writing into its buffers, so the bytes the main process reads may change
-//! while it reads them and may be anything at all: they are pixels, copied out and uploaded,
-//! never parsed. The main process therefore never forms a Rust reference to the mapping; it copies
-//! with raw pointer reads ([`ReadOnlyBuffer::copy_rect`]).
+//! The worker keeps writing into its buffers, so the bytes the main process reads may change while
+//! it reads them and may be anything at all: they are pixels, copied out and uploaded, never
+//! parsed and never looked at through a Rust reference.
 
-use std::ffi::c_void;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use rustix::fs::{FallocateFlags, FileType, MemfdFlags, OFlags, SealFlags};
-use rustix::io::Errno;
-use rustix::mm::{MapFlags, ProtFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, FdRejection, FrameError, GeometryError};
+use crate::error::{Error, FrameError, GeometryError};
+use crate::handle::OwnedRaw;
+use crate::memory::PixelMemory;
 use crate::message::DamageRect;
 
 /// The largest width or height of a framebuffer, in pixels.
 pub const MAX_DIMENSION: u32 = 16_384;
 
 /// The largest framebuffer, in bytes (256 MiB: 8192 × 8192, or three 4K monitors side by side,
-/// at four bytes per pixel). A hostile worker can make the main process map at most
-/// [`crate::MAX_BUFFERS`] of these per session.
+/// at four bytes per pixel). A hostile worker can make the main process have at most
+/// [`crate::MAX_BUFFERS_ALIVE`] of these per session.
 pub const MAX_BUFFER_BYTES: usize = 256 * 1024 * 1024;
-
-/// `TMPFS_MAGIC` from `linux/magic.h`: the file system type of `memfd` files that are not huge
-/// page backed (`shmem`).
-pub(crate) const TMPFS_MAGIC: u64 = 0x0102_1994;
-
-/// The seals a framebuffer must carry before the main process maps it.
-pub(crate) const REQUIRED_SEALS: SealFlags = SealFlags::SHRINK
-    .union(SealFlags::GROW)
-    .union(SealFlags::SEAL);
 
 /// How the pixels of a framebuffer are laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -188,66 +157,24 @@ impl BufferGeometry {
     }
 }
 
-/// A memory mapping of a whole file, unmapped on drop.
-#[derive(Debug)]
-struct Mapping {
-    ptr: NonNull<c_void>,
-    len: usize,
-}
-
-// SAFETY: `Mapping` owns its pages like a `Box<[u8]>` owns its allocation; it is only an address
-// and a length, and nothing about it is tied to the thread that created it.
-unsafe impl Send for Mapping {}
-// SAFETY: shared references to a `Mapping` give only the address and length; reading and writing
-// the pages goes through the owning buffer types, whose methods keep Rust's aliasing rules.
-unsafe impl Sync for Mapping {}
-
-impl Mapping {
-    /// Maps all `len` bytes of `fd`, shared.
-    fn new(fd: BorrowedFd<'_>, len: usize, prot: ProtFlags) -> Result<Self, Error> {
-        // SAFETY: a null hint lets the kernel choose a fresh address range, so no existing memory
-        // is replaced. `len` is the file's size, sealed so it cannot change under the mapping.
-        let ptr =
-            unsafe { rustix::mm::mmap(std::ptr::null_mut(), len, prot, MapFlags::SHARED, fd, 0) }?;
-        // A successful `mmap` never returns null for a null hint (the zero page is never mapped
-        // there), but a null would be a kernel bug we refuse rather than trust.
-        let ptr = NonNull::new(ptr).ok_or(Error::Io(Errno::FAULT.into()))?;
-        Ok(Self { ptr, len })
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `len` are exactly the range `mmap` returned, and no reference into it
-        // outlives `self` (the owning buffers hand out only borrows of `self`).
-        // An error here would mean the range was not mapped; nothing can be done in a destructor.
-        let _ = unsafe { rustix::mm::munmap(self.ptr.as_ptr(), self.len) };
-    }
-}
-
-/// The worker's side of a framebuffer: a sealed `memfd` mapped writable.
+/// The worker's side of a framebuffer: what the main process handed it, mapped for writing.
 #[derive(Debug)]
 pub struct WritableBuffer {
-    map: Mapping,
-    fd: OwnedFd,
+    memory: PixelMemory,
     geometry: BufferGeometry,
 }
 
 impl WritableBuffer {
-    /// Creates a sealed shared-memory buffer for `geometry`, filled with zeros, with every page
-    /// allocated (so the memory is committed now, not on first use).
+    /// Maps the memory that came with a [`crate::ToWorker::Buffer`].
     ///
-    /// The `memfd` is close-on-exec and, where the kernel offers it (Linux 6.3), not executable
-    /// (`MFD_NOEXEC_SEAL`).
-    pub fn new(geometry: BufferGeometry) -> Result<Self, Error> {
-        let fd = create_memfd()?;
-        let len = geometry.byte_len();
-        rustix::fs::ftruncate(&fd, len as u64)?;
-        // Allocate every page now, so that the main process never reads a hole (module docs).
-        rustix::fs::fallocate(&fd, FallocateFlags::empty(), 0, len as u64)?;
-        rustix::fs::fcntl_add_seals(&fd, REQUIRED_SEALS)?;
-        let map = Mapping::new(fd.as_fd(), len, ProtFlags::READ | ProtFlags::WRITE)?;
-        Ok(Self { map, fd, geometry })
+    /// # Errors
+    ///
+    /// [`Error::HandleRejected`] or [`Error::Io`] when it is no memory of this size.
+    pub fn receive(handle: OwnedRaw, geometry: BufferGeometry) -> Result<Self, Error> {
+        Ok(Self {
+            memory: PixelMemory::receive(handle, geometry.byte_len())?,
+            geometry,
+        })
     }
 
     /// The buffer's geometry.
@@ -257,113 +184,68 @@ impl WritableBuffer {
 
     /// The pixels, row after row, to write into.
     pub fn pixels_mut(&mut self) -> &mut [u8] {
-        // SAFETY: the mapping is `len` bytes, readable and writable, and lives as long as `self`.
-        // Only this process writes it (the main process, which is trusted, maps it read-only),
-        // and `&mut self` makes this the only reference in this process.
-        unsafe { std::slice::from_raw_parts_mut(self.map.ptr.as_ptr().cast::<u8>(), self.map.len) }
+        // `receive` mapped it for writing, so this is never the empty default.
+        self.memory.map_mut().bytes_mut().unwrap_or_default()
     }
 
     /// The pixels, row after row.
     pub fn pixels(&self) -> &[u8] {
-        // SAFETY: as in `pixels_mut`; `&self` excludes a concurrent `&mut` in this process, and
-        // the main process never writes the mapping.
-        unsafe { std::slice::from_raw_parts(self.map.ptr.as_ptr().cast::<u8>(), self.map.len) }
-    }
-
-    /// The descriptor to send to the main process.
-    pub fn fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+        self.memory.map().bytes()
     }
 }
 
-/// Creates the `memfd`, asking for `MFD_NOEXEC_SEAL` and falling back without it on kernels older
-/// than 6.3, which refuse the unknown flag with `EINVAL`.
-fn create_memfd() -> Result<OwnedFd, Error> {
-    const NAME: &str = "asya-connect-framebuffer";
-    let base = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
-    match rustix::fs::memfd_create(NAME, base | MemfdFlags::NOEXEC_SEAL) {
-        Err(Errno::INVAL) => Ok(rustix::fs::memfd_create(NAME, base)?),
-        other => Ok(other?),
-    }
-}
-
-/// The main process's side of a framebuffer: a checked `memfd` mapped read-only.
+/// The main process's side of a framebuffer: memory it made, mapped for reading only.
 ///
-/// A handle: clones share the one mapping, which is unmapped when the last clone is dropped. So a
-/// frame being uploaded keeps its pages mapped even if the worker replaces the buffer meanwhile.
+/// A handle: clones share the one mapping, which is undone when the last clone is dropped. So a
+/// frame being uploaded keeps its pages even if the buffer is replaced meanwhile, and counts as one
+/// of the session's [`crate::MAX_BUFFERS_ALIVE`] until then.
 #[derive(Debug, Clone)]
 pub struct ReadOnlyBuffer {
-    map: Arc<Mapping>,
+    memory: Arc<PixelMemory>,
     geometry: BufferGeometry,
 }
 
+/// Knows a buffer without keeping it.
+#[derive(Debug, Clone)]
+pub(crate) struct BufferTrace(Weak<PixelMemory>);
+
+impl BufferTrace {
+    /// Whether anybody in this process still has the buffer.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Whether it is the trace of `buffer`.
+    pub(crate) fn is_of(&self, buffer: &ReadOnlyBuffer) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&buffer.memory))
+    }
+}
+
 impl ReadOnlyBuffer {
-    /// Checks a received descriptor and maps it read-only.
+    /// Makes a buffer, black, with every page of it taken from the system now; and the worker's
+    /// handle of it. For a large screen this is work of some milliseconds: inside a runtime it
+    /// belongs into `spawn_blocking`.
     ///
-    /// The descriptor must be open for reading, a regular file in shared memory (`memfd`, not
-    /// huge page backed), sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, exactly as
-    /// large as `geometry` says, and fully allocated. The seals are checked before the size: once
-    /// they are in place the size can no longer change, so the size checked is the size mapped.
-    /// The descriptor is closed once mapped; the mapping does not need it.
-    pub fn from_fd(fd: OwnedFd, geometry: BufferGeometry) -> Result<Self, Error> {
-        let stat = rustix::fs::fstat(&fd)?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(FdRejection::NotARegularFile.into());
-        }
-        let flags = rustix::fs::fcntl_getfl(&fd)?;
-        let access = flags & OFlags::ACCMODE;
-        if flags.contains(OFlags::PATH) || !(access == OFlags::RDONLY || access == OFlags::RDWR) {
-            return Err(FdRejection::NotReadable.into());
-        }
-        let statfs = rustix::fs::fstatfs(&fd)?;
-        // `f_type` is a signed C long on some architectures; magic numbers are compared as bits.
-        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-        let fs_type = statfs.f_type as u64;
-        if fs_type != TMPFS_MAGIC {
-            return Err(FdRejection::NotSharedMemory.into());
-        }
-        let seals = match rustix::fs::fcntl_get_seals(&fd) {
-            Ok(seals) => seals,
-            // Files that do not support sealing answer `EINVAL`.
-            Err(Errno::INVAL) => SealFlags::empty(),
-            Err(errno) => return Err(errno.into()),
-        };
-        if !seals.contains(REQUIRED_SEALS) {
-            return Err(FdRejection::MissingSeals {
-                present: seals.bits(),
-            }
-            .into());
-        }
-        let len = geometry.byte_len();
-        let sealed = rustix::fs::fstat(&fd)?;
-        let actual = u64::try_from(sealed.st_size).unwrap_or(u64::MAX);
-        if actual != len as u64 {
-            return Err(FdRejection::WrongSize {
-                expected: len as u64,
-                actual,
-            }
-            .into());
-        }
-        // `st_blocks` counts 512-byte units whatever the file system's block size.
-        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-        let allocated = (sealed.st_blocks as u64).saturating_mul(512);
-        if allocated < len as u64 {
-            return Err(FdRejection::Sparse {
-                expected: len as u64,
-                allocated,
-            }
-            .into());
-        }
-        let map = Mapping::new(fd.as_fd(), len, ProtFlags::READ)?;
-        Ok(Self {
-            map: Arc::new(map),
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses it, for want of memory among others.
+    pub fn create(geometry: BufferGeometry) -> Result<(Self, OwnedRaw), Error> {
+        let (memory, handle) = PixelMemory::create(geometry.byte_len())?;
+        let buffer = Self {
+            memory: Arc::new(memory),
             geometry,
-        })
+        };
+        Ok((buffer, handle))
+    }
+
+    /// A trace of this buffer.
+    pub(crate) fn trace(&self) -> BufferTrace {
+        BufferTrace(Arc::downgrade(&self.memory))
     }
 
     /// Whether `other` is a handle to the same mapping.
     pub(crate) fn same_mapping(&self, other: &ReadOnlyBuffer) -> bool {
-        Arc::ptr_eq(&self.map, &other.map)
+        Arc::ptr_eq(&self.memory, &other.memory)
     }
 
     /// The buffer's geometry.
@@ -373,12 +255,12 @@ impl ReadOnlyBuffer {
 
     /// The size of the mapping in bytes.
     pub fn len(&self) -> usize {
-        self.map.len
+        self.memory.map().len()
     }
 
     /// Always false: a geometry is at least one pixel.
     pub fn is_empty(&self) -> bool {
-        self.map.len == 0
+        self.len() == 0
     }
 
     /// The start of the read-only mapping, for handing to a GPU upload. Valid while this handle
@@ -386,11 +268,12 @@ impl ReadOnlyBuffer {
     /// them); read them only by copying, never through a Rust reference, and only within
     /// [`len`](Self::len) bytes.
     pub fn as_ptr(&self) -> *const u8 {
-        self.map.ptr.as_ptr().cast::<u8>().cast_const()
+        self.memory.map().as_ptr()
     }
 
     /// Copies the pixels of `rect` into `dst`, row after row with no padding, so `dst` must be
-    /// exactly `rect.width × rect.height × bytes per pixel` long.
+    /// exactly `rect.width × rect.height × bytes per pixel` long. The worker may write while this
+    /// reads: torn pixels at worst, which are only drawn.
     pub fn copy_rect(&self, rect: &DamageRect, dst: &mut [u8]) -> Result<(), FrameError> {
         self.geometry.check_rect(rect)?;
         let bpp = self.geometry.format.bytes_per_pixel() as usize;
@@ -403,21 +286,17 @@ impl ReadOnlyBuffer {
             });
         }
         let stride = self.geometry.stride();
-        let base = self.as_ptr();
         for (row, out) in dst.chunks_exact_mut(row_bytes).enumerate() {
             let offset = (rect.y() as usize + row) * stride + rect.x() as usize * bpp;
-            // SAFETY: `check_rect` proved x + width ≤ buffer width and y + height ≤ buffer
-            // height, so `offset + row_bytes` ≤ stride × height = the mapping's length, and the
-            // mapping is readable and alive for `&self` (the `Arc` keeps it mapped).
-            // Said plainly: this is a formally racy read. The worker, another process, may write
-            // these bytes while they are copied, and Rust's memory model does not define such a
-            // race. It is the accepted practice for shared-memory pixel buffers (Wayland's
-            // `wl_shm` compositors read client buffers the same way): the read goes through a raw
-            // pointer, no reference to the shared bytes is ever formed, the destination is ours
-            // alone, and any interleaving of bytes is still a valid `[u8]` (torn pixels at worst,
-            // which are only drawn, never interpreted).
-            unsafe {
-                std::ptr::copy_nonoverlapping(base.add(offset), out.as_mut_ptr(), row_bytes);
+            // `check_rect` proved that the row lies inside the geometry, which is the mapping's
+            // size; the copy checks it once more.
+            if !self.memory.map().copy_out(offset, out) {
+                return Err(FrameError::RectOutOfBounds {
+                    x: rect.x(),
+                    y: rect.y(),
+                    width: rect.width(),
+                    height: rect.height(),
+                });
             }
         }
         Ok(())
@@ -485,32 +364,21 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn writable_buffer_is_sealed_and_sized() -> Result<(), Error> {
-        let mut buffer = WritableBuffer::new(geometry(4, 3)?)?;
-        assert_eq!(buffer.pixels().len(), 48);
-        assert!(buffer.pixels().iter().all(|&b| b == 0));
-        buffer.pixels_mut()[0] = 7;
-        let seals = rustix::fs::fcntl_get_seals(buffer.fd())?;
-        assert!(seals.contains(REQUIRED_SEALS));
-        // The seals hold: the size can change neither way.
-        assert!(rustix::fs::ftruncate(buffer.fd(), 0).is_err());
-        assert!(rustix::fs::ftruncate(buffer.fd(), 4096).is_err());
-        // Every page is allocated before the buffer leaves the worker.
-        let stat = rustix::fs::fstat(buffer.fd())?;
-        assert!(stat.st_blocks as u64 * 512 >= 48);
-        Ok(())
+    fn pair(width: u32, height: u32) -> Result<(WritableBuffer, ReadOnlyBuffer), Error> {
+        let geometry = geometry(width, height)?;
+        let (reader, handle) = ReadOnlyBuffer::create(geometry)?;
+        Ok((WritableBuffer::receive(handle, geometry)?, reader))
     }
 
     #[test]
-    fn read_only_buffer_sees_the_writers_pixels() -> Result<(), Error> {
-        let g = geometry(4, 3)?;
-        let mut writer = WritableBuffer::new(g)?;
+    fn the_main_process_sees_the_worker_s_pixels() -> Result<(), Error> {
+        let (mut writer, reader) = pair(4, 3)?;
+        assert_eq!(writer.geometry(), reader.geometry());
+        assert_eq!(writer.pixels().len(), 48);
+        assert!(writer.pixels().iter().all(|byte| *byte == 0));
         for (i, byte) in writer.pixels_mut().iter_mut().enumerate() {
             *byte = i as u8;
         }
-        let fd = rustix::io::dup(writer.fd())?;
-        let reader = ReadOnlyBuffer::from_fd(fd, g)?;
         assert_eq!(reader.len(), 48);
         // Pixels (1,1) to (2,2): rows 1 and 2 (stride 16), bytes 4..12 of each row.
         let mut out = [0u8; 16];
@@ -530,10 +398,28 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_writes_while_the_main_process_reads_does_no_harm() -> Result<(), Error> {
+        let (mut writer, reader) = pair(256, 256)?;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<(), Error> {
+            scope.spawn(|| {
+                let mut value = 0_u8;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    value = value.wrapping_add(1);
+                    writer.pixels_mut().fill(value);
+                }
+            });
+            let all = reader.geometry().full_rect();
+            let mut out = vec![0; reader.len()];
+            let copied = (0..20).try_for_each(|_| reader.copy_rect(&all, &mut out));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(copied?)
+        })
+    }
+
+    #[test]
     fn copy_rect_checks_bounds_and_destination() -> Result<(), Error> {
-        let g = geometry(4, 3)?;
-        let writer = WritableBuffer::new(g)?;
-        let reader = ReadOnlyBuffer::from_fd(rustix::io::dup(writer.fd())?, g)?;
+        let (_writer, reader) = pair(4, 3)?;
         let mut out = [0u8; 4];
         assert!(matches!(
             reader.copy_rect(&rect(4, 0, 1, 1)?, &mut out),
@@ -551,154 +437,16 @@ mod tests {
     }
 
     #[test]
-    fn unsealed_memfd_is_refused() -> Result<(), Error> {
-        let fd = rustix::fs::memfd_create("test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
-        rustix::fs::ftruncate(&fd, 48)?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(fd, geometry(4, 3)?),
-            Err(Error::FdRejected(FdRejection::MissingSeals { .. }))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn partly_sealed_memfd_is_refused() -> Result<(), Error> {
-        let fd = rustix::fs::memfd_create("test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
-        rustix::fs::ftruncate(&fd, 48)?;
-        // Without F_SEAL_GROW the file could still grow; without F_SEAL_SEAL nothing stops a
-        // later change. Both seals are required, not just F_SEAL_SHRINK.
-        rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK)?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(fd, geometry(4, 3)?),
-            Err(Error::FdRejected(FdRejection::MissingSeals { .. }))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn memfd_without_sealing_support_is_refused() -> Result<(), Error> {
-        // Created without MFD_ALLOW_SEALING: it carries F_SEAL_SEAL and nothing else.
-        let fd = rustix::fs::memfd_create("test", MemfdFlags::CLOEXEC)?;
-        rustix::fs::ftruncate(&fd, 48)?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(fd, geometry(4, 3)?),
-            Err(Error::FdRejected(FdRejection::MissingSeals { .. }))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn wrongly_sized_memfd_is_refused() -> Result<(), Error> {
-        let writer = WritableBuffer::new(geometry(4, 3)?)?;
-        let fd = rustix::io::dup(writer.fd())?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(fd, geometry(4, 4)?),
-            Err(Error::FdRejected(FdRejection::WrongSize {
-                expected: 64,
-                actual: 48
-            }))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn non_files_are_refused() -> Result<(), Error> {
-        let (a, _b) = rustix::net::socketpair(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::CLOEXEC,
-            None,
-        )?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(a, geometry(1, 1)?),
-            Err(Error::FdRejected(FdRejection::NotARegularFile))
-        ));
-        let (read, _write) = std::io::pipe()?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(read.into(), geometry(1, 1)?),
-            Err(Error::FdRejected(FdRejection::NotARegularFile))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn regular_files_outside_shared_memory_are_refused() -> Result<(), Error> {
-        // A regular file on procfs: never shared memory, wherever the build runs (a file in the
-        // target folder would be on tmpfs when the target folder is).
-        let file = std::fs::File::open("/proc/self/status")?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(file.into(), geometry(1, 1)?),
-            Err(Error::FdRejected(FdRejection::NotSharedMemory))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn sparse_memfd_is_refused() -> Result<(), Error> {
-        // Sealed and of the right size, but no page allocated: every read would fault one in.
-        let fd = rustix::fs::memfd_create("test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
-        rustix::fs::ftruncate(&fd, 48)?;
-        rustix::fs::fcntl_add_seals(&fd, REQUIRED_SEALS)?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(fd, geometry(4, 3)?),
-            Err(Error::FdRejected(FdRejection::Sparse {
-                expected: 48,
-                allocated: 0
-            }))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn write_only_descriptor_is_refused() -> Result<(), Error> {
-        let writer = WritableBuffer::new(geometry(4, 3)?)?;
-        // The same memfd reopened write-only through /proc.
-        let path = format!(
-            "/proc/self/fd/{}",
-            std::os::fd::AsRawFd::as_raw_fd(&writer.fd())
-        );
-        let write_only = rustix::fs::open(
-            path.as_str(),
-            OFlags::WRONLY | OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(write_only, geometry(4, 3)?),
-            Err(Error::FdRejected(FdRejection::NotReadable))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn huge_page_memfd_is_refused() -> Result<(), Error> {
-        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::HUGETLB;
-        let Ok(fd) = rustix::fs::memfd_create("test", flags) else {
-            // This kernel offers no huge page memfds, so none can arrive either.
-            return Ok(());
-        };
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(fd, geometry(1, 1)?),
-            Err(Error::FdRejected(FdRejection::NotSharedMemory))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn plain_shared_memory_file_is_refused() -> Result<(), Error> {
-        // A file in /dev/shm is on tmpfs like a memfd, but cannot be sealed: it reports only
-        // F_SEAL_SEAL, so its size could change under a mapping.
-        let path = format!("/dev/shm/asya-connect-ipc-test-{}", std::process::id());
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        std::fs::remove_file(&path)?;
-        file.set_len(4)?;
-        assert!(matches!(
-            ReadOnlyBuffer::from_fd(file.into(), geometry(1, 1)?),
-            Err(Error::FdRejected(FdRejection::MissingSeals { .. }))
-        ));
+    fn a_trace_knows_its_buffer_and_when_it_is_gone() -> Result<(), Error> {
+        let (_writer, one) = pair(1, 1)?;
+        let (_writer, other) = pair(1, 1)?;
+        let trace = one.trace();
+        assert!(trace.is_of(&one) && trace.is_of(&one.clone()) && !trace.is_of(&other));
+        let upload = one.clone();
+        drop(one);
+        assert!(trace.is_alive());
+        drop(upload);
+        assert!(!trace.is_alive());
         Ok(())
     }
 }

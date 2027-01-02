@@ -1,11 +1,17 @@
 //! Both sides' bookkeeping of a session's framebuffers, and the hand-over protocol of
 //! ARCHITECTURE section 2.4 that it enforces.
 //!
-//! A buffer belongs to the worker until a [`crate::FromWorker::Damage`] hands it over, and to the
-//! main process until it sends [`crate::ToWorker::BufferReleased`]. The worker writes only into
-//! buffers it owns, replaces (on a resize) only buffers it owns, and hands over only a buffer it
-//! owns. The main process's [`FrameReceiver`] refuses a worker that breaks this; the worker's
-//! [`FrameSender`] cannot break it.
+//! **Who makes them.** The worker asks for two buffers of a size
+//! ([`crate::FromWorker::NeedBuffers`]), the main process makes them ([`BufferOrder`]) and sends
+//! both. At most one request is open, and while it is, the worker sends no frame. At most
+//! [`MAX_BUFFERS_ALIVE`] buffers of a session exist in the main process: two that are still being
+//! drawn from while a resize brings two new ones.
+//!
+//! **Who may write.** A buffer belongs to the worker until a [`crate::FromWorker::Damage`] hands it
+//! over, and to the main process until it sends [`crate::ToWorker::BufferReleased`]. The main
+//! process's [`FrameReceiver`] refuses a worker that breaks this; the worker's [`FrameSender`]
+//! cannot break it. New buffers all belong to the worker; an old one that the main process still
+//! holds then is simply let go of.
 //!
 //! The main process keeps one texture per session and uploads only the damaged rectangles of each
 //! frame into it. So a frame's buffer needs correct pixels only inside its own rectangles, and the
@@ -13,10 +19,101 @@
 //! worker keeps adding to the pending damage instead of queueing frames: intermediate frames are
 //! dropped, never queued without bound.
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use crate::bounded::BoundedVec;
 use crate::error::{Error, FrameError};
+use crate::handle::OwnedRaw;
 use crate::message::{BufferId, DamageRect, FromWorker, MAX_BUFFERS, MAX_DAMAGE_RECTS, ToWorker};
-use crate::shm::{BufferGeometry, ReadOnlyBuffer, WritableBuffer};
+use crate::shm::{BufferGeometry, BufferTrace, ReadOnlyBuffer, WritableBuffer};
+
+/// The most framebuffers of one session that exist in the main process at a time, those that
+/// were replaced and are still being uploaded included.
+pub const MAX_BUFFERS_ALIVE: usize = 2 * MAX_BUFFERS as usize;
+
+/// The traces of every buffer made for a session.
+#[derive(Debug, Clone, Default)]
+struct Census(Arc<Counted>);
+
+#[derive(Debug, Default)]
+struct Counted {
+    /// Held while buffers are made, which takes a while, so that two calls at once count each
+    /// other's. Only [`BufferOrder::make`] waits for it.
+    making: Mutex<()>,
+    /// Held for a moment only: the runtime's threads ask here too.
+    traces: Mutex<Vec<BufferTrace>>,
+}
+
+impl Census {
+    /// Makes both buffers of a request, if there may be two more.
+    fn make(&self, geometry: BufferGeometry) -> Result<Vec<(ReadOnlyBuffer, OwnedRaw)>, Error> {
+        let _making = self.0.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let alive = {
+            let mut traces = self.traces();
+            traces.retain(BufferTrace::is_alive);
+            traces.len()
+        };
+        if alive + usize::from(MAX_BUFFERS) > MAX_BUFFERS_ALIVE {
+            return Err(FrameError::TooManyAlive(alive).into());
+        }
+        let made: Vec<_> = BufferId::all()
+            .map(|_| ReadOnlyBuffer::create(geometry))
+            .collect::<Result<_, _>>()?;
+        self.traces()
+            .extend(made.iter().map(|(buffer, _)| buffer.trace()));
+        Ok(made)
+    }
+
+    fn traces(&self) -> MutexGuard<'_, Vec<BufferTrace>> {
+        self.0.traces.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn knows(&self, buffer: &ReadOnlyBuffer) -> bool {
+        self.traces().iter().any(|trace| trace.is_of(buffer))
+    }
+}
+
+/// The worker asked for two framebuffers ([`crate::WorkerEvent::NeedBuffers`]). Make them with
+/// [`make`](Self::make) and give them back to the endpoint with
+/// [`crate::AsyncMainEndpoint::give_buffers`].
+///
+/// The worker waits with its frames until then. Answer at most once for each frame the screen
+/// shows: a worker that asks again and again then costs no more than one that draws.
+#[derive(Debug)]
+pub struct BufferOrder {
+    geometry: BufferGeometry,
+    census: Census,
+}
+
+impl BufferOrder {
+    /// The size asked for: 1 to [`crate::MAX_DIMENSION`] pixels each way and at most
+    /// [`crate::MAX_BUFFER_BYTES`].
+    pub fn geometry(&self) -> BufferGeometry {
+        self.geometry
+    }
+
+    /// Makes the two buffers. Takes all of their memory from the system at once, up to 512 MiB, so
+    /// it belongs into `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Frame`] with [`FrameError::TooManyAlive`] while frames of earlier buffers are
+    /// still in use: call it again once they were dropped. [`Error::Io`] when the system has no
+    /// memory for them.
+    pub fn make(&self) -> Result<NewBuffers, Error> {
+        Ok(NewBuffers {
+            geometry: self.geometry,
+            made: self.census.make(self.geometry)?,
+        })
+    }
+}
+
+/// Two framebuffers that no worker has yet.
+#[derive(Debug)]
+pub struct NewBuffers {
+    geometry: BufferGeometry,
+    made: Vec<(ReadOnlyBuffer, OwnedRaw)>,
+}
 
 #[derive(Debug)]
 struct RecvSlot {
@@ -24,11 +121,13 @@ struct RecvSlot {
     held: bool,
 }
 
-/// The main process's side: at most [`MAX_BUFFERS`] buffers are mapped at any time, whatever the
-/// worker sends.
+/// The main process's side.
 #[derive(Debug, Default)]
 pub(crate) struct FrameReceiver {
     slots: [Option<RecvSlot>; MAX_BUFFERS as usize],
+    /// What the worker asked for and did not get yet.
+    asked: Option<BufferGeometry>,
+    census: Census,
 }
 
 /// A frame the main process holds: the buffer (kept mapped by this handle) and the rectangles to
@@ -70,27 +169,35 @@ impl FrameReceiver {
         &mut self.slots[usize::from(id.index())]
     }
 
-    /// Whether the worker may replace buffer `id` now: not while the main process holds it.
-    /// Checked before the new buffer is mapped, so a refused one is never mapped.
-    pub(crate) fn check_attach(&self, id: BufferId) -> Result<(), Error> {
-        let held = self.slots[usize::from(id.index())]
-            .as_ref()
-            .is_some_and(|slot| slot.held);
-        if held {
-            return Err(FrameError::BufferHeld(id.index()).into());
+    /// The worker asks for two buffers.
+    pub(crate) fn asked(&mut self, geometry: BufferGeometry) -> Result<BufferOrder, Error> {
+        if self.asked.is_some() {
+            return Err(FrameError::AlreadyAsked.into());
         }
-        Ok(())
+        self.asked = Some(geometry);
+        Ok(BufferOrder {
+            geometry,
+            census: self.census.clone(),
+        })
     }
 
-    /// Takes a buffer the worker sent, replacing the earlier buffer with the same id (its
-    /// mapping lives on while a clone of it does). Refused if the main process holds that buffer.
-    pub(crate) fn attach(&mut self, id: BufferId, buffer: ReadOnlyBuffer) -> Result<(), Error> {
-        self.check_attach(id)?;
-        *self.slot(id) = Some(RecvSlot {
-            buffer,
-            held: false,
-        });
-        Ok(())
+    /// Takes the buffers that were made for the open request in place of the old ones, and gives
+    /// the messages to send, each with its handle. A frame of an old buffer stays usable.
+    pub(crate) fn attach(&mut self, new: NewBuffers) -> Result<Vec<(ToWorker, OwnedRaw)>, Error> {
+        if self.asked != Some(new.geometry) {
+            return Err(FrameError::NotAsked.into());
+        }
+        self.asked = None;
+        let mut messages = Vec::with_capacity(new.made.len());
+        for (id, (buffer, handle)) in BufferId::all().zip(new.made) {
+            *self.slot(id) = Some(RecvSlot {
+                buffer,
+                held: false,
+            });
+            let geometry = new.geometry;
+            messages.push((ToWorker::Buffer { id, geometry }, handle));
+        }
+        Ok(messages)
     }
 
     /// Checks a frame: `id` is a buffer the worker owns, the rectangles are non-empty and each
@@ -101,6 +208,9 @@ impl FrameReceiver {
         id: BufferId,
         rects: BoundedVec<DamageRect, MAX_DAMAGE_RECTS>,
     ) -> Result<HeldFrame, Error> {
+        if self.asked.is_some() {
+            return Err(FrameError::AwaitingBuffers.into());
+        }
         let slot = self
             .slot(id)
             .as_mut()
@@ -123,13 +233,20 @@ impl FrameReceiver {
         })
     }
 
-    /// Hands a held frame back; returns the message to send. Refused for a frame that is not
-    /// this receiver's current held buffer.
-    pub(crate) fn release(&mut self, frame: HeldFrame) -> Result<ToWorker, Error> {
-        match self.slot(frame.id).as_mut() {
+    /// Hands a held frame back; returns the message to send, or `None` for a frame of a buffer
+    /// that was replaced meanwhile, which the worker does not have any more. Refused for a frame
+    /// that is not this session's.
+    pub(crate) fn release(&mut self, frame: HeldFrame) -> Result<Option<ToWorker>, Error> {
+        // In range: see `slot`. Taken by its field, as `census` is needed beside it.
+        match self.slots[usize::from(frame.id.index())].as_mut() {
             Some(slot) if slot.held && slot.buffer.same_mapping(&frame.buffer) => {
                 slot.held = false;
-                Ok(ToWorker::BufferReleased { buffer: frame.id })
+                Ok(Some(ToWorker::BufferReleased { buffer: frame.id }))
+            }
+            Some(slot)
+                if !slot.buffer.same_mapping(&frame.buffer) && self.census.knows(&frame.buffer) =>
+            {
+                Ok(None)
             }
             _ => Err(FrameError::BufferNotHeld(frame.id.index()).into()),
         }
@@ -140,17 +257,18 @@ impl FrameReceiver {
 struct SendSlot {
     buffer: WritableBuffer,
     held: bool,
-    /// Made for an earlier geometry; replaced when the main process releases it.
-    stale: bool,
-    /// Sent to the main process. A buffer is drawn into only once the main process has it.
-    announced: bool,
 }
 
 /// The worker's side: owns the session's buffers, hands out only a free one, and keeps the
 /// damage that is still to be sent.
 #[derive(Debug, Default)]
 pub(crate) struct FrameSender {
-    geometry: Option<BufferGeometry>,
+    /// The size of the remote screen now.
+    screen: Option<BufferGeometry>,
+    /// The open request.
+    asked: Option<BufferGeometry>,
+    /// What came for it so far.
+    arrived: [Option<WritableBuffer>; MAX_BUFFERS as usize],
     slots: [Option<SendSlot>; MAX_BUFFERS as usize],
     pending: Vec<DamageRect>,
 }
@@ -182,63 +300,65 @@ impl FrameTarget<'_> {
 }
 
 impl FrameSender {
-    fn slot(&mut self, id: BufferId) -> &mut Option<SendSlot> {
-        // In range: see `FrameReceiver::slot`.
-        &mut self.slots[usize::from(id.index())]
-    }
-
-    /// Sets the screen size: makes new buffers for the slots the worker owns now and marks the
-    /// held ones to be replaced when they come back. New buffers are to be sent
-    /// ([`unannounced`](Self::unannounced)). The whole screen becomes pending damage.
-    pub(crate) fn resize(&mut self, geometry: BufferGeometry) -> Result<(), Error> {
-        for id in BufferId::all() {
-            let slot = self.slot(id);
-            match slot {
-                Some(s) if s.held => s.stale = true,
-                _ => {
-                    *slot = Some(SendSlot {
-                        buffer: WritableBuffer::new(geometry)?,
-                        held: false,
-                        stale: false,
-                        announced: false,
-                    });
-                }
-            }
-        }
-        self.geometry = Some(geometry);
+    /// Sets the screen size; the whole screen becomes pending damage. Returns the request to send,
+    /// if one is to be sent now: not while another is open (the one for this size follows when that
+    /// is answered), and not for the size the buffers have.
+    pub(crate) fn resize(&mut self, geometry: BufferGeometry) -> Option<FromWorker> {
+        self.screen = Some(geometry);
         self.pending = vec![geometry.full_rect()];
-        Ok(())
+        self.next_request()
     }
 
-    /// The buffers made but not yet sent to the main process, in order.
-    pub(crate) fn unannounced(&self) -> Vec<BufferId> {
-        BufferId::all()
-            .filter(|&id| {
-                self.slots[usize::from(id.index())]
-                    .as_ref()
-                    .is_some_and(|slot| !slot.announced)
-            })
-            .collect()
+    /// The size of the buffers here. Both have the same.
+    fn buffers(&self) -> Option<BufferGeometry> {
+        self.slots
+            .iter()
+            .flatten()
+            .next()
+            .map(|slot| slot.buffer.geometry())
     }
 
-    /// Records that buffer `id` reached the main process.
-    pub(crate) fn mark_announced(&mut self, id: BufferId) {
-        if let Some(slot) = self.slot(id) {
-            slot.announced = true;
+    /// Opens a request if the buffers do not have the screen's size and none is open.
+    fn next_request(&mut self) -> Option<FromWorker> {
+        let geometry = self.screen?;
+        if self.asked.is_some() || self.buffers() == Some(geometry) {
+            return None;
         }
+        self.asked = Some(geometry);
+        Some(FromWorker::NeedBuffers { geometry })
     }
 
-    /// The buffer of `id`, to send.
-    pub(crate) fn buffer(&self, id: BufferId) -> Option<&WritableBuffer> {
-        self.slots[usize::from(id.index())]
-            .as_ref()
-            .map(|slot| &slot.buffer)
+    /// Takes one of the two buffers asked for. With the second both replace the old ones; then
+    /// this returns the next request, if the screen changed again meanwhile.
+    pub(crate) fn arrived(
+        &mut self,
+        id: BufferId,
+        geometry: BufferGeometry,
+        handle: OwnedRaw,
+    ) -> Result<Option<FromWorker>, Error> {
+        // In range: see `FrameReceiver::slot`.
+        let place = &mut self.arrived[usize::from(id.index())];
+        if self.asked != Some(geometry) || place.is_some() {
+            return Err(FrameError::NotAsked.into());
+        }
+        *place = Some(WritableBuffer::receive(handle, geometry)?);
+        if self.arrived.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        for (slot, buffer) in self.slots.iter_mut().zip(&mut self.arrived) {
+            *slot = buffer.take().map(|buffer| SendSlot {
+                buffer,
+                held: false,
+            });
+        }
+        self.asked = None;
+        Ok(self.next_request())
     }
 
     /// Records a changed area of the screen. Past [`MAX_DAMAGE_RECTS`] rectangles, all of them
     /// merge into their bounding box.
     pub(crate) fn add_damage(&mut self, rect: DamageRect) -> Result<(), Error> {
-        let geometry = self.geometry.ok_or(FrameError::NoBuffers)?;
+        let geometry = self.screen.ok_or(FrameError::NoBuffers)?;
         geometry.check_rect(&rect)?;
         if self.pending.len() < MAX_DAMAGE_RECTS {
             self.pending.push(rect);
@@ -249,48 +369,37 @@ impl FrameSender {
         Ok(())
     }
 
-    /// The main process handed `id` back. A buffer made for an earlier geometry is replaced
-    /// now, and the new one is to be sent ([`unannounced`](Self::unannounced)).
+    /// The main process handed `id` back.
     pub(crate) fn released(&mut self, id: BufferId) -> Result<(), Error> {
-        let geometry = self.geometry;
-        let slot = self
-            .slot(id)
+        // In range: see `FrameReceiver::slot`.
+        let slot = self.slots[usize::from(id.index())]
             .as_mut()
             .filter(|slot| slot.held)
             .ok_or(FrameError::BufferNotHeld(id.index()))?;
         slot.held = false;
-        if let (true, Some(geometry)) = (slot.stale, geometry) {
-            slot.buffer = WritableBuffer::new(geometry)?;
-            slot.stale = false;
-            slot.announced = false;
-        }
         Ok(())
     }
 
-    /// If there is pending damage and a free buffer the main process has: lets `draw` write the pending rectangles into
-    /// it, marks it held and returns the message that hands it over. `None` when there is
-    /// nothing to send or no free buffer (the damage stays pending for the next call).
+    /// If there is pending damage and a free buffer of the screen's size: lets `draw` write the
+    /// pending rectangles into it, marks it held and returns the message that hands it over. `None`
+    /// when there is nothing to send, no free buffer, or new ones are awaited (the damage stays
+    /// pending for the next call).
     pub(crate) fn present(
         &mut self,
         draw: impl FnOnce(FrameTarget<'_>),
     ) -> Result<Option<FromWorker>, Error> {
-        let Some(geometry) = self.geometry else {
-            return Ok(None);
-        };
-        if self.pending.is_empty() {
+        // With no request open the buffers have the screen's size.
+        if self.pending.is_empty() || self.asked.is_some() {
             return Ok(None);
         }
         let free = BufferId::all()
             .zip(self.slots.iter_mut())
-            .find_map(|(id, slot)| {
-                slot.as_mut()
-                    .filter(|slot| slot.announced && !slot.held && !slot.stale)
-                    .map(|slot| (id, slot))
-            });
+            .find_map(|(id, slot)| slot.as_mut().filter(|slot| !slot.held).map(|s| (id, s)));
         let Some((id, slot)) = free else {
             return Ok(None);
         };
         let pending = std::mem::take(&mut self.pending);
+        let geometry = slot.buffer.geometry();
         draw(FrameTarget {
             pixels: slot.buffer.pixels_mut(),
             geometry,
@@ -306,14 +415,13 @@ impl FrameSender {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::shm::PixelFormat;
 
-    fn pair(width: u32, height: u32) -> Result<(WritableBuffer, ReadOnlyBuffer), Error> {
-        let geometry = BufferGeometry::new(width, height, PixelFormat::Xrgb8888)?;
-        let writer = WritableBuffer::new(geometry)?;
-        let reader = ReadOnlyBuffer::from_fd(rustix::io::dup(writer.fd())?, geometry)?;
-        Ok((writer, reader))
+    fn geometry(width: u32, height: u32) -> Result<BufferGeometry, Error> {
+        Ok(BufferGeometry::new(width, height, PixelFormat::Xrgb8888)?)
     }
 
     fn id(index: u8) -> Result<BufferId, Error> {
@@ -332,28 +440,53 @@ mod tests {
 
     const WHOLE: (u32, u32, u32, u32) = (0, 0, 8, 4);
 
-    fn announce_all(sender: &mut FrameSender) {
-        for id in sender.unannounced() {
-            sender.mark_announced(id);
+    /// A receiver with two buffers of 8 by 4.
+    fn receiver() -> Result<FrameReceiver, Error> {
+        let mut frames = FrameReceiver::default();
+        let order = frames.asked(geometry(8, 4)?)?;
+        frames.attach(order.make()?)?;
+        Ok(frames)
+    }
+
+    /// Answers a request of `sender` through `receiver`; the next request, if one follows.
+    fn answer(
+        sender: &mut FrameSender,
+        receiver: &mut FrameReceiver,
+        request: Option<FromWorker>,
+    ) -> Result<Option<FromWorker>, Error> {
+        let Some(FromWorker::NeedBuffers { geometry }) = request else {
+            return Err(FrameError::NotAsked.into());
+        };
+        let new = receiver.asked(geometry)?.make()?;
+        let mut next = None;
+        for (message, handle) in receiver.attach(new)? {
+            let ToWorker::Buffer { id, geometry } = message else {
+                return Err(Error::Closed);
+            };
+            next = sender.arrived(id, geometry, handle)?;
+        }
+        Ok(next)
+    }
+
+    fn damage_of(message: Option<FromWorker>) -> Option<(BufferId, Vec<DamageRect>)> {
+        match message {
+            Some(FromWorker::Damage { buffer, rects }) => Some((buffer, rects.into_inner())),
+            _ => None,
         }
     }
 
     #[test]
     fn the_hand_over_cycle() -> Result<(), Error> {
-        let mut frames = FrameReceiver::default();
-        let (_w0, r0) = pair(8, 4)?;
-        let (_w1, r1) = pair(8, 4)?;
-        frames.attach(id(0)?, r0)?;
-        frames.attach(id(1)?, r1)?;
+        let mut frames = receiver()?;
         let first = frames.damage(id(0)?, rects(&[WHOLE])?)?;
         assert_eq!(first.buffer().len(), 128);
         let second = frames.damage(id(1)?, rects(&[WHOLE])?)?;
         assert_eq!(
             frames.release(first)?,
-            ToWorker::BufferReleased { buffer: id(0)? }
+            Some(ToWorker::BufferReleased { buffer: id(0)? })
         );
         frames.damage(id(0)?, rects(&[WHOLE])?)?;
-        frames.release(second)?;
+        assert!(frames.release(second)?.is_some());
         Ok(())
     }
 
@@ -364,8 +497,7 @@ mod tests {
             frames.damage(id(0)?, rects(&[WHOLE])?),
             Err(Error::Frame(FrameError::UnknownBuffer(0)))
         ));
-        let (_w0, r0) = pair(8, 4)?;
-        frames.attach(id(0)?, r0)?;
+        let mut frames = receiver()?;
         assert!(matches!(
             frames.damage(id(0)?, rects(&[])?),
             Err(Error::Frame(FrameError::EmptyDamage))
@@ -380,23 +512,39 @@ mod tests {
             frames.damage(id(0)?, rects(&[WHOLE])?),
             Err(Error::Frame(FrameError::BufferHeld(0)))
         ));
-        let (_w, replacement) = pair(16, 8)?;
-        assert!(matches!(
-            frames.attach(id(0)?, replacement),
-            Err(Error::Frame(FrameError::BufferHeld(0)))
-        ));
         frames.release(held)?;
+        // One request at a time, and no frame while it is open.
+        let order = frames.asked(geometry(16, 8)?)?;
+        assert!(matches!(
+            frames.asked(geometry(16, 8)?),
+            Err(Error::Frame(FrameError::AlreadyAsked))
+        ));
+        assert!(matches!(
+            frames.damage(id(0)?, rects(&[WHOLE])?),
+            Err(Error::Frame(FrameError::AwaitingBuffers))
+        ));
+        frames.attach(order.make()?)?;
+        frames.damage(id(0)?, rects(&[WHOLE])?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn buffers_nobody_asked_for_are_not_attached() -> Result<(), Error> {
+        let mut frames = FrameReceiver::default();
+        let order = frames.asked(geometry(8, 4)?)?;
+        let (one, two) = (order.make()?, order.make()?);
+        frames.attach(one)?;
+        assert!(matches!(
+            frames.attach(two),
+            Err(Error::Frame(FrameError::NotAsked))
+        ));
         Ok(())
     }
 
     #[test]
     fn a_frame_of_another_receiver_is_not_released_here() -> Result<(), Error> {
-        let mut ours = FrameReceiver::default();
-        let mut theirs = FrameReceiver::default();
-        let (_w0, r0) = pair(8, 4)?;
-        let (_w1, r1) = pair(8, 4)?;
-        ours.attach(id(0)?, r0)?;
-        theirs.attach(id(0)?, r1)?;
+        let mut ours = receiver()?;
+        let mut theirs = receiver()?;
         let _held = ours.damage(id(0)?, rects(&[WHOLE])?)?;
         let foreign = theirs.damage(id(0)?, rects(&[WHOLE])?)?;
         assert!(matches!(
@@ -407,51 +555,74 @@ mod tests {
     }
 
     #[test]
-    fn an_old_mapping_outlives_its_replacement() -> Result<(), Error> {
-        let mut frames = FrameReceiver::default();
-        let (mut w0, r0) = pair(8, 4)?;
-        w0.pixels_mut().fill(0x11);
-        frames.attach(id(0)?, r0)?;
-        let frame = frames.damage(id(0)?, rects(&[WHOLE])?)?;
-        let upload = frame.buffer().clone();
-        frames.release(frame)?;
-        // The worker resizes: buffer 0 is replaced and its writer dropped.
-        drop(w0);
-        let (_w, bigger) = pair(16, 8)?;
-        frames.attach(id(0)?, bigger)?;
+    fn an_old_frame_outlives_its_replacement_and_its_release_says_nothing() -> Result<(), Error> {
+        let (mut sender, mut frames) = (FrameSender::default(), FrameReceiver::default());
+        let request = sender.resize(geometry(8, 4)?);
+        answer(&mut sender, &mut frames, request)?;
+        let drawn = sender.present(|mut target| target.pixels_mut().fill(0x11))?;
+        let (buffer, rects) = damage_of(drawn).ok_or(Error::Closed)?;
+        let frame = frames.damage(buffer, BoundedVec::new(rects)?)?;
+        let request = sender.resize(geometry(16, 8)?);
+        answer(&mut sender, &mut frames, request)?;
         // The upload still running reads the old pages.
         let mut pixel = [0u8; 4];
         let corner = DamageRect::new(7, 3, 1, 1).ok_or(Error::Frame(FrameError::EmptyDamage))?;
-        upload.copy_rect(&corner, &mut pixel)?;
+        frame.buffer().copy_rect(&corner, &mut pixel)?;
         assert_eq!(pixel, [0x11; 4]);
+        assert!(frames.release(frame)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_worker_that_asks_without_end_gets_no_more_than_four() -> Result<(), Error> {
+        let mut frames = FrameReceiver::default();
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            let order = frames.asked(geometry(8, 4)?)?;
+            frames.attach(order.make()?)?;
+            for index in 0..MAX_BUFFERS {
+                kept.push(frames.damage(id(index)?, rects(&[WHOLE])?)?);
+            }
+        }
+        // Two are on the screen still, two are the session's: no more until some are let go.
+        let order = frames.asked(geometry(8, 4)?)?;
+        assert!(matches!(
+            order.make(),
+            Err(Error::Frame(FrameError::TooManyAlive(MAX_BUFFERS_ALIVE)))
+        ));
+        kept.truncate(2);
+        assert!(order.make().is_err());
+        kept.clear();
+        // The session's own two are replaced by these.
+        let new = order.make()?;
+        assert!(order.make().is_err());
+        frames.attach(new)?;
         Ok(())
     }
 
     #[test]
     fn the_sender_hands_out_only_free_buffers_and_keeps_damage() -> Result<(), Error> {
-        let mut sender = FrameSender::default();
+        let (mut sender, mut frames) = (FrameSender::default(), FrameReceiver::default());
+        let dot = DamageRect::new(1, 1, 1, 1).ok_or(Error::Closed)?;
         assert!(matches!(
-            sender.add_damage(DamageRect::new(0, 0, 1, 1).ok_or(Error::Closed)?),
+            sender.add_damage(dot),
             Err(Error::Frame(FrameError::NoBuffers))
         ));
-        let geometry = BufferGeometry::new(8, 4, PixelFormat::Xrgb8888)?;
-        sender.resize(geometry)?;
-        assert_eq!(sender.unannounced(), vec![id(0)?, id(1)?]);
-        // Nothing is drawn into a buffer the main process does not have yet.
+        let screen = geometry(8, 4)?;
+        let request = sender.resize(screen);
+        // Nothing is drawn before the buffers came.
         assert!(sender.present(|_| {})?.is_none());
-        announce_all(&mut sender);
+        assert!(answer(&mut sender, &mut frames, request)?.is_none());
         // The first frame is the whole screen.
         let mut seen = Vec::new();
         let first = sender.present(|target| seen = target.rects().to_vec())?;
-        assert_eq!(seen, vec![geometry.full_rect()]);
-        assert!(matches!(first, Some(FromWorker::Damage { buffer, .. }) if buffer == id(0)?));
+        assert_eq!(seen, vec![screen.full_rect()]);
+        assert_eq!(damage_of(first).map(|(buffer, _)| buffer), Some(id(0)?));
         // Nothing pending: no frame.
         assert!(sender.present(|_| {})?.is_none());
-        let dot = DamageRect::new(1, 1, 1, 1).ok_or(Error::Closed)?;
         sender.add_damage(dot)?;
-        assert!(
-            matches!(sender.present(|_| {})?, Some(FromWorker::Damage { buffer, .. }) if buffer == id(1)?)
-        );
+        let second = damage_of(sender.present(|_| {})?);
+        assert_eq!(second, Some((id(1)?, vec![dot])));
         // Both held: the next damage waits, and gathers.
         let other = DamageRect::new(5, 2, 2, 2).ok_or(Error::Closed)?;
         sender.add_damage(dot)?;
@@ -460,11 +631,8 @@ mod tests {
         assert!(sender.present(|_| drew = true)?.is_none());
         assert!(!drew);
         sender.released(id(0)?)?;
-        assert!(sender.unannounced().is_empty());
-        let mut seen = Vec::new();
-        let next = sender.present(|target| seen = target.rects().to_vec())?;
-        assert_eq!(seen, vec![dot, other]);
-        assert!(matches!(next, Some(FromWorker::Damage { buffer, .. }) if buffer == id(0)?));
+        let next = damage_of(sender.present(|_| {})?);
+        assert_eq!(next, Some((id(0)?, vec![dot, other])));
         // A release of a buffer the main process does not hold is refused.
         assert!(sender.released(id(0)?).is_ok());
         assert!(matches!(
@@ -476,41 +644,143 @@ mod tests {
 
     #[test]
     fn damage_beyond_the_limit_merges() -> Result<(), Error> {
-        let mut sender = FrameSender::default();
-        sender.resize(BufferGeometry::new(1000, 10, PixelFormat::Xrgb8888)?)?;
-        announce_all(&mut sender);
+        let (mut sender, mut frames) = (FrameSender::default(), FrameReceiver::default());
+        let request = sender.resize(geometry(1000, 10)?);
+        answer(&mut sender, &mut frames, request)?;
         sender.present(|_| {})?;
         for x in 0..=MAX_DAMAGE_RECTS as u32 {
             sender.add_damage(DamageRect::new(x, 0, 1, 1).ok_or(Error::Closed)?)?;
         }
-        let mut seen = Vec::new();
-        sender.present(|target| seen = target.rects().to_vec())?;
-        assert_eq!(
-            seen,
-            vec![DamageRect::new(0, 0, MAX_DAMAGE_RECTS as u32 + 1, 1).ok_or(Error::Closed)?]
-        );
+        let merged = DamageRect::new(0, 0, MAX_DAMAGE_RECTS as u32 + 1, 1).ok_or(Error::Closed)?;
+        let sent = damage_of(sender.present(|_| {})?);
+        assert_eq!(sent.map(|(_, rects)| rects), Some(vec![merged]));
         Ok(())
     }
 
     #[test]
-    fn a_resize_replaces_held_buffers_when_they_return() -> Result<(), Error> {
-        let mut sender = FrameSender::default();
-        sender.resize(BufferGeometry::new(8, 4, PixelFormat::Xrgb8888)?)?;
-        announce_all(&mut sender);
-        sender.present(|_| {})?;
-        let bigger = BufferGeometry::new(16, 8, PixelFormat::Xrgb8888)?;
-        // Buffer 0 is held: only buffer 1 is replaced now.
-        sender.resize(bigger)?;
-        assert_eq!(sender.unannounced(), vec![id(1)?]);
-        announce_all(&mut sender);
+    fn a_screen_that_changes_while_buffers_are_awaited_is_asked_for_after_them() -> Result<(), Error>
+    {
+        let (mut sender, mut frames) = (FrameSender::default(), FrameReceiver::default());
+        let (small, middle, large) = (geometry(8, 4)?, geometry(9, 4)?, geometry(16, 8)?);
+        let request = sender.resize(small);
+        // Two more changes: nothing is sent, and only the last one counts.
+        assert!(sender.resize(middle).is_none());
+        assert!(sender.resize(large).is_none());
+        let next = answer(&mut sender, &mut frames, request)?;
+        assert_eq!(next, Some(FromWorker::NeedBuffers { geometry: large }));
+        assert!(sender.present(|_| {})?.is_none());
+        assert!(answer(&mut sender, &mut frames, next)?.is_none());
         let mut size = 0;
         let frame = sender.present(|mut target| size = target.pixels_mut().len())?;
-        assert!(matches!(frame, Some(FromWorker::Damage { buffer, .. }) if buffer == id(1)?));
-        assert_eq!(size, bigger.byte_len());
-        // Buffer 0 comes back and is replaced at the new size, to be sent before it is used.
-        sender.released(id(0)?)?;
-        assert_eq!(sender.unannounced(), vec![id(0)?]);
-        assert_eq!(sender.buffer(id(0)?).map(|b| b.geometry()), Some(bigger));
+        assert_eq!(size, large.byte_len());
+        assert_eq!(
+            damage_of(frame).map(|(_, rects)| rects),
+            Some(vec![large.full_rect()])
+        );
+        // The size the buffers have needs no new ones; the whole screen is sent again.
+        assert!(sender.resize(large).is_none());
+        assert!(sender.present(|_| {})?.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn a_worker_takes_only_the_buffers_it_asked_for() -> Result<(), Error> {
+        let screen = geometry(8, 4)?;
+        let handle = |geometry| ReadOnlyBuffer::create(geometry).map(|(_, handle)| handle);
+        let mut sender = FrameSender::default();
+        let not_asked = |result| matches!(result, Err(Error::Frame(FrameError::NotAsked)));
+        assert!(not_asked(sender.arrived(id(0)?, screen, handle(screen)?)));
+        sender.resize(screen);
+        let other = geometry(4, 8)?;
+        assert!(not_asked(sender.arrived(id(0)?, other, handle(other)?)));
+        assert!(sender.arrived(id(0)?, screen, handle(screen)?)?.is_none());
+        assert!(not_asked(sender.arrived(id(0)?, screen, handle(screen)?)));
+        sender.arrived(id(1)?, screen, handle(screen)?)?;
+        assert!(sender.present(|_| {})?.is_some());
+        Ok(())
+    }
+
+    /// What may happen to a session's frames.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Resize(u32),
+        Damage,
+        Present,
+        Answer,
+        Release,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (1u32..5).prop_map(Step::Resize),
+            Just(Step::Damage),
+            Just(Step::Present),
+            Just(Step::Answer),
+            Just(Step::Release),
+        ]
+    }
+
+    /// Runs both sides against each other, with every message delivered late and in order.
+    fn run(steps: Vec<Step>) -> Result<(), Error> {
+        let (mut sender, mut receiver) = (FrameSender::default(), FrameReceiver::default());
+        let mut orders: Vec<BufferOrder> = Vec::new();
+        let mut frames: Vec<HeldFrame> = Vec::new();
+        for step in steps {
+            let message = match step {
+                Step::Resize(side) => sender.resize(geometry(side, side)?),
+                Step::Damage => {
+                    if let Some(screen) = sender.screen {
+                        sender.add_damage(screen.full_rect())?;
+                    }
+                    None
+                }
+                Step::Present => sender.present(|_| {})?,
+                Step::Answer => {
+                    let Some(order) = orders.pop() else { continue };
+                    let new = match order.make() {
+                        Ok(new) => new,
+                        Err(Error::Frame(FrameError::TooManyAlive(_))) => {
+                            orders.push(order);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let mut next = None;
+                    for (message, handle) in receiver.attach(new)? {
+                        if let ToWorker::Buffer { id, geometry } = message {
+                            next = sender.arrived(id, geometry, handle)?;
+                        }
+                    }
+                    next
+                }
+                Step::Release => {
+                    if let Some(frame) = frames.pop()
+                        && let Some(ToWorker::BufferReleased { buffer }) =
+                            receiver.release(frame)?
+                    {
+                        sender.released(buffer)?;
+                    }
+                    None
+                }
+            };
+            // What an honest worker sends is never refused.
+            match message {
+                Some(FromWorker::NeedBuffers { geometry }) => {
+                    orders.push(receiver.asked(geometry)?)
+                }
+                Some(FromWorker::Damage { buffer, rects }) => {
+                    frames.push(receiver.damage(buffer, rects)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn an_honest_worker_is_never_refused(steps in proptest::collection::vec(step(), 1..60)) {
+            run(steps).map_err(|error| TestCaseError::fail(error.to_string()))?;
+        }
     }
 }

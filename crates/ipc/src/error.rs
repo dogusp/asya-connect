@@ -5,12 +5,14 @@
 
 use std::io;
 
+use crate::framed::FramingError;
+
 /// Everything that can go wrong on a channel, in a message or with a shared buffer.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The other side closed its end: every packet it sent has been received (nothing is left
-    /// queued) and the kernel reports the end of the stream (`POLLRDHUP`), or a send found the
-    /// other end gone.
+    /// The other side closed its end: everything it sent has been received, or a send found the
+    /// other end gone. After a send says so, messages of the other side may still be waiting
+    /// (its last one says why it went): receive until this comes from a receive.
     #[error("the other side closed the channel")]
     Closed,
 
@@ -29,7 +31,7 @@ pub enum Error {
     #[error("the other side did not answer in time")]
     Timeout,
 
-    /// A system call on the channel or on a descriptor failed.
+    /// A system call on the channel, on a handle or for shared memory failed.
     #[error("system call failed")]
     Io(#[from] io::Error),
 
@@ -50,24 +52,32 @@ pub enum Error {
         max: usize,
     },
 
-    /// A received packet carried more descriptors than [`crate::MAX_FDS_PER_PACKET`], so the
-    /// kernel cut its control data (`MSG_CTRUNC`). The descriptors that did arrive were closed.
-    #[error("a received packet carried more file descriptors than allowed")]
+    /// A received packet carried more handles than [`crate::MAX_HANDLES_PER_PACKET`], so the
+    /// kernel cut them off (`MSG_CTRUNC`, Linux). Those that did arrive were closed.
+    #[error("a received packet carried more handles than allowed")]
     ControlTruncated,
 
-    /// More descriptors were given to send than one packet may carry.
-    #[error("{count} file descriptors cannot be sent in one packet (at most {max})")]
-    TooManyFds {
-        /// The number of descriptors given.
+    /// What came is not a frame (macOS, Windows). The channel is not read again.
+    #[error("the channel is broken")]
+    Framing(#[from] FramingError),
+
+    /// A worker sent a handle. Handles go to workers only; the main process takes none.
+    #[error("the worker sent a handle")]
+    HandleFromWorker,
+
+    /// More handles were given to send than one packet may carry.
+    #[error("{count} handles cannot be sent in one packet (at most {max})")]
+    TooManyHandles {
+        /// The number of handles given.
         count: usize,
         /// The most one packet may carry.
         max: usize,
     },
 
-    /// A message arrived with, or was to be sent with, a different number of descriptors than its
-    /// type carries. Received descriptors were closed.
-    #[error("message {message} carries {expected} file descriptors, not {actual}")]
-    FdCount {
+    /// A message arrived with, or was to be sent with, a different number of handles than its
+    /// type carries. Received handles were closed.
+    #[error("message {message} carries {expected} handles, not {actual}")]
+    HandleCount {
         /// The message's variant name.
         message: &'static str,
         /// What the message type carries.
@@ -75,6 +85,15 @@ pub enum Error {
         /// What came with it.
         actual: usize,
     },
+
+    /// A handle is to be sent and the channel was not told whom it goes to
+    /// ([`crate::Channel::bind_peer`], Windows).
+    #[error("the channel does not know the process its handles go to")]
+    NoPeer,
+
+    /// The channel this process was started with was taken before ([`crate::Channel::take`]).
+    #[error("the channel was taken already")]
+    AlreadyTaken,
 
     /// The bytes of a received packet are not a valid message.
     #[error("malformed message")]
@@ -111,12 +130,24 @@ pub enum Error {
         actual: &'static str,
     },
 
-    /// A received file descriptor is not what its message says it is.
-    #[error("file descriptor refused")]
-    FdRejected(#[from] FdRejection),
+    /// A received handle is not what its message says it is.
+    #[error("handle refused")]
+    HandleRejected(#[from] HandleRejection),
 
-    /// The main process tried to send something that needs a running session (a socket, a
-    /// released buffer) before the worker reported it is ready, or after it stopped.
+    /// A connection that was handed over was lost on the way: the server ended it after it was
+    /// made and before the worker looked at it. Nothing is wrong with the handle.
+    #[error("the connection was lost before it was taken over")]
+    ConnectionLost(#[source] io::Error),
+
+    /// A connection with this number was handed over already and the worker did not take it yet.
+    #[error("connection {id} is on its way already")]
+    StreamInUse {
+        /// The number.
+        id: u32,
+    },
+
+    /// The main process tried to send something that needs a running session (a connection, a
+    /// framebuffer) before the worker reported it is ready, or after it stopped.
     #[error("cannot send {message} while the worker is not running its session")]
     NotRunning {
         /// The message that was not sent.
@@ -139,12 +170,15 @@ pub enum Error {
     /// A value is longer than its bounded type allows.
     #[error("value too long")]
     TooLong(#[from] LengthError),
-}
 
-impl From<rustix::io::Errno> for Error {
-    fn from(errno: rustix::io::Errno) -> Self {
-        Error::Io(errno.into())
-    }
+    /// A secret is empty, or larger than its memory or its message allows.
+    #[error("a secret of {len} bytes (1 to {max} allowed)")]
+    SecretSize {
+        /// The size given or stated.
+        len: usize,
+        /// The most allowed.
+        max: usize,
+    },
 }
 
 /// The reason a `postcard` encoding or decoding failed. Opaque so that the codec stays an
@@ -153,78 +187,50 @@ impl From<rustix::io::Errno> for Error {
 #[error("{0}")]
 pub struct CodecError(pub(crate) postcard::Error);
 
-/// Why a received file descriptor was refused. The descriptor itself is closed.
+/// Why a received handle was refused. The handle itself is closed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum FdRejection {
+pub enum HandleRejection {
+    /// A worker's channel was expected and this is something else, or nothing.
+    #[error("not a channel")]
+    NotAChannel,
+    /// A number that names no open handle (Windows).
+    #[error("not a handle")]
+    NotAHandle,
+    /// A connection comes as another number of handles.
+    #[error("a connection is {expected} handles, not {actual}")]
+    WrongCount {
+        /// How many a connection is on this system.
+        expected: usize,
+        /// How many were given.
+        actual: usize,
+    },
     /// A socket was expected and this is another kind of file.
     #[error("not a socket")]
     NotASocket,
+    /// A pipe was expected and this is another kind of file (Windows).
+    #[error("not a pipe")]
+    NotAPipe,
     /// The socket is of the wrong address family.
     #[error("wrong socket address family")]
     WrongSocketFamily,
     /// The socket is of the wrong type (stream, datagram, sequenced packets).
     #[error("wrong socket type")]
     WrongSocketType,
-    /// The socket is not TCP (for example SCTP or MPTCP over a stream socket).
-    #[error("socket is not TCP")]
-    WrongSocketProtocol,
-    /// A connected socket was expected and this one is listening.
-    #[error("socket is listening, not connected")]
-    ListeningSocket,
-    /// A connected socket was expected and this one has no peer.
+    /// A connected socket was expected and this one has no peer: it was never connected, or it
+    /// is listening.
     #[error("socket is not connected")]
     NotConnected,
-    /// The descriptor is not open for reading.
-    #[error("descriptor is not open for reading")]
-    NotReadable,
-    /// A shared buffer was expected and this is not a regular file.
-    #[error("not a regular file")]
-    NotARegularFile,
-    /// A shared buffer was expected and this file does not live in shared memory (`memfd`). Huge
-    /// page memfds are refused too: reading them can raise `SIGBUS` when huge pages run out.
-    #[error("not a shared-memory file")]
-    NotSharedMemory,
-    /// The buffer is not sealed against shrinking, growing and further sealing.
-    #[error("buffer is missing seals (has {present:#x})")]
-    MissingSeals {
-        /// The seals the file has (`F_GET_SEALS`).
-        present: u32,
-    },
-    /// The buffer has fewer allocated bytes than its size, so it has holes. Reading a hole makes
-    /// the kernel allocate a page at that moment, which can fail (`SIGBUS` under strict
-    /// overcommit); the worker allocates every page before it sends a buffer. The count alone
-    /// cannot prove there is no hole (blocks past the end count too); the worker's sandbox,
-    /// which allows `fallocate` only with mode 0, closes that gap.
-    #[error("buffer has {allocated} of {expected} bytes allocated")]
-    Sparse {
-        /// The bytes the buffer needs.
-        expected: u64,
-        /// The bytes allocated (`st_blocks` × 512).
-        allocated: u64,
-    },
-    /// The buffer's size differs from the size its message states.
-    #[error("buffer is {actual} bytes, its message says {expected}")]
+    /// Shared memory was expected and this is another kind of file.
+    #[error("not shared memory")]
+    NotMemory,
+    /// The memory's size differs from the size its message states.
+    #[error("memory of {actual} bytes, its message says {expected}")]
     WrongSize {
-        /// The size the geometry gives.
+        /// The size the message gives.
         expected: u64,
-        /// The size of the file.
+        /// The size it has.
         actual: u64,
     },
-    /// A secret's file is larger than its message allows.
-    #[error("secret file is {actual} bytes, at most {max} allowed")]
-    TooLarge {
-        /// The most the receiver takes.
-        max: u64,
-        /// The size of the file.
-        actual: u64,
-    },
-    /// A listening socket was expected and this one is not listening.
-    #[error("socket is not listening")]
-    NotListening,
-    /// A listening socket was expected on this computer's loopback address and this one is
-    /// bound elsewhere.
-    #[error("socket is not bound to the loopback address")]
-    NotLoopback,
 }
 
 /// Why a buffer geometry was refused.
@@ -251,12 +257,24 @@ pub enum GeometryError {
 /// Why a framebuffer message breaks the hand-over protocol of ARCHITECTURE section 2.4.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
-    /// Damage names a buffer the worker never sent.
+    /// Damage names a buffer the worker was never given.
     #[error("buffer {0} is unknown")]
     UnknownBuffer(u8),
-    /// The worker replaced or damaged a buffer the main process still holds.
+    /// The worker damaged a buffer the main process still holds.
     #[error("buffer {0} is held by the main process")]
     BufferHeld(u8),
+    /// The worker asked for framebuffers while an earlier request was open.
+    #[error("framebuffers were asked for twice")]
+    AlreadyAsked,
+    /// The worker sent a frame after it asked for other framebuffers and before it got them.
+    #[error("a frame between asking for framebuffers and getting them")]
+    AwaitingBuffers,
+    /// Framebuffers came that were not asked for, or of another size.
+    #[error("framebuffers that were not asked for")]
+    NotAsked,
+    /// Too many older framebuffers are still in use; ask again once they are let go.
+    #[error("{0} framebuffers are still in use")]
+    TooManyAlive(usize),
     /// The main process released a buffer it does not hold.
     #[error("buffer {0} is not held by the main process")]
     BufferNotHeld(u8),

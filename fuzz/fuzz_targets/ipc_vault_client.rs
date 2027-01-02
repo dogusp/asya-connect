@@ -1,5 +1,5 @@
 //! Decodes arbitrary bytes as the vault-client helper's messages and answers: what a
-//! compromised helper controls (`FromVaultClient`, the answer in its `memfd`), and what the
+//! compromised helper controls (`FromVaultClient`, the answer it writes), and what the
 //! helper reads from the main process (`ToVaultClient`). Never a panic; a message that decodes
 //! encodes back to the same message within one packet; an answer that decodes encodes to bytes
 //! that decode to the same encoding, within the answer bound.
@@ -11,7 +11,7 @@
 use asya_connect_ipc::vault::{
     FromVaultClient, MAX_ANSWER_BYTES, Operation, ToVaultClient, VaultAnswer,
 };
-use asya_connect_ipc::{HelperMessage, MAX_PACKET_BYTES};
+use asya_connect_ipc::{HelperMessage, MAX_HANDLES_PER_PACKET, MAX_PACKET_BYTES};
 use libfuzzer_sys::fuzz_target;
 
 fn message<M: HelperMessage + PartialEq + std::fmt::Debug>(bytes: &[u8]) {
@@ -33,13 +33,7 @@ fuzz_target!(|input: &[u8]| {
         1 => {
             message::<ToVaultClient>(bytes);
             if let Ok(ToVaultClient::Request(request)) = ToVaultClient::decode(bytes) {
-                // The descriptor layout of any request that decodes is consistent.
-                let layout = request.fd_layout();
-                assert_eq!(layout.socket, 0);
-                let count = request.fd_count();
-                assert!(layout.listeners.end <= count);
-                assert!(layout.credential.is_none_or(|i| i < count));
-                assert!(layout.ca_file.is_none_or(|i| i < count));
+                assert!((1..=MAX_HANDLES_PER_PACKET).contains(&request.handle_count()));
             }
         }
         _ => {

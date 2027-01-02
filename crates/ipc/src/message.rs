@@ -16,18 +16,21 @@
 //! encodings, so this is harmless; the decoded value is what counts, and re-encoding it gives the
 //! shortest form (the fuzz targets check this).
 //!
-//! # File descriptors
+//! # Handles
 //!
-//! Descriptors travel next to the encoded bytes, not inside them. Each variant states how many it
-//! carries ([`ToWorker::fd_count`], [`FromWorker::fd_count`]); a packet with any other number is
-//! refused and its descriptors are closed.
+//! Handles travel next to the encoded bytes, not inside them, and only to a worker. Each variant of
+//! [`ToWorker`] states how many it carries ([`ToWorker::handle_count`]); a packet with any other
+//! number is refused and its handles are closed. No message of a worker carries one: the channel
+//! itself refuses it.
 
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_PACKET_BYTES;
 use crate::bounded::{BoundedString, BoundedVec};
 use crate::error::{CodecError, Error};
+use crate::folder::{FolderAnswer, FolderRequest, FolderResult};
 use crate::shm::{BufferGeometry, MAX_DIMENSION};
+use crate::stream::StreamHandles;
 
 /// How many framebuffers a session has: the worker writes one while the main process draws the
 /// other (ARCHITECTURE section 2.4). [`BufferId`] is below this.
@@ -56,10 +59,11 @@ pub enum ToWorker {
     },
     /// End the session and exit.
     Shutdown,
-    /// A socket the broker connected for the worker. Carries one descriptor: a connected TCP
-    /// socket (ARCHITECTURE section 2.2; the worker opens no connections of its own).
-    ConnectedSocket {
-        /// Names the socket, for when a session asks for more than one.
+    /// A connection the broker made for the worker, which makes none of its own. Carries the
+    /// connection's handles ([`StreamHandles::COUNT`]). The worker answers
+    /// [`FromWorker::Took`] as soon as it has them.
+    Stream {
+        /// Names the connection.
         id: SocketId,
     },
     /// The main process is done with a framebuffer; the worker may write into it again.
@@ -67,6 +71,39 @@ pub enum ToWorker {
         /// The buffer handed back.
         buffer: BufferId,
     },
+    /// Why a connection is about to end, where the worker cannot see it itself: on Windows, sent
+    /// before the pipe ends. The worker hears of an end that is not [`StreamEnd::Closed`] first
+    /// from here or first from the pipe.
+    StreamEnded {
+        /// The connection.
+        id: SocketId,
+        /// Why.
+        why: StreamEnd,
+    },
+    /// One of the two framebuffers the worker asked for ([`FromWorker::NeedBuffers`]). Carries
+    /// one handle: shared memory of `geometry`'s size. It replaces the buffer with this id.
+    Buffer {
+        /// Which of the session's buffers this is.
+        id: BufferId,
+        /// Its size and pixel format, as asked for.
+        geometry: BufferGeometry,
+    },
+    /// The answer to a [`FromWorker::FolderRequest`]. Carries one handle when it is
+    /// [`FolderResult::Opened`].
+    FolderAnswer(FolderAnswer),
+}
+
+/// Why a connection ended, as the process that holds its socket saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamEnd {
+    /// The server closed it.
+    Closed,
+    /// The server, or something on the way, reset it.
+    Reset,
+    /// Nothing was heard for too long.
+    TimedOut,
+    /// Another network error.
+    Other,
 }
 
 /// Messages from a worker to the main process. Everything here may be written by a compromised
@@ -94,12 +131,11 @@ pub enum FromWorker {
         /// What went wrong.
         report: FatalReport,
     },
-    /// A framebuffer. Carries one descriptor: a sealed `memfd` of exactly `geometry`'s size. A
-    /// buffer with the id of an earlier one replaces it (a resize sends new buffers).
-    Buffer {
-        /// Which of the session's buffers this is.
-        id: BufferId,
-        /// Its size and pixel format.
+    /// The worker needs two framebuffers of this size: at the start, and when the screen changes.
+    /// The main process makes them, when it is ready for it, and answers with two
+    /// [`ToWorker::Buffer`]. Until both came the worker sends no frame and asks for no others.
+    NeedBuffers {
+        /// Their size and pixel format.
         geometry: BufferGeometry,
     },
     /// The worker has written a frame into `buffer`: the rectangles changed since the previous
@@ -111,17 +147,28 @@ pub enum FromWorker {
         /// The changed areas, each non-empty and inside the screen.
         rects: BoundedVec<DamageRect, MAX_DAMAGE_RECTS>,
     },
+    /// The worker needs something from a folder it may use (Windows; elsewhere a broken protocol).
+    FolderRequest(FolderRequest),
+    /// The worker has the connection of a [`ToWorker::Stream`]: the main process closes what it
+    /// kept of it.
+    Took {
+        /// The connection.
+        id: SocketId,
+    },
 }
 
 impl ToWorker {
-    /// How many file descriptors travel with this message.
-    pub fn fd_count(&self) -> usize {
+    /// How many handles travel with this message.
+    pub fn handle_count(&self) -> usize {
         match self {
-            ToWorker::ConnectedSocket { .. } => 1,
+            ToWorker::Stream { .. } => StreamHandles::COUNT,
+            ToWorker::Buffer { .. } => 1,
+            ToWorker::FolderAnswer(answer) => usize::from(answer.result == FolderResult::Opened),
             ToWorker::Hello { .. }
             | ToWorker::Ping { .. }
             | ToWorker::Shutdown
-            | ToWorker::BufferReleased { .. } => 0,
+            | ToWorker::BufferReleased { .. }
+            | ToWorker::StreamEnded { .. } => 0,
         }
     }
 
@@ -131,8 +178,11 @@ impl ToWorker {
             ToWorker::Hello { .. } => "Hello",
             ToWorker::Ping { .. } => "Ping",
             ToWorker::Shutdown => "Shutdown",
-            ToWorker::ConnectedSocket { .. } => "ConnectedSocket",
+            ToWorker::Stream { .. } => "Stream",
             ToWorker::BufferReleased { .. } => "BufferReleased",
+            ToWorker::StreamEnded { .. } => "StreamEnded",
+            ToWorker::Buffer { .. } => "Buffer",
+            ToWorker::FolderAnswer(_) => "FolderAnswer",
         }
     }
 
@@ -148,18 +198,6 @@ impl ToWorker {
 }
 
 impl FromWorker {
-    /// How many file descriptors travel with this message.
-    pub fn fd_count(&self) -> usize {
-        match self {
-            FromWorker::Buffer { .. } => 1,
-            FromWorker::HelloAck { .. }
-            | FromWorker::Ready { .. }
-            | FromWorker::Pong { .. }
-            | FromWorker::Fatal { .. }
-            | FromWorker::Damage { .. } => 0,
-        }
-    }
-
     /// The variant's name, for errors and logs (never its contents).
     pub fn name(&self) -> &'static str {
         match self {
@@ -167,8 +205,10 @@ impl FromWorker {
             FromWorker::Ready { .. } => "Ready",
             FromWorker::Pong { .. } => "Pong",
             FromWorker::Fatal { .. } => "Fatal",
-            FromWorker::Buffer { .. } => "Buffer",
+            FromWorker::NeedBuffers { .. } => "NeedBuffers",
             FromWorker::Damage { .. } => "Damage",
+            FromWorker::FolderRequest(_) => "FolderRequest",
+            FromWorker::Took { .. } => "Took",
         }
     }
 
@@ -212,7 +252,7 @@ pub(crate) fn hello_version(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-/// Names a socket handed to a worker.
+/// Names a connection handed to a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SocketId(pub u32);
@@ -361,16 +401,77 @@ impl From<DamageRect> for RectWire {
 
 /// The confinement a worker achieved, sent in [`FromWorker::Ready`]: **facts, never a verdict**.
 /// The main process works out from them which walls stand (the file system, the network) and so
-/// whether the session may start (ARCHITECTURE section 2.2: with a wall missing, only if the user
-/// allowed reduced isolation) and what the session header says.
+/// whether the session may start (ARCHITECTURE section 2.2) and what the session header says.
+///
+/// One variant per system. A worker that reports another system's is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SandboxReport {
-    /// Landlock's state.
-    pub landlock: LandlockStatus,
-    /// Whether the seccomp-bpf filter is installed.
-    pub seccomp: bool,
-    /// The worker's namespaces.
-    pub namespaces: NamespaceStatus,
+pub enum SandboxReport {
+    /// Landlock, seccomp and namespaces.
+    Linux {
+        /// Landlock's state.
+        landlock: LandlockStatus,
+        /// Whether the seccomp-bpf filter is installed.
+        seccomp: bool,
+        /// The worker's namespaces.
+        namespaces: NamespaceStatus,
+    },
+    /// A container, a restricted token, a job and mitigation policies.
+    Windows {
+        /// The process runs in an AppContainer.
+        container: bool,
+        /// How many capabilities its container has.
+        capabilities: u16,
+        /// Its token is restricted, and the one it started with was given up.
+        restricted: bool,
+        /// It is in a job with the limits it must have.
+        job: bool,
+        /// The policies in force: bits of [`report_bits::windows`].
+        mitigations: u32,
+        /// What was tried and refused as it must be: bits of [`report_bits::windows`].
+        tried: u8,
+    },
+    /// A Seatbelt profile.
+    Macos {
+        /// The profile is in force.
+        profile: bool,
+        /// What was tried and refused as it must be: bits of [`report_bits::macos`].
+        tried: u8,
+    },
+}
+
+/// The bits of [`SandboxReport`], with the values of the `sandbox` crate's facts
+/// (`WindowsFacts`, `MacosFacts`), which a worker copies into its report as they are. A bit that is
+/// not named here means nothing and is ignored.
+pub mod report_bits {
+    /// The bits of [`SandboxReport::Windows`](super::SandboxReport::Windows).
+    pub mod windows {
+        /// `mitigations`: no call into the window part of the kernel.
+        pub const MITIGATION_NO_WIN32K: u32 = 1;
+        /// `mitigations`: no new executable memory.
+        pub const MITIGATION_NO_DYNAMIC_CODE: u32 = 1 << 1;
+        /// `mitigations`: no child process.
+        pub const MITIGATION_NO_CHILD_PROCESS: u32 = 1 << 2;
+        /// `mitigations`: only libraries that Microsoft signed.
+        pub const MITIGATION_SIGNED_LIBRARIES: u32 = 1 << 3;
+        /// `mitigations`: no extension points.
+        pub const MITIGATION_NO_EXTENSION_POINTS: u32 = 1 << 4;
+        /// `tried`: a file of the system could no longer be opened.
+        pub const TRIED_SYSTEM_FILE: u8 = 1;
+        /// `tried`: executable memory was refused.
+        pub const TRIED_DYNAMIC_CODE: u8 = 1 << 1;
+    }
+
+    /// The bits of [`SandboxReport::Macos`](super::SandboxReport::Macos).
+    pub mod macos {
+        /// `tried`: a file of the system could not be opened.
+        pub const TRIED_SYSTEM_FILE: u8 = 1;
+        /// `tried`: a file in the home folder could not be opened.
+        pub const TRIED_HOME: u8 = 1 << 1;
+        /// `tried`: a connection was refused.
+        pub const TRIED_CONNECTION: u8 = 1 << 2;
+        /// `tried`: a program could not be started.
+        pub const TRIED_PROGRAM: u8 = 1 << 3;
+    }
 }
 
 /// The state of a worker's namespaces (user, mount, IPC, network, UTS and cgroup, entered by the
@@ -442,6 +543,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::folder::tests::{arb_answer, arb_request};
     use crate::shm::PixelFormat;
 
     fn arb_buffer_id() -> impl Strategy<Value = BufferId> {
@@ -481,7 +583,7 @@ mod tests {
     }
 
     fn arb_report() -> impl Strategy<Value = SandboxReport> {
-        (
+        let linux = (
             prop_oneof![
                 Just(LandlockStatus::NotEnforced),
                 any::<u8>().prop_map(|abi| LandlockStatus::Enforced { abi })
@@ -489,11 +591,34 @@ mod tests {
             any::<bool>(),
             arb_namespaces(),
         )
-            .prop_map(|(landlock, seccomp, namespaces)| SandboxReport {
+            .prop_map(|(landlock, seccomp, namespaces)| SandboxReport::Linux {
                 landlock,
                 seccomp,
                 namespaces,
-            })
+            });
+        let windows = (
+            any::<bool>(),
+            any::<u16>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<u32>(),
+            any::<u8>(),
+        )
+            .prop_map(
+                |(container, capabilities, restricted, job, mitigations, tried)| {
+                    SandboxReport::Windows {
+                        container,
+                        capabilities,
+                        restricted,
+                        job,
+                        mitigations,
+                        tried,
+                    }
+                },
+            );
+        let macos = (any::<bool>(), any::<u8>())
+            .prop_map(|(profile, tried)| SandboxReport::Macos { profile, tried });
+        prop_oneof![linux, windows, macos]
     }
 
     fn arb_fatal() -> impl Strategy<Value = FatalReport> {
@@ -516,8 +641,24 @@ mod tests {
             any::<u32>().prop_map(|version| ToWorker::Hello { version }),
             any::<u64>().prop_map(|nonce| ToWorker::Ping { nonce }),
             Just(ToWorker::Shutdown),
-            any::<u32>().prop_map(|id| ToWorker::ConnectedSocket { id: SocketId(id) }),
+            any::<u32>().prop_map(|id| ToWorker::Stream { id: SocketId(id) }),
             arb_buffer_id().prop_map(|buffer| ToWorker::BufferReleased { buffer }),
+            (
+                any::<u32>(),
+                prop_oneof![
+                    Just(StreamEnd::Closed),
+                    Just(StreamEnd::Reset),
+                    Just(StreamEnd::TimedOut),
+                    Just(StreamEnd::Other)
+                ]
+            )
+                .prop_map(|(id, why)| ToWorker::StreamEnded {
+                    id: SocketId(id),
+                    why
+                }),
+            (arb_buffer_id(), arb_geometry())
+                .prop_map(|(id, geometry)| ToWorker::Buffer { id, geometry }),
+            arb_answer().prop_map(ToWorker::FolderAnswer),
         ]
     }
 
@@ -527,8 +668,7 @@ mod tests {
             arb_report().prop_map(|sandbox| FromWorker::Ready { sandbox }),
             any::<u64>().prop_map(|nonce| FromWorker::Pong { nonce }),
             arb_fatal().prop_map(|report| FromWorker::Fatal { report }),
-            (arb_buffer_id(), arb_geometry())
-                .prop_map(|(id, geometry)| FromWorker::Buffer { id, geometry }),
+            arb_geometry().prop_map(|geometry| FromWorker::NeedBuffers { geometry }),
             (
                 arb_buffer_id(),
                 proptest::collection::vec(arb_rect(), 0..=MAX_DAMAGE_RECTS)
@@ -538,6 +678,8 @@ mod tests {
                         .ok()
                         .map(|rects| FromWorker::Damage { buffer, rects })
                 }),
+            arb_request().prop_map(FromWorker::FolderRequest),
+            any::<u32>().prop_map(|id| FromWorker::Took { id: SocketId(id) }),
         ]
     }
 
@@ -682,24 +824,39 @@ mod tests {
         assert!(FromWorker::decode(&[5, 0, 1, 0x80, 0x80, 0x01, 0, 1, 1]).is_err());
         assert!(FromWorker::decode(&[5, 0, 1, 0, 0, 1, 1]).is_ok());
         // An unknown variant.
-        assert!(ToWorker::decode(&[5]).is_err());
-        assert!(FromWorker::decode(&[6]).is_err());
+        assert!(ToWorker::decode(&[8]).is_err());
+        assert!(FromWorker::decode(&[8]).is_err());
     }
 
     #[test]
-    fn fd_counts() -> Result<(), Error> {
-        assert_eq!(ToWorker::ConnectedSocket { id: SocketId(0) }.fd_count(), 1);
-        assert_eq!(ToWorker::Shutdown.fd_count(), 0);
-        let geometry = BufferGeometry::new(1, 1, PixelFormat::Xrgb8888)?;
-        assert_eq!(
-            FromWorker::Buffer {
-                id: BufferId(0),
-                geometry
-            }
-            .fd_count(),
-            1
-        );
-        assert_eq!(FromWorker::Pong { nonce: 0 }.fd_count(), 0);
+    fn a_fatal_report_keeps_its_number() -> Result<(), Error> {
+        // The worker's panic hook has it ready in its encoded form.
+        let fatal = FromWorker::Fatal {
+            report: FatalReport {
+                kind: FatalKind::Internal,
+                detail: BoundedString::default(),
+            },
+        };
+        assert_eq!(fatal.encode()?, [3, 2, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn handle_counts() -> Result<(), Error> {
+        let id = SocketId(0);
+        assert_eq!(ToWorker::Stream { id }.handle_count(), StreamHandles::COUNT);
+        assert_eq!(ToWorker::Shutdown.handle_count(), 0);
+        let why = StreamEnd::Reset;
+        assert_eq!(ToWorker::StreamEnded { id, why }.handle_count(), 0);
+        let buffer = ToWorker::Buffer {
+            id: BufferId(0),
+            geometry: BufferGeometry::new(1, 1, PixelFormat::Xrgb8888)?,
+        };
+        assert_eq!(buffer.handle_count(), 1);
+        for (result, count) in [(FolderResult::Opened, 1), (FolderResult::Done, 0)] {
+            let answer = ToWorker::FolderAnswer(FolderAnswer { id: 1, result });
+            assert_eq!(answer.handle_count(), count);
+        }
         Ok(())
     }
 }

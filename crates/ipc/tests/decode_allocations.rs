@@ -10,8 +10,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use asya_connect_ipc::{
-    BoundedVec, BufferId, DamageRect, FatalKind, FatalReport, FromWorker, MAX_DAMAGE_RECTS,
-    MAX_FATAL_DETAIL_BYTES, ToWorker,
+    BoundedVec, BufferId, DamageRect, EntryInfo, EntryKind, FatalKind, FatalReport, FolderAnswer,
+    FolderEntry, FolderName, FolderOp, FolderPath, FolderRequest, FolderResult, FromWorker,
+    MAX_DAMAGE_RECTS, MAX_FATAL_DETAIL_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES, ToWorker,
 };
 use proptest::prelude::*;
 
@@ -67,11 +68,15 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The most any decoded message may hold on the heap: the larger of a full damage list and a
-/// full fatal detail, plus room for the short error texts of refused values.
-fn limit() -> usize {
-    let rects = MAX_DAMAGE_RECTS * std::mem::size_of::<DamageRect>();
-    rects.max(MAX_FATAL_DETAIL_BYTES) + 256
+/// The most decoding `input` bytes may hold on the heap: the room for the longest list a message
+/// may have, which is made when its length is read; the texts, which are never longer than what
+/// came; and room for the short error texts of refused values.
+fn limit(input: usize) -> usize {
+    let rects = MAX_DAMAGE_RECTS * size_of::<DamageRect>();
+    // A rename has two paths.
+    let names = 2 * MAX_FOLDER_DEPTH * size_of::<FolderName>();
+    let entries = MAX_FOLDER_ENTRIES * size_of::<FolderEntry>();
+    rects.max(names).max(entries) + input + 256
 }
 
 /// The peak heap use of `f` on this thread, above what was live when it started.
@@ -107,7 +112,42 @@ fn seeds() -> Vec<Vec<u8>> {
     };
     seeds.extend(FromWorker::Fatal { report: fatal }.encode().ok());
     seeds.extend(ToWorker::Ping { nonce: u64::MAX }.encode().ok());
+    seeds.extend(folder_seeds());
     seeds
+}
+
+/// The messages with the longest lists of texts.
+fn folder_seeds() -> Vec<Vec<u8>> {
+    let name = || FolderName::truncating("name");
+    let path = || FolderPath::new(vec![name(); MAX_FOLDER_DEPTH]).unwrap_or_default();
+    let request = FolderRequest {
+        id: 1,
+        folder: 0,
+        path: path(),
+        what: FolderOp::Rename {
+            to: path(),
+            replace: false,
+        },
+    };
+    let entry = FolderEntry {
+        name: name(),
+        info: EntryInfo {
+            kind: EntryKind::File,
+            size: 1,
+            modified_ms: 1,
+            read_only: false,
+        },
+    };
+    let answer = FolderAnswer {
+        id: 1,
+        result: FolderResult::Listed {
+            entries: BoundedVec::new(vec![entry; MAX_FOLDER_ENTRIES]).unwrap_or_default(),
+            more: false,
+        },
+    };
+    let request = FromWorker::FolderRequest(request).encode();
+    let answer = ToWorker::FolderAnswer(answer).encode();
+    request.into_iter().chain(answer).collect()
 }
 
 #[test]
@@ -123,10 +163,15 @@ fn claimed_lengths_far_beyond_the_bounds_allocate_nothing_for_them() {
     for _ in 0..=MAX_DAMAGE_RECTS {
         one_too_many.extend([0, 0, 1, 1]);
     }
-    for bytes in [huge_vec, huge_string, one_too_many] {
+    // A folder request (variant 6) whose path claims u64::MAX names.
+    let mut huge_path = vec![6, 0, 0];
+    huge_path.extend([0xff; 9]);
+    huge_path.push(0x01);
+    for bytes in [huge_vec, huge_string, one_too_many, huge_path] {
         assert!(FromWorker::decode(&bytes).is_err());
         let used = decode_both(&bytes);
-        assert!(used <= limit(), "{used} bytes allocated, limit {}", limit());
+        let limit = limit(bytes.len());
+        assert!(used <= limit, "{used} bytes allocated, limit {limit}");
     }
 }
 
@@ -134,7 +179,8 @@ proptest! {
     #[test]
     fn arbitrary_bytes_stay_within_the_bounds(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
         let used = decode_both(&bytes);
-        prop_assert!(used <= limit(), "{} bytes allocated, limit {}", used, limit());
+        let limit = limit(bytes.len());
+        prop_assert!(used <= limit, "{} bytes allocated, limit {}", used, limit);
     }
 
     #[test]
@@ -148,6 +194,7 @@ proptest! {
             bytes[at] = value;
         }
         let used = decode_both(&bytes);
-        prop_assert!(used <= limit(), "{} bytes allocated, limit {}", used, limit());
+        let limit = limit(bytes.len());
+        prop_assert!(used <= limit, "{} bytes allocated, limit {}", used, limit);
     }
 }

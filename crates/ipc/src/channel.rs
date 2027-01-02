@@ -1,273 +1,221 @@
-//! The packet layer: a `SOCK_SEQPACKET` Unix socket pair, one message per packet, descriptors
-//! passed with `SCM_RIGHTS`.
+//! The packet layer: two ends, one message per packet, handles beside it, the same on every
+//! system. What a system does in its own way is in `channel/<system>.rs`:
 //!
-//! The kernel keeps packet boundaries on a sequenced-packet socket, so a message can never be
-//! split, merged or forged by a misbehaving peer: what a `recvmsg` returns is exactly what one
-//! `sendmsg` sent, or the call reports that it had to cut it (`MSG_TRUNC`, `MSG_CTRUNC`), which
-//! is refused here.
+//! | | A packet's end | Handles |
+//! | --- | --- | --- |
+//! | Linux | the kernel's (`SOCK_SEQPACKET`) | `SCM_RIGHTS` |
+//! | macOS | a frame ([`crate::framed`]) on a stream socket | `SCM_RIGHTS` on the frame's first byte |
+//! | Windows | a frame on a byte pipe | duplicated into the worker, their numbers in the frame |
 //!
-//! The packet code is written once ([`send_once`], [`recv_once`]); the blocking [`Channel`]
-//! calls it and waits in the kernel, the async [`AsyncChannel`] calls it with `MSG_DONTWAIT` and
-//! waits for readiness through Tokio, or does not wait at all ([`AsyncChannel::try_send_packet`],
-//! for the main process, which never waits on a worker).
+//! Rules that hold everywhere:
+//!
+//! - **Handles go to the worker only.** The main process's end refuses a packet with a handle, and
+//!   never makes anything of a number a worker sends.
+//! - **The main process never waits on a worker.** [`AsyncChannel::try_send`] sends at once or
+//!   says [`Error::PeerBacklogged`]. What a stream does not take at once waits in a bounded buffer,
+//!   which receiving empties too.
+//! - **Every handle has one owner at any moment**: the caller, then the packet, then the other
+//!   process. One that is not sent is closed, also where it was already put into the other process.
 //!
 //! The packet methods are crate-internal: outside this crate a channel is only made, passed to a
 //! worker and turned into an endpoint, which sends and receives typed messages.
 
-use std::io::{IoSlice, IoSliceMut};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-
-use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::io::Errno;
-use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
-};
-use tokio::io::unix::AsyncFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::MAX_PACKET_BYTES;
 use crate::error::Error;
-use crate::fds::check_socket;
+use crate::handle::{BorrowedRaw, OwnedRaw};
+use crate::raw;
 
-/// The most file descriptors one packet may carry. No message carries more than one today; the
-/// receive buffer has room for this many so that a peer sending a few too many is reported
-/// precisely ([`Error::FdCount`]), and the kernel cuts anything beyond ([`Error::ControlTruncated`],
-/// closing what did not fit).
-pub const MAX_FDS_PER_PACKET: usize = 4;
+// Linux needs it for nothing but its tests.
+#[cfg(any(target_os = "macos", windows, test))]
+mod framing;
+#[cfg_attr(target_os = "linux", path = "channel/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "channel/macos.rs")]
+#[cfg_attr(windows, path = "channel/windows.rs")]
+mod sys;
 
-/// The send buffer of each end. Above the largest packet with room to spare, so that a full-size
-/// message always fits, and small enough that a worker that stops reading is noticed early. The
-/// kernel caps the request at `net.core.wmem_max` and doubles it for its bookkeeping.
-const SEND_BUFFER_BYTES: usize = 4 * MAX_PACKET_BYTES;
+/// The most handles one packet may carry. The largest message carries three (a vault-client
+/// request: a credential, a CA file and the memory for the answer).
+pub const MAX_HANDLES_PER_PACKET: usize = 4;
 
-/// The size of the send-side control buffer for [`MAX_FDS_PER_PACKET`] descriptors (with room
-/// for rustix to align it).
-const CONTROL_SPACE: usize = rustix::cmsg_space!(ScmRights(MAX_FDS_PER_PACKET));
+/// The largest message [`LastWords`] can say.
+pub const MAX_LAST_WORDS_BYTES: usize = 2048;
 
-/// Linux aligns control messages to `sizeof(long)` (`CMSG_ALIGN`).
-const fn cmsg_align(len: usize) -> usize {
-    let align = size_of::<usize>();
-    (len + align - 1) & !(align - 1)
-}
-
-/// `CMSG_SPACE` for exactly [`MAX_FDS_PER_PACKET`] descriptors: the aligned `struct cmsghdr`
-/// (`size_t cmsg_len; int cmsg_level; int cmsg_type;`) followed by the aligned descriptors.
-///
-/// The receive buffer must be exactly this large, not larger: the kernel installs as many
-/// descriptors as fit in the buffer it is given, so any slack would silently raise the limit.
-const RECV_CONTROL_LEN: usize = cmsg_align(size_of::<usize>() + 2 * size_of::<i32>())
-    + cmsg_align(MAX_FDS_PER_PACKET * size_of::<i32>());
-
-/// The receive control buffer, aligned for `struct cmsghdr` so that rustix uses all of it from
-/// its first byte.
-#[repr(C, align(8))]
-struct RecvControl([MaybeUninit<u8>; RECV_CONTROL_LEN]);
-
-// `struct cmsghdr` is aligned like `size_t`; checked when compiling.
-const _: () = assert!(align_of::<RecvControl>() >= align_of::<usize>());
-
-/// One received packet: its bytes and the descriptors that came with it, already owned (and so
-/// closed when dropped) and close-on-exec.
+/// One received packet.
 #[derive(Debug)]
 pub(crate) struct Packet {
     /// The packet's bytes, 1 to [`MAX_PACKET_BYTES`] long.
     pub(crate) bytes: Vec<u8>,
-    /// The descriptors, at most [`MAX_FDS_PER_PACKET`].
-    pub(crate) fds: Vec<OwnedFd>,
+    /// The handles, at most [`MAX_HANDLES_PER_PACKET`], owned (and so closed when dropped) and
+    /// not inherited by any child process. Always empty in the main process.
+    pub(crate) handles: Vec<OwnedRaw>,
 }
 
-/// Sends one packet. `Err(errno)` only for the system call's own failures, so the callers can
-/// retry on `EINTR` and wait on `EAGAIN`.
-fn send_once(
-    fd: BorrowedFd<'_>,
-    bytes: &[u8],
-    fds: &[BorrowedFd<'_>],
-    flags: SendFlags,
-) -> Result<(), Errno> {
-    let mut space = [MaybeUninit::<u8>::uninit(); CONTROL_SPACE];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    // `check_send` limited `fds` to MAX_FDS_PER_PACKET, which CONTROL_SPACE holds, so the push
-    // succeeds; if it ever did not, sending without the descriptors would be wrong, so refuse.
-    if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
-        return Err(Errno::NOBUFS);
-    }
-    let sent = rustix::net::sendmsg(
-        fd,
-        &[IoSlice::new(bytes)],
-        &mut control,
-        flags | SendFlags::NOSIGNAL,
-    )?;
-    // A sequenced packet is sent whole or not at all; anything else is a kernel contract broken.
-    if sent != bytes.len() {
-        return Err(Errno::MSGSIZE);
-    }
-    Ok(())
+/// How a worker finds its end of the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelStart {
+    /// On descriptor 3 (Linux, macOS).
+    Fixed,
+    /// By its number, which the command line gave (`--channel=<decimal>`, Windows).
+    Named(u64),
 }
 
-/// Receives one packet. The outer `Err` is the system call's own failure (for `EINTR` and
-/// `EAGAIN` handling); the inner result is the packet or why it was refused.
-fn recv_once(fd: BorrowedFd<'_>, flags: RecvFlags) -> Result<Result<Packet, Error>, Errno> {
-    let mut bytes = vec![0u8; MAX_PACKET_BYTES];
-    let mut space = RecvControl([MaybeUninit::uninit(); RECV_CONTROL_LEN]);
-    let mut control = RecvAncillaryBuffer::new(&mut space.0);
-    let received = rustix::net::recvmsg(
-        fd,
-        &mut [IoSliceMut::new(&mut bytes)],
-        &mut control,
-        flags | RecvFlags::CMSG_CLOEXEC,
-    )?;
-    // Own every descriptor first, so that each return below closes them. Anything left in the
-    // control buffer (another kind of control message) is dropped with it; rustix closes
-    // descriptors it did not hand out.
-    let mut fds = Vec::new();
-    for message in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(received_fds) = message {
-            fds.extend(received_fds);
-        }
-    }
-    if received.flags.contains(ReturnFlags::CTRUNC) {
-        return Ok(Err(Error::ControlTruncated));
-    }
-    if received.flags.contains(ReturnFlags::TRUNC) {
-        return Ok(Err(Error::Truncated {
-            max: MAX_PACKET_BYTES,
-        }));
-    }
-    // An empty read is how the kernel reports that the other end closed, but a peer can also
-    // send an empty packet. It is the end only if the other end has shut down (`POLLRDHUP`) and
-    // no bytes are left queued (`FIONREAD` sums the queued packets of a sequenced-packet socket):
-    // otherwise packets the peer sent before closing would be lost. No message of the protocol
-    // is empty, so an empty packet is a protocol error. Descriptors on it are closed with it.
-    if received.bytes == 0 {
-        let end = peer_hung_up(fd)? && rustix::io::ioctl_fionread(fd)? == 0;
-        return Ok(Err(if end {
-            Error::Closed
-        } else {
-            Error::EmptyPacket
-        }));
-    }
-    bytes.truncate(received.bytes);
-    // Keep only what arrived: a packet may wait in a queue, and most are a few bytes.
-    bytes.shrink_to_fit();
-    Ok(Ok(Packet { bytes, fds }))
-}
+/// The process the handles of a channel go to. Only Windows needs to know it; the other systems
+/// say `None`, and a channel there does without.
+#[derive(Debug, Default)]
+pub struct PeerProcess(Option<OwnedRaw>);
 
-/// Whether the other end has shut down, asked without waiting.
-fn peer_hung_up(fd: BorrowedFd<'_>) -> Result<bool, Errno> {
-    let mut fds = [PollFd::new(&fd, PollFlags::RDHUP)];
-    let now = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    loop {
-        match rustix::event::poll(&mut fds, Some(&now)) {
-            Ok(_) => {
-                return Ok(fds[0]
-                    .revents()
-                    .intersects(PollFlags::RDHUP | PollFlags::HUP));
-            }
-            Err(Errno::INTR) => continue,
-            Err(errno) => return Err(errno),
-        }
+impl PeerProcess {
+    /// What the sandbox's `Worker::peer` gives: on Windows a handle of the worker's process with
+    /// `PROCESS_DUP_HANDLE`, elsewhere nothing.
+    pub fn from_raw(process: Option<OwnedRaw>) -> Self {
+        Self(process)
+    }
+
+    /// This process itself, for a channel whose both ends are in it (tests).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses a handle.
+    pub fn current() -> Result<Self, Error> {
+        Ok(Self(sys::this_process()?))
     }
 }
 
 /// Refuses a packet that must not be sent.
-fn check_send(bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), Error> {
+fn check_send(bytes: &[u8], handles: &[OwnedRaw]) -> Result<(), Error> {
     if bytes.is_empty() || bytes.len() > MAX_PACKET_BYTES {
         return Err(Error::PacketSize {
             len: bytes.len(),
             max: MAX_PACKET_BYTES,
         });
     }
-    if fds.len() > MAX_FDS_PER_PACKET {
-        return Err(Error::TooManyFds {
-            count: fds.len(),
-            max: MAX_FDS_PER_PACKET,
+    if handles.len() > MAX_HANDLES_PER_PACKET {
+        return Err(Error::TooManyHandles {
+            count: handles.len(),
+            max: MAX_HANDLES_PER_PACKET,
         });
     }
     Ok(())
 }
 
-/// Turns a failed send into the crate's error: a vanished peer is [`Error::Closed`].
-fn send_error(errno: Errno) -> Error {
-    match errno {
-        Errno::PIPE | Errno::CONNRESET => Error::Closed,
-        other => other.into(),
-    }
-}
-
-/// Whether a failed receive is to be retried at once. `EINTR`, and `ECONNRESET`: when a peer
-/// closes its end with packets of ours still unread, the kernel reports `ECONNRESET` once, on
-/// the next receive, before the packets that peer sent and that are still queued here. Those are
-/// read first; the end of the stream comes after them as an empty read.
-fn retry_recv(errno: Errno) -> bool {
-    matches!(errno, Errno::INTR | Errno::CONNRESET)
-}
-
-/// One end of a channel: made in the main process ([`pair`](Self::pair)), handed to a worker
-/// ([`into_fd`](Self::into_fd), [`from_fd`](Self::from_fd)) and turned into an endpoint, which
-/// does the sending and receiving. Its own crate-internal packet methods block in the kernel.
+/// One end of a channel: made in the main process ([`pair`](Self::pair)), taken by a worker
+/// ([`take`](Self::take)), and turned into an endpoint, which does the sending and receiving. Its
+/// own crate-internal packet methods wait, and are for the time before there is a runtime.
 #[derive(Debug)]
 pub struct Channel {
-    fd: OwnedFd,
+    raw: sys::Raw,
+}
+
+/// The worker's end, in the main process: it goes into the command that starts the worker and
+/// nowhere else. The main process keeps no copy, or it would not see the worker end.
+#[derive(Debug)]
+pub struct ChildEnd {
+    raw: OwnedRaw,
+}
+
+impl ChildEnd {
+    /// The handle, for the command that starts the worker.
+    pub fn into_raw(self) -> OwnedRaw {
+        self.raw
+    }
+
+    /// The handle, borrowed.
+    pub fn raw_handle(&self) -> BorrowedRaw<'_> {
+        raw::borrow(&self.raw)
+    }
+
+    /// The worker's side in this same process, for a worker that is a thread (tests). The main
+    /// side's peer is then [`PeerProcess::current`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::take`].
+    pub fn into_channel(self) -> Result<Channel, Error> {
+        Ok(Channel {
+            raw: sys::Raw::worker_end(self.raw)?,
+        })
+    }
 }
 
 impl Channel {
-    /// Creates a connected pair (`socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC)`): one end for
-    /// the main process, one for the worker.
+    /// Creates a connected pair: one end for the main process, one for the worker. Nobody else
+    /// can reach either, and neither is inherited: the command that starts the worker passes the
+    /// worker's on by name.
     ///
-    /// Both ends are close-on-exec. To give one to a worker, the spawner duplicates it onto the
-    /// worker's descriptor slot (`posix_spawn_file_actions_adddup2`, which clears close-on-exec on
-    /// the copy) and closes its own copy after the spawn; the worker takes it with
-    /// [`from_fd`](Self::from_fd).
-    pub fn pair() -> Result<(Channel, Channel), Error> {
-        let (a, b) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )?;
-        for end in [&a, &b] {
-            rustix::net::sockopt::set_socket_send_buffer_size(end, SEND_BUFFER_BYTES)?;
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses it.
+    pub fn pair() -> Result<(Channel, ChildEnd), Error> {
+        let (main, worker) = sys::Raw::pair()?;
+        Ok((Channel { raw: main }, ChildEnd { raw: worker }))
+    }
+
+    /// The worker's side: takes the end this process was started with, after checking that it
+    /// is one, so that a mistake in starting a worker shows here and not at first use.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::HandleRejected`] when there is none; [`Error::AlreadyTaken`] the second time: the
+    /// end has one owner.
+    pub fn take(start: ChannelStart) -> Result<Channel, Error> {
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        if TAKEN.swap(true, Ordering::AcqRel) {
+            return Err(Error::AlreadyTaken);
         }
-        Ok((Channel { fd: a }, Channel { fd: b }))
+        Ok(Channel {
+            raw: sys::Raw::worker_end(raw::inherited(start)?)?,
+        })
     }
 
-    /// Takes an inherited descriptor as a channel, after checking that it is a Unix
-    /// sequenced-packet socket (so a wrongly wired descriptor fails here, not on first use).
-    pub fn from_fd(fd: OwnedFd) -> Result<Channel, Error> {
-        check_socket(fd.as_fd(), &[AddressFamily::UNIX], SocketType::SEQPACKET)?;
-        Ok(Channel { fd })
+    /// Tells the main process's end whom its handles go to, before the first one is sent. Does
+    /// nothing on Linux and macOS, where the channel itself carries them.
+    ///
+    /// # Errors
+    ///
+    /// None today.
+    pub fn bind_peer(&mut self, peer: PeerProcess) -> Result<(), Error> {
+        self.raw.bind_peer(peer.0);
+        Ok(())
     }
 
-    /// Sends one packet of 1 to [`MAX_PACKET_BYTES`] bytes with up to [`MAX_FDS_PER_PACKET`]
-    /// descriptors, waiting while the peer's queue is full.
-    pub(crate) fn send_packet(&self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> Result<(), Error> {
-        check_send(bytes, fds)?;
-        loop {
-            match send_once(self.fd.as_fd(), bytes, fds, SendFlags::empty()) {
-                Ok(()) => return Ok(()),
-                Err(Errno::INTR) => continue,
-                Err(errno) => return Err(send_error(errno)),
-            }
-        }
+    /// The end, borrowed: what a worker's lock must leave open.
+    pub fn raw_handle(&self) -> BorrowedRaw<'_> {
+        self.raw.raw_handle()
     }
 
-    /// Receives one packet, waiting for it. [`Error::Closed`] once the peer has closed its end
-    /// and everything it sent has been received.
-    pub(crate) fn recv_packet(&self) -> Result<Packet, Error> {
-        loop {
-            match recv_once(self.fd.as_fd(), RecvFlags::empty()) {
-                Ok(result) => return result,
-                Err(errno) if retry_recv(errno) => continue,
-                Err(errno) => return Err(errno.into()),
-            }
-        }
+    /// A way to send one last message that needs neither memory nor a runtime, for the panic
+    /// hook. Made at the start of the process.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses a second handle of this end.
+    pub fn last_words(&self) -> Result<LastWords, Error> {
+        Ok(LastWords {
+            raw: self.raw.last_words()?,
+        })
     }
 
-    /// Turns this end into an async one. Must be called inside a Tokio runtime.
+    /// Sends one packet, waiting until `by` for the other side to make room.
+    pub(crate) fn send(
+        &self,
+        bytes: &[u8],
+        handles: Vec<OwnedRaw>,
+        by: Instant,
+    ) -> Result<(), Error> {
+        check_send(bytes, &handles)?;
+        self.raw.send(bytes, handles, by)
+    }
+
+    /// Receives one packet, waiting until `by`, or for as long as it takes. [`Error::Closed`]
+    /// once the other side closed its end and everything it sent has been received.
+    pub(crate) fn recv(&self, by: Option<Instant>) -> Result<Packet, Error> {
+        self.raw.recv(by)
+    }
+
+    /// Turns this end into an async one; inside a Tokio runtime.
     ///
     /// # Errors
     ///
@@ -278,314 +226,351 @@ impl Channel {
     /// Tokio panics if the runtime was built without I/O (`enable_io`); Asya Connect's runtimes
     /// always enable it.
     pub(crate) fn into_async(self) -> Result<AsyncChannel, Error> {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(Error::NoRuntime);
-        }
-        // SAFETY: an `OwnedFd` is a valid open descriptor that stays open, and refers to the same
-        // file description, until the `OwnedFd` is dropped or returned from `into_inner`; its
-        // `as_raw_fd` always returns that one descriptor.
-        let fd = unsafe { AsyncFd::register(self.fd) }.map_err(|e| Error::Io(e.into_parts().1))?;
-        Ok(AsyncChannel { fd })
-    }
-
-    /// The descriptor, unwrapped (to hand the worker's end to the spawner).
-    pub fn into_fd(self) -> OwnedFd {
-        self.fd
+        Ok(AsyncChannel {
+            raw: self.raw.into_async()?,
+        })
     }
 }
 
-impl AsFd for Channel {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-/// One end of a channel, async on Tokio: sends and receives wait for readiness without blocking
-/// a runtime thread. Sending and receiving take `&self`, so one task may receive while others
-/// send; each packet is sent whole by one system call, so sends never interleave.
+/// One end of a channel inside Tokio. Everything takes `&self`, so one task may receive while
+/// others send; packets are never mixed.
 #[derive(Debug)]
 pub(crate) struct AsyncChannel {
-    fd: AsyncFd<OwnedFd>,
+    raw: sys::AsyncRaw,
 }
 
 impl AsyncChannel {
-    /// Sends one packet without waiting: [`Error::PeerBacklogged`] if the peer's queue is full.
-    pub(crate) fn try_send_packet(
-        &self,
-        bytes: &[u8],
-        fds: &[BorrowedFd<'_>],
-    ) -> Result<(), Error> {
-        check_send(bytes, fds)?;
-        loop {
-            match send_once(self.fd.get_ref().as_fd(), bytes, fds, SendFlags::DONTWAIT) {
-                Ok(()) => return Ok(()),
-                Err(Errno::INTR) => continue,
-                Err(Errno::AGAIN) => return Err(Error::PeerBacklogged),
-                Err(errno) => return Err(send_error(errno)),
-            }
-        }
+    /// Sends one packet without waiting: [`Error::PeerBacklogged`] if the other side does not
+    /// read. The handles are closed if it fails.
+    pub(crate) fn try_send(&self, bytes: &[u8], handles: Vec<OwnedRaw>) -> Result<(), Error> {
+        check_send(bytes, &handles)?;
+        self.raw.try_send(bytes, handles)
     }
 
-    /// Sends one packet (as [`Channel::send_packet`]), waiting while the peer's queue is full.
-    pub(crate) async fn send_packet(
-        &self,
-        bytes: &[u8],
-        fds: &[BorrowedFd<'_>],
-    ) -> Result<(), Error> {
-        check_send(bytes, fds)?;
-        loop {
-            let mut guard = self.fd.writable().await?;
-            match send_once(guard.get_inner().as_fd(), bytes, fds, SendFlags::DONTWAIT) {
-                Ok(()) => return Ok(()),
-                Err(Errno::INTR) => continue,
-                Err(Errno::AGAIN) => guard.clear_ready(),
-                Err(errno) => return Err(send_error(errno)),
-            }
-        }
-    }
-
-    /// Receives one packet (as [`Channel::recv_packet`]).
+    /// Sends one packet, waiting for room: a worker's side, which has no handles to give.
     ///
-    /// Cancel safe: if the future is dropped before it completes, no packet was taken from the
-    /// socket.
-    pub(crate) async fn recv_packet(&self) -> Result<Packet, Error> {
-        loop {
-            let mut guard = self.fd.readable().await?;
-            match recv_once(guard.get_inner().as_fd(), RecvFlags::DONTWAIT) {
-                Ok(result) => return result,
-                Err(Errno::AGAIN) => guard.clear_ready(),
-                Err(errno) if retry_recv(errno) => continue,
-                Err(errno) => return Err(errno.into()),
-            }
-        }
+    /// Cancel safe: if the future is dropped before it completes, nothing of the packet was sent.
+    pub(crate) async fn send(&self, bytes: &[u8]) -> Result<(), Error> {
+        check_send(bytes, &[])?;
+        self.raw.send(bytes).await
+    }
+
+    /// Sends the last packet of this process, and everything before it, and returns when all of it
+    /// will reach the other side although this process ends. Not cancel safe. On Windows it holds
+    /// the thread, until `by` at most, as the runtime there says "sent" too early.
+    pub(crate) async fn send_last(&self, bytes: &[u8], by: Instant) -> Result<(), Error> {
+        check_send(bytes, &[])?;
+        self.raw.send_last(bytes, by).await
+    }
+
+    /// Receives one packet (as [`Channel::recv`]), and sends what was waiting.
+    ///
+    /// Cancel safe: if the future is dropped before it completes, nothing is lost.
+    pub(crate) async fn recv(&self) -> Result<Packet, Error> {
+        self.raw.recv().await
+    }
+
+    /// The end, borrowed.
+    pub(crate) fn raw_handle(&self) -> BorrowedRaw<'_> {
+        self.raw.raw_handle()
     }
 }
 
-impl AsFd for AsyncChannel {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.get_ref().as_fd()
+/// Sends one last message from a process that is about to end, from the panic hook: no memory is
+/// allocated, no lock is taken, and it waits a second at most. It owns a handle of the channel, so
+/// the other side sees the end of the channel only when this is gone too.
+#[derive(Debug)]
+pub struct LastWords {
+    raw: sys::LastWords,
+}
+
+impl LastWords {
+    /// Sends `message`, an encoded message of 1 to [`MAX_LAST_WORDS_BYTES`] bytes, as one packet,
+    /// as well as it goes: `false` when it did not. If another packet was only half written
+    /// (macOS, when the main process does not read), the channel breaks instead, which ends the
+    /// session just as well.
+    pub fn say(&self, message: &[u8]) -> bool {
+        (1..=MAX_LAST_WORDS_BYTES).contains(&message.len()) && self.raw.say(message)
     }
+}
+
+/// A connected pair inside this process, for tests: the main process's end and the worker's.
+#[cfg(test)]
+pub(crate) fn joined() -> Result<(Channel, Channel), Error> {
+    let (mut main, worker) = Channel::pair()?;
+    main.bind_peer(PeerProcess::current()?)?;
+    Ok((main, worker.into_channel()?))
+}
+
+/// The time a test gives the other side.
+#[cfg(test)]
+pub(crate) fn soon() -> Instant {
+    Instant::now() + std::time::Duration::from_secs(10)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::memory::SecretPages;
+
+    /// A handle that can be told from others: memory that holds `mark`.
+    fn marked(mark: u8) -> Result<OwnedRaw, Error> {
+        let pages = SecretPages::create(1)?;
+        pages.write(&[mark])?;
+        Ok(pages.for_worker()?)
+    }
+
+    fn mark(handle: OwnedRaw) -> Result<u8, Error> {
+        let mut byte = [0];
+        SecretPages::receive(handle, 1)?.read(&mut byte)?;
+        Ok(byte[0])
+    }
 
     #[test]
     fn packets_keep_their_boundaries() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        a.send_packet(b"one", &[])?;
-        a.send_packet(b"two!", &[])?;
-        assert_eq!(b.recv_packet()?.bytes, b"one");
-        assert_eq!(b.recv_packet()?.bytes, b"two!");
+        let (main, worker) = joined()?;
+        for (from, to) in [(&main, &worker), (&worker, &main)] {
+            from.send(b"one", Vec::new(), soon())?;
+            from.send(b"two!", Vec::new(), soon())?;
+            assert_eq!(to.recv(Some(soon()))?.bytes, b"one");
+            assert_eq!(to.recv(Some(soon()))?.bytes, b"two!");
+        }
         Ok(())
     }
 
     #[test]
     fn sizes_are_limited_on_send() -> Result<(), Error> {
-        let (a, _b) = Channel::pair()?;
+        let (main, _worker) = joined()?;
         assert!(matches!(
-            a.send_packet(&[], &[]),
+            main.send(&[], Vec::new(), soon()),
             Err(Error::PacketSize { len: 0, .. })
         ));
-        let big = vec![0u8; MAX_PACKET_BYTES + 1];
         assert!(matches!(
-            a.send_packet(&big, &[]),
+            main.send(&vec![0; MAX_PACKET_BYTES + 1], Vec::new(), soon()),
             Err(Error::PacketSize { .. })
         ));
-        let fd = a.as_fd();
-        let many = [fd; MAX_FDS_PER_PACKET + 1];
-        assert!(matches!(
-            a.send_packet(b"x", &many),
-            Err(Error::TooManyFds { .. })
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn the_largest_packet_passes() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        let big = vec![0x5au8; MAX_PACKET_BYTES];
-        a.send_packet(&big, &[])?;
-        assert_eq!(b.recv_packet()?.bytes, big);
-        Ok(())
-    }
-
-    #[test]
-    fn a_closed_peer_is_reported() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        drop(b);
-        assert!(matches!(a.recv_packet(), Err(Error::Closed)));
-        assert!(matches!(a.send_packet(b"x", &[]), Err(Error::Closed)));
-        Ok(())
-    }
-
-    #[test]
-    fn from_fd_checks_the_socket_kind() -> Result<(), Error> {
-        let (a, _b) = Channel::pair()?;
-        assert!(Channel::from_fd(a.into_fd()).is_ok());
-        let (stream, _peer) = std::os::unix::net::UnixStream::pair()?;
-        assert!(matches!(
-            Channel::from_fd(stream.into()),
-            Err(Error::FdRejected(crate::FdRejection::WrongSocketType))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn descriptors_up_to_the_limit_arrive_and_more_are_cut() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        let (pipe, _write) = std::io::pipe()?;
-        let fds = [pipe.as_fd(); MAX_FDS_PER_PACKET + 1];
-        a.send_packet(b"x", &fds[..MAX_FDS_PER_PACKET])?;
-        assert_eq!(b.recv_packet()?.fds.len(), MAX_FDS_PER_PACKET);
-        // One more than the limit, sent past `send_packet`'s own check.
-        let mut space =
-            [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_PACKET + 1))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-        rustix::net::sendmsg(&a, &[IoSlice::new(b"x")], &mut control, SendFlags::empty())?;
-        assert!(matches!(b.recv_packet(), Err(Error::ControlTruncated)));
-        // The channel goes on.
-        a.send_packet(b"y", &[])?;
-        assert_eq!(b.recv_packet()?.bytes, b"y");
-        Ok(())
-    }
-
-    #[test]
-    fn received_descriptors_are_close_on_exec() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        let (pipe, _write) = std::io::pipe()?;
-        a.send_packet(b"x", &[pipe.as_fd()])?;
-        let packet = b.recv_packet()?;
-        let flags = rustix::io::fcntl_getfd(&packet.fds[0])?;
-        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
-        Ok(())
-    }
-
-    #[test]
-    fn both_ends_have_room_for_the_largest_packet() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        for end in [&a, &b] {
-            // The kernel doubles the request (or its cap, `net.core.wmem_max`).
-            assert!(rustix::net::sockopt::socket_send_buffer_size(end)? >= 2 * MAX_PACKET_BYTES);
+        let mut many = Vec::new();
+        for _ in 0..=MAX_HANDLES_PER_PACKET {
+            many.push(marked(0)?);
         }
-        let big = vec![0xa5u8; MAX_PACKET_BYTES];
-        b.send_packet(&big, &[])?;
-        b.send_packet(&big, &[])?;
-        assert_eq!(a.recv_packet()?.bytes, big);
-        assert_eq!(a.recv_packet()?.bytes, big);
+        assert!(matches!(
+            main.send(b"x", many, soon()),
+            Err(Error::TooManyHandles { .. })
+        ));
         Ok(())
     }
 
     #[test]
-    fn a_received_packet_keeps_only_its_bytes() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        a.send_packet(b"tiny", &[])?;
-        assert!(b.recv_packet()?.bytes.capacity() < 64);
+    fn the_largest_packet_passes_and_a_received_one_keeps_only_its_bytes() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let big = vec![0x5a; MAX_PACKET_BYTES];
+        let expected = big.clone();
+        // A byte pipe takes less at once than this, so the two sides run at the same time.
+        let sender = std::thread::spawn(move || {
+            main.send(&big, Vec::new(), soon())?;
+            main.send(b"tiny", Vec::new(), soon())?;
+            Ok::<_, Error>(main)
+        });
+        assert_eq!(worker.recv(Some(soon()))?.bytes, expected);
+        assert!(worker.recv(Some(soon()))?.bytes.capacity() < 64);
+        sender.join().map_err(|_| Error::Closed)??;
         Ok(())
     }
 
     #[test]
-    fn queued_packets_come_before_the_reset_and_the_end() -> Result<(), Error> {
-        let (main, worker) = Channel::pair()?;
-        main.send_packet(b"unread by the worker", &[])?;
-        worker.send_packet(b"last words", &[])?;
-        // The worker closes with our packet still unread: the kernel resets our end.
+    fn handles_arrive_in_their_order() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let handles: Result<Vec<_>, _> = (1..=4).map(marked).collect();
+        main.send(b"four", handles?, soon())?;
+        main.send(b"none", Vec::new(), soon())?;
+        main.send(b"one", vec![marked(9)?], soon())?;
+        let four = worker.recv(Some(soon()))?;
+        let marks: Result<Vec<_>, _> = four.handles.into_iter().map(mark).collect();
+        assert_eq!(marks?, [1, 2, 3, 4]);
+        assert!(worker.recv(Some(soon()))?.handles.is_empty());
+        assert_eq!(worker.recv(Some(soon()))?.handles.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_peer_is_reported_after_everything_it_sent() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        main.send(b"never read by the worker", Vec::new(), soon())?;
+        worker.send(b"last words", Vec::new(), soon())?;
         drop(worker);
-        assert_eq!(main.recv_packet()?.bytes, b"last words");
-        assert!(matches!(main.recv_packet(), Err(Error::Closed)));
+        assert_eq!(main.recv(Some(soon()))?.bytes, b"last words");
+        for _ in 0..2 {
+            assert!(matches!(main.recv(Some(soon())), Err(Error::Closed)));
+        }
+        assert!(matches!(
+            main.send(b"x", Vec::new(), soon()),
+            Err(Error::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_send_into_a_closed_end_says_so_and_leaves_what_came_to_be_read() -> Result<(), Error> {
+        // The worker closes with a packet of ours unread, which Linux reports as a reset, once,
+        // to whichever call comes first: here the send.
+        let (main, worker) = joined()?;
+        main.send(b"unread", Vec::new(), soon())?;
+        worker.send(b"why", Vec::new(), soon())?;
+        drop(worker);
+        assert!(matches!(
+            main.send(b"x", vec![marked(1)?], soon()),
+            Err(Error::Closed)
+        ));
+        assert_eq!(main.recv(Some(soon()))?.bytes, b"why");
+        assert!(matches!(main.recv(Some(soon())), Err(Error::Closed)));
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_ends_at_its_time() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let shortly = || Instant::now() + Duration::from_millis(20);
+        assert!(matches!(main.recv(Some(shortly())), Err(Error::Timeout)));
+        // Nobody reads: the send gives up too, however much the system buffers.
+        let big = vec![1; MAX_PACKET_BYTES];
+        let result = (0..1000).find_map(|_| worker.send(&big, Vec::new(), shortly()).err());
+        assert!(matches!(result, Some(Error::Timeout)));
         Ok(())
     }
 
     #[tokio::test]
-    async fn queued_packets_come_before_the_reset_and_the_end_async() -> Result<(), Error> {
-        let (main, worker) = Channel::pair()?;
+    async fn queued_packets_come_before_the_end_async() -> Result<(), Error> {
+        let (main, worker) = joined()?;
         let main = main.into_async()?;
-        main.try_send_packet(b"unread by the worker", &[])?;
-        worker.send_packet(b"last words", &[])?;
+        main.try_send(b"unread by the worker", Vec::new())?;
+        worker.send(b"last words", Vec::new(), soon())?;
         drop(worker);
-        assert_eq!(main.recv_packet().await?.bytes, b"last words");
-        assert!(matches!(main.recv_packet().await, Err(Error::Closed)));
-        Ok(())
-    }
-
-    #[test]
-    fn an_empty_packet_from_an_open_peer_is_not_the_end() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        rustix::net::send(&a, &[], SendFlags::empty())?;
-        a.send_packet(b"after", &[])?;
-        assert!(matches!(b.recv_packet(), Err(Error::EmptyPacket)));
-        assert_eq!(b.recv_packet()?.bytes, b"after");
-        drop(a);
-        assert!(matches!(b.recv_packet(), Err(Error::Closed)));
-        Ok(())
-    }
-
-    #[test]
-    fn an_empty_packet_from_a_peer_that_closed_is_not_the_end_either() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        rustix::net::send(&a, &[], SendFlags::empty())?;
-        a.send_packet(b"after", &[])?;
-        drop(a);
-        assert!(matches!(b.recv_packet(), Err(Error::EmptyPacket)));
-        assert_eq!(b.recv_packet()?.bytes, b"after");
-        assert!(matches!(b.recv_packet(), Err(Error::Closed)));
+        assert_eq!(main.recv().await?.bytes, b"last words");
+        assert!(matches!(main.recv().await, Err(Error::Closed)));
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_full_queue_makes_the_async_send_wait_and_try_send_refuse() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        let a = std::sync::Arc::new(a.into_async()?);
-        let big = vec![1u8; MAX_PACKET_BYTES];
-        // Fill the queue until the kernel says it would have to wait.
-        let mut queued = 0usize;
+    async fn a_worker_that_does_not_read_is_noticed_and_loses_no_handle() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let main = main.into_async()?;
+        let big = vec![1; MAX_PACKET_BYTES];
+        let mut queued = 0_usize;
         loop {
-            match a.try_send_packet(&big, &[]) {
+            match main.try_send(&big, vec![marked(7)?]) {
                 Ok(()) => queued += 1,
                 Err(Error::PeerBacklogged) => break,
-                Err(e) => return Err(e),
+                Err(error) => return Err(error),
             }
-            assert!(queued < 1000, "the send buffer never filled");
+            assert!(queued < 1000, "the queue never filled");
         }
-        // The async send must now wait (EAGAIN, then readiness), and finish once the peer reads.
-        let sender = std::sync::Arc::clone(&a);
-        let waiting = tokio::spawn(async move {
-            let last = vec![2u8; MAX_PACKET_BYTES];
-            sender.send_packet(&last, &[]).await
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        let reader = tokio::task::spawn_blocking(move || -> Result<usize, Error> {
-            let mut last = 0;
-            for _ in 0..=queued {
-                last = usize::from(b.recv_packet()?.bytes[0]);
+        assert!(queued >= 2, "room for only {queued} of the largest packets");
+        // The worker reads: everything that was accepted comes, whole and with its handle,
+        // while the main process only receives.
+        let reader = tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            for _ in 0..queued {
+                let packet = worker.recv(Some(soon()))?;
+                assert_eq!(packet.bytes.len(), MAX_PACKET_BYTES);
+                for handle in packet.handles {
+                    assert_eq!(mark(handle)?, 7);
+                }
             }
-            Ok(last)
+            worker.send(b"done", Vec::new(), soon())
         });
-        waiting.await.map_err(|_| Error::Closed)??;
-        assert_eq!(reader.await.map_err(|_| Error::Closed)??, 2);
+        assert_eq!(main.recv().await?.bytes, b"done");
+        reader.await.map_err(|_| Error::Closed)??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_async_send_waits_for_room_and_a_dropped_one_sent_nothing() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let worker = worker.into_async()?;
+        let big = vec![1; MAX_PACKET_BYTES];
+        let mut sent = 0_usize;
+        loop {
+            let short = tokio::time::timeout(Duration::from_millis(50), worker.send(&big)).await;
+            match short {
+                Ok(result) => {
+                    result?;
+                    sent += 1;
+                }
+                // Dropped while it waited.
+                Err(_) => break,
+            }
+            assert!(sent < 1000, "the queue never filled");
+        }
+        let reader = tokio::task::spawn_blocking(move || -> Result<(usize, Channel), Error> {
+            let mut seen = 0;
+            while main.recv(Some(soon()))?.bytes.len() == MAX_PACKET_BYTES {
+                seen += 1;
+            }
+            Ok((seen, main))
+        });
+        worker.send_last(b"end", soon()).await?;
+        let (seen, _main) = reader.await.map_err(|_| Error::Closed)??;
+        assert_eq!(seen, sent, "the dropped send left something");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_last_packet_arrives_although_its_sender_is_gone() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let worker = worker.into_async()?;
+        worker.send(b"before").await?;
+        worker.send_last(b"last", soon()).await?;
+        drop(worker);
+        let main = main.into_async()?;
+        assert_eq!(main.recv().await?.bytes, b"before");
+        assert_eq!(main.recv().await?.bytes, b"last");
+        assert!(matches!(main.recv().await, Err(Error::Closed)));
         Ok(())
     }
 
     #[tokio::test]
     async fn a_cancelled_receive_takes_no_packet() -> Result<(), Error> {
-        let (a, b) = Channel::pair()?;
-        let b = b.into_async()?;
-        tokio::select! {
-            _ = b.recv_packet() => return Err(Error::Unexpected { expected: "nothing", actual: "a packet" }),
-            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-        }
-        a.send_packet(b"kept", &[])?;
-        assert_eq!(b.recv_packet().await?.bytes, b"kept");
+        let (main, worker) = joined()?;
+        let worker = worker.into_async()?;
+        let early = tokio::time::timeout(Duration::from_millis(20), worker.recv()).await;
+        assert!(early.is_err());
+        main.send(b"kept", Vec::new(), soon())?;
+        assert_eq!(worker.recv().await?.bytes, b"kept");
         Ok(())
     }
 
     #[test]
     fn into_async_outside_a_runtime_is_an_error() -> Result<(), Error> {
-        let (a, _b) = Channel::pair()?;
-        assert!(matches!(a.into_async(), Err(Error::NoRuntime)));
+        let (main, worker) = joined()?;
+        assert!(matches!(main.into_async(), Err(Error::NoRuntime)));
+        assert!(matches!(worker.into_async(), Err(Error::NoRuntime)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn last_words_are_an_ordinary_packet() -> Result<(), Error> {
+        let (main, worker) = joined()?;
+        let words = worker.last_words()?;
+        assert!(words.say(b"before the runtime"));
+        let worker = worker.into_async()?;
+        assert!(words.say(b"and inside it"));
+        assert!(!words.say(&[]));
+        assert!(!words.say(&[0; MAX_LAST_WORDS_BYTES + 1]));
+        drop((worker, words));
+        assert_eq!(main.recv(Some(soon()))?.bytes, b"before the runtime");
+        assert_eq!(main.recv(Some(soon()))?.bytes, b"and inside it");
+        assert!(matches!(main.recv(Some(soon())), Err(Error::Closed)));
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_no_channel_is_not_taken_for_one() -> Result<(), Error> {
+        let end = ChildEnd { raw: marked(1)? };
+        assert!(matches!(
+            end.into_channel(),
+            Err(Error::HandleRejected(crate::HandleRejection::NotAChannel))
+        ));
         Ok(())
     }
 }

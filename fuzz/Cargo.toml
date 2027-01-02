@@ -44,6 +44,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ipc_framed"
+path = "fuzz_targets/ipc_framed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc_from_worker"
 path = "fuzz_targets/ipc_from_worker.rs"
 test = false

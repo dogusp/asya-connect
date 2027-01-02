@@ -1,0 +1,380 @@
+//! One secret in memory of its own, used once: how a credential reaches a worker and how the
+//! vault-client helper's answer comes back. Never in a message, a file or a command line.
+//!
+//! The main process makes the memory for both directions (ARCHITECTURE section 2.4):
+//!
+//! - **to a worker**: [`SecretMemory::holding`] writes the secret; its handle and its length go with
+//!   a message; the worker's [`ReceivedSecret::read_and_wipe`] copies it once into wiped memory,
+//!   overwrites it and closes it;
+//! - **back**: [`SecretMemory::empty`] makes the room; the helper's [`AnswerRoom::fill`] writes and
+//!   says how much; the main process's [`ExpectedSecret::take`] checks the length, copies **once**,
+//!   overwrites, and only the copy is looked at, as the helper could still be writing.
+//!
+//! Every type here overwrites what it is responsible for when it is dropped on any other way. What
+//! a process holds of the memory is closed then too, and the last one to close gives it back to the
+//! system, which fills it with zeros before anybody else gets it.
+//!
+//! These calls copy up to 8 MiB and make system calls: inside a runtime, anything larger than a
+//! password belongs into `spawn_blocking`.
+
+use zeroize::Zeroizing;
+
+use crate::error::Error;
+use crate::handle::OwnedRaw;
+use crate::memory::SecretPages;
+
+/// The largest secret: the vault-client helper's largest answer.
+pub const MAX_SECRET_BYTES: usize = 8 * 1024 * 1024;
+
+/// Refuses a secret that is empty or larger than `max`.
+fn check_size(len: usize, max: usize) -> Result<(), Error> {
+    if (1..=max).contains(&len) {
+        Ok(())
+    } else {
+        Err(Error::SecretSize { len, max })
+    }
+}
+
+/// Makes the memory for a secret, in the main process.
+#[derive(Debug)]
+pub struct SecretMemory;
+
+impl SecretMemory {
+    /// Memory that holds `bytes`, for a worker. The caller wipes its own copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SecretSize`] for none or more than [`MAX_SECRET_BYTES`]; [`Error::Io`].
+    pub fn holding(bytes: &[u8]) -> Result<OutgoingSecret, Error> {
+        check_size(bytes.len(), MAX_SECRET_BYTES)?;
+        let secret = OutgoingSecret {
+            pages: SecretPages::create(bytes.len())?,
+            len: bytes.len(),
+            to_wipe: true,
+        };
+        // If this fails halfway, the drop wipes what was written.
+        secret.pages.write(bytes)?;
+        Ok(secret)
+    }
+
+    /// Empty memory for an answer of at most `capacity` bytes, and the helper's handle of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`holding`](Self::holding).
+    pub fn empty(capacity: usize) -> Result<(ExpectedSecret, OwnedRaw), Error> {
+        check_size(capacity, MAX_SECRET_BYTES)?;
+        let pages = SecretPages::create(capacity)?;
+        let handle = pages.for_worker()?;
+        let expected = ExpectedSecret {
+            pages,
+            capacity,
+            to_wipe: capacity,
+        };
+        Ok((expected, handle))
+    }
+}
+
+/// A secret on its way to a worker. Overwritten when dropped, unless it was
+/// [handed over](Self::handed_over).
+#[derive(Debug)]
+pub struct OutgoingSecret {
+    pages: SecretPages,
+    len: usize,
+    to_wipe: bool,
+}
+
+impl OutgoingSecret {
+    /// The secret's length, for its message.
+    pub fn size(&self) -> usize {
+        self.len
+    }
+
+    /// The worker's handle, to send with the message.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses one.
+    pub fn handle(&self) -> Result<OwnedRaw, Error> {
+        Ok(self.pages.for_worker()?)
+    }
+
+    /// The handle was sent: the worker reads the secret and overwrites it. Closes it here without
+    /// touching it.
+    pub fn handed_over(mut self) {
+        self.to_wipe = false;
+    }
+}
+
+impl Drop for OutgoingSecret {
+    fn drop(&mut self) {
+        if self.to_wipe {
+            self.pages.wipe(self.len);
+        }
+    }
+}
+
+/// The room for an answer, in the main process.
+#[derive(Debug)]
+pub struct ExpectedSecret {
+    pages: SecretPages,
+    capacity: usize,
+    to_wipe: usize,
+}
+
+impl ExpectedSecret {
+    /// Takes the answer the helper says is `len` bytes long: copies it once and overwrites it.
+    /// The length comes from the helper and is checked; what the bytes are, is for the caller to
+    /// find out from the copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SecretSize`]; [`Error::Io`].
+    pub fn take(mut self, len: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+        check_size(len, self.capacity)?;
+        let mut copy = Zeroizing::new(vec![0; len]);
+        self.pages.read(&mut copy)?;
+        self.to_wipe = len;
+        Ok(copy)
+    }
+}
+
+impl Drop for ExpectedSecret {
+    fn drop(&mut self) {
+        // After `take`, what it took; otherwise everything, as the helper may have written and
+        // then failed to say so.
+        self.pages.wipe(self.to_wipe);
+    }
+}
+
+/// A secret that came to a worker. Overwritten when it was read, or dropped unread.
+#[derive(Debug)]
+pub struct ReceivedSecret {
+    pages: SecretPages,
+    len: usize,
+}
+
+impl ReceivedSecret {
+    /// Takes the handle that came with a message that says the secret is `len` bytes long.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SecretSize`]; [`Error::HandleRejected`] or [`Error::Io`] when it is no memory of
+    /// this size.
+    pub fn receive(handle: OwnedRaw, len: usize) -> Result<Self, Error> {
+        check_size(len, MAX_SECRET_BYTES)?;
+        Ok(Self {
+            pages: SecretPages::receive(handle, len)?,
+            len,
+        })
+    }
+
+    /// Copies the secret once into wiped memory, and overwrites and closes what it came in.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`].
+    pub fn read_and_wipe(self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let mut copy = Zeroizing::new(vec![0; self.len]);
+        self.pages.read(&mut copy)?;
+        // The drop overwrites it.
+        Ok(copy)
+    }
+}
+
+impl Drop for ReceivedSecret {
+    fn drop(&mut self) {
+        self.pages.wipe(self.len);
+    }
+}
+
+/// The room for an answer, in the helper.
+#[derive(Debug)]
+pub struct AnswerRoom {
+    pages: SecretPages,
+    capacity: usize,
+}
+
+impl AnswerRoom {
+    /// Takes the handle that came with the request. `capacity` is what the protocol says the main
+    /// process made.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReceivedSecret::receive`].
+    pub fn receive(handle: OwnedRaw, capacity: usize) -> Result<Self, Error> {
+        check_size(capacity, MAX_SECRET_BYTES)?;
+        Ok(Self {
+            pages: SecretPages::receive(handle, capacity)?,
+            capacity,
+        })
+    }
+
+    /// Writes the answer, and gives the length to say in the message. The caller wipes its own
+    /// copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SecretSize`] when it is empty or does not fit; [`Error::Io`], and then what was
+    /// written is overwritten.
+    pub fn fill(self, bytes: &[u8]) -> Result<usize, Error> {
+        check_size(bytes.len(), self.capacity)?;
+        if let Err(error) = self.pages.write(bytes) {
+            self.pages.wipe(bytes.len());
+            return Err(error.into());
+        }
+        Ok(bytes.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A second look at the same memory, as the other process could have.
+    fn observer(pages: &SecretPages, len: usize) -> Result<SecretPages, Error> {
+        SecretPages::receive(pages.for_worker()?, len)
+    }
+
+    fn seen(observer: &SecretPages, len: usize) -> Result<Vec<u8>, Error> {
+        let mut bytes = vec![0xaa; len];
+        observer.read(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    const TOKEN: &[u8] = b"hvs.a-token";
+
+    #[test]
+    fn a_secret_crosses_once_and_nothing_stays_behind() -> Result<(), Error> {
+        let sent = SecretMemory::holding(TOKEN)?;
+        assert_eq!(sent.size(), TOKEN.len());
+        let look = observer(&sent.pages, TOKEN.len())?;
+        let handle = sent.handle()?;
+        sent.handed_over();
+        // The sender is done, and the secret is there to be read.
+        assert_eq!(seen(&look, TOKEN.len())?, TOKEN);
+        let received = ReceivedSecret::receive(handle, TOKEN.len())?;
+        assert_eq!(received.read_and_wipe()?.as_slice(), TOKEN);
+        assert_eq!(seen(&look, TOKEN.len())?, [0; 11]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_that_is_not_sent_or_not_read_is_wiped() -> Result<(), Error> {
+        let large = vec![7; 200_003];
+        for bytes in [TOKEN, large.as_slice()] {
+            let sent = SecretMemory::holding(bytes)?;
+            let look = observer(&sent.pages, bytes.len())?;
+            drop(sent);
+            assert!(seen(&look, bytes.len())?.iter().all(|byte| *byte == 0));
+
+            let sent = SecretMemory::holding(bytes)?;
+            let look = observer(&sent.pages, bytes.len())?;
+            let received = ReceivedSecret::receive(sent.handle()?, bytes.len())?;
+            sent.handed_over();
+            drop(received);
+            assert!(seen(&look, bytes.len())?.iter().all(|byte| *byte == 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_comes_back_and_nothing_stays_behind() -> Result<(), Error> {
+        let (expected, handle) = SecretMemory::empty(64)?;
+        let look = observer(&expected.pages, 64)?;
+        let room = AnswerRoom::receive(handle, 64)?;
+        let len = room.fill(TOKEN)?;
+        assert_eq!(expected.take(len)?.as_slice(), TOKEN);
+        assert_eq!(seen(&look, 64)?, [0; 64]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_that_was_never_announced_is_wiped() -> Result<(), Error> {
+        let (expected, handle) = SecretMemory::empty(64)?;
+        let look = observer(&expected.pages, 64)?;
+        AnswerRoom::receive(handle, 64)?.fill(&[9; 64])?;
+        drop(expected);
+        assert_eq!(seen(&look, 64)?, [0; 64]);
+        // The same when the helper lies about the length.
+        let (expected, handle) = SecretMemory::empty(64)?;
+        let look = observer(&expected.pages, 64)?;
+        AnswerRoom::receive(handle, 64)?.fill(&[9; 64])?;
+        assert!(matches!(
+            expected.take(65),
+            Err(Error::SecretSize { len: 65, max: 64 })
+        ));
+        assert_eq!(seen(&look, 64)?, [0; 64]);
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_taken_does_not_change_when_the_helper_writes_on() -> Result<(), Error> {
+        let (expected, handle) = SecretMemory::empty(16)?;
+        let helper = observer(&expected.pages, 16)?;
+        AnswerRoom::receive(handle, 16)?.fill(b"checked")?;
+        let taken = expected.take(7)?;
+        helper.write(b"changed")?;
+        assert_eq!(taken.as_slice(), b"checked");
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_are_checked_on_every_side() -> Result<(), Error> {
+        let too_large = MAX_SECRET_BYTES + 1;
+        assert!(matches!(
+            SecretMemory::holding(&[]),
+            Err(Error::SecretSize { len: 0, .. })
+        ));
+        assert!(SecretMemory::holding(&vec![0; too_large]).is_err());
+        assert!(SecretMemory::empty(0).is_err());
+        assert!(SecretMemory::empty(too_large).is_err());
+        let sent = SecretMemory::holding(TOKEN)?;
+        for len in [0, too_large] {
+            assert!(matches!(
+                ReceivedSecret::receive(sent.handle()?, len),
+                Err(Error::SecretSize { .. })
+            ));
+            assert!(AnswerRoom::receive(sent.handle()?, len).is_err());
+        }
+        // A length the memory does not have, by more than a page.
+        assert!(ReceivedSecret::receive(sent.handle()?, 100_000).is_err());
+        let (expected, handle) = SecretMemory::empty(8)?;
+        assert!(AnswerRoom::receive(handle, 8)?.fill(b"nine byte").is_err());
+        assert!(expected.take(0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_answer_fits() -> Result<(), Error> {
+        let (expected, handle) = SecretMemory::empty(MAX_SECRET_BYTES)?;
+        let bytes = vec![5; MAX_SECRET_BYTES];
+        let len = AnswerRoom::receive(handle, MAX_SECRET_BYTES)?.fill(&bytes)?;
+        assert!(expected.take(len)?.as_slice() == bytes.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn debug_shows_no_byte_of_a_secret() -> Result<(), Error> {
+        let sent = SecretMemory::holding(b"abcdefgh")?;
+        assert!(!format!("{sent:?}").contains("abc"));
+        assert!(!format!("{sent:?}").contains("97, 98"));
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn any_secret_round_trips(bytes in proptest::collection::vec(any::<u8>(), 1..4096)) {
+            let crossed = (|| {
+                let sent = SecretMemory::holding(&bytes)?;
+                let handle = sent.handle()?;
+                sent.handed_over();
+                ReceivedSecret::receive(handle, bytes.len())?.read_and_wipe()
+            })();
+            let crossed = crossed.map_err(|e: Error| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(crossed.as_slice(), bytes.as_slice());
+        }
+    }
+}

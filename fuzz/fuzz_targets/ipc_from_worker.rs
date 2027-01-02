@@ -6,14 +6,14 @@
 
 use asya_connect_ipc::{
     FromWorker, MAX_BUFFER_BYTES, MAX_DAMAGE_RECTS, MAX_DIMENSION, MAX_FATAL_DETAIL_BYTES,
-    MAX_PACKET_BYTES,
+    MAX_FOLDER_DEPTH, MAX_FOLDER_NAME_BYTES, MAX_PACKET_BYTES,
 };
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {
     if let Ok(message) = FromWorker::decode(bytes) {
         match &message {
-            FromWorker::Buffer { geometry, .. } => {
+            FromWorker::NeedBuffers { geometry } => {
                 assert!(geometry.width() <= MAX_DIMENSION && geometry.height() <= MAX_DIMENSION);
                 assert!(geometry.byte_len() <= MAX_BUFFER_BYTES);
             }
@@ -30,6 +30,15 @@ fuzz_target!(|bytes: &[u8]| {
                 }
             }
             FromWorker::Fatal { report } => assert!(report.detail.len() <= MAX_FATAL_DETAIL_BYTES),
+            FromWorker::FolderRequest(request) => {
+                assert!(request.path.len() <= MAX_FOLDER_DEPTH);
+                assert!(
+                    request
+                        .path
+                        .iter()
+                        .all(|name| name.len() <= MAX_FOLDER_NAME_BYTES)
+                );
+            }
             _ => {}
         }
         // Re-encoding gives the same message. Not necessarily the same bytes: postcard also

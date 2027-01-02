@@ -6,20 +6,28 @@
 //!
 //! 1. the helper confines itself and sends [`FromVaultClient::Ready`] with the facts of its
 //!    confinement (or [`FromVaultClient::Fatal`]); nothing is sent to it before;
-//! 2. the main process sends [`ToVaultClient::Request`], with its descriptors in this order
-//!    ([`VaultRequest::fd_count`]): the socket the broker connected to the server's address
-//!    (always); for an OIDC sign-in, the one or two loopback listeners the broker opened for the
-//!    browser's return; the credential the operation needs (the Vault token, or the password of a
-//!    `userpass` or `ldap` sign-in) as a one-shot sealed `memfd` ([`crate::SecretFd`]), never in
-//!    the message; and the CA file the user chose, as a sealed `memfd` too;
-//! 3. during an OIDC sign-in only, the helper asks the main process to open the provider's
-//!    page ([`FromVaultClient::OpenUrl`], once), then, when the browser came back, for a new
-//!    connection to complete the sign-in on ([`FromVaultClient::NeedSocket`], once), which the
-//!    main process sends as [`ToVaultClient::Socket`];
-//! 4. the helper answers once: [`FromVaultClient::Done`] with the answer in a sealed `memfd`
-//!    ([`VaultAnswer`], decoded from it with the bounds below; a KV secret's values and a
-//!    sign-in's token are wiped text, [`WipedText`]), or [`FromVaultClient::Failed`] with the
-//!    library's error kinds and Vault's messages, escaped by the helper ([`VaultFailure`]).
+//! 2. the main process sends [`ToVaultClient::Request`], with its handles in this order
+//!    ([`VaultRequest::receive_secrets`] takes them apart): the credential the operation needs (the
+//!    Vault token, or the password of a `userpass` or `ldap` sign-in), the CA file the user chose,
+//!    and always the room for the answer ([`MAX_ANSWER_BYTES`]). Each is memory the main process
+//!    made ([`crate::SecretMemory`]); never is a secret in the message;
+//! 3. the main process sends the connection the broker made to the server's address, as a
+//!    [`ToVaultClient::Stream`] for [`StreamPurpose::Server`]. The helper answers every stream with
+//!    [`FromVaultClient::Took`] as soon as it has it, and the main process keeps the books with a
+//!    [`crate::UntakenStreams`]. Why a connection ended, where the helper cannot see it (Windows),
+//!    comes as [`ToVaultClient::StreamEnded`];
+//! 4. during an OIDC sign-in only, the helper asks the main process to open the provider's page
+//!    ([`FromVaultClient::OpenUrl`], once). The broker listens on this computer's loopback
+//!    addresses, and each connection of the browser comes as a stream for
+//!    [`StreamPurpose::Browser`], at most [`MAX_BROWSER_STREAMS`] in all: the helper itself listens
+//!    nowhere. When the browser came back, the helper asks for a new connection to complete the
+//!    sign-in on ([`FromVaultClient::NeedStream`], once), a second one for
+//!    [`StreamPurpose::Server`];
+//! 5. the helper answers once: [`FromVaultClient::Done`] with the length of the answer it wrote
+//!    into the room ([`VaultAnswer`], decoded from a copy with the bounds below; a KV secret's
+//!    values and a sign-in's token are wiped text, [`WipedText`]), or [`FromVaultClient::Failed`]
+//!    with the library's error kinds and Vault's messages, escaped by the helper
+//!    ([`VaultFailure`]).
 //!
 //! Every variable-length field is bounded while it is decoded; numbers that have a range are
 //! checked while decoded too. The main process treats all of it as written by someone else: the
@@ -34,13 +42,19 @@ use zeroize::Zeroizing;
 
 use crate::bounded::{BoundedString, BoundedVec};
 use crate::error::{CodecError, Error, LengthError};
+use crate::handle::OwnedRaw;
 use crate::helper::HelperMessage;
-use crate::message::{FatalReport, SandboxReport};
+use crate::message::{FatalReport, SandboxReport, SocketId, StreamEnd};
+use crate::secret::{AnswerRoom, ReceivedSecret};
+use crate::stream::StreamHandles;
 use crate::wiped::WipedText;
 
 /// The version of the vault-client helper's protocol, checked in the handshake. It changes
 /// whenever an encoded message or answer changes.
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// 3 (2027-01-02): the main process makes the memory for the answer, connections come as streams
+/// that are acknowledged, and the browser's connections are accepted by the broker.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The longest server address, in bytes (`asya_connect_hashivault::MAX_ADDRESS_LEN`).
 pub const MAX_ADDRESS_LEN: usize = 2048;
@@ -70,7 +84,7 @@ pub const MAX_CREDENTIAL_BYTES: usize = 4096;
 pub const MAX_CA_FILE_BYTES: usize = 1 << 20;
 /// The largest answer, in bytes: a KV answer is at most 1 MiB from the server, its field names
 /// escaped.
-pub const MAX_ANSWER_BYTES: usize = crate::secret_fd::MAX_SECRET_FD_BYTES;
+pub const MAX_ANSWER_BYTES: usize = crate::secret::MAX_SECRET_BYTES;
 /// The most messages of Vault's kept in a failure (`asya_connect_hashivault::MAX_SERVER_MESSAGES`).
 pub const MAX_SERVER_MESSAGES: usize = 4;
 /// The longest message of Vault's kept, in bytes: 256 characters, each escaped as at most
@@ -115,6 +129,8 @@ pub const MAX_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 pub const MAX_TIMEOUT_MS: u32 = 3_600_000;
 /// The longest wait for the browser, in seconds (`asya_connect_hashivault::MAX_CALLBACK_TIMEOUT`).
 pub const MAX_OIDC_WAIT_SECS: u32 = 600;
+/// The most connections of the browser a sign-in gets.
+pub const MAX_BROWSER_STREAMS: usize = 16;
 
 /// A namespace, mount path or secret path, as text the helper parses with the library's rules.
 pub type VaultPath = BoundedString<MAX_PATH_LEN>;
@@ -127,12 +143,69 @@ pub type KeyBytes = BoundedVec<u8, MAX_KEY_BYTES>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToVaultClient {
     /// The one request, after [`FromVaultClient::Ready`]. Carries
-    /// [`VaultRequest::fd_count`] descriptors, in the order of the module documentation. Boxed:
-    /// it is far larger than the other message.
+    /// [`VaultRequest::handle_count`] handles, in the order of the module documentation. Boxed: it
+    /// is far larger than the other messages.
     Request(Box<VaultRequest>),
-    /// The connection an OIDC sign-in completes on, answering [`FromVaultClient::NeedSocket`].
-    /// Carries one descriptor: a connected TCP socket to the server's address.
-    Socket,
+    /// A connection. Carries its handles ([`StreamHandles::COUNT`]).
+    Stream {
+        /// Names it.
+        id: SocketId,
+        /// Whom it leads to.
+        purpose: StreamPurpose,
+    },
+    /// Why a connection is about to end ([`crate::ToWorker::StreamEnded`]).
+    StreamEnded {
+        /// The connection.
+        id: SocketId,
+        /// Why.
+        why: StreamEnd,
+    },
+}
+
+/// Whom a [`ToVaultClient::Stream`] leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamPurpose {
+    /// The server.
+    Server,
+    /// The browser, which connected to the sign-in's redirect address. Another program of this
+    /// computer may have made it.
+    Browser,
+}
+
+/// The length of a secret beside a message: 1 to `MAX` bytes, also when decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct SecretLen<const MAX: usize>(u32);
+
+impl<const MAX: usize> SecretLen<MAX> {
+    /// The length, if a secret may have it.
+    pub fn new(len: usize) -> Option<Self> {
+        if (1..=MAX).contains(&len) {
+            u32::try_from(len).ok().map(Self)
+        } else {
+            None
+        }
+    }
+
+    /// The length.
+    pub fn get(self) -> usize {
+        // A `u32` fits a `usize` on every system Asya Connect runs on.
+        self.0 as usize
+    }
+}
+
+impl<const MAX: usize> TryFrom<u32> for SecretLen<MAX> {
+    type Error = &'static str;
+
+    fn try_from(len: u32) -> Result<Self, &'static str> {
+        Self::new(len as usize).ok_or("an empty secret, or one that is too long")
+    }
+}
+
+impl<const MAX: usize> From<SecretLen<MAX>> for u32 {
+    fn from(len: SecretLen<MAX>) -> u32 {
+        len.0
+    }
 }
 
 /// Messages from the vault-client helper to the main process. Everything here may be written by
@@ -158,14 +231,21 @@ pub enum FromVaultClient {
     },
     /// The browser came back: send a new connection to complete the sign-in on (an OIDC
     /// sign-in only, once, after [`FromVaultClient::OpenUrl`]).
-    NeedSocket,
-    /// The answer. Carries one descriptor: a sealed `memfd` holding a [`VaultAnswer`] of at
-    /// most [`MAX_ANSWER_BYTES`].
-    Done,
+    NeedStream,
+    /// The answer is in the memory that came with the request: a [`VaultAnswer`].
+    Done {
+        /// How many bytes of it.
+        len: SecretLen<MAX_ANSWER_BYTES>,
+    },
     /// The request failed.
     Failed {
         /// Why.
         failure: VaultFailure,
+    },
+    /// The helper has this connection: the main process closes what it kept of it.
+    Took {
+        /// The connection.
+        id: SocketId,
     },
 }
 
@@ -173,14 +253,16 @@ impl HelperMessage for ToVaultClient {
     fn name(&self) -> &'static str {
         match self {
             Self::Request(_) => "Request",
-            Self::Socket => "Socket",
+            Self::Stream { .. } => "Stream",
+            Self::StreamEnded { .. } => "StreamEnded",
         }
     }
 
-    fn fd_count(&self) -> usize {
+    fn handle_count(&self) -> usize {
         match self {
-            Self::Request(request) => request.fd_count(),
-            Self::Socket => 1,
+            Self::Request(request) => request.handle_count(),
+            Self::Stream { .. } => StreamHandles::COUNT,
+            Self::StreamEnded { .. } => 0,
         }
     }
 }
@@ -191,20 +273,10 @@ impl HelperMessage for FromVaultClient {
             Self::Ready { .. } => "Ready",
             Self::Fatal { .. } => "Fatal",
             Self::OpenUrl { .. } => "OpenUrl",
-            Self::NeedSocket => "NeedSocket",
-            Self::Done => "Done",
+            Self::NeedStream => "NeedStream",
+            Self::Done { .. } => "Done",
             Self::Failed { .. } => "Failed",
-        }
-    }
-
-    fn fd_count(&self) -> usize {
-        match self {
-            Self::Done => 1,
-            Self::Ready { .. }
-            | Self::Fatal { .. }
-            | Self::OpenUrl { .. }
-            | Self::NeedSocket
-            | Self::Failed { .. } => 0,
+            Self::Took { .. } => "Took",
         }
     }
 }
@@ -222,49 +294,74 @@ pub struct VaultRequest {
     pub timeouts: RequestTimeouts,
     /// What to do.
     pub operation: Operation,
+    /// The length of the credential that comes with the request: exactly when the operation needs
+    /// one ([`Operation::credential`]).
+    pub credential: Option<SecretLen<MAX_CREDENTIAL_BYTES>>,
 }
 
-/// Where a request's descriptors are in its packet ([`VaultRequest::fd_layout`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FdLayout {
-    /// The connected socket: always the first.
-    pub socket: usize,
-    /// The listeners: these positions, after the socket.
-    pub listeners: std::ops::Range<usize>,
+/// What came with a request, taken and checked ([`VaultRequest::receive_secrets`]).
+#[derive(Debug)]
+pub struct RequestSecrets {
     /// The credential, when the operation needs one.
-    pub credential: Option<usize>,
-    /// The CA file, when the trust is a chosen file.
-    pub ca_file: Option<usize>,
+    pub credential: Option<ReceivedSecret>,
+    /// The CA file's contents, when the trust is a chosen file. No secret, but handled as one.
+    pub ca_file: Option<ReceivedSecret>,
+    /// The room for the answer.
+    pub answer: AnswerRoom,
 }
 
 impl VaultRequest {
-    /// How many descriptors travel with the request: the socket, the listeners, the credential
-    /// and the CA file.
-    pub fn fd_count(&self) -> usize {
-        let layout = self.fd_layout();
-        [layout.credential, layout.ca_file]
-            .into_iter()
-            .flatten()
-            .count()
+    /// How many handles travel with the request: the credential, the CA file and the room for the
+    /// answer.
+    pub fn handle_count(&self) -> usize {
+        usize::from(self.credential.is_some())
+            + usize::from(matches!(self.trust, TrustSource::CaFile { .. }))
             + 1
-            + layout.listeners.len()
     }
 
-    /// Where each descriptor is.
-    pub fn fd_layout(&self) -> FdLayout {
-        let listeners = self.operation.listeners();
-        let mut next = 1 + listeners;
-        let credential = (self.operation.credential() != Credential::None).then(|| {
-            next += 1;
-            next - 1
-        });
-        let ca_file = matches!(self.trust, TrustSource::CaFile).then_some(next);
-        FdLayout {
-            socket: 0,
-            listeners: 1..1 + listeners,
+    /// In the helper: takes the handles that came with the request, in their order, each checked to
+    /// be memory of the size it must have.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::HandleCount`]; [`Error::Unexpected`] when there is a credential and the operation
+    /// takes none, or the other way round; those of [`ReceivedSecret::receive`]. Everything that
+    /// came is closed then, and what was taken is wiped.
+    pub fn receive_secrets(&self, handles: Vec<OwnedRaw>) -> Result<RequestSecrets, Error> {
+        let wrong_count = Error::HandleCount {
+            message: "Request",
+            expected: self.handle_count(),
+            actual: handles.len(),
+        };
+        if handles.len() != self.handle_count() {
+            return Err(wrong_count);
+        }
+        if self.credential.is_some() != (self.operation.credential() != Credential::None) {
+            return Err(Error::Unexpected {
+                expected: "a credential exactly when the operation needs one",
+                actual: "Request",
+            });
+        }
+        let mut handles = handles.into_iter();
+        let mut take = |len: usize| match handles.next() {
+            Some(handle) => ReceivedSecret::receive(handle, len).map(Some),
+            None => Ok(None),
+        };
+        let credential = match self.credential {
+            Some(len) => take(len.get())?,
+            None => None,
+        };
+        let ca_file = match self.trust {
+            TrustSource::CaFile { len } => take(len.get())?,
+            TrustSource::System => None,
+        };
+        // Counted above, so it is there.
+        let room = handles.next().ok_or(wrong_count)?;
+        Ok(RequestSecrets {
             credential,
             ca_file,
-        }
+            answer: AnswerRoom::receive(room, MAX_ANSWER_BYTES)?,
+        })
     }
 }
 
@@ -273,9 +370,12 @@ impl VaultRequest {
 pub enum TrustSource {
     /// The system's CA store, which the helper read before it confined itself.
     System,
-    /// Only the CAs of the file the user chose, which the main process opened: its bytes come as
-    /// a sealed `memfd` of at most [`MAX_CA_FILE_BYTES`].
-    CaFile,
+    /// Only the CAs of the file the user chose, which the main process opened: its bytes come
+    /// with the request.
+    CaFile {
+        /// How many bytes.
+        len: SecretLen<MAX_CA_FILE_BYTES>,
+    },
 }
 
 /// How long the helper waits for the server: the TLS handshake, and each request with its whole
@@ -343,7 +443,7 @@ impl From<RequestTimeouts> for TimeoutsWire {
     }
 }
 
-/// Which credential an operation needs, and so which descriptor comes with it.
+/// Which credential an operation needs, and so whether one comes with the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Credential {
     /// None.
@@ -399,7 +499,7 @@ pub enum Operation {
         /// The user name.
         username: VaultName,
     },
-    /// Sign in through OIDC in the browser, on the listeners that come with the request.
+    /// Sign in through OIDC in the browser, whose connections come as streams.
     /// Answered with [`VaultAnswer::SignedIn`].
     SignInOidc(OidcSignIn),
     /// Look the token up: also how a token the user gives is checked before it is kept.
@@ -443,14 +543,6 @@ impl Operation {
             | Self::RevokeSelf => Credential::Token,
             Self::SignInPassword { .. } => Credential::Password,
             Self::SshCaPublicKey { .. } | Self::SignInOidc(_) => Credential::None,
-        }
-    }
-
-    /// How many listeners come with it.
-    pub fn listeners(&self) -> usize {
-        match self {
-            Self::SignInOidc(oidc) => usize::from(oidc.listeners.get()),
-            _ => 0,
         }
     }
 }
@@ -514,8 +606,6 @@ pub struct OidcSignIn {
     pub callback_host: CallbackHostKind,
     /// The redirect URI's port, not 0.
     pub callback_port: CallbackPort,
-    /// How many listeners come with the request.
-    pub listeners: ListenerCount,
     /// How long to wait for the browser.
     pub wait_secs: OidcWait,
 }
@@ -523,9 +613,9 @@ pub struct OidcSignIn {
 /// The host a redirect URI names (`asya_connect_hashivault::CallbackHost`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallbackHostKind {
-    /// `localhost`: listeners on `127.0.0.1` and, where this computer has it, `::1`.
+    /// `localhost`: the broker listens on `127.0.0.1` and, where this computer has it, `::1`.
     Localhost,
-    /// `127.0.0.1`: one listener.
+    /// `127.0.0.1` only.
     Ipv4Loopback,
 }
 
@@ -557,37 +647,6 @@ impl TryFrom<u16> for CallbackPort {
 impl From<CallbackPort> for u16 {
     fn from(port: CallbackPort) -> u16 {
         port.0
-    }
-}
-
-/// How many listeners an OIDC sign-in gets: one or two, also when decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct ListenerCount(u8);
-
-impl ListenerCount {
-    /// The count, if it is 1 or 2.
-    pub fn new(count: u8) -> Option<Self> {
-        (1..=2).contains(&count).then_some(Self(count))
-    }
-
-    /// The count.
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-
-impl TryFrom<u8> for ListenerCount {
-    type Error = &'static str;
-
-    fn try_from(count: u8) -> Result<Self, &'static str> {
-        Self::new(count).ok_or("not one or two listeners")
-    }
-}
-
-impl From<ListenerCount> for u8 {
-    fn from(count: ListenerCount) -> u8 {
-        count.0
     }
 }
 
@@ -625,10 +684,11 @@ impl From<OidcWait> for u32 {
     }
 }
 
-/// The helper's answer, the contents of the `memfd` that comes with [`FromVaultClient::Done`].
+/// The helper's answer: what it wrote into the room that came with the request, when it says
+/// [`FromVaultClient::Done`].
 ///
 /// Secrets in it (a KV secret's values, a sign-in's token) are [`WipedText`]; the bytes it is
-/// decoded from are read into wiped memory ([`crate::SecretFd::read_and_wipe`]).
+/// decoded from are a wiped copy ([`crate::ExpectedSecret::take`]).
 #[derive(Debug, Serialize, Deserialize)]
 pub enum VaultAnswer {
     /// A KV secret, answering [`Operation::KvRead`].
@@ -1302,8 +1362,14 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::MAX_FDS_PER_PACKET;
-    use crate::message::{FatalKind, LandlockStatus, NamespaceStatus};
+    use crate::MAX_HANDLES_PER_PACKET;
+    use crate::message::FatalKind;
+    use crate::secret::SecretMemory;
+    use crate::system::REPORT;
+
+    fn len<const MAX: usize>(len: usize) -> Result<SecretLen<MAX>, Error> {
+        SecretLen::new(len).ok_or(Error::SecretSize { len, max: MAX })
+    }
 
     fn text<const MAX: usize>(value: &str) -> BoundedString<MAX> {
         BoundedString::truncating(value)
@@ -1372,26 +1438,21 @@ mod tests {
                 proptest::option::of(name()),
                 any::<bool>(),
                 1..=u16::MAX,
-                1..=2u8,
                 1..=MAX_OIDC_WAIT_SECS
             )
-                .prop_filter_map(
-                    "valid",
-                    |(mount, role, localhost, port, listeners, wait)| {
-                        Some(Operation::SignInOidc(OidcSignIn {
-                            mount,
-                            role,
-                            callback_host: if localhost {
-                                CallbackHostKind::Localhost
-                            } else {
-                                CallbackHostKind::Ipv4Loopback
-                            },
-                            callback_port: CallbackPort::new(port)?,
-                            listeners: ListenerCount::new(listeners)?,
-                            wait_secs: OidcWait::new(wait)?,
-                        }))
-                    }
-                ),
+                .prop_filter_map("valid", |(mount, role, localhost, port, wait)| {
+                    Some(Operation::SignInOidc(OidcSignIn {
+                        mount,
+                        role,
+                        callback_host: if localhost {
+                            CallbackHostKind::Localhost
+                        } else {
+                            CallbackHostKind::Ipv4Loopback
+                        },
+                        callback_port: CallbackPort::new(port)?,
+                        wait_secs: OidcWait::new(wait)?,
+                    }))
+                }),
             Just(Operation::LookupSelf),
             any::<Option<u32>>().prop_map(|increment_secs| Operation::RenewSelf { increment_secs }),
             Just(Operation::RevokeSelf),
@@ -1406,28 +1467,31 @@ mod tests {
             1..=MAX_TIMEOUT_MS,
             1..=MAX_TIMEOUT_MS,
             arb_operation(),
+            proptest::option::of(1..=MAX_CREDENTIAL_BYTES),
         )
             .prop_map(
-                |(address, namespace, ca, handshake_ms, request_ms, operation)| VaultRequest {
-                    address,
-                    namespace,
-                    trust: if ca {
-                        TrustSource::CaFile
-                    } else {
-                        TrustSource::System
-                    },
-                    timeouts: RequestTimeouts {
-                        handshake_ms,
-                        request_ms,
-                    },
-                    operation,
+                |(address, namespace, ca, handshake_ms, request_ms, operation, credential)| {
+                    VaultRequest {
+                        address,
+                        namespace,
+                        trust: match SecretLen::new(MAX_CA_FILE_BYTES) {
+                            Some(len) if ca => TrustSource::CaFile { len },
+                            _ => TrustSource::System,
+                        },
+                        timeouts: RequestTimeouts {
+                            handshake_ms,
+                            request_ms,
+                        },
+                        operation,
+                        credential: credential.and_then(SecretLen::new),
+                    }
                 },
             )
     }
 
     proptest! {
         #[test]
-        fn requests_round_trip_and_never_carry_more_than_a_packet_s_descriptors(
+        fn requests_round_trip_and_never_carry_more_than_a_packet_s_handles(
             request in arb_request()
         ) {
             let message = ToVaultClient::Request(Box::new(request));
@@ -1435,17 +1499,7 @@ mod tests {
             prop_assert!(bytes.is_ok());
             let bytes = bytes.unwrap_or_default();
             prop_assert_eq!(ToVaultClient::decode(&bytes).ok(), Some(message.clone()));
-            prop_assert!(message.fd_count() <= MAX_FDS_PER_PACKET);
-            if let ToVaultClient::Request(request) = &message {
-                let layout = request.fd_layout();
-                let mut positions: Vec<usize> = vec![layout.socket];
-                positions.extend(layout.listeners.clone());
-                positions.extend(layout.credential);
-                positions.extend(layout.ca_file);
-                // Every descriptor has one place, and the places are 0..count.
-                let expected: Vec<usize> = (0..message.fd_count()).collect();
-                prop_assert_eq!(positions, expected);
-            }
+            prop_assert!((1..=MAX_HANDLES_PER_PACKET).contains(&message.handle_count()));
         }
 
         #[test]
@@ -1489,7 +1543,9 @@ mod tests {
         let request = VaultRequest {
             address: full::<MAX_ADDRESS_LEN>(MAX_ADDRESS_LEN)?,
             namespace: Some(full::<MAX_PATH_LEN>(MAX_PATH_LEN)?),
-            trust: TrustSource::CaFile,
+            trust: TrustSource::CaFile {
+                len: len(MAX_CA_FILE_BYTES)?,
+            },
             timeouts: RequestTimeouts {
                 handshake_ms: MAX_TIMEOUT_MS,
                 request_ms: MAX_TIMEOUT_MS,
@@ -1503,6 +1559,7 @@ mod tests {
                 extensions: SignExtensions::Exactly(BoundedVec::new(extensions?)?),
                 expected_ca: Some(BoundedVec::new(vec![0xff; MAX_KEY_BYTES])?),
             }),
+            credential: Some(len(MAX_CREDENTIAL_BYTES)?),
         };
         let bytes = ToVaultClient::Request(Box::new(request)).encode()?;
         assert!(bytes.len() <= crate::MAX_PACKET_BYTES, "{}", bytes.len());
@@ -1545,9 +1602,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn the_descriptor_layout_follows_the_operation() {
-        let request = |operation, trust| VaultRequest {
+    fn request(operation: Operation, trust: TrustSource) -> VaultRequest {
+        VaultRequest {
             address: text("https://vault.example"),
             namespace: None,
             trust,
@@ -1556,62 +1612,108 @@ mod tests {
                 request_ms: 1,
             },
             operation,
+            credential: None,
+        }
+    }
+
+    #[test]
+    fn a_request_and_its_secrets_cross_and_the_answer_comes_back() -> Result<(), Error> {
+        let token = SecretMemory::holding(b"hvs.a-token")?;
+        let ca = SecretMemory::holding(b"a CA file")?;
+        let (expected, room) = SecretMemory::empty(MAX_ANSWER_BYTES)?;
+        let trust = TrustSource::CaFile {
+            len: len(ca.size())?,
         };
-        let read = request(
-            Operation::KvRead {
-                mount: text("kv"),
-                path: text("a"),
-                version: None,
+        let mut lookup = request(Operation::LookupSelf, trust);
+        lookup.credential = Some(len(token.size())?);
+        let handles = vec![token.handle()?, ca.handle()?, room];
+        token.handed_over();
+        ca.handed_over();
+
+        let secrets = lookup.receive_secrets(handles)?;
+        let read = |secret: Option<ReceivedSecret>| match secret {
+            Some(secret) => secret.read_and_wipe().map(|bytes| bytes.to_vec()),
+            None => Ok(Vec::new()),
+        };
+        assert_eq!(read(secrets.credential)?, b"hvs.a-token");
+        assert_eq!(read(secrets.ca_file)?, b"a CA file");
+        let answer = VaultAnswer::Revoked.encode()?;
+        let done = FromVaultClient::Done {
+            len: len(secrets.answer.fill(&answer)?)?,
+        };
+        let FromVaultClient::Done { len } = FromVaultClient::decode(&done.encode()?)? else {
+            return Err(Error::Closed);
+        };
+        let bytes = expected.take(len.get())?;
+        assert!(matches!(VaultAnswer::decode(&bytes)?, VaultAnswer::Revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_whose_handles_do_not_fit_it_is_refused() -> Result<(), Error> {
+        let room = || SecretMemory::empty(MAX_ANSWER_BYTES).map(|(_, handle)| handle);
+        let ca_key = || Operation::SshCaPublicKey { mount: text("ssh") };
+        let plain = request(ca_key(), TrustSource::System);
+        assert_eq!(plain.handle_count(), 1);
+        assert!(plain.receive_secrets(vec![room()?]).is_ok());
+        for handles in [vec![], vec![room()?, room()?]] {
+            assert!(matches!(
+                plain.receive_secrets(handles),
+                Err(Error::HandleCount { expected: 1, .. })
+            ));
+        }
+        // A credential for an operation without one, and none for one that needs it.
+        let mut surplus = request(ca_key(), TrustSource::System);
+        surplus.credential = Some(len(4)?);
+        let token = SecretMemory::holding(b"1234")?;
+        assert!(matches!(
+            surplus.receive_secrets(vec![token.handle()?, room()?]),
+            Err(Error::Unexpected { .. })
+        ));
+        let missing = request(Operation::RevokeSelf, TrustSource::System);
+        assert!(matches!(
+            missing.receive_secrets(vec![room()?]),
+            Err(Error::Unexpected { .. })
+        ));
+        // Room that is smaller than the protocol says.
+        let (_, small) = SecretMemory::empty(1)?;
+        assert!(plain.receive_secrets(vec![small]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn handle_counts() {
+        let id = SocketId(1);
+        let purpose = StreamPurpose::Browser;
+        let stream = ToVaultClient::Stream { id, purpose };
+        assert_eq!(stream.handle_count(), StreamHandles::COUNT);
+        let why = StreamEnd::Closed;
+        let ended = ToVaultClient::StreamEnded { id, why };
+        assert_eq!(ended.handle_count(), 0);
+        assert_eq!(FromVaultClient::Took { id }.handle_count(), 0);
+    }
+
+    #[test]
+    fn a_fatal_report_keeps_its_number() -> Result<(), Error> {
+        // The helper's panic hook has it ready in its encoded form.
+        let fatal = FromVaultClient::Fatal {
+            report: FatalReport {
+                kind: FatalKind::Internal,
+                detail: BoundedString::default(),
             },
-            TrustSource::CaFile,
-        );
-        assert_eq!(
-            read.fd_layout(),
-            FdLayout {
-                socket: 0,
-                listeners: 1..1,
-                credential: Some(1),
-                ca_file: Some(2),
-            }
-        );
-        assert_eq!(read.fd_count(), 3);
-        let oidc = request(
-            Operation::SignInOidc(OidcSignIn {
-                mount: text("oidc"),
-                role: None,
-                callback_host: CallbackHostKind::Localhost,
-                callback_port: CallbackPort(8250),
-                listeners: ListenerCount(2),
-                wait_secs: OidcWait(300),
-            }),
-            TrustSource::System,
-        );
-        assert_eq!(
-            oidc.fd_layout(),
-            FdLayout {
-                socket: 0,
-                listeners: 1..3,
-                credential: None,
-                ca_file: None,
-            }
-        );
-        let ca = request(
-            Operation::SshCaPublicKey { mount: text("ssh") },
-            TrustSource::System,
-        );
-        assert_eq!(ca.fd_count(), 1);
-        assert_eq!(ToVaultClient::Socket.fd_count(), 1);
-        assert_eq!(FromVaultClient::Done.fd_count(), 1);
-        assert_eq!(FromVaultClient::NeedSocket.fd_count(), 0);
+        };
+        assert_eq!(fatal.encode()?, [1, 2, 0]);
+        Ok(())
     }
 
     #[test]
     fn ranges_are_checked_while_decoding() -> Result<(), Error> {
-        // A port of 0, three listeners, a wait of 0 or above ten minutes, a timeout of 0, a
+        // A port of 0, an empty secret, a wait of 0 or above ten minutes, a timeout of 0, a
         // lease above ten years: each is refused by the decoder, not only by the constructor.
         assert!(postcard::from_bytes::<CallbackPort>(&[0]).is_err());
-        assert!(postcard::from_bytes::<ListenerCount>(&[3]).is_err());
-        assert!(postcard::from_bytes::<ListenerCount>(&[0]).is_err());
+        assert!(postcard::from_bytes::<SecretLen<4>>(&[0]).is_err());
+        assert!(postcard::from_bytes::<SecretLen<4>>(&[4]).is_ok());
+        assert!(postcard::from_bytes::<SecretLen<4>>(&[5]).is_err());
         assert!(postcard::from_bytes::<OidcWait>(&[0]).is_err());
         let wait = postcard::to_allocvec(&(MAX_OIDC_WAIT_SECS + 1)).unwrap_or_default();
         assert!(postcard::from_bytes::<OidcWait>(&wait).is_err());
@@ -1717,13 +1819,7 @@ mod tests {
             .to_string(),
             "the server did not answer within 300 s (sign-in in the browser)"
         );
-        let ready = FromVaultClient::Ready {
-            sandbox: SandboxReport {
-                landlock: LandlockStatus::Enforced { abi: 7 },
-                seccomp: true,
-                namespaces: NamespaceStatus::Full,
-            },
-        };
-        assert_eq!(ready.fd_count(), 0);
+        let ready = FromVaultClient::Ready { sandbox: REPORT };
+        assert_eq!(ready.handle_count(), 0);
     }
 }

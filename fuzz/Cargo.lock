@@ -124,6 +124,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect-fs"
+version = "1.0.0-dev"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+ "rustix",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "asya-connect-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -209,11 +220,13 @@ dependencies = [
 name = "asya-connect-ipc"
 version = "1.0.0-dev"
 dependencies = [
+ "getrandom 0.4.4",
  "postcard",
  "rustix",
  "serde",
  "thiserror",
  "tokio",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -259,6 +272,7 @@ dependencies = [
  "rustix",
  "seccompiler",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -314,13 +328,15 @@ name = "asya-connect-vault"
 version = "1.0.0-dev"
 dependencies = [
  "argon2",
+ "asya-connect-fs",
  "asya-connect-model",
  "blake2",
  "chacha20poly1305",
  "getrandom 0.4.4",
- "rustix",
+ "libc",
  "secrecy",
  "thiserror",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

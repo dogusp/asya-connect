@@ -1,6 +1,6 @@
 [package]
 name = "asya-connect-ipc"
-description = "Messages, file descriptors and shared buffers between Asya Connect and its session workers"
+description = "Messages, handles and shared memory between Asya Connect and its workers and helpers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,21 +10,42 @@ publish.workspace = true
 
 [dependencies]
 postcard = { workspace = true, features = ["alloc"] }
-rustix = { workspace = true, features = ["std", "event", "fs", "mm", "net"] }
 serde = { workspace = true, features = ["std", "derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 zeroize = { workspace = true, features = ["alloc"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["std", "event", "fs", "mm", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The random names of shared memory and pipes, which have no nameless way to be made here (the same
+# on Windows below).
+getrandom = { workspace = true, features = ["std"] }
+rustix = { workspace = true, features = ["shm"] }
+
+[target.'cfg(windows)'.dependencies]
+getrandom = { workspace = true, features = ["std"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 proptest = { workspace = true, features = ["std"] }
-tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 
 # Runs a real worker-side child process: the binary re-executes itself in a child role, which the
 # libtest harness cannot do without a placeholder test, so it has its own `main`.
 [[test]]
 name = "child_process"
+path = "tests/child_process/main.rs"
 harness = false
 
 [lints]
