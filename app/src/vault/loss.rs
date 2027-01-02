@@ -1,20 +1,96 @@
-//! That changes of the vault were lost, kept on this computer until the user has read it. Without it, what
-//! is lost while Asya Connect closes would be told to nobody: the window is gone by then.
+//! That changes of the vault are not in its file, kept on this computer until the user has read it. Without
+//! it, what happens while Asya Connect closes would be told to nobody: the window is gone by then.
 //!
-//! One small file in the private data folder, which holds one word and nothing of the vault. Like the
-//! kept Undos it is read and written through `asya_connect_fs`: for the user alone, and whole.
+//! One small file in the private data folder, which holds one word, and below it the names of the versions
+//! beside the vault with changes that it does not have: nothing of the vault itself. Like the kept Undos it is
+//! read and written through `asya_connect_fs`: for the user alone, and whole.
 
 use std::path::{Path, PathBuf};
 
 use asya_connect_fs::{FileName, Folder, FsError, Replace};
 
+use super::VAULT_FILE;
+use crate::view::vault::{Loss, Lost};
+
 /// The file's name in Asya Connect's data folder.
 pub const LOSS_FILE: &str = "vault-loss";
 
-const LOST: &[u8] = b"lost\n";
-const NOT_KNOWN: &[u8] = b"not known\n";
-/// More than either word; a longer file is not ours.
-const MAX_BYTES: u64 = 64;
+const KEPT: &str = "kept";
+const LOST: &str = "lost";
+const NOT_KNOWN: &str = "not known";
+/// So many versions are remembered, the newest; the others are there all the same.
+const MAX_COPIES: usize = 16;
+/// More than all of them need; a longer file is not ours.
+const MAX_BYTES: u64 = 4096;
+
+/// What the file says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Mark {
+    /// Whether changes were lost; not known also while changes wait to be saved.
+    pub(super) lost: Lost,
+    /// The names of the versions with changes that the vault does not have, oldest first.
+    pub(super) copies: Vec<String>,
+}
+
+/// Whether `name` is that of a version beside the vault.
+fn is_version(name: &str) -> bool {
+    let number = name
+        .strip_prefix(VAULT_FILE)
+        .and_then(|rest| rest.strip_prefix(".kept-"));
+    number.is_some_and(|number| {
+        (1..=64).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    })
+}
+
+impl Mark {
+    /// What the next start has to find of `loss`, while changes wait to be saved (`unsaved`) or not.
+    pub(super) fn of(loss: Option<&Loss>, unsaved: bool) -> Self {
+        // If the process ends now, nobody sees what becomes of them.
+        let waiting = if unsaved {
+            Lost::NotKnown
+        } else {
+            Lost::Nothing
+        };
+        let copies = loss.map_or(&[][..], |loss| &loss.copies[..]);
+        let first = copies.len().saturating_sub(MAX_COPIES);
+        let names = copies.iter().skip(first).filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            is_version(name).then(|| name.to_owned())
+        });
+        Self {
+            lost: loss.map_or(Lost::Nothing, |loss| loss.lost).max(waiting),
+            copies: names.collect(),
+        }
+    }
+
+    fn parse(words: &[u8]) -> Self {
+        // A damaged file says at least that there was something.
+        let words = std::str::from_utf8(words).unwrap_or_default();
+        let mut lines = words.lines();
+        let lost = match lines.next() {
+            Some(KEPT) => Lost::Nothing,
+            Some(LOST) => Lost::Certain,
+            _ => Lost::NotKnown,
+        };
+        let copies = lines.filter(|name| is_version(name)).take(MAX_COPIES);
+        Self {
+            lost,
+            copies: copies.map(str::to_owned).collect(),
+        }
+    }
+
+    fn words(&self) -> String {
+        let word = match self.lost {
+            Lost::Nothing => KEPT,
+            Lost::NotKnown => NOT_KNOWN,
+            Lost::Certain => LOST,
+        };
+        std::iter::once(word)
+            .chain(self.copies.iter().map(String::as_str))
+            .flat_map(|line| [line, "\n"])
+            .collect()
+    }
+}
 
 /// The file. Its calls wait for the disk, so they belong on a blocking thread.
 #[derive(Clone, Debug)]
@@ -26,9 +102,8 @@ fn name() -> Result<FileName, FsError> {
     FileName::new(LOSS_FILE).map_err(FsError::from)
 }
 
-fn missing(folder: &Path) -> bool {
-    std::fs::symlink_metadata(folder)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+fn is_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl Marker {
@@ -37,28 +112,41 @@ impl Marker {
         Self { folder }
     }
 
-    /// Whether something was lost: `Some(true)` for certain, `Some(false)` when nobody knows.
-    pub(super) fn read(&self) -> Result<Option<bool>, FsError> {
+    /// What it says now.
+    pub(super) fn read(&self) -> Result<Mark, FsError> {
         // Reading makes no folder.
-        if missing(&self.folder) {
-            return Ok(None);
+        if is_missing(&self.folder) {
+            return Ok(Mark::default());
         }
         let read = Folder::claim(&self.folder)?.read(&name()?, MAX_BYTES)?;
-        Ok(read.map(|(words, _)| words == LOST))
+        Ok(read.map_or_else(Mark::default, |(words, _)| Mark::parse(&words)))
     }
 
-    /// Keeps it. What is certain stays so.
-    pub(super) fn set(&self, certain: bool) -> Result<(), FsError> {
-        let certain = certain || matches!(self.read(), Ok(Some(true)));
-        let words = if certain { LOST } else { NOT_KNOWN };
+    /// What `mark` tells the user now. A version that is no longer there, as the user took it away, is not
+    /// told of.
+    pub(super) fn loss(&self, mark: &Mark) -> Option<Loss> {
+        let copies: Vec<PathBuf> = mark
+            .copies
+            .iter()
+            .map(|name| self.folder.join(name))
+            .filter(|path| !is_missing(path))
+            .collect();
+        (mark.lost != Lost::Nothing || !copies.is_empty())
+            .then(|| Loss::of_last_time(mark.lost, copies))
+    }
+
+    /// From now on it says `mark`. Nothing to tell: there is no file.
+    pub(super) fn write(&self, mark: &Mark) -> Result<(), FsError> {
+        if *mark == Mark::default() {
+            return self.clear();
+        }
         Folder::claim(&self.folder)?
-            .write(&name()?, words, Replace::Existing)
+            .write(&name()?, mark.words().as_bytes(), Replace::Existing)
             .map(drop)
     }
 
-    /// The user has read it.
-    pub(super) fn clear(&self) -> Result<(), FsError> {
-        if missing(&self.folder) {
+    fn clear(&self) -> Result<(), FsError> {
+        if is_missing(&self.folder) {
             return Ok(());
         }
         Folder::claim(&self.folder)?.remove_file(&name()?).map(drop)
@@ -69,21 +157,78 @@ impl Marker {
 mod tests {
     use super::*;
 
+    fn mark(lost: Lost, copies: &[&str]) -> Mark {
+        Mark {
+            lost,
+            copies: copies.iter().map(|&name| name.to_owned()).collect(),
+        }
+    }
+
     #[test]
     fn a_loss_is_kept_until_it_was_read() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("data");
         let marker = Marker::new(folder.clone());
-        assert_eq!(marker.read().unwrap(), None);
-        marker.clear().unwrap();
+        assert_eq!(marker.read().unwrap(), Mark::default());
+        marker.write(&Mark::default()).unwrap();
         assert!(!folder.exists(), "looking makes no folder");
 
-        marker.set(false).unwrap();
-        assert_eq!(marker.read().unwrap(), Some(false));
-        marker.set(true).unwrap();
-        marker.set(false).unwrap();
-        assert_eq!(Marker::new(folder).read().unwrap(), Some(true));
-        marker.clear().unwrap();
-        assert_eq!(marker.read().unwrap(), None);
+        for mark in [
+            mark(Lost::NotKnown, &[]),
+            mark(Lost::Certain, &["vault.asyc.kept-1"]),
+            mark(Lost::Nothing, &["vault.asyc.kept-1", "vault.asyc.kept-1-2"]),
+        ] {
+            marker.write(&mark).unwrap();
+            assert_eq!(Marker::new(folder.clone()).read().unwrap(), mark);
+        }
+        marker.write(&Mark::default()).unwrap();
+        assert_eq!(marker.read().unwrap(), Mark::default());
+        assert!(!folder.join(LOSS_FILE).exists());
+    }
+
+    /// Only files beside the vault are named, whatever the file says.
+    #[test]
+    fn a_file_that_something_else_wrote_names_nothing_outside() {
+        let words = b"lost\n../elsewhere\nvault.asyc.kept-../x\nvault.asyc.kept-7\nvault.asyc\n";
+        assert_eq!(
+            Mark::parse(words),
+            mark(Lost::Certain, &["vault.asyc.kept-7"])
+        );
+        assert_eq!(Mark::parse(b""), mark(Lost::NotKnown, &[]));
+        assert_eq!(Mark::parse(&[0xff, b'\n']), mark(Lost::NotKnown, &[]));
+    }
+
+    #[test]
+    fn only_versions_that_are_still_there_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = Marker::new(dir.path().to_owned());
+        let kept = mark(Lost::Nothing, &["vault.asyc.kept-1", "vault.asyc.kept-2"]);
+        assert_eq!(marker.loss(&kept), None);
+        let path = dir.path().join("vault.asyc.kept-2");
+        std::fs::write(&path, b"made up").unwrap();
+        assert_eq!(marker.loss(&kept).unwrap().copies, [path]);
+        assert!(marker.loss(&mark(Lost::NotKnown, &[])).is_some());
+    }
+
+    #[test]
+    fn what_waits_to_be_saved_is_marked_beside_what_happened() {
+        let path = PathBuf::from("folder").join("vault.asyc.kept-3");
+        let kept = Loss::of_last_time(Lost::Nothing, vec![path]);
+        assert_eq!(Mark::of(None, false), Mark::default());
+        assert_eq!(Mark::of(None, true), mark(Lost::NotKnown, &[]));
+        assert_eq!(
+            Mark::of(Some(&kept), false),
+            mark(Lost::Nothing, &["vault.asyc.kept-3"])
+        );
+        assert_eq!(
+            Mark::of(Some(&kept), true),
+            mark(Lost::NotKnown, &["vault.asyc.kept-3"])
+        );
+        let many = (0..20).map(|n| PathBuf::from(format!("vault.asyc.kept-{n}")));
+        let many = Loss::of_last_time(Lost::Certain, many.collect());
+        let many = Mark::of(Some(&many), true);
+        assert_eq!(many.copies.len(), MAX_COPIES);
+        assert_eq!(many.copies[15], "vault.asyc.kept-19");
+        assert_eq!(many.lost, Lost::Certain);
     }
 }

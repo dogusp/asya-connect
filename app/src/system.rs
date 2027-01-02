@@ -27,6 +27,15 @@ pub struct Traits {
 /// This system.
 pub const HERE: Traits = sys::TRAITS;
 
+/// The command with which the user lets Asya Connect see security keys, once, where the way it was
+/// installed hides them. `None` where nothing does. As it was when this was first asked: a right that is
+/// given counts from the next start.
+#[must_use]
+pub fn security_keys_need() -> Option<&'static str> {
+    static NEED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *NEED.get_or_init(sys::security_keys_need)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

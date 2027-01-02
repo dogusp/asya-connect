@@ -24,7 +24,9 @@ namespace asyaconnect::platform {
 
 namespace {
 
-// Passes the one kind of message on that says whether the screen is locked. Everything goes on to Qt.
+// Passes the messages on that say whether the screen is locked, and that the computer goes to sleep or
+// is awake again. Everything goes on to Qt. Before sleep Windows waits for the answer, so this thread
+// waits here, a second at most, until the vault was told to lock.
 class SessionMessages : public QAbstractNativeEventFilter
 {
 public:
@@ -34,7 +36,7 @@ public:
         // ("windows_dispatcher_MSG") and when it reaches the window. Once is enough.
         if (eventType == "windows_generic_MSG") {
             const MSG *msg = static_cast<const MSG *>(message);
-            if (msg->message == WM_WTSSESSION_CHANGE)
+            if (msg->message == WM_WTSSESSION_CHANGE || msg->message == WM_POWERBROADCAST)
                 window_message(std::uint32_t(msg->message), std::size_t(msg->wParam));
         }
         return false;

@@ -18,6 +18,8 @@ pub enum Lock {
     Window,
     /// The window was told how well the lock is heard.
     Heard(LockHeard),
+    /// The window was told how well it is heard that the computer goes to sleep.
+    Sleep(LockHeard),
 }
 
 struct Told {
@@ -46,6 +48,10 @@ impl Window for Told {
 
     fn session_lock_heard(&self, heard: LockHeard) -> bool {
         self.locks.send(Lock::Heard(heard)).is_ok()
+    }
+
+    fn sleep_heard(&self, heard: LockHeard) -> bool {
+        self.locks.send(Lock::Sleep(heard)).is_ok()
     }
 
     fn dialog_open(&self, _open: bool) -> bool {

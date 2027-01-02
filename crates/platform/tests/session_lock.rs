@@ -159,6 +159,13 @@ async fn going_to_sleep_locks_and_waking_up_does_not() -> TestResult {
     assert_eq!(next(&mut watch).await?, LOCKED);
     Manager::prepare_for_sleep(&emitter, false).await?;
     assert!(quiet(&mut watch).await);
+
+    // How well sleep is heard is told apart from the lock, and ends with logind.
+    let sleep = watch.sleep_heard();
+    assert_eq!(*sleep.borrow(), LockHeard::Heard);
+    logind.release_name("org.freedesktop.login1").await?;
+    assert_eq!(next(&mut watch).await?, heard(LockHeard::NotHeard));
+    assert_eq!(*sleep.borrow(), LockHeard::NotHeard);
     Ok(())
 }
 
@@ -249,6 +256,7 @@ async fn only_the_locker_itself_is_believed() -> TestResult {
 async fn without_a_bus_nothing_is_heard() -> TestResult {
     let mut watch = SessionLockWatch::start_on(None, None).await;
     assert_eq!(watch.heard(), LockHeard::NotHeard);
+    assert_eq!(*watch.sleep_heard().borrow(), LockHeard::NotHeard);
     assert_eq!(next(&mut watch).await?, None);
     Ok(())
 }

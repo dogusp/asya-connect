@@ -14,6 +14,7 @@ pub mod library;
 pub mod process;
 mod raw;
 pub mod settings;
+pub mod sources;
 pub mod system;
 pub mod vault;
 pub mod view;
@@ -35,7 +36,17 @@ pub use asya_connect_platform::APP_ID;
 /// The name people and screen readers see, and the window's title.
 pub const DISPLAY_NAME: &str = "Asya Connect";
 
-type Library = Arc<Mutex<Option<library::Library>>>;
+/// The sources' tasks: they begin once the settings say which there are, and end with the program.
+#[derive(Default)]
+enum Reading {
+    #[default]
+    NotYet,
+    Running(library::Library),
+    /// Nothing begins any more.
+    Ended,
+}
+
+type Library = Arc<Mutex<Reading>>;
 
 /// How long, at exit, giving the single-instance name up and the core's tasks may take.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -52,8 +63,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// neither takes the other's time, and both are over within these 4 seconds.
 const LIBRARY_GRACE: Duration = Duration::from_secs(4);
 
-/// How long, at exit, the vault may take to save what was not saved, in the same 4 seconds: up to 3 for a
-/// change that is being written (`OwnVault::close`), and the rest to write down that something was lost.
+/// How long, at exit, the vault may take to save what was not saved, in the same 4 seconds: 3.5 for a
+/// change that is being written and the last save, and the rest to write down that nobody saw how it ended
+/// ([`Keeper::close`]). `OwnVault::close` alone would take 4, and leave no time for that.
 const VAULT_GRACE: Duration = Duration::from_millis(3900);
 
 /// How long after Asya Connect was asked for a running one is waited for with a link, on a system that
@@ -173,7 +185,7 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let (code, following) = if termination
+    let (code, following, untold) = if termination
         .as_ref()
         .is_some_and(desktop::Termination::requested)
     {
@@ -185,7 +197,7 @@ pub fn run() -> ExitCode {
             // No vault was made, so there is none to lock.
             Arc::new(|| {}),
         );
-        (ExitCode::SUCCESS, Some(following))
+        (ExitCode::SUCCESS, Some(following), None)
     } else {
         run_window(
             app.unwrap_or_else(new_application),
@@ -204,6 +216,11 @@ pub fn run() -> ExitCode {
     {
         tracing::warn!("Asya Connect did not give its name up in time; it goes with the process");
     }
+    // Nothing is left to tell it at the next start, so it is said now. On Windows that is a box, which
+    // stays until it is closed: only now, when a later start waits for nothing any more.
+    if let Some(lost) = untold {
+        console::fail(&lost);
+    }
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     code
 }
@@ -218,9 +235,12 @@ fn new_application() -> cxx::UniquePtr<QGuiApplication> {
 
 /// Makes the user's own vault, locked, and gives it to the interface. It hears what the user does in our
 /// windows from now on, and follows the settings.
-fn start_vault(context: Option<PlatformContext>, runtime: &tokio::runtime::Handle) -> Keeper {
-    let folders = asya_connect_fs::Folders::of_user();
-    let preferences = Preferences::start(folders.clone(), settings::LOOK_EVERY, runtime);
+fn start_vault(
+    context: Option<PlatformContext>,
+    folders: Option<asya_connect_fs::Folders>,
+    preferences: &Preferences,
+    runtime: &tokio::runtime::Handle,
+) -> Keeper {
     // Without a folder there are no settings, and nothing to say of them.
     let troubles = folders
         .as_ref()
@@ -234,7 +254,7 @@ fn start_vault(context: Option<PlatformContext>, runtime: &tokio::runtime::Handl
             // is locked anyway.
             policy: settings::lock_policy(None),
             on_loss: Box::new(|loss| {
-                tell(view::message::Message::vault_loss(loss.text.clone()));
+                tell(view::message::Message::vault_loss(loss.words()));
             }),
         },
         runtime,
@@ -248,7 +268,12 @@ fn start_vault(context: Option<PlatformContext>, runtime: &tokio::runtime::Handl
         let preferences = preferences.clone();
         Arc::new(move || preferences.look_again())
     });
-    runtime.spawn(follow_settings(preferences, keeper.clone(), troubles));
+    runtime.spawn(follow_settings(
+        preferences.clone(),
+        keeper.clone(),
+        troubles,
+        |words| tell(view::message::Message::plain(words, true)),
+    ));
     keeper
 }
 
@@ -261,11 +286,12 @@ fn tell(message: view::message::Message) {
     }
 }
 
-/// Gives the settings on, each time they are different, and tells the user what is wrong with them.
+/// Gives the settings on, each time they are different, and hands what is wrong with them to `tell`.
 async fn follow_settings(
     preferences: Preferences,
     keeper: Keeper,
     mut troubles: Option<settings::Troubles>,
+    tell: impl Fn(String),
 ) {
     let mut changes = preferences.changes();
     loop {
@@ -274,7 +300,7 @@ async fn follow_settings(
         if let (Some(troubles), Some(loaded)) = (&mut troubles, &loaded)
             && let Some(words) = troubles.news(loaded)
         {
-            tell(view::message::Message::plain(words, true));
+            tell(words);
         }
         if changes.changed().await.is_err() {
             return;
@@ -282,7 +308,7 @@ async fn follow_settings(
     }
 }
 
-/// Opens the window and runs Qt's event loop until it closes.
+/// Opens the window and runs Qt's event loop until it closes. What is returned last still has to be said.
 fn run_window(
     mut app: cxx::UniquePtr<QGuiApplication>,
     desktop: desktop::Desktop,
@@ -290,7 +316,7 @@ fn run_window(
     color_scheme: Option<view::appearance::Theme>,
     runtime: &tokio::runtime::Runtime,
     termination: Option<&desktop::Termination>,
-) -> (ExitCode, Option<desktop::Following>) {
+) -> (ExitCode, Option<desktop::Following>, Option<String>) {
     // Where the desktop's look comes through Qt, it is known now: before the window is made, so that
     // its first frame is right.
     if let Some(feed) = desktop.look_feed() {
@@ -314,20 +340,33 @@ fn run_window(
         // The bundled fonts are compiled in; if they do not load, the build is broken, and
         // drawing with whatever the system has would hide that.
         console::fail(&format!("the bundled fonts did not load: {failed}"));
-        return (ExitCode::FAILURE, None);
+        return (ExitCode::FAILURE, None, None);
     }
 
     let mut engine = QQmlApplicationEngine::new();
     let loaded = engine.as_mut().is_some_and(qtglue::ffi::load_main_window);
     let Some(shell) = bridge::shell::shell_thread().filter(|_| loaded) else {
         console::fail("the window did not load (Qt's messages say why)");
-        return (ExitCode::FAILURE, None);
+        return (ExitCode::FAILURE, None, None);
     };
 
+    let folders = asya_connect_fs::Folders::of_user();
+    let preferences = Preferences::start(folders.clone(), settings::LOOK_EVERY, runtime.handle());
     // Before the desktop is followed, so that the first lock of the screen finds it.
-    let keeper = start_vault(desktop.context(), runtime.handle());
-    // The sources are read from now on; the tree shows their sections while they are.
-    let library: Library = Arc::new(Mutex::new(start_library(runtime.handle())));
+    let keeper = start_vault(
+        desktop.context(),
+        folders.clone(),
+        &preferences,
+        runtime.handle(),
+    );
+    // The sources are read as soon as the settings say which; the tree shows their sections while they are.
+    let library = Library::default();
+    runtime.spawn(start_library(
+        folders,
+        preferences,
+        Arc::clone(&library),
+        runtime.handle().clone(),
+    ));
 
     // The first size comes from the screen the window will open on; then it is shown, with
     // the launcher's startup ID set first on X11.
@@ -416,14 +455,11 @@ fn run_window(
     drop(app);
     // Done already, unless the event loop never began.
     let lost = end(&library, &keeper, runtime.handle());
-    // Nothing is left to tell it at the next start, so it is said now.
     let untold = untold.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(lost) = lost.or(untold) {
-        console::fail(&lost);
-    }
     (
         ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Some(following),
+        lost.or(untold),
     )
 }
 
@@ -432,18 +468,18 @@ fn run_window(
 fn end(library: &Library, keeper: &Keeper, runtime: &tokio::runtime::Handle) -> Option<String> {
     runtime.block_on(async {
         let ((), lost) = tokio::join!(end_library(library), keeper.close(VAULT_GRACE));
-        lost.map(|loss| loss.text)
+        lost.map(|loss| loss.words())
     })
 }
 
 /// Ends the sources' tasks, once: deleted items whose Undo was still offered are removed for good;
 /// those whose Undo was asked for are brought back, or kept to be brought back at the next start.
 async fn end_library(library: &Library) {
-    let library = library
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    let Some(library) = library else {
+    let reading = std::mem::replace(
+        &mut *library.lock().unwrap_or_else(PoisonError::into_inner),
+        Reading::Ended,
+    );
+    let Reading::Running(library) = reading else {
         return;
     };
     if library.shutdown(LIBRARY_GRACE).await {
@@ -453,23 +489,47 @@ async fn end_library(library: &Library) {
     }
 }
 
-/// Starts reading the sources (for now the default one) and hands the tree its requests
-/// channel. `None` when there is no tree, or no folder for the default source (the tree then
-/// says so).
-fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
+/// Starts reading the sources of the settings, once these can be used, and hands the tree its requests
+/// channel. Where there is none to read, the tree says why.
+async fn start_library(
+    folders: Option<asya_connect_fs::Folders>,
+    preferences: Preferences,
+    library: Library,
+    runtime: tokio::runtime::Handle,
+) {
     let Some(tree) = bridge::tree::tree_thread() else {
         tracing::error!("the window has no connection tree");
-        return None;
+        return;
     };
-    let Some(root) = asya_connect_sources::default_location() else {
-        let _ = tree.queue(|tree| tree.set_no_source(library::NO_DATA_FOLDER.to_owned()));
-        return None;
+    let says = {
+        let tree = tree.clone();
+        move |why: &'static str| {
+            let _ = tree.queue(move |tree| tree.set_no_source(why.to_owned()));
+        }
     };
-    let sources = vec![library::SourceConfig {
-        name: library::DEFAULT_SOURCE_NAME.to_owned(),
-        root,
-        default: true,
-    }];
+    let (Some(folders), Some(default)) = (folders, asya_connect_sources::default_location()) else {
+        says(library::NO_DATA_FOLDER);
+        return;
+    };
+    let file = settings::file(&folders);
+    let listed = sources::of_settings(&preferences, &file, &default, &says).await;
+    let Some(sources::Listed { sources, trouble }) = listed else {
+        return;
+    };
+    if let Some(words) = trouble {
+        tell(view::message::Message::plain(words, true));
+    }
+    if sources.is_empty() {
+        let changes = preferences.changes();
+        let why = sources::why_none(changes.borrow().as_ref());
+        says(why);
+        return;
+    }
+    // Held until they run, so that an end that comes now ends them too.
+    let mut reading = library.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(*reading, Reading::Ended) {
+        return;
+    }
     let shown = sources
         .iter()
         .map(|source| {
@@ -481,22 +541,85 @@ fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
         .collect();
     // The sections first, so the tasks' first snapshots, queued after this, find them.
     if tree.queue(move |tree| tree.set_sources(shown)).is_err() {
-        return None;
+        return;
     }
     let sink: library::Sink = {
         let tree = tree.clone();
-        std::sync::Arc::new(move |event| tree.queue(move |tree| tree.handle_event(event)).is_ok())
+        Arc::new(move |event| tree.queue(move |tree| tree.handle_event(event)).is_ok())
     };
     // Undos that could not be done at the last closing, kept in Asya Connect's private data folder.
-    let kept = asya_connect_fs::Folders::of_user().map(|folders| library::Kept::new(folders.data));
-    let library = library::Library::start(runtime, sources, kept, sink);
-    let client = library.client();
+    let kept = library::Kept::new(folders.data);
+    let running = library::Library::start(&runtime, sources, Some(kept), sink);
+    let client = running.client();
+    *reading = Reading::Running(running);
     // Nothing the tree sends before this needs the tasks: they are reading.
     let _ = tree.queue(move |tree| tree.attach(client));
-    Some(library)
 }
 
 /// Window sizes are small; one past `i32::MAX` cannot happen, and would show as the maximum.
 fn to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use asya_connect_core::LockPolicy;
+
+    use super::*;
+
+    const PROMPTLY: Duration = Duration::from_secs(20);
+
+    /// What the user sets reaches the vault, and what is wrong is told, from the first read on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_vault_follows_the_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let folders = asya_connect_fs::Folders::below(home.path());
+        std::fs::create_dir_all(&folders.settings).unwrap();
+        let file = settings::file(&folders);
+        std::fs::write(&file, "[security]\nlock_after = 5\n").unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let hour = Duration::from_secs(3600);
+        let preferences = Preferences::start(Some(folders), hour, &runtime);
+        // No vault is needed to see what it is told.
+        let keeper = Keeper::start(
+            vault::Options {
+                context: None,
+                folder: None,
+                policy: LockPolicy::default(),
+                on_loss: Box::new(|_| {}),
+            },
+            &runtime,
+        );
+        let (sender, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let (heard, mut news) = tokio::sync::mpsc::unbounded_channel();
+        keeper.listen(Box::new(move |new| heard.send(new).is_ok()));
+        let following = runtime.spawn(follow_settings(
+            preferences.clone(),
+            keeper.clone(),
+            Some(settings::Troubles::new(file.clone())),
+            move |words| sender.send(words).unwrap(),
+        ));
+        let mut locks_after = async |minutes: u64| {
+            let wanted = Some(Duration::from_secs(minutes * 60));
+            let found = async {
+                while keeper.view().lock_after != wanted {
+                    news.recv().await.unwrap();
+                }
+            };
+            tokio::time::timeout(PROMPTLY, found).await.unwrap();
+        };
+        locks_after(5).await;
+        assert!(told.try_recv().is_err());
+
+        std::fs::write(&file, "[security]\nlock_after = \"made up\"\n").unwrap();
+        preferences.look_again();
+        let words = tokio::time::timeout(PROMPTLY, told.recv()).await.unwrap();
+        assert!(words.unwrap().starts_with("1 setting can't be read"));
+        locks_after(15).await;
+
+        std::fs::write(&file, "[security]\nlock_after = 7\n").unwrap();
+        preferences.look_again();
+        locks_after(7).await;
+        following.abort();
+    }
 }

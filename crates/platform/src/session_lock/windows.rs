@@ -9,9 +9,14 @@
 //!
 //! Windows refuses while its service for sessions (`TermService`) is not up yet, as it can be for a
 //! program that starts when the user signs in. So what failed is tried again until it works.
+//!
+//! That the computer goes to sleep (`WM_POWERBROADCAST`) Windows sends to every window on a computer that
+//! sleeps the old way (S3, and hibernation). On one with modern standby only a window gets it that asked
+//! with `RegisterSuspendResumeNotification`, so that is asked for too. A window that did both may be told
+//! twice, which locks twice.
 
 use std::io;
-use std::num::NonZeroU32;
+use std::num::{NonZeroIsize, NonZeroU32};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -21,13 +26,16 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
-    WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+    PBT_APMSUSPEND, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
-use super::{LockHeard, News, SessionLockError, SessionLockWatch};
+use super::{BEFORE_SLEEP, LockHeard, News, SessionLockError, SessionLockWatch};
 use crate::raw;
 use crate::values::ParentWindow;
+
+#[path = "windows_power.rs"]
+mod power;
 
 /// How long after a failure it is tried again; twice as long each time, up to [`LONGEST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_secs(1);
@@ -40,6 +48,10 @@ struct Windows {
     messages: fn(NonZeroU32, bool) -> io::Result<()>,
     /// Whether the session is locked now.
     locked: fn() -> io::Result<bool>,
+    /// Asks for the message before sleep to a window; the number that ends it.
+    sleep: fn(NonZeroU32) -> io::Result<NonZeroIsize>,
+    /// Ends it.
+    no_sleep: fn(NonZeroIsize),
 }
 
 /// The window that is to get the messages.
@@ -48,8 +60,21 @@ struct Window {
     number: Option<NonZeroU32>,
     /// Whether Windows said that it sends them.
     asked: bool,
+    /// Whether it also said, after that, if the session is locked.
+    answered: bool,
+    /// The request for the message before sleep, while Windows holds it.
+    sleep: Option<NonZeroIsize>,
     /// The watch was dropped.
     over: bool,
+}
+
+/// What Windows did not take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// The messages of the session, or the question whether it is locked; perhaps the other one too.
+    Lock,
+    /// Only the message before sleep.
+    Sleep,
 }
 
 #[derive(Debug)]
@@ -66,24 +91,51 @@ impl Shared {
         self.window.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Asks for the messages, if that is still to be done, and whether the session is locked. Without an
-    /// answer to both nothing is counted on. `Ok` also when there is no window to ask for.
-    fn ask(&self) -> Result<(), SessionLockError> {
+    /// Asks for whatever Windows has not taken yet. `Ok` also when there is no window to ask for.
+    fn ask(&self) -> Result<(), Refused> {
         let mut window = self.window();
         let Some(number) = window.number.filter(|_| !window.over) else {
             return Ok(());
         };
+        let sleep = self.ask_for_sleep(&mut window, number);
+        let lock = window.answered || self.ask_for_lock(&mut window, number);
+        match (lock, sleep) {
+            (true, true) => Ok(()),
+            (true, false) => Err(Refused::Sleep),
+            (false, _) => Err(Refused::Lock),
+        }
+    }
+
+    /// Asks for the message before sleep, if that is still to be done; whether Windows took it.
+    fn ask_for_sleep(&self, window: &mut Window, number: NonZeroU32) -> bool {
+        if window.sleep.is_none() {
+            window.sleep = (self.windows.sleep)(number).ok();
+        }
+        let taken = window.sleep.is_some();
+        self.news.sleep_heard(if taken {
+            LockHeard::Heard
+        } else {
+            // It still comes on a computer without modern standby.
+            LockHeard::IfReported
+        });
+        taken
+    }
+
+    /// Asks for the messages, if that is still to be done, and whether the session is locked. Without an
+    /// answer to both nothing is counted on.
+    fn ask_for_lock(&self, window: &mut Window, number: NonZeroU32) -> bool {
         let asked = window.asked || (self.windows.messages)(number, true).is_ok();
         window.asked = asked;
         // After the messages were asked for, so that no lock falls between the two.
         let locked = asked.then(|| (self.windows.locked)().ok()).flatten();
         let Some(locked) = locked else {
             self.news.heard(LockHeard::NotHeard);
-            return Err(SessionLockError);
+            return false;
         };
+        window.answered = true;
         self.news.tell(locked);
         self.news.heard(LockHeard::Heard);
-        Ok(())
+        true
     }
 
     /// Goes on with `number` in the place of the window before.
@@ -97,14 +149,30 @@ impl Shared {
             if let Some(old) = window.number.filter(|_| window.asked) {
                 let _ = (self.windows.messages)(old, false);
             }
-            window.number = number;
-            window.asked = false;
+            if let Some(old) = window.sleep.take() {
+                (self.windows.no_sleep)(old);
+            }
+            *window = Window {
+                number,
+                ..Window::default()
+            };
         }
         if number.is_none() {
             self.news.heard(LockHeard::NotHeard);
+            self.news.sleep_heard(LockHeard::NotHeard);
             return Err(SessionLockError);
         }
-        self.ask().inspect_err(|_| self.failed.notify_one())
+        match self.ask() {
+            Ok(()) => Ok(()),
+            Err(refused) => {
+                self.failed.notify_one();
+                match refused {
+                    Refused::Lock => Err(SessionLockError),
+                    // The lock is heard, and how it is with sleep is told by itself.
+                    Refused::Sleep => Ok(()),
+                }
+            }
+        }
     }
 }
 
@@ -138,6 +206,9 @@ impl Drop for Source {
         self.again.abort();
         let mut window = self.shared.window();
         window.over = true;
+        if let Some(sleep) = window.sleep.take() {
+            (self.shared.windows.no_sleep)(sleep);
+        }
         if let Some(number) = window.number.take().filter(|_| window.asked) {
             // The window may be gone already, and its messages with it.
             let _ = (self.shared.windows.messages)(number, false);
@@ -150,8 +221,12 @@ impl Drop for Source {
 pub struct SessionLockFeed(Arc<Shared>);
 
 impl SessionLockFeed {
-    /// Looks at one native message: its number and its `wParam`. All but one kind are ignored.
+    /// Looks at one native message: its number and its `wParam`. All but two kinds are ignored. Before
+    /// sleep it returns once the vault was locked, or after a second.
     pub fn message(&self, number: u32, parameter: usize) {
+        if sleeps(number, parameter) {
+            self.0.news.lock_before_sleep(BEFORE_SLEEP);
+        }
         if let Some(locked) = locked(number, parameter) {
             self.0.news.tell(locked);
         }
@@ -170,6 +245,11 @@ impl SessionLockFeed {
         self.0
             .replace(window.and_then(ParentWindow::windows_handle))
     }
+}
+
+/// Whether a message says that the computer goes to sleep.
+fn sleeps(number: u32, parameter: usize) -> bool {
+    number == WM_POWERBROADCAST && u32::try_from(parameter) == Ok(PBT_APMSUSPEND)
 }
 
 /// Whether the session is locked now.
@@ -222,6 +302,8 @@ impl SessionLockWatch {
             Windows {
                 messages: raw::session_messages,
                 locked: locked_now,
+                sleep: power::ask,
+                no_sleep: power::end,
             },
         )
     }
@@ -297,12 +379,27 @@ mod tests {
         }
     }
 
-    /// A Windows that answers this.
+    #[test]
+    fn only_going_to_sleep_is_sleep() {
+        assert!(sleeps(0x0218, 4));
+        // Awake again, by itself and by the user; the power supply; and another message.
+        for (number, parameter) in [(0x0218, 18), (0x0218, 7), (0x0218, 10), (0x02b1, 4)] {
+            assert!(!sleeps(number, parameter), "{number} {parameter}");
+        }
+        assert!(!sleeps(0x0218, usize::MAX));
+    }
+
+    /// A Windows that answers this, and tells of sleep.
     fn of_windows(
         messages: fn(NonZeroU32, bool) -> io::Result<()>,
         locked: fn() -> io::Result<bool>,
     ) -> Windows {
-        Windows { messages, locked }
+        Windows {
+            messages,
+            locked,
+            sleep: |_| Ok(NonZeroIsize::MIN),
+            no_sleep: |_| {},
+        }
     }
 
     async fn next(watch: &mut SessionLockWatch) -> Option<SessionLockEvent> {
@@ -358,6 +455,85 @@ mod tests {
         );
         assert_eq!(REFUSALS.load(Ordering::SeqCst), 0);
         assert!(feed.0.window().asked);
+    }
+
+    /// Windows takes the request for a real window, and ends it.
+    #[test]
+    fn windows_tells_a_window_before_sleep() {
+        let window = TestWindow::new();
+        let number = window.parent().windows_handle().unwrap();
+        power::end(power::ask(number).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn sleep_locks_before_the_message_is_answered() {
+        let window = ParentWindow::windows(0x1234).unwrap();
+        let (feed, mut watch) =
+            SessionLockWatch::asking(Some(&window), of_windows(|_, _| Ok(()), || Ok(false)));
+        assert_eq!(*watch.sleep_heard().borrow(), LockHeard::Heard);
+        let locked = Arc::new(AtomicU32::new(0));
+        let following = tokio::spawn({
+            let locked = Arc::clone(&locked);
+            async move {
+                while let Some(event) = watch.next().await {
+                    if event == SessionLockEvent::Locked {
+                        locked.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        // The test's own thread, as the window's is none of the runtime's.
+        let after = tokio::task::block_in_place(|| {
+            feed.message(0x0218, 18);
+            let before = locked.load(Ordering::SeqCst);
+            feed.message(0x0218, 4);
+            (before, locked.load(Ordering::SeqCst))
+        });
+        assert_eq!(after, (0, 1));
+        following.abort();
+    }
+
+    #[tokio::test]
+    async fn sleep_that_is_refused_is_told_and_tried_again() {
+        static REFUSED: AtomicU32 = AtomicU32::new(0);
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        static QUESTIONS: AtomicU32 = AtomicU32::new(0);
+        let windows = Windows {
+            messages: |_, _| Ok(()),
+            locked: || {
+                QUESTIONS.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            },
+            sleep: |_| {
+                if REFUSED.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(io::Error::other("not now"));
+                }
+                Ok(NonZeroIsize::MIN)
+            },
+            no_sleep: |_| {
+                ENDED.fetch_add(1, Ordering::SeqCst);
+            },
+        };
+        let window = ParentWindow::windows(0x1234).unwrap();
+        let (feed, watch) = SessionLockWatch::asking(Some(&window), windows);
+        let mut sleep = watch.sleep_heard();
+        // The lock does not suffer from it.
+        assert_eq!(watch.heard(), LockHeard::Heard);
+        assert_eq!(*sleep.borrow_and_update(), LockHeard::IfReported);
+        tokio::time::timeout(Duration::from_secs(20), sleep.changed())
+            .await
+            .expect("tried again in time")
+            .unwrap();
+        assert_eq!(*sleep.borrow_and_update(), LockHeard::Heard);
+        assert_eq!(QUESTIONS.load(Ordering::SeqCst), 1, "asked once only");
+        // Each window has its own, and the last one goes with the watch.
+        feed.window_changed(Some(&window)).unwrap();
+        assert_eq!(ENDED.load(Ordering::SeqCst), 1);
+        assert!(feed.window_changed(None).is_err());
+        assert_eq!(*sleep.borrow_and_update(), LockHeard::NotHeard);
+        feed.window_changed(Some(&window)).unwrap();
+        drop(watch);
+        assert_eq!(ENDED.load(Ordering::SeqCst), 3);
     }
 
     /// The window may come only later, and it is followed then.

@@ -23,6 +23,7 @@ namespace asyaconnect {
 // cpp/qtglue.cpp
 void prepare_platform();
 void install_accessibility();
+void watch_application();
 } // namespace asyaconnect
 
 // tests/qml.rs
@@ -32,6 +33,9 @@ extern "C" bool asya_connect_test_add_connection(int source, const char *folder,
                                           const char *protocol, const char *host);
 extern "C" bool asya_connect_test_add_folder(int source, const char *parent, const char *name);
 extern "C" bool asya_connect_test_exists(int source, const char *path);
+extern "C" int asya_connect_test_uses();
+extern "C" int asya_connect_test_left_behind();
+extern "C" bool asya_connect_test_keep_vault();
 
 namespace {
 
@@ -89,6 +93,24 @@ public:
     }
 };
 
+// What the program does with the vault around the interface.
+class TestVault : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+
+    // How often the user did something in one of our windows, as the vault's keeper hears it.
+    Q_INVOKABLE int uses() const { return asya_connect_test_uses(); }
+
+    // How often what was typed into a field could not be wiped from Qt's memory.
+    Q_INVOKABLE int leftBehind() const { return asya_connect_test_left_behind(); }
+
+    // From now on, until the process ends, `Vault` has a keeper: of a computer that has no place for a
+    // vault.
+    Q_INVOKABLE bool keep() { return asya_connect_test_keep_vault(); }
+};
+
 // What screen readers get for an item, read through Qt's accessibility interfaces (the same
 // ones the AT-SPI bridge reads).
 class TestAccessibility : public QObject
@@ -132,12 +154,21 @@ class Setup : public QObject
 {
     Q_OBJECT
 public slots:
+    // Once, before the first engine.
+    void applicationAvailable()
+    {
+        // What the user does is heard, as in the program.
+        asyaconnect::watch_application();
+    }
+
     void qmlEngineAvailable(QQmlEngine *engine)
     {
         engine->rootContext()->setContextProperty(QStringLiteral("TestDesktop"),
                                                   new TestDesktop(engine));
         engine->rootContext()->setContextProperty(QStringLiteral("TestLibrary"),
                                                   new TestLibrary(engine));
+        engine->rootContext()->setContextProperty(QStringLiteral("TestVault"),
+                                                  new TestVault(engine));
         engine->rootContext()->setContextProperty(QStringLiteral("TestAccessibility"),
                                                   new TestAccessibility(engine));
     }

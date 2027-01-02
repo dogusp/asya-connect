@@ -3,31 +3,39 @@
 //! user does in our windows, and is closed before the process ends.
 //!
 //! What happens to the vault becomes a [`VaultView`] for the interface, which asks for things and hears
-//! their end ([`News`]). Nothing here knows Qt (`crate::bridge::vault` does).
+//! their end ([`News`]), each under the number that asking for it returned. Nothing here knows Qt
+//! (`crate::bridge::vault` does).
 //!
-//! **Changes that were lost are never told in the log only.** They are shown until the user has read
-//! them, and kept on this computer until then (`vault/loss.rs`), as most of them are lost while Asya
-//! Connect closes, when nobody could read it.
+//! **Changes that did not get into the vault's file are never told in the log only**, whether they are
+//! lost or in a version beside it. They are shown until the user has read it, and kept on this computer
+//! until then (`vault/loss.rs`), as most of them come while Asya Connect closes, when nobody could read
+//! it. While a change waits to be saved, a mark says so on the disk too: if the process is ended hard,
+//! the next start tells of it.
 
 mod loss;
+mod talk;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use asya_connect_core::{
-    Changed, KeyConversation, KeyDone, KeyEvent, LockPolicy, LockReason, OwnVault, OwnVaultError,
-    OwnVaultEvent, OwnVaultFailure, OwnVaultOpened, Prompting, SecretString, SecurityKeyId,
+    Changed, LockPolicy, LockReason, OwnVault, OwnVaultError, OwnVaultEvent, OwnVaultFailure,
+    OwnVaultOpened, Prompting, SecretString, SecurityKeyId,
 };
+use asya_connect_fs::FsError;
 use asya_connect_platform::PlatformContext;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as Turn, mpsc, watch};
 
-use self::loss::Marker;
+use self::loss::{Mark, Marker};
+use self::talk::{Came, Conversation, Heard};
+use crate::system::security_keys_need;
 use crate::view::vault::{
-    Action, KeyView, Loss, Problem, VaultState, VaultView, change_notices, opening_notices,
+    About, Action, KEY_REMOVED, KEYRING_LOST, KeyView, Loss, Problem, VaultState, VaultView,
+    backup_notices, change_notices, failure_notices, opening_notices,
 };
 
 pub use self::loss::LOSS_FILE;
@@ -39,23 +47,25 @@ pub const VAULT_FILE: &str = "vault.asyc";
 pub const NO_FOLDER: &str = "Asya Connect cannot find your home folder, so it has no place for a vault. \
                              Sign out and in again, then start it again.";
 
-/// What it says where the system's credential store cannot even be looked for. Linux only.
-pub const NO_SESSION_BUS: &str = "Your vault can't be opened here, as this session has no session bus. \
-                                  Start Asya Connect from your desktop, or with dbus-run-session.";
-
 /// How often the vault hears that it is used, at most.
 const USED_EVERY: Duration = Duration::from_secs(1);
 
 /// The part of [`Keeper::close`]'s time that is kept for writing down that something was lost.
 const MARK_TIME: Duration = Duration::from_millis(400);
 
+/// Something that was asked for: a number that no other request of this process has, from 1 on. QML's whole
+/// numbers have as many bits.
+pub type Request = i32;
+
 /// What the interface hears.
 #[derive(Clone, Debug)]
 pub enum News {
     /// What it shows from now on.
     View(Box<VaultView>),
-    /// Something it asked for is over.
+    /// Something it asked for is over. Comes once for each [`Request`], after it was returned.
     Finished {
+        /// Which one.
+        request: Request,
         /// What.
         action: Action,
         /// Why it did not go; `None` when it did.
@@ -67,19 +77,19 @@ pub enum News {
 /// [`Keeper`].
 pub type Listener = Box<dyn Fn(News) -> bool + Send>;
 
-/// Hears of changes that were lost, beside the [`Listener`]: the window's message, which is there before
-/// any part of the interface asks for the vault.
+/// Hears of changes that are not in the vault's file, beside the [`Listener`]: the window's message,
+/// which is there before any part of the interface asks for the vault.
 pub type OnLoss = Box<dyn Fn(&Loss) + Send + Sync>;
 
 /// What the interface says into a conversation with a security key.
 enum Said {
-    Pin(SecretString),
+    Pin(Request, SecretString),
     Cancel,
 }
 
 /// The conversation that is shown.
 struct Talk {
-    number: u64,
+    request: Request,
     say: mpsc::UnboundedSender<Said>,
 }
 
@@ -88,8 +98,10 @@ struct Shown {
     view: VaultView,
     listener: Option<Listener>,
     talk: Option<Talk>,
-    /// How many conversations there were.
-    talks: u64,
+    /// The open vault has changes that could not be saved yet.
+    unsaved: bool,
+    /// What the marker's file says; `None` while that is not known.
+    marked: Option<Mark>,
     /// A loss that could not be written down.
     unmarked: bool,
 }
@@ -101,8 +113,16 @@ impl Shown {
         }
     }
 
-    fn is_talk(&self, number: u64) -> bool {
-        self.talk.as_ref().is_some_and(|talk| talk.number == number)
+    fn is_talk(&self, request: Request) -> bool {
+        self.talk
+            .as_ref()
+            .is_some_and(|talk| talk.request == request)
+    }
+
+    /// Shows a loss, with what nobody has read yet of the one before.
+    fn lose(&mut self, loss: Loss) {
+        let before = self.view.loss.take();
+        self.view.loss = Some(loss.after(before));
     }
 }
 
@@ -118,21 +138,27 @@ struct Inner {
     open: watch::Sender<bool>,
     /// Looks at the vault come one after the other: the last one says how it is.
     looking: Turn<()>,
-    /// So do writes of the marker.
-    marking: Turn<()>,
+    /// So do writes of the marker, after it was read.
+    marking: Arc<Turn<()>>,
+    requests: AtomicI32,
     used: Mutex<Option<Instant>>,
+    /// Whether the vault locks with the screen.
+    with_session: AtomicBool,
+    /// Counts the locks that were asked for.
+    locks: AtomicU64,
     closing: AtomicBool,
 }
 
 /// Where the vault is and how it begins.
 pub struct Options {
-    /// Where the system's credential store is found; `None` on a Linux without a session bus.
+    /// Where the system's credential store is found; `None` on a Linux without a session bus, where the
+    /// password and security keys open the vault.
     pub context: Option<PlatformContext>,
     /// Asya Connect's data folder; `None` when the system names none. It need not exist.
     pub folder: Option<PathBuf>,
     /// When the vault locks by itself, until [`Keeper::set_policy`].
     pub policy: LockPolicy,
-    /// Hears of changes that were lost.
+    /// Hears of changes that are not in the vault's file.
     pub on_loss: OnLoss,
 }
 
@@ -157,22 +183,18 @@ impl Keeper {
             on_loss,
         } = options;
         let marker = folder.clone().map(Marker::new);
-        let made = match (folder, context) {
-            (None, _) => Err(NO_FOLDER),
-            (_, None) => Err(NO_SESSION_BUS),
-            (Some(folder), Some(context)) => Ok(OwnVault::new(
-                folder.join(VAULT_FILE),
-                context,
-                policy,
-                runtime,
-            )),
-        };
+        let made = folder
+            .ok_or(NO_FOLDER)
+            .map(|folder| OwnVault::new(folder.join(VAULT_FILE), context, policy, runtime));
         let mut view = VaultView {
             lock_after: policy.after,
             ..VaultView::default()
         };
         let (vault, events) = match made {
-            Ok((vault, events)) => (Some(vault), Some(events)),
+            Ok((vault, events)) => {
+                view.credential_store = vault.has_credential_store();
+                (Some(vault), Some(events))
+            }
             Err(why) => {
                 tracing::warn!("{why}");
                 view.state = VaultState::Unavailable;
@@ -191,14 +213,25 @@ impl Keeper {
             }),
             open: watch::Sender::new(false),
             looking: Turn::new(()),
-            marking: Turn::new(()),
+            marking: Arc::default(),
+            requests: AtomicI32::new(0),
             used: Mutex::new(None),
+            with_session: AtomicBool::new(policy.with_session),
+            locks: AtomicU64::new(0),
             closing: AtomicBool::new(false),
         }));
         if let Some(events) = events {
             runtime.spawn(hear(Arc::downgrade(&keeper.0), events));
         }
-        runtime.spawn(keeper.clone().look_at_last_time());
+        // Nobody else can have it yet: what was lost before is read before anything is written over it.
+        let first = Arc::clone(&keeper.0.marking).try_lock_owned().ok();
+        runtime.spawn({
+            let keeper = keeper.clone();
+            async move {
+                keeper.look_at_last_time().await;
+                drop(first);
+            }
+        });
         runtime.spawn(keeper.clone().look());
         keeper
     }
@@ -225,6 +258,9 @@ impl Keeper {
 
     /// When the vault locks by itself from now on.
     pub fn set_policy(&self, policy: LockPolicy) {
+        self.0
+            .with_session
+            .store(policy.with_session, Ordering::SeqCst);
         if let Some(vault) = self.vault() {
             vault.set_policy(policy);
         }
@@ -235,6 +271,9 @@ impl Keeper {
     /// returns, unless a change is being written, which ends first.
     pub fn session_locked(&self) {
         if let Some(vault) = self.vault() {
+            if self.0.with_session.load(Ordering::SeqCst) {
+                self.0.locks.fetch_add(1, Ordering::SeqCst);
+            }
             vault.session_locked();
         }
     }
@@ -256,7 +295,8 @@ impl Keeper {
     }
 
     /// Locks the vault for good, as Asya Connect ends. Takes `limit` at most: nearly all of it for a change
-    /// that is being written and for saving what was not saved, the rest to write down that it was lost.
+    /// that is being written and for saving what was not saved, the rest to write down that nobody saw how
+    /// that ended. The vault's own limit ([`OwnVault::close`]) is a little longer, so this one counts.
     ///
     /// Returns a loss that could not even be written down: whoever is there still has to say it now.
     /// Only the first call does anything.
@@ -280,156 +320,208 @@ impl Keeper {
             return shown.view.loss.clone().filter(|_| shown.unmarked);
         }
         tracing::warn!("the vault did not close in time");
-        let loss = Loss::not_known();
+        self.closed_too_late(end).await
+    }
+
+    /// Nobody saw how the vault ended: writes that down, until `end`. What is returned could not be.
+    async fn closed_too_late(&self, end: tokio::time::Instant) -> Option<Loss> {
+        // First: what is shown decides what is written down, also for whoever writes after this.
+        self.alter(|shown| shown.lose(Loss::not_known()));
         // The write goes on by itself when the time is over, for as long as the process is there.
-        let marked = tokio::time::timeout_at(end, self.mark(loss.certain)).await;
-        (marked != Ok(true)).then_some(loss)
+        let marked = tokio::time::timeout_at(end, self.settle()).await;
+        self.view().loss.filter(|_| marked != Ok(true))
     }
 
     // ----- What the interface asks for -----
+    //
+    // Each returns the number of the request, under which its end is told, also when it is refused.
 
     /// Makes a new vault and leaves it open.
-    pub fn create(&self, password: SecretString) {
-        self.ask(Action::Create, |_, vault| async move {
+    pub fn create(&self, password: SecretString) -> Request {
+        self.opening(Action::Create, |_, vault| async move {
             vault.create(password).await.map(drop)
-        });
+        })
     }
 
     /// Opens the vault with its password.
-    pub fn open_with_password(&self, password: SecretString) {
-        self.ask(Action::Open, |keeper, vault| async move {
+    pub fn open_with_password(&self, password: SecretString) -> Request {
+        self.opening(Action::Open, |keeper, vault| async move {
             let opened = vault.open_with_password(password).await?;
             keeper.tell_opening(&opened);
             Ok(())
-        });
+        })
     }
 
     /// Opens the vault with the key in the system's credential store, which may ask the user.
-    pub fn open_with_keyring(&self) {
-        self.ask(Action::Open, |keeper, vault| async move {
+    pub fn open_with_keyring(&self) -> Request {
+        self.opening(Action::Open, |keeper, vault| async move {
             let opened = vault.open_with_keyring(Prompting::Allowed).await?;
             keeper.tell_opening(&opened);
             Ok(())
-        });
+        })
     }
 
-    /// Opens the vault with a security key: a conversation ([`VaultView::key`]), in place of one under way.
-    /// `window` is our window's number on Windows.
-    pub fn open_with_security_key(&self, window: Option<isize>) {
-        if let Some(vault) = self.vault_for(Action::Open) {
-            self.converse(Action::Open, vault.open_with_security_key(window));
+    /// Opens the vault with a security key: a conversation ([`VaultView::key`]), in place of one under way,
+    /// which ends with the kind `replaced`. If the vault is opened in another way meanwhile, this one ends
+    /// with `openedOtherwise`. `window` is our window's number on Windows.
+    pub fn open_with_security_key(&self, window: Option<isize>) -> Request {
+        match self.vault_or_why() {
+            Ok(vault) => self.converse(Action::Open, || vault.open_with_security_key(window)),
+            Err(why) => self.refuse(Action::Open, why),
         }
     }
 
     /// Adds a security key called `name`: a conversation, as above.
-    pub fn add_security_key(&self, password: SecretString, name: String, window: Option<isize>) {
-        if let Some(vault) = self.vault_for(Action::AddKey) {
-            let conversation = vault.add_security_key(password, name, window);
-            self.converse(Action::AddKey, conversation);
+    pub fn add_security_key(
+        &self,
+        password: SecretString,
+        name: String,
+        window: Option<isize>,
+    ) -> Request {
+        match self.vault_or_why() {
+            Ok(vault) => self.converse(Action::AddKey, || {
+                vault.add_security_key(password, name, window)
+            }),
+            Err(why) => self.refuse(Action::AddKey, why),
         }
     }
 
-    /// The PIN the security key asked for. Nothing keeps it if the key does not ask for one now.
-    pub fn answer_pin(&self, pin: SecretString) {
-        self.say(Said::Pin(pin));
+    /// The PIN the security key asked for. This request is over when the key's side has it, and what comes
+    /// of it is told by the conversation. If no key asks for a PIN now it ends with the kind `notAsked`,
+    /// and nothing keeps the PIN.
+    pub fn answer_pin(&self, pin: SecretString) -> Request {
+        let request = self.number();
+        // A PIN that was not sent is wiped here.
+        if !self.say(Said::Pin(request, pin)) {
+            self.end(request, Action::AnswerPin, Some(Problem::not_asked()));
+        }
+        request
     }
 
-    /// Ends the conversation with the security key.
+    /// Ends the conversation with the security key, if there is one: it finishes with the kind `cancelled`.
     pub fn cancel_key(&self) {
-        self.say(Said::Cancel);
+        let _ = self.say(Said::Cancel);
     }
 
     /// Locks the vault.
     pub fn lock(&self) {
         if let Some(vault) = self.vault() {
+            self.0.locks.fetch_add(1, Ordering::SeqCst);
             vault.lock();
         }
     }
 
     /// Saves what could not be saved before.
-    pub fn save(&self) {
+    pub fn save(&self) -> Request {
         self.ask(Action::Save, |keeper, vault| async move {
-            keeper.tell_change(&vault.save().await?, false);
+            keeper.tell_change(&vault.save().await?, About::Contents);
             Ok(())
-        });
+        })
+    }
+
+    /// Whether `password` is the vault's, while it is open: the details say it from then on
+    /// (`OwnVaultDetails::password_confirmed`).
+    pub fn check_password(&self, password: SecretString) -> Request {
+        self.ask(Action::CheckPassword, |_, vault| async move {
+            vault.check_password(password).await
+        })
+    }
+
+    /// Gives the vault the password `new` in place of a forgotten one, which a security key allows: a
+    /// conversation, as above. What still opens with the old one is in [`VaultView::still_open`] then.
+    pub fn reset_password_with_security_key(
+        &self,
+        new: SecretString,
+        window: Option<isize>,
+    ) -> Request {
+        match self.vault_or_why() {
+            Ok(vault) => self.converse(Action::ResetPassword, || {
+                vault.reset_password_with_security_key(new, window)
+            }),
+            Err(why) => self.refuse(Action::ResetPassword, why),
+        }
     }
 
     /// Changes the password. What still opens with the old one is in [`VaultView::still_open`] then.
-    pub fn change_password(&self, current: SecretString, new: SecretString) {
+    pub fn change_password(&self, current: SecretString, new: SecretString) -> Request {
         self.ask(Action::ChangePassword, |keeper, vault| async move {
             let changed = vault.change_password(current, new).await?;
-            keeper.tell_change(&changed, true);
+            keeper.tell_change(&changed, About::Password);
             let copies = changed.value.into_iter().map(|copy| copy.path).collect();
             keeper.change(|view| view.still_open = copies);
             Ok(())
-        });
+        })
     }
 
     /// Lets the system's credential store open the vault.
-    pub fn turn_on_keyring(&self) {
+    pub fn turn_on_keyring(&self) -> Request {
         self.ask(Action::TurnOnKeyring, |keeper, vault| async move {
-            keeper.tell_change(&vault.turn_on_keyring().await?, true);
+            keeper.tell_change(&vault.turn_on_keyring().await?, About::WayIn);
             Ok(())
-        });
+        })
     }
 
     /// Makes a new key for the credential store in place of one that it lost.
-    pub fn set_up_keyring_again(&self, password: SecretString) {
+    pub fn set_up_keyring_again(&self, password: SecretString) -> Request {
         self.ask(Action::TurnOnKeyring, |keeper, vault| async move {
-            keeper.tell_change(&vault.set_up_keyring_again(password).await?, true);
+            keeper.tell_change(&vault.set_up_keyring_again(password).await?, About::WayIn);
             Ok(())
-        });
+        })
     }
 
     /// Lets the credential store open the vault no more.
-    pub fn turn_off_keyring(&self, password: SecretString) {
+    pub fn turn_off_keyring(&self, password: SecretString) -> Request {
         self.ask(Action::TurnOffKeyring, |keeper, vault| async move {
-            keeper.tell_change(&vault.turn_off_keyring(password).await?, true);
+            keeper.tell_change(&vault.turn_off_keyring(password).await?, About::WayIn);
             Ok(())
-        });
+        })
     }
 
     /// Tells the credential store again what it did not take.
-    pub fn retry_keyring(&self) {
+    pub fn retry_keyring(&self) -> Request {
         self.ask(Action::RetryKeyring, |_, vault| async move {
             vault.retry_keyring().await
-        });
+        })
     }
 
     /// Renames the security key with this id, as [`VaultView::details`] has it in text.
-    pub fn rename_security_key(&self, id: &str, name: String) {
-        let Some(id) = self.key_called(id, Action::RenameKey) else {
-            return;
+    pub fn rename_security_key(&self, id: &str, name: String) -> Request {
+        let Some(id) = self.key_called(id) else {
+            return self.refuse(Action::RenameKey, Problem::no_such_key());
         };
         self.ask(Action::RenameKey, move |keeper, vault| async move {
-            keeper.tell_change(&vault.rename_security_key(id, name).await?, false);
+            let changed = vault.rename_security_key(id, name).await?;
+            keeper.tell_change(&changed, About::Contents);
             Ok(())
-        });
+        })
     }
 
     /// Lets a security key open the vault no more. What it still opens is in [`VaultView::still_open`] then.
-    pub fn remove_security_key(&self, password: SecretString, id: &str) {
-        let Some(id) = self.key_called(id, Action::RemoveKey) else {
-            return;
+    pub fn remove_security_key(&self, password: SecretString, id: &str) -> Request {
+        let Some(id) = self.key_called(id) else {
+            return self.refuse(Action::RemoveKey, Problem::no_such_key());
         };
         self.ask(Action::RemoveKey, move |keeper, vault| async move {
             let changed = vault.remove_security_key(password, id).await?;
-            keeper.tell_change(&changed, true);
+            keeper.tell_change(&changed, About::WayIn);
             let copies = changed.value.into_iter().map(|still| still.copy.path);
             let copies = copies.collect();
-            keeper.change(|view| view.still_open = copies);
+            keeper.change(|view| {
+                view.still_open = copies;
+                view.notices.push(KEY_REMOVED.to_owned());
+            });
             Ok(())
-        });
+        })
     }
 
     /// Deletes the older versions in [`VaultView::still_open`].
-    pub fn remove_copies(&self) {
+    pub fn remove_copies(&self) -> Request {
         let paths: BTreeSet<PathBuf> = self.view().still_open.into_iter().collect();
         self.ask(Action::RemoveCopies, |keeper, vault| async move {
             vault.remove_old_copies(paths.clone()).await?;
             keeper.change(|view| view.still_open.retain(|path| !paths.contains(path)));
             Ok(())
-        });
+        })
     }
 
     /// The user leaves the older versions as they are.
@@ -446,100 +538,127 @@ impl Keeper {
     pub fn loss_read(&self) {
         self.change(|view| view.loss = None);
         let keeper = self.clone();
-        self.0.runtime.spawn(async move {
-            let _turn = keeper.0.marking.lock().await;
-            // Another one may have come since.
-            if keeper.view().loss.is_some() {
-                return;
-            }
-            let cleared = keeper.with_marker(|marker| marker.clear()).await;
-            if let Some(Err(error)) = cleared {
-                tracing::warn!("the vault's loss is told once more at the next start: {error}");
-            }
-        });
+        // Another one may have come by then, and changes may wait to be saved: that is looked at there.
+        self.0.runtime.spawn(async move { keeper.settle().await });
     }
 
     /// Something could not even be asked for.
-    pub fn refuse(&self, action: Action, problem: Problem) {
-        lock(&self.0.shown).tell(News::Finished {
-            action,
-            problem: Some(problem),
-        });
+    pub fn refuse(&self, action: Action, problem: Problem) -> Request {
+        let request = self.number();
+        self.end(request, action, Some(problem));
+        request
     }
 
     // ----- How it is done -----
 
+    /// A number for the next request.
+    fn number(&self) -> Request {
+        self.0.requests.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn end(&self, request: Request, action: Action, problem: Option<Problem>) {
+        lock(&self.0.shown).tell(News::Finished {
+            request,
+            action,
+            problem,
+        });
+    }
+
     /// Changes what is shown, and tells it if it is different then.
     fn change(&self, change: impl FnOnce(&mut VaultView)) {
+        self.alter(|shown| change(&mut shown.view));
+    }
+
+    /// The same, with what belongs to it and is not shown.
+    fn alter(&self, change: impl FnOnce(&mut Shown)) {
         let mut shown = lock(&self.0.shown);
         let before = shown.view.clone();
-        change(&mut shown.view);
+        change(&mut shown);
         if shown.view != before {
             let now = News::View(Box::new(shown.view.clone()));
             shown.tell(now);
         }
     }
 
-    fn vault_for(&self, action: Action) -> Option<&OwnVault> {
-        if self.0.vault.is_none() {
-            let problem = self.view().trouble;
-            self.refuse(
-                action,
-                problem.unwrap_or_else(|| Problem::unavailable(NO_SESSION_BUS)),
-            );
-        }
-        self.0.vault.as_ref()
+    fn vault_or_why(&self) -> Result<&OwnVault, Problem> {
+        self.vault().ok_or_else(|| {
+            let why = self.view().trouble;
+            why.unwrap_or_else(|| Problem::unavailable(NO_FOLDER))
+        })
     }
 
     /// Asks the vault for something on the runtime, and tells its end once the view shows what came of it.
-    fn ask<F>(&self, action: Action, ask: impl FnOnce(Self, OwnVault) -> F)
+    fn ask<F>(&self, action: Action, ask: impl FnOnce(Self, OwnVault) -> F) -> Request
     where
         F: Future<Output = Result<(), OwnVaultError>> + Send + 'static,
     {
-        let Some(vault) = self.vault_for(action) else {
-            return;
+        let vault = match self.vault_or_why() {
+            Ok(vault) => vault,
+            Err(why) => return self.refuse(action, why),
         };
+        let request = self.number();
         let asked = ask(self.clone(), vault.clone());
         self.change(|view| view.running += 1);
         let keeper = self.clone();
         self.0.runtime.spawn(async move {
-            let done = asked.await;
-            keeper.finish(action, done).await;
+            let problem = asked.await.err().map(|error| {
+                keeper.tell_failure(&error);
+                Problem::of(&error)
+            });
+            keeper.finish(request, action, problem).await;
         });
+        request
     }
 
-    async fn finish(self, action: Action, done: Result<(), OwnVaultError>) {
+    /// [`ask`](Self::ask) for what opens the vault. A lock that comes after the user asked, and before the
+    /// vault has heard of it, ends the opening too: nothing opens behind a locked screen.
+    fn opening<F>(&self, action: Action, ask: impl FnOnce(Self, OwnVault) -> F) -> Request
+    where
+        F: Future<Output = Result<(), OwnVaultError>> + Send + 'static,
+    {
+        let before = self.0.locks.load(Ordering::SeqCst);
+        self.ask(action, |keeper, vault| {
+            let opened = ask(keeper.clone(), vault.clone());
+            async move {
+                opened.await?;
+                if keeper.0.locks.load(Ordering::SeqCst) == before {
+                    return Ok(());
+                }
+                // First with the reason the user reads; the other when the settings changed meanwhile.
+                vault.session_locked();
+                vault.lock();
+                Err(OwnVaultError::Locked)
+            }
+        })
+    }
+
+    async fn finish(self, request: Request, action: Action, problem: Option<Problem>) {
         self.clone().look().await;
         self.change(|view| view.running = view.running.saturating_sub(1));
-        lock(&self.0.shown).tell(News::Finished {
-            action,
-            problem: done.err().map(|error| Problem::of(&error)),
-        });
+        self.end(request, action, problem);
     }
 
-    fn key_called(&self, id: &str, action: Action) -> Option<SecurityKeyId> {
-        let details = self.view().details;
-        let keys = details.map(|details| details.security_keys);
-        let found = keys
-            .iter()
-            .flatten()
+    fn key_called(&self, id: &str) -> Option<SecurityKeyId> {
+        let keys = self.view().details?.security_keys;
+        keys.iter()
             .find(|key| key.id.to_string() == id)
-            .map(|key| key.id);
-        if found.is_none() {
-            self.refuse(action, Problem::no_such_key());
-        }
-        found
+            .map(|key| key.id)
     }
 
     fn tell_opening(&self, opened: &OwnVaultOpened) {
         self.change(|view| view.notices.extend(opening_notices(opened)));
     }
 
-    fn tell_change<T>(&self, changed: &Changed<T>, way_in: bool) {
-        self.change(|view| view.notices.extend(change_notices(changed, way_in)));
+    fn tell_change<T>(&self, changed: &Changed<T>, about: About) {
+        self.change(|view| view.notices.extend(change_notices(changed, about)));
     }
 
-    /// Looks how the vault is and how it can be opened.
+    /// What it left behind, beside the problem that is told with its end.
+    fn tell_failure(&self, error: &OwnVaultError) {
+        self.change(|view| view.notices.extend(failure_notices(error)));
+    }
+
+    /// Looks how the vault is and how it can be opened, and marks changes that wait to be saved.
     async fn look(self) {
         let Some(vault) = self.vault() else {
             return;
@@ -547,8 +666,12 @@ impl Keeper {
         let _turn = self.0.looking.lock().await;
         let ways = vault.ways_in().await;
         let details = vault.details().await.ok();
-        self.change(|view| {
+        self.alter(|shown| {
             let open = vault.is_open();
+            if let Some(details) = details.as_ref().filter(|_| open) {
+                shown.unsaved = details.unsaved;
+            }
+            let view = &mut shown.view;
             if open {
                 self.shows_open(view);
             }
@@ -567,10 +690,11 @@ impl Keeper {
                 Err(error) => (VaultState::Broken, Some(Problem::of(&error))),
             };
             // While it is open its file says nothing new; and that it was locked is told by its event.
-            if view.state != VaultState::Open {
+            if !matches!(view.state, VaultState::Open | VaultState::Locking) {
                 (view.state, view.trouble) = (state, trouble);
             }
         });
+        self.settle().await;
     }
 
     /// Called while the view is changed, with a vault that is open.
@@ -595,22 +719,60 @@ impl Keeper {
                 });
                 self.0.runtime.spawn(self.clone().look());
             }
-            OwnVaultEvent::Locked { reason, unsaved } => {
+            OwnVaultEvent::Locking { reason } => {
+                tracing::info!(
+                    ?reason,
+                    "the vault is being locked, once its changes are saved"
+                );
+                self.change(|view| {
+                    view.state = VaultState::Locking;
+                    view.details = None;
+                });
+            }
+            OwnVaultEvent::KeptBackup(backup) => {
+                self.change(|view| view.notices.extend(backup_notices(&backup)));
+            }
+            // Never with its paths, which can hold the user's name.
+            OwnVaultEvent::Locked {
+                reason,
+                unsaved,
+                copy,
+                kept_backup,
+                keyring_lost,
+            } => {
                 tracing::info!(?reason, "the vault is locked");
                 let loss = match (unsaved, reason) {
-                    (Some(failure), _) => Some(Loss::unsaved(&failure)),
+                    (Some(failure), _) => Some(Loss::unsaved(&failure, copy)),
                     (None, LockReason::Failed) => Some(Loss::mistake()),
                     (None, _) => None,
                 };
-                self.change(|view| {
-                    view.state = VaultState::Locked;
-                    view.locked = Some(reason);
-                    view.details = None;
-                    view.still_open.clear();
+                let mut told = None;
+                self.alter(|shown| {
+                    shown.view.state = VaultState::Locked;
+                    shown.view.locked = Some(reason);
+                    shown.view.details = None;
+                    shown.view.still_open.clear();
+                    // They were saved now, or are lost.
+                    shown.unsaved = false;
+                    if let Some(backup) = &kept_backup {
+                        shown.view.notices.extend(backup_notices(backup));
+                    }
+                    if keyring_lost {
+                        shown.view.notices.push(KEYRING_LOST.to_owned());
+                    }
+                    if let Some(loss) = loss {
+                        tracing::error!(
+                            lost = loss.lost.word(),
+                            "changes to the vault are not in its file; the user is told"
+                        );
+                        shown.lose(loss);
+                        told = shown.view.loss.clone();
+                    }
                 });
-                if let Some(loss) = loss {
-                    self.lose(loss).await;
+                if let Some(loss) = &told {
+                    (self.0.on_loss)(loss);
                 }
+                self.settle().await;
                 // Last: who closes the vault waits for this.
                 {
                     let _shown = lock(&self.0.shown);
@@ -627,27 +789,36 @@ impl Keeper {
         }
     }
 
-    async fn lose(&self, loss: Loss) {
-        tracing::error!("changes to the vault were lost; the user is told");
-        let certain = loss.certain;
-        (self.0.on_loss)(&loss);
-        self.change(|view| view.loss = Some(loss));
-        self.mark(certain).await;
-    }
-
-    /// Writes down that something was lost; whether that went.
-    async fn mark(&self, certain: bool) -> bool {
+    /// Writes down what the next start has to tell, or takes it away; whether the file says so now.
+    async fn settle(&self) -> bool {
         let _turn = self.0.marking.lock().await;
-        let marked = match self.with_marker(move |marker| marker.set(certain)).await {
+        let wanted = {
+            let mut shown = lock(&self.0.shown);
+            let wanted = Mark::of(shown.view.loss.as_ref(), shown.unsaved);
+            if shown.marked.as_ref() == Some(&wanted) {
+                shown.unmarked = false;
+                return true;
+            }
+            // Until the write has ended, which goes on also when nobody waits for it any more.
+            shown.marked = None;
+            wanted
+        };
+        let mark = wanted.clone();
+        let written = match self.with_marker(move |marker| marker.write(&mark)).await {
             Some(Ok(())) => true,
             Some(Err(error)) => {
-                tracing::error!("that changes were lost could not be written down: {error}");
+                tracing::error!(
+                    "what is to be told of the vault's changes at the next start could not be written \
+                     down: {error}"
+                );
                 false
             }
             None => false,
         };
-        lock(&self.0.shown).unmarked = !marked;
-        marked
+        let mut shown = lock(&self.0.shown);
+        shown.marked = written.then_some(wanted);
+        shown.unmarked = !written && shown.view.loss.is_some();
+        written
     }
 
     /// `None` when there is no folder, or `work` panicked.
@@ -660,114 +831,152 @@ impl Keeper {
         done.ok()
     }
 
-    /// Tells what was lost when Asya Connect ran last.
-    async fn look_at_last_time(self) {
-        match self.with_marker(|marker| marker.read()).await {
-            Some(Ok(Some(certain))) => {
-                let loss = Loss::of_last_time(certain);
-                // One of this time says more.
-                if self.view().loss.is_none() {
-                    (self.0.on_loss)(&loss);
-                    self.change(|view| view.loss = Some(loss));
-                }
-            }
+    /// Tells what was lost when Asya Connect ran last. Called with the turn to write the marker.
+    async fn look_at_last_time(&self) {
+        let read = self.with_marker(|marker| {
+            let mark = marker.read()?;
+            Ok::<_, FsError>((marker.loss(&mark), mark))
+        });
+        let (loss, mark) = match read.await {
+            Some(Ok(read)) => read,
             Some(Err(error)) => {
                 tracing::warn!("it cannot be seen whether the vault lost changes before: {error}");
+                // Nobody was told of anything in it, so nobody takes it away.
+                (None, Mark::default())
             }
-            Some(Ok(None)) | None => {}
+            None => (None, Mark::default()),
+        };
+        if let Some(loss) = &loss {
+            (self.0.on_loss)(loss);
         }
+        self.alter(|shown| {
+            shown.marked = Some(mark);
+            if let Some(loss) = loss {
+                // One of this time came after it.
+                let now = shown.view.loss.replace(loss);
+                if let Some(now) = now {
+                    shown.lose(now);
+                }
+            }
+        });
     }
 
     // ----- Security keys -----
 
-    fn say(&self, said: Said) {
-        if let Some(talk) = &lock(&self.0.shown).talk {
-            // A conversation that is over hears nothing; a PIN is wiped with what was not sent.
-            let _ = talk.say.send(said);
-        }
+    /// Says something into the conversation; whether somebody hears it.
+    fn say(&self, said: Said) -> bool {
+        lock(&self.0.shown)
+            .talk
+            .as_ref()
+            .is_some_and(|talk| talk.say.send(said).is_ok())
     }
 
-    /// Shows a conversation with a security key, in place of the one before, which the vault has ended.
-    fn converse(&self, action: Action, conversation: KeyConversation) {
+    /// Shows a conversation with a security key, in place of the one before, which the vault ends when
+    /// `begin` asks for this one.
+    fn converse<C: Conversation>(&self, action: Action, begin: impl FnOnce() -> C) -> Request {
+        let request = self.number();
         let (say, heard) = mpsc::unbounded_channel();
-        let number = {
-            let mut shown = lock(&self.0.shown);
-            shown.talks += 1;
-            let number = shown.talks;
-            shown.talk = Some(Talk { number, say });
-            number
-        };
-        self.change(|view| {
-            view.running += 1;
-            view.key = KeyView::begun();
+        // Before the vault ends the one before, which so finds that it was replaced.
+        self.alter(|shown| {
+            shown.talk = Some(Talk { request, say });
+            shown.view.running += 1;
+            shown.view.key = KeyView::begun();
         });
+        let conversation = begin();
         let keeper = self.clone();
         self.0.runtime.spawn(async move {
-            let done = keeper.follow_key(number, conversation, heard).await;
-            {
-                let mut shown = lock(&keeper.0.shown);
-                if shown.is_talk(number) {
+            let (done, given_up) = keeper.follow_key(request, conversation, heard).await;
+            let mut replaced = true;
+            keeper.alter(|shown| {
+                if shown.is_talk(request) {
+                    replaced = false;
                     shown.talk = None;
                     shown.view.key = KeyView::default();
                 }
-            }
-            if let Ok(done) = &done {
-                match done {
-                    KeyDone::Opened(opened) => keeper.tell_opening(opened),
-                    KeyDone::Added(changed) => keeper.tell_change(changed, true),
-                    _ => {}
+            });
+            let problem = match done {
+                Ok(came) => {
+                    keeper.change(|view| {
+                        view.notices.extend(came.notices);
+                        if let Some(copies) = came.still_open {
+                            view.still_open = copies;
+                        }
+                    });
+                    None
                 }
+                Err(OwnVaultError::Cancelled) if !given_up && replaced => Some(Problem::replaced()),
+                // The vault ends the conversation that is to open it only for this.
+                Err(OwnVaultError::Cancelled) if !given_up && action == Action::Open => {
+                    Some(Problem::opened_otherwise())
+                }
+                Err(error) => {
+                    keeper.tell_failure(&error);
+                    Some(Problem::of_key(&error, security_keys_need()))
+                }
+            };
+            keeper.finish(request, action, problem).await;
+        });
+        request
+    }
+
+    fn show_key(&self, request: Request, key: KeyView) {
+        self.alter(|shown| {
+            if shown.is_talk(request) {
+                shown.view.key = key;
             }
-            keeper.finish(action, done.map(drop)).await;
         });
     }
 
-    fn show_key(&self, number: u64, key: KeyView) {
-        let mut shown = lock(&self.0.shown);
-        if shown.is_talk(number) && shown.view.key != key {
-            shown.view.key = key;
-            let now = News::View(Box::new(shown.view.clone()));
-            shown.tell(now);
-        }
-    }
-
+    /// Until the conversation is over: how it ended, and whether the user gave it up.
     async fn follow_key(
         &self,
-        number: u64,
-        mut conversation: KeyConversation,
+        request: Request,
+        mut conversation: impl Conversation,
         mut heard: mpsc::UnboundedReceiver<Said>,
-    ) -> Result<KeyDone, OwnVaultError> {
+    ) -> (Result<Came, OwnVaultError>, bool) {
         let mut question = None;
+        let mut given_up = false;
         // When the next conversation takes its place nobody says anything any more; the vault ends it.
         let mut listening = true;
-        loop {
+        let done = loop {
             tokio::select! {
                 event = conversation.next() => match event {
-                    Some(KeyEvent::Step(step)) => {
+                    Some(Heard::Step(step)) => {
                         question = None;
-                        self.show_key(number, KeyView::step(&step));
+                        self.show_key(request, step);
                     }
-                    Some(KeyEvent::Pin(asked)) => {
-                        self.show_key(number, KeyView::pin(asked.tries_left, asked.trouble));
-                        question = Some(asked);
+                    Some(Heard::Pin(asked, answer)) => {
+                        self.show_key(request, asked);
+                        question = Some(answer);
                     }
-                    Some(KeyEvent::Done(done)) => return done,
-                    // Kinds added later.
-                    Some(_) => {}
-                    None => return Err(OwnVaultError::Interrupted),
+                    Some(Heard::Done(done)) => break done,
+                    None => break Err(OwnVaultError::Interrupted),
                 },
                 said = heard.recv(), if listening => match said {
-                    Some(Said::Pin(pin)) => {
-                        if let Some(asked) = question.take() {
-                            self.show_key(number, KeyView::begun());
-                            asked.answer(pin);
-                        }
+                    Some(Said::Pin(number, pin)) => {
+                        let taken = question.take().is_some_and(|answer| {
+                            self.show_key(request, KeyView::begun());
+                            answer(pin)
+                        });
+                        let problem = (!taken).then(Problem::not_asked);
+                        self.end(number, Action::AnswerPin, problem);
                     }
-                    Some(Said::Cancel) => conversation.cancel(),
+                    Some(Said::Cancel) => {
+                        given_up = true;
+                        conversation.cancel();
+                    }
                     None => listening = false,
                 },
             }
+        };
+        // What was said too late is answered as well.
+        heard.close();
+        while let Ok(said) = heard.try_recv() {
+            if let Said::Pin(number, _) = said {
+                self.end(number, Action::AnswerPin, Some(Problem::not_asked()));
+            }
         }
+        (done, given_up)
     }
 }
 
@@ -782,3 +991,6 @@ async fn hear(keeper: Weak<Inner>, mut events: mpsc::UnboundedReceiver<OwnVaultE
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

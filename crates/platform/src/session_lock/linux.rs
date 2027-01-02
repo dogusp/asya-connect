@@ -5,7 +5,7 @@
 //! | --- | --- | --- |
 //! | logind | `Lock` and `Unlock` of the session: somebody **asks** for a lock (`loginctl lock-session`) | nothing of a lock that the user starts |
 //! | logind | `LockedHint` of the session, which the desktop's locker sets (GNOME's does) | nothing, until it was set once: a locker started by hand (swaylock, i3lock) sets nothing |
-//! | logind | `PrepareForSleep`: the computer goes to sleep | the vault locks then, whatever the locker does |
+//! | logind | `PrepareForSleep`: the computer goes to sleep | that it tells, as long as logind is there; the vault locks then, whatever the locker does |
 //! | the locker | `ActiveChanged`, and `GetActive` when asked (Plasma's) | that it tells |
 //!
 //! Having the name `org.freedesktop.ScreenSaver` is no promise: in GNOME it belongs to
@@ -170,6 +170,7 @@ async fn listener(connection: Option<&Connection>, who: Who, both: &Arc<Both>) -
         proven: false,
     };
     if there {
+        listener.sleep(LockHeard::Heard);
         listener.ask().await;
     }
     Some(listener)
@@ -199,6 +200,13 @@ impl Listener {
         self.both.heard(self.who, heard);
     }
 
+    /// logind is there, or is not: it alone tells that the computer goes to sleep.
+    fn sleep(&self, heard: LockHeard) {
+        if self.who == Who::Logind {
+            self.both.news.sleep_heard(heard);
+        }
+    }
+
     /// Listens until the bus goes.
     async fn run(mut self) {
         while let Some(signal) = self.signals.next().await {
@@ -209,12 +217,21 @@ impl Listener {
                     self.both.heard(self.who, LockHeard::Heard);
                 }
                 Signal::Asked(locked) => self.both.news.tell(locked),
-                Signal::Sleep => self.both.news.lock_once(),
-                Signal::There(true) => self.ask().await,
-                Signal::There(false) => self.both.heard(self.who, LockHeard::NotHeard),
+                Signal::Sleep => {
+                    self.both.news.lock_once();
+                }
+                Signal::There(true) => {
+                    self.sleep(LockHeard::Heard);
+                    self.ask().await;
+                }
+                Signal::There(false) => {
+                    self.sleep(LockHeard::NotHeard);
+                    self.both.heard(self.who, LockHeard::NotHeard);
+                }
                 Signal::Other => {}
             }
         }
+        self.sleep(LockHeard::NotHeard);
         self.both.heard(self.who, LockHeard::NotHeard);
     }
 }

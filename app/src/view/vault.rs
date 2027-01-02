@@ -2,7 +2,7 @@
 //! security key, and the words for what went wrong (the boards `security-key` and `vault-trouble`). Never
 //! a secret: what is typed goes the other way (`crate::bridge::typed`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use asya_connect_core::{
@@ -27,6 +27,8 @@ pub enum VaultState {
     Locked,
     /// It is open.
     Open,
+    /// It is being locked, as soon as a change is saved. Nothing can be done with it any more.
+    Locking,
     /// Its file cannot be read; [`VaultView::trouble`] says why.
     Broken,
 }
@@ -41,6 +43,7 @@ impl VaultState {
             Self::Missing => "none",
             Self::Locked => "locked",
             Self::Open => "open",
+            Self::Locking => "locking",
             Self::Broken => "broken",
         }
     }
@@ -55,8 +58,12 @@ pub enum Action {
     Open,
     /// Saving what could not be saved before.
     Save,
+    /// Whether the user still knows the password.
+    CheckPassword,
     /// Another password.
     ChangePassword,
+    /// Another password in place of a forgotten one, which a security key allows.
+    ResetPassword,
     /// The credential store opens it from now on, or anew.
     TurnOnKeyring,
     /// It does not any more.
@@ -71,6 +78,8 @@ pub enum Action {
     RemoveKey,
     /// Deleting older versions of the vault.
     RemoveCopies,
+    /// The PIN a security key asked for, given to it.
+    AnswerPin,
 }
 
 impl Action {
@@ -81,7 +90,9 @@ impl Action {
             Self::Create => "create",
             Self::Open => "open",
             Self::Save => "save",
+            Self::CheckPassword => "checkPassword",
             Self::ChangePassword => "changePassword",
+            Self::ResetPassword => "resetPassword",
             Self::TurnOnKeyring => "turnOnKeyring",
             Self::TurnOffKeyring => "turnOffKeyring",
             Self::RetryKeyring => "retryKeyring",
@@ -89,6 +100,7 @@ impl Action {
             Self::RenameKey => "renameKey",
             Self::RemoveKey => "removeKey",
             Self::RemoveCopies => "removeCopies",
+            Self::AnswerPin => "answerPin",
         }
     }
 }
@@ -128,6 +140,44 @@ impl Problem {
         Self::new("noSuchKey", "This security key is not in the vault.")
     }
 
+    /// Another conversation with a security key took the place of this one. Nothing failed.
+    #[must_use]
+    pub fn replaced() -> Self {
+        Self::new("replaced", "")
+    }
+
+    /// The vault was opened in another way while the security key was asked. Nothing failed.
+    #[must_use]
+    pub fn opened_otherwise() -> Self {
+        Self::new("openedOtherwise", "")
+    }
+
+    /// A PIN was typed, and no security key asks for one now.
+    #[must_use]
+    pub fn not_asked() -> Self {
+        Self::new("notAsked", "The security key doesn't ask for its PIN now.")
+    }
+
+    /// [`Problem::of`] for a conversation with a security key. `need` is the command that lets Asya Connect
+    /// see the keys, where its sandbox hides them (`crate::system::security_keys_need`): a key is then not
+    /// found, or is known to be there and cannot be opened, whatever the computer's own rules say.
+    #[must_use]
+    pub fn of_key(error: &OwnVaultError, need: Option<&str>) -> Self {
+        match (error, need) {
+            (
+                OwnVaultError::SecurityKey(SecurityKeyError::NotFound | SecurityKeyError::NoAccess),
+                Some(command),
+            ) => Self::new(
+                "keyNotAllowedByFlatpak",
+                format!(
+                    "Flatpak doesn't let Asya Connect see security keys. Allow it once:\n{command}\n\
+                     Then start Asya Connect again."
+                ),
+            ),
+            _ => Self::of(error),
+        }
+    }
+
     /// The words for an error of the vault.
     #[must_use]
     pub fn of(error: &OwnVaultError) -> Self {
@@ -138,14 +188,7 @@ impl Problem {
             OwnVaultError::AlreadyOpen => Self::new("alreadyOpen", "The vault is open already."),
             OwnVaultError::Cancelled => Self::new("cancelled", ""),
             OwnVaultError::Closed => Self::new("closing", "Asya Connect is closing."),
-            OwnVaultError::NotSaved(failure) => Self::new(
-                "notSaved",
-                format!(
-                    "Your last change isn't saved. {} It is tried again with the next change, and \
-                     when the vault locks.",
-                    Self::of_vault(failure).text
-                ),
-            ),
+            OwnVaultError::NotSaved(failure) => Self::not_saved(&failure.error),
             OwnVaultError::Vault(failure) => Self::of_vault(failure),
             OwnVaultError::Keyring(error) => Self::new("keyring", sentence(&error.to_string())),
             OwnVaultError::KeyringHasNoKey => Self::new(
@@ -154,8 +197,36 @@ impl Problem {
                  with its password, then turn automatic unlock on again.",
             ),
             OwnVaultError::SecurityKey(error) => of_security_key(error),
+            OwnVaultError::LeftOnKey(error) => Self::new(
+                "leftOnKey",
+                format!(
+                    "{} An entry for Asya Connect was left on the key. It opens nothing. Delete it in \
+                     the key's own program, or in the system's settings.",
+                    Self::of(error).text
+                )
+                .trim_start(),
+            ),
             _ => Self::new("failed", "This failed inside Asya Connect."),
         }
+    }
+
+    /// The change is in the open vault, and not in its file.
+    fn not_saved(failure: &OwnVaultFailure) -> Self {
+        let next = match failure {
+            // Trying again changes nothing: one of the two has to be chosen.
+            OwnVaultFailure::ChangedOnDisk => {
+                "Save this version, which keeps the other one beside it. Or lock the vault, which keeps \
+                 this one beside it, and open the other."
+            }
+            _ => "It is tried again with the next change, and when the vault locks.",
+        };
+        Self::new(
+            "notSaved",
+            format!(
+                "Your last change isn't saved. {} {next}",
+                Self::of_vault(failure).text
+            ),
+        )
     }
 
     fn of_vault(failure: &OwnVaultFailure) -> Self {
@@ -169,6 +240,10 @@ impl Problem {
             ),
             F::WrongPassword => Self::new("wrongPassword", "The password is wrong."),
             F::EmptyPassword => Self::new("emptyPassword", "Type a password."),
+            F::PasswordTooShort { min } => Self::new(
+                "passwordTooShort",
+                format!("Use at least {min} characters."),
+            ),
             F::WrongKeyringKey => Self::new(
                 "keyringLostKey",
                 "The key in this computer's credential store doesn't open the vault. Open the vault \
@@ -254,6 +329,7 @@ fn of_security_key(error: &SecurityKeyError) -> Problem {
              password.",
         ),
         E::NotTouched => ("keyNotTouched", "Nobody touched the key."),
+        E::NoPinGiven => ("keyNoPinGiven", "Nobody typed the key's PIN. Try again."),
         E::TakenOut => ("keyTakenOut", "The key was taken out. Put it in again."),
         E::NoAccess => (
             "keyNoAccess",
@@ -303,6 +379,8 @@ pub struct KeyView {
     pub tries_left: u32,
     /// Why the PIN is asked for again; empty the first time.
     pub pin_trouble: String,
+    /// What the key that asks for its PIN calls itself, if it says so. Nobody vouches for it.
+    pub calls_itself: String,
 }
 
 impl KeyView {
@@ -333,9 +411,9 @@ impl KeyView {
         }
     }
 
-    /// The key asks for its PIN.
+    /// The key that calls itself `key` asks for its PIN.
     #[must_use]
-    pub fn pin(tries_left: u32, trouble: Option<PinTrouble>) -> Self {
+    pub fn pin(key: Option<&str>, tries_left: u32, trouble: Option<PinTrouble>) -> Self {
         let pin_trouble = match trouble {
             None => String::new(),
             Some(PinTrouble::TooShort(least)) => format!(
@@ -354,72 +432,161 @@ impl KeyView {
             text: "Enter the key's PIN".to_owned(),
             tries_left,
             pin_trouble,
+            calls_itself: key.unwrap_or_default().to_owned(),
         }
     }
 }
 
-/// Changes of the vault that were not saved. Told until the user has seen it, also after a new start.
+/// Whether changes of the vault are gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lost {
+    /// Nothing is: what the vault file did not take is in a version beside it.
+    #[default]
+    Nothing,
+    /// Nobody saw what became of them.
+    NotKnown,
+    /// They are.
+    Certain,
+}
+
+impl Lost {
+    /// The word QML knows it by.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Nothing => "keptBeside",
+            Self::NotKnown => "notKnown",
+            Self::Certain => "lost",
+        }
+    }
+}
+
+/// Changes of the vault that are not in its file. Told until the user has seen it, also after a new start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loss {
-    /// Whether it is sure that something was lost. If not, nobody saw what became of it.
-    pub certain: bool,
-    /// What the user reads.
-    pub text: String,
+    /// Whether they are gone.
+    pub lost: Lost,
+    /// Versions of the vault beside its file, with changes that it does not have. They are whole vaults.
+    pub copies: Vec<PathBuf>,
+    text: String,
 }
 
 impl Loss {
-    /// The vault was locked, and saving its changes failed once more.
-    #[must_use]
-    pub fn unsaved(failure: &OwnVaultFailure) -> Self {
+    fn new(lost: Lost, text: impl Into<String>) -> Self {
         Self {
-            certain: true,
-            text: format!(
-                "The last changes to your vault could not be saved and are lost. {} The vault is as it \
-                 was last saved: look at what you changed last.",
-                Problem::of_vault(failure).text
+            lost,
+            copies: Vec::new(),
+            text: text.into(),
+        }
+    }
+
+    /// The vault was locked, and saving its changes failed once more. They are in `copy`, if there is one.
+    #[must_use]
+    pub fn unsaved(failure: &OwnVaultFailure, copy: Option<PathBuf>) -> Self {
+        let why = Problem::of_vault(failure).text;
+        match copy {
+            Some(copy) => Self {
+                copies: vec![copy],
+                ..Self::new(
+                    Lost::Nothing,
+                    format!(
+                        "The last changes to your vault could not be saved in its file. {why} Nothing is \
+                         lost."
+                    ),
+                )
+            },
+            None => Self::new(
+                Lost::Certain,
+                format!(
+                    "The last changes to your vault could not be saved and are lost. {why} The vault is \
+                     as it was last saved: look at what you changed last."
+                ),
             ),
         }
     }
 
-    /// A mistake of ours ended it.
+    /// A mistake of ours ended it. Whether there was something to lose, nobody knows.
     #[must_use]
     pub fn mistake() -> Self {
-        Self {
-            certain: false,
-            text:
-                "Asya Connect made a mistake with your vault and locked it. What was not saved is \
-                   lost; the vault is as it was last saved. Look at what you changed last."
-                    .to_owned(),
-        }
+        Self::new(
+            Lost::NotKnown,
+            "Asya Connect made a mistake with your vault and locked it. The vault is as it was last \
+             saved, and your last change may be lost. Look at what you changed last.",
+        )
     }
 
     /// The disk did not answer before Asya Connect had to end.
     #[must_use]
     pub fn not_known() -> Self {
-        Self {
-            certain: false,
-            text:
-                "Asya Connect had to close before it saw whether the last change to your vault was \
-                   saved. Look at what you changed last."
-                    .to_owned(),
-        }
+        Self::new(
+            Lost::NotKnown,
+            "Asya Connect had to close before it saw whether the last change to your vault was saved. \
+             Look at what you changed last.",
+        )
     }
 
     /// It happened when Asya Connect ran last.
     #[must_use]
-    pub fn of_last_time(certain: bool) -> Self {
-        let text = if certain {
-            "The last changes to your vault could not be saved when Asya Connect ran last, and are \
-             lost. Look at what you changed last."
-        } else {
-            "When Asya Connect ran last, it did not see whether the last change to your vault was \
-             saved. Look at what you changed last."
+    pub fn of_last_time(lost: Lost, copies: Vec<PathBuf>) -> Self {
+        let text = match lost {
+            Lost::Nothing => {
+                "When Asya Connect ran last, it could not save the last changes to your vault in its \
+                 file. Nothing is lost."
+            }
+            Lost::NotKnown => {
+                "When Asya Connect ran last, it did not see whether the last change to your vault was \
+                 saved. Look at what you changed last."
+            }
+            Lost::Certain => {
+                "The last changes to your vault could not be saved when Asya Connect ran last, and are \
+                 lost. Look at what you changed last."
+            }
         };
         Self {
-            certain,
-            text: text.to_owned(),
+            copies,
+            ..Self::new(lost, text)
         }
     }
+
+    /// Both, as one that nobody has read yet: no version is forgotten, and what is less sure never takes the
+    /// place of what is certain.
+    #[must_use]
+    pub fn after(mut self, before: Option<Self>) -> Self {
+        let Some(mut before) = before else {
+            return self;
+        };
+        before.copies.retain(|copy| !self.copies.contains(copy));
+        before.copies.append(&mut self.copies);
+        self.copies = before.copies;
+        if before.lost > self.lost {
+            (self.lost, self.text) = (before.lost, before.text);
+        }
+        self
+    }
+
+    /// What the user reads. With paths, which can hold the user's name: not for the log.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let names: Vec<String> = self.copies.iter().map(|path| quoted(path)).collect();
+        let copies = match names.as_slice() {
+            [] => return self.text.clone(),
+            [one] => format!(
+                "The vault with changes that its file doesn't have is kept as {one}. It opens with the \
+                 same password."
+            ),
+            [many @ .., last] => format!(
+                "Versions of the vault with changes that its file doesn't have are kept as {} and \
+                 {last}. Each opens with the password the vault had then.",
+                many.join(", ")
+            ),
+        };
+        format!("{} {copies}", self.text)
+    }
+}
+
+/// A file's path in a sentence.
+fn quoted(path: &Path) -> String {
+    isolate(&path.display().to_string())
 }
 
 /// Everything the interface shows of the vault.
@@ -441,12 +608,14 @@ pub struct VaultView {
     pub details: Option<OwnVaultDetails>,
     /// The conversation with a security key.
     pub key: KeyView,
-    /// Changes that were lost.
+    /// Changes that are not in the vault's file.
     pub loss: Option<Loss>,
     /// What an opening or a change has to tell, until it is dismissed.
     pub notices: Vec<String>,
     /// Older versions of the vault that still open with what was taken away.
     pub still_open: Vec<PathBuf>,
+    /// Whether this computer has a credential store that could open the vault.
+    pub credential_store: bool,
 }
 
 impl VaultView {
@@ -465,7 +634,34 @@ impl VaultView {
         };
         format!("{why} Open sessions keep running.")
     }
+
+    /// Why the user is asked whether they still know the password, while the vault is open; empty when they
+    /// typed it, or nothing else opens the vault.
+    #[must_use]
+    pub fn password_reminder(&self) -> &'static str {
+        match &self.details {
+            Some(details) if details.password_confirmed => "",
+            Some(details) if !details.security_keys.is_empty() => {
+                "You haven't typed your vault's password since it was opened. If you lose this key, only \
+                 the password opens the vault. Check that you still know it."
+            }
+            Some(details) if details.keyring => {
+                "You haven't typed your vault's password since it was opened. If this computer loses its \
+                 key for the vault, only the password opens it. Check that you still know it."
+            }
+            _ => "",
+        }
+    }
 }
+
+/// After a security key was removed: what Asya Connect cannot do for the user.
+pub const KEY_REMOVED: &str = "If it is a phone, or was added on an older Windows, an entry for Asya Connect \
+                               stays on it. Delete it there. It no longer opens this vault, but may still \
+                               open older copies.";
+
+/// The vault was locked before the credential store had its new key, which went with the lock.
+pub const KEYRING_LOST: &str = "The vault was locked before this computer's credential store had its new \
+                                key. Open the vault with its password, then turn automatic unlock on again.";
 
 fn minutes(time: Duration) -> String {
     match time.as_secs().div_ceil(60) {
@@ -514,8 +710,54 @@ fn kept(backup: &KeptBackup) -> Option<String> {
     };
     Some(format!(
         "A backup beside your vault {why}. It was not overwritten, but kept as {}.",
-        isolate(&backup.path.display().to_string())
+        quoted(&backup.path)
     ))
+}
+
+/// A backup that a save moved aside.
+#[must_use]
+pub fn backup_notices(backup: &KeptBackup) -> Vec<String> {
+    let exposed = backup.exposed.as_ref().map(exposed);
+    kept(backup).into_iter().chain(exposed).collect()
+}
+
+/// What something that failed tells beside its error.
+#[must_use]
+pub fn failure_notices(error: &OwnVaultError) -> Vec<String> {
+    match error {
+        OwnVaultError::NotSaved(failure) => {
+            let backups = failure.kept_backup.iter().flat_map(backup_notices);
+            let keyring = failure.keyring.as_ref().map(keyring_notice);
+            backups.chain(keyring).collect()
+        }
+        OwnVaultError::LeftOnKey(error) => failure_notices(error),
+        _ => Vec::new(),
+    }
+}
+
+/// The credential store did not take what the vault asked for.
+fn keyring_notice(error: &OwnVaultError) -> String {
+    match error {
+        OwnVaultError::Keyring(error @ SecretStoreError::OldRemains { .. }) => {
+            sentence(&error.to_string())
+        }
+        OwnVaultError::Locked => KEYRING_LOST.to_owned(),
+        error => format!(
+            "This computer's credential store didn't take the change yet. {}",
+            Problem::of(error).text
+        ),
+    }
+}
+
+/// What a change was about, as far as its words depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    /// What is in the vault.
+    Contents,
+    /// A way to open it was added or taken away.
+    WayIn,
+    /// Its password.
+    Password,
 }
 
 /// What an opening tells the user beside that the vault is open.
@@ -543,31 +785,28 @@ pub fn opening_notices(opened: &OwnVaultOpened) -> Vec<String> {
     notices
 }
 
-/// What a change that was saved tells. `way_in`: it took away or added a way to open the vault.
+/// What a change tells beside that it was made.
 #[must_use]
-pub fn change_notices<T>(changed: &Changed<T>, way_in: bool) -> Vec<String> {
+pub fn change_notices<T>(changed: &Changed<T>, about: About) -> Vec<String> {
     let mut notices = Vec::new();
-    if way_in && matches!(changed.saved, Saved::Unconfirmed) {
+    if let Some(failure) = &changed.unfinished {
+        let what = match about {
+            About::Password => {
+                "Your new password counts, or may count already: keep the old one too until the vault is \
+                 saved."
+            }
+            _ => "The change counts, or may count already, but saving it did not end well.",
+        };
+        notices.push(format!("{what} {}", Problem::of_vault(failure).text));
+    } else if about != About::Contents && matches!(changed.saved, Saved::Unconfirmed) {
         notices.push(
             "Saved, but this disk doesn't say when a change is safe from a power cut. If the power \
              fails in the next seconds, the vault may open as before."
                 .to_owned(),
         );
     }
-    if let Some(backup) = &changed.kept_backup {
-        notices.extend(kept(backup));
-        notices.extend(backup.exposed.as_ref().map(exposed));
-    }
-    match &changed.keyring {
-        None => {}
-        Some(OwnVaultError::Keyring(error @ SecretStoreError::OldRemains { .. })) => {
-            notices.push(sentence(&error.to_string()));
-        }
-        Some(error) => notices.push(format!(
-            "The vault is saved, but this computer's credential store didn't take the change yet. {}",
-            Problem::of(error).text
-        )),
-    }
+    notices.extend(changed.kept_backup.iter().flat_map(backup_notices));
+    notices.extend(changed.keyring.as_ref().map(keyring_notice));
     notices
 }
 
@@ -575,16 +814,70 @@ pub fn change_notices<T>(changed: &Changed<T>, way_in: bool) -> Vec<String> {
 mod tests {
     use std::io;
 
-    use asya_connect_core::IoStep;
+    use asya_connect_core::{IoStep, SecurityKeyId, SecurityKeyInfo};
 
     use super::*;
 
     #[test]
     fn a_failed_save_says_what_happened_and_that_it_is_not_over() {
-        let problem = Problem::of(&OwnVaultError::NotSaved(OwnVaultFailure::ChangedOnDisk));
-        assert_eq!(problem.kind, "notSaved");
-        assert!(problem.text.starts_with("Your last change isn't saved."));
-        assert!(problem.text.contains("changed by something else"));
+        let changed = Problem::not_saved(&OwnVaultFailure::ChangedOnDisk);
+        assert_eq!(changed.kind, "notSaved");
+        assert!(changed.text.starts_with("Your last change isn't saved."));
+        assert!(changed.text.contains("changed by something else"));
+        // Trying again would not help.
+        assert!(changed.text.contains("Save this version"));
+        assert!(!changed.text.contains("tried again"));
+        let full = Problem::not_saved(&OwnVaultFailure::OutOfMemory);
+        assert!(full.text.contains("tried again"), "{}", full.text);
+    }
+
+    #[test]
+    fn what_was_left_on_a_key_is_told_with_what_happened() {
+        let of = |error| Problem::of(&OwnVaultError::LeftOnKey(Box::new(error)));
+        let taken_out = of(OwnVaultError::SecurityKey(SecurityKeyError::TakenOut));
+        assert_eq!(taken_out.kind, "leftOnKey");
+        assert!(taken_out.text.starts_with("The key was taken out."));
+        assert!(taken_out.text.contains("was left on the key"));
+        // Giving it up is no failure; that something stays is said all the same.
+        let given_up = of(OwnVaultError::Cancelled);
+        assert!(given_up.text.starts_with("An entry for Asya Connect"));
+    }
+
+    #[test]
+    fn a_short_password_says_how_long_it_has_to_be() {
+        let short = OwnVaultFailure::PasswordTooShort { min: 8 };
+        let problem = Problem::of(&OwnVaultError::Vault(short));
+        assert_eq!(problem.kind, "passwordTooShort");
+        assert_eq!(problem.text, "Use at least 8 characters.");
+    }
+
+    /// Only while something else opens the vault, and the password was not typed.
+    #[test]
+    fn a_password_that_may_be_forgotten_is_asked_about() {
+        let reminder = |keyring, keys: usize, password_confirmed| {
+            let key = |n| SecurityKeyInfo {
+                id: SecurityKeyId::from_bytes([n; 16]),
+                name: "Blue key".to_owned(),
+                added: None,
+            };
+            let view = VaultView {
+                details: Some(OwnVaultDetails {
+                    keyring,
+                    keyring_waits: false,
+                    security_keys: (0..keys).map(|_| key(1)).collect(),
+                    unsaved: false,
+                    changed_on_disk: false,
+                    password_confirmed,
+                }),
+                ..VaultView::default()
+            };
+            view.password_reminder()
+        };
+        assert!(reminder(true, 1, false).contains("lose this key"));
+        assert!(reminder(true, 0, false).contains("this computer loses"));
+        assert_eq!(reminder(false, 0, false), "");
+        assert_eq!(reminder(true, 1, true), "");
+        assert_eq!(VaultView::default().password_reminder(), "");
     }
 
     /// `VaultError`'s own words leave out what the system said.
@@ -594,13 +887,13 @@ mod tests {
             step: IoStep::WriteTemp,
             source: io::Error::other("no space left"),
         };
-        let loss = Loss::unsaved(&full);
-        assert!(loss.certain);
+        let loss = Loss::unsaved(&full, None);
+        assert_eq!(loss.lost, Lost::Certain);
         assert!(
-            loss.text
+            loss.words()
                 .contains("Writing a temporary file failed: no space left."),
             "{}",
-            loss.text
+            loss.words()
         );
     }
 
@@ -617,6 +910,79 @@ mod tests {
         assert_eq!((problem.kind, problem.text.as_str()), ("cancelled", ""));
     }
 
+    /// A conversation that ended for a good reason is no failure to read about.
+    #[test]
+    fn what_did_not_fail_has_no_words() {
+        for (problem, kind) in [
+            (Problem::replaced(), "replaced"),
+            (Problem::opened_otherwise(), "openedOtherwise"),
+        ] {
+            assert_eq!((problem.kind, problem.text.as_str()), (kind, ""));
+        }
+    }
+
+    /// What is not sure is not told as if it were.
+    #[test]
+    fn a_loss_is_as_sure_as_its_words() {
+        let copy = PathBuf::from("vault.asyc.kept-1");
+        let changed = OwnVaultFailure::ChangedOnDisk;
+        for loss in [
+            Loss::mistake(),
+            Loss::not_known(),
+            Loss::of_last_time(Lost::NotKnown, Vec::new()),
+        ] {
+            assert_eq!(loss.lost, Lost::NotKnown);
+            for sure in ["is lost", "are lost"] {
+                assert!(!loss.words().contains(sure), "{}", loss.words());
+            }
+        }
+        for loss in [
+            Loss::unsaved(&changed, None),
+            Loss::of_last_time(Lost::Certain, Vec::new()),
+        ] {
+            assert_eq!(loss.lost, Lost::Certain);
+            assert!(loss.words().contains("are lost"), "{}", loss.words());
+        }
+        for kept in [
+            Loss::unsaved(&changed, Some(copy.clone())),
+            Loss::of_last_time(Lost::Nothing, vec![copy.clone()]),
+        ] {
+            assert_eq!(kept.lost, Lost::Nothing);
+            let words = kept.words();
+            assert!(words.contains("Nothing is lost."), "{words}");
+            assert!(
+                words.contains("\u{2068}vault.asyc.kept-1\u{2069}"),
+                "{words}"
+            );
+            assert!(words.ends_with("the same password."), "{words}");
+        }
+    }
+
+    /// The user has one message to read, whatever happened before they did.
+    #[test]
+    fn an_unread_loss_takes_nothing_away() {
+        let changed = OwnVaultFailure::ChangedOnDisk;
+        let kept = |name: &str| Loss::unsaved(&changed, Some(PathBuf::from(name)));
+        let certain = Loss::unsaved(&changed, None);
+
+        let both = certain.clone().after(Some(kept("one")));
+        assert_eq!(both.lost, Lost::Certain);
+        assert_eq!(both.copies, [PathBuf::from("one")]);
+        assert!(both.words().contains("are lost"));
+        assert!(both.words().contains("one"));
+
+        let later = Loss::not_known().after(Some(certain.clone()));
+        assert_eq!(later, certain);
+        // The newer words, of two that are as sure.
+        let again = Loss::mistake().after(Some(Loss::not_known()));
+        assert_eq!(again, Loss::mistake());
+
+        let two = kept("two").after(Some(kept("one"))).after(None);
+        assert_eq!(two.copies, [PathBuf::from("one"), PathBuf::from("two")]);
+        assert!(two.words().contains("\u{2069} and \u{2068}two"));
+        assert_eq!(kept("one").after(Some(kept("one"))).copies.len(), 1);
+    }
+
     #[test]
     fn a_keys_name_cannot_turn_the_sentence_around() {
         let error = SecurityKeyError::AddedAlready {
@@ -628,19 +994,36 @@ mod tests {
         );
     }
 
+    /// Only where the sandbox is the reason: with the right given, what is missing is a key, or udev's rule.
+    #[test]
+    fn a_sandbox_that_hides_the_keys_is_told_with_its_command() {
+        let of = |error, need| Problem::of_key(&OwnVaultError::SecurityKey(error), need);
+        for error in [SecurityKeyError::NotFound, SecurityKeyError::NoAccess] {
+            let problem = of(error, Some("flatpak override made-up"));
+            assert_eq!(problem.kind, "keyNotAllowedByFlatpak");
+            assert!(problem.text.contains("\nflatpak override made-up\n"));
+            assert!(problem.text.contains("start Asya Connect again"));
+        }
+        assert_eq!(of(SecurityKeyError::NotFound, None).kind, "keyNotFound");
+        assert_eq!(of(SecurityKeyError::NoAccess, None).kind, "keyNoAccess");
+        assert_eq!(of(SecurityKeyError::InUse, Some("x")).kind, "keyInUse");
+    }
+
     #[test]
     fn the_pin_is_asked_for_with_the_tries_that_are_left() {
-        assert_eq!(KeyView::pin(8, None).pin_trouble, "");
+        assert_eq!(KeyView::pin(None, 8, None).pin_trouble, "");
         assert_eq!(
-            KeyView::pin(5, Some(PinTrouble::Wrong)).pin_trouble,
+            KeyView::pin(None, 5, Some(PinTrouble::Wrong)).pin_trouble,
             "The PIN is wrong. 5 tries left, then the key locks itself."
         );
         assert_eq!(
-            KeyView::pin(1, Some(PinTrouble::Wrong)).pin_trouble,
+            KeyView::pin(None, 1, Some(PinTrouble::Wrong)).pin_trouble,
             "The PIN is wrong. 1 try left, then the key locks itself."
         );
+        let named = KeyView::pin(Some("Made-up key"), 8, None);
+        assert_eq!(named.calls_itself, "Made-up key");
         assert!(
-            KeyView::pin(5, Some(PinTrouble::TooShort(6)))
+            KeyView::pin(None, 5, Some(PinTrouble::TooShort(6)))
                 .pin_trouble
                 .contains("at least 6 characters")
         );
@@ -667,21 +1050,47 @@ mod tests {
         let quiet = Changed {
             value: (),
             saved: Saved::Unconfirmed,
+            unfinished: None,
             kept_backup: None,
             keyring: None,
         };
         // Of an ordinary change nobody needs to hear it.
-        assert!(change_notices(&quiet, false).is_empty());
-        assert_eq!(change_notices(&quiet, true).len(), 1);
+        assert!(change_notices(&quiet, About::Contents).is_empty());
+        assert_eq!(change_notices(&quiet, About::WayIn).len(), 1);
         let keyring = Changed {
             value: (),
             saved: Saved::Confirmed,
+            unfinished: None,
             kept_backup: None,
             keyring: Some(OwnVaultError::Keyring(SecretStoreError::Dismissed)),
         };
-        let told = change_notices(&keyring, true);
+        let told = change_notices(&keyring, About::WayIn);
         assert_eq!(told.len(), 1);
         assert!(told[0].contains("was not unlocked"), "{told:?}");
+        let locked = Changed {
+            keyring: Some(OwnVaultError::Locked),
+            ..keyring
+        };
+        assert_eq!(change_notices(&locked, About::WayIn), [KEYRING_LOST]);
+    }
+
+    /// Nobody may throw the old password away yet.
+    #[test]
+    fn a_change_whose_save_did_not_end_well_counts_all_the_same() {
+        let changed = Changed {
+            value: (),
+            saved: Saved::Unconfirmed,
+            unfinished: Some(OwnVaultFailure::Io {
+                step: IoStep::WriteTemp,
+                source: io::Error::other("gone"),
+            }),
+            kept_backup: None,
+            keyring: None,
+        };
+        let told = change_notices(&changed, About::Password);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("keep the old one too"));
+        assert!(told[0].contains("gone."));
     }
 
     #[test]

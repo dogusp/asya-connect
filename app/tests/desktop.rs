@@ -245,7 +245,7 @@ async fn fake_locker(bus: &PrivateBus) -> zbus::Result<zbus::Connection> {
 async fn next_lock(locks: &mut mpsc::UnboundedReceiver<Lock>) -> AnyResult<Lock> {
     loop {
         match received(locks).await? {
-            Lock::Heard(_) => {}
+            Lock::Heard(_) | Lock::Sleep(_) => {}
             lock => return Ok(lock),
         }
     }

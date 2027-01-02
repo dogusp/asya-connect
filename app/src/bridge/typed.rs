@@ -7,6 +7,8 @@
 //! characters once, and writes zeros over Qt's buffer when nobody else holds it. What stays in Qt all the
 //! same is in ARCHITECTURE section 10.5.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use asya_connect_core::SecretString;
 use cxx_qt::QObject;
 use subtle::ConstantTimeEq;
@@ -15,12 +17,18 @@ use super::qtglue::ffi;
 
 /// What a field held.
 #[derive(Default)]
-pub(crate) struct Typed(Option<SecretString>);
+pub(crate) struct Typed {
+    /// `None` when it was no text, or there was no field.
+    text: Option<SecretString>,
+    /// Whether there was anything in the field.
+    any: bool,
+}
 
 impl Typed {
-    /// Called by `take_typed`, once, with the field's UTF-16.
+    /// Called by `take_typed` and `read_typed`, once, with the field's UTF-16.
     pub(super) fn put(&mut self, units: &[u16]) {
-        self.0 = text_of(units).map(SecretString::from);
+        self.text = text_of(units).map(SecretString::from);
+        self.any = !units.is_empty();
     }
 }
 
@@ -39,6 +47,14 @@ fn text_of(units: &[u16]) -> Option<String> {
     Some(text)
 }
 
+/// How often Qt's copy could not be wiped.
+static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+
+/// For the tests: whether what they typed was wiped.
+pub(super) fn left_behind() -> usize {
+    LEFT_BEHIND.load(Ordering::Relaxed)
+}
+
 /// Takes what was typed into `field` and empties it. `None` when it is no text, or there is no field.
 ///
 /// # Safety
@@ -47,8 +63,27 @@ fn text_of(units: &[u16]) -> Option<String> {
 pub(super) unsafe fn take(field: *mut QObject) -> Option<SecretString> {
     let mut typed = Typed::default();
     // SAFETY: the caller's promise above.
-    unsafe { ffi::take_typed(field, &mut typed) };
-    typed.0
+    if !unsafe { ffi::take_typed(field, &mut typed) } {
+        LEFT_BEHIND.fetch_add(1, Ordering::Relaxed);
+        // A part of the interface that reads the field's text holds on to it.
+        tracing::warn!(
+            "what was typed could not be wiped from Qt's memory: something else holds it"
+        );
+    }
+    typed.text
+}
+
+/// What is typed into `field` now, which keeps it: for advice about it while it is typed. `None` as for
+/// [`take`], and while nothing is typed.
+///
+/// # Safety
+///
+/// As [`take`].
+pub(super) unsafe fn read(field: *const QObject) -> Option<SecretString> {
+    let mut typed = Typed::default();
+    // SAFETY: the caller's promise above.
+    unsafe { ffi::read_typed(field, &mut typed) };
+    typed.text.filter(|_| typed.any)
 }
 
 /// Called by `same_typed` with the texts where the fields have them. How long it takes says nothing about

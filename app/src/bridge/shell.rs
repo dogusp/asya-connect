@@ -56,6 +56,7 @@ pub mod qobject {
         #[qproperty(bool, dialog_open, READ, NOTIFY)]
         #[qproperty(QString, notification_problem, READ, NOTIFY)]
         #[qproperty(QString, session_lock_problem, READ, NOTIFY)]
+        #[qproperty(QString, sleep_problem, READ, NOTIFY)]
         #[qproperty(QString, system, READ, CONSTANT)]
         #[qproperty(bool, system_frame, READ, CONSTANT)]
         #[qproperty(bool, buttons_at_left, READ, CONSTANT)]
@@ -241,6 +242,10 @@ impl desktop::Window for ShellWindow {
         self.queue(move |shell| shell.set_session_lock_heard(heard))
     }
 
+    fn sleep_heard(&self, heard: LockHeard) -> bool {
+        self.queue(move |shell| shell.set_sleep_heard(heard))
+    }
+
     fn dialog_open(&self, open: bool) -> bool {
         self.queue(move |mut shell| {
             if shell.as_ref().rust().dialog_open != open {
@@ -307,6 +312,7 @@ pub struct ShellRust {
     dialog_open: bool,
     notification_problem: QString,
     session_lock_problem: QString,
+    sleep_problem: QString,
     system: QString,
     system_frame: bool,
     buttons_at_left: bool,
@@ -341,6 +347,7 @@ impl Default for ShellRust {
             dialog_open: false,
             notification_problem: QString::default(),
             session_lock_problem: QString::default(),
+            sleep_problem: QString::default(),
             system: QString::from(here.name),
             system_frame: here.system_frame,
             buttons_at_left: here.buttons_at_left,
@@ -439,6 +446,15 @@ impl qobject::Shell {
         if self.as_ref().rust().session_lock_problem != problem {
             self.as_mut().rust_mut().session_lock_problem = problem;
             self.session_lock_problem_changed();
+        }
+    }
+
+    /// The same of the computer going to sleep.
+    pub fn set_sleep_heard(mut self: Pin<&mut Self>, heard: LockHeard) {
+        let problem = QString::from(desktop::sleep_words(heard));
+        if self.as_ref().rust().sleep_problem != problem {
+            self.as_mut().rust_mut().sleep_problem = problem;
+            self.sleep_problem_changed();
         }
     }
 

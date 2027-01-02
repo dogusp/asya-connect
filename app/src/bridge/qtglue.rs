@@ -62,13 +62,21 @@ pub(crate) mod ffi {
         type QObject = cxx_qt::QObject;
 
         /// Takes the text out of `field`, a text field with a secret in it, and empties the field; Qt's
-        /// copy is overwritten when nobody else holds it. Nothing is put into `into` when there is no
-        /// field. On the Qt thread.
+        /// copy is overwritten when nobody else holds it, and false says that somebody did. Nothing is put
+        /// into `into` when there is no field. On the Qt thread.
         ///
         /// # Safety
         ///
         /// `field` is null or a living object.
-        unsafe fn take_typed(field: *mut QObject, into: &mut Typed);
+        unsafe fn take_typed(field: *mut QObject, into: &mut Typed) -> bool;
+
+        /// Lets `into` read what was typed into `field`, which keeps it. Nothing is put into `into` when
+        /// there is no field. On the Qt thread.
+        ///
+        /// # Safety
+        ///
+        /// `field` is null or a living object.
+        unsafe fn read_typed(field: *const QObject, into: &mut Typed);
 
         /// Whether the same was typed into both fields, which keep it. False when one is null. On the Qt
         /// thread.

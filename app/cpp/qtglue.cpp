@@ -283,10 +283,10 @@ void install_accessibility()
     qtprivate::installTreeRowAccessibility();
 }
 
-void take_typed(QObject *field, Typed &into)
+bool take_typed(QObject *field, Typed &into)
 {
     if (!field)
-        return;
+        return true;
     // The same buffer as the field's own, not a copy of it.
     QString text = field->property("text").toString();
     // Set, not cleared: that also forgets the field's list of what could be undone, which holds the
@@ -296,7 +296,7 @@ void take_typed(QObject *field, Typed &into)
             reinterpret_cast<const std::uint16_t *>(text.constData()), std::size_t(text.size())));
     // With somebody else this would copy the text, and change nothing of theirs.
     if (!text.isDetached())
-        return;
+        return text.isEmpty();
     // All of the buffer, before and after the text too: one that became shorter left its rest there.
     // `volatile`, as the compiler sees that nobody reads this any more.
     const auto &buffer = text.data_ptr();
@@ -305,6 +305,17 @@ void take_typed(QObject *field, Typed &into)
     auto *place = reinterpret_cast<volatile char16_t *>(text.data()) - before;
     for (qsizetype i = 0; i < size; ++i)
         place[i] = u'\0';
+    return true;
+}
+
+void read_typed(const QObject *field, Typed &into)
+{
+    if (!field)
+        return;
+    // The field's own buffer, not a copy of it: there is nothing to wipe afterwards.
+    const QString text = field->property("text").toString();
+    into.put(rust::Slice<const std::uint16_t>(
+            reinterpret_cast<const std::uint16_t *>(text.constData()), std::size_t(text.size())));
 }
 
 bool same_typed(const QObject *field, const QObject *other)

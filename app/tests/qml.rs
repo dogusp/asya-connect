@@ -12,12 +12,15 @@ extern crate asya_connect;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use asya_connect::library::{Kept, Library, Sink, SourceConfig};
+use asya_connect::vault::{Keeper, Options};
 use asya_connect::view::appearance::Theme;
 use asya_connect::view::snapshot::{Availability, SourceSnapshot};
+use asya_connect_core::LockPolicy;
 use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
 use asya_connect_sources::{ItemPath, Source};
 use common::screen::Screen;
@@ -224,6 +227,36 @@ pub unsafe extern "C" fn asya_connect_test_exists(source: c_int, path: *const c_
     }
 }
 
+static USES: AtomicUsize = AtomicUsize::new(0);
+
+/// `TestVault.uses`: how often the user did something in one of our windows.
+#[unsafe(no_mangle)]
+pub extern "C" fn asya_connect_test_uses() -> c_int {
+    c_int::try_from(USES.load(Ordering::SeqCst)).unwrap_or(c_int::MAX)
+}
+
+/// `TestVault.leftBehind`: how often what was typed could not be wiped from Qt's memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn asya_connect_test_left_behind() -> c_int {
+    c_int::try_from(asya_connect::bridge::typed_left_behind()).unwrap_or(c_int::MAX)
+}
+
+/// `TestVault.keep`: gives `Vault` a keeper without a place for a vault.
+#[unsafe(no_mangle)]
+pub extern "C" fn asya_connect_test_keep_vault() -> bool {
+    let Some(runtime) = runtime() else {
+        return false;
+    };
+    let options = Options {
+        context: None,
+        folder: None,
+        policy: LockPolicy::default(),
+        on_loss: Box::new(|_| {}),
+    };
+    asya_connect::bridge::vault::set_keeper(Keeper::start(options, runtime.handle()));
+    true
+}
+
 /// Runs this executable again on a screen of its own; whether its tests passed.
 fn run_placed() -> Result<bool, Box<dyn std::error::Error>> {
     let screen = Screen::open()?;
@@ -243,6 +276,9 @@ fn main() -> ExitCode {
             }
         };
     }
+    asya_connect::bridge::on_use(Arc::new(|| {
+        USES.fetch_add(1, Ordering::SeqCst);
+    }));
     let Ok(dir) = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/qml")) else {
         return ExitCode::FAILURE;
     };

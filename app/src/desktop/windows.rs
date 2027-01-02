@@ -90,6 +90,7 @@ mod tests {
         let mut watch = watch.await;
         assert_eq!(watch.heard(), LockHeard::NotHeard);
         assert!(feed.window_changed(None).is_err());
+        assert_eq!(*watch.sleep_heard().borrow(), LockHeard::NotHeard);
         feed.message(0x02b1, 7);
         assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
     }

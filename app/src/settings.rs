@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use asya_connect_core::LockPolicy;
 use asya_connect_fs::Folders;
-use asya_connect_settings::{Loaded, SETTINGS_FILE, SettingsError, SettingsStore};
+use asya_connect_settings::{
+    Loaded, MAX_PROBLEMS, SETTINGS_FILE, Settings, SettingsError, SettingsStore, Unusable,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 
@@ -33,21 +35,27 @@ impl Preferences {
     /// Reads the settings in `folders`, and follows them every `every` until `runtime` ends.
     #[must_use]
     pub fn start(folders: Option<Folders>, every: Duration, runtime: &Handle) -> Self {
-        let preferences = Self(Arc::new(Inner {
-            store: OnceLock::new(),
-            loaded: watch::Sender::new(None),
-            look: Notify::new(),
-        }));
+        let preferences = Self::unread();
         if let Some(folders) = folders {
-            runtime.spawn(follow(preferences.clone(), folders, every));
+            let looks = move |known| look(known, &folders);
+            runtime.spawn(follow(preferences.clone(), looks, every));
         } else {
             tracing::warn!("there is no folder for settings; the defaults hold");
         }
         preferences
     }
 
+    fn unread() -> Self {
+        Self(Arc::new(Inner {
+            store: OnceLock::new(),
+            loaded: watch::Sender::new(None),
+            look: Notify::new(),
+        }))
+    }
+
     /// The settings as they are from now on, each time anything is different. `None` while they were not
-    /// read: what is careful by default then holds.
+    /// read: what is careful by default then holds. While they cannot be looked at any more, they are those
+    /// known before and [`Loaded::unusable`] says why, as for a file that cannot be used.
     #[must_use]
     pub fn changes(&self) -> watch::Receiver<Option<Loaded>> {
         self.0.loaded.subscribe()
@@ -66,32 +74,34 @@ impl Preferences {
     }
 }
 
-async fn follow(preferences: Preferences, folders: Folders, every: Duration) {
+/// What a look gives: the store, and the settings as they are.
+type Looked = Result<(Arc<SettingsStore>, Loaded), SettingsError>;
+
+async fn follow<L>(preferences: Preferences, looks: L, every: Duration)
+where
+    L: Fn(Option<Arc<SettingsStore>>) -> Looked + Clone + Send + 'static,
+{
     let inner = preferences.0;
-    let mut told = false;
     loop {
-        let (known, place) = (inner.store.get().cloned(), folders.clone());
-        let looked = tokio::task::spawn_blocking(move || look(known, &place)).await;
-        match looked {
+        let (known, looks) = (inner.store.get().cloned(), looks.clone());
+        let why = match tokio::task::spawn_blocking(move || looks(known)).await {
             Ok(Ok((store, loaded))) => {
-                told = false;
                 let _ = inner.store.set(store);
-                inner.loaded.send_if_modified(|now| {
-                    let different = now.as_ref().is_none_or(|now| is_other(now, &loaded));
-                    if different {
-                        *now = Some(loaded);
-                    }
-                    different
-                });
+                tell(&inner.loaded, loaded);
+                None
             }
-            Ok(Err(error)) => {
-                // Once for each time it begins: this comes again every few seconds.
-                if !std::mem::replace(&mut told, true) {
-                    tracing::warn!("the settings could not be looked at: {error}");
-                }
+            Ok(Err(error)) => Some(error.to_string()),
+            // The runtime ends.
+            Err(error) if error.is_cancelled() => return,
+            // A mistake of ours in one look does not end the following: the next one may go.
+            Err(_) => Some("a look at them failed inside Asya Connect".to_owned()),
+        };
+        if let Some(why) = why {
+            let loaded = not_readable(inner.loaded.borrow().clone(), why);
+            // Once for each time it begins: this comes again every few seconds.
+            if tell(&inner.loaded, loaded) {
+                tracing::warn!("the settings can't be looked at; what is careful holds");
             }
-            // It panicked, or the runtime ends.
-            Err(_) => return,
         }
         tokio::select! {
             () = inner.look.notified() => {}
@@ -100,11 +110,32 @@ async fn follow(preferences: Preferences, folders: Folders, every: Duration) {
     }
 }
 
+/// Gives `loaded` to everybody if it is different; whether it was.
+fn tell(now: &watch::Sender<Option<Loaded>>, loaded: Loaded) -> bool {
+    now.send_if_modified(|now| {
+        let different = now.as_ref().is_none_or(|now| is_other(now, &loaded));
+        if different {
+            *now = Some(loaded);
+        }
+        different
+    })
+}
+
+/// What holds while the settings cannot be looked at: what was known, as after a file that cannot be used.
+fn not_readable(known: Option<Loaded>, why: String) -> Loaded {
+    let known = known.unwrap_or_default();
+    Loaded {
+        settings: Arc::new(Settings {
+            credentials_unknown: true,
+            ..Settings::clone(&known.settings)
+        }),
+        unusable: Some(Unusable::Unreadable(why)),
+        ..known
+    }
+}
+
 /// Opens the store the first time, and looks again the others.
-fn look(
-    known: Option<Arc<SettingsStore>>,
-    folders: &Folders,
-) -> Result<(Arc<SettingsStore>, Loaded), SettingsError> {
+fn look(known: Option<Arc<SettingsStore>>, folders: &Folders) -> Looked {
     let store = match known {
         Some(store) => {
             store.look_again()?;
@@ -200,11 +231,15 @@ impl Troubles {
     }
 }
 
-/// What the user is told of `count` single settings in `file`.
+/// What the user is told of `count` single settings in `file`. The list ends at [`MAX_PROBLEMS`], and then
+/// there can be more.
 fn problem_words(count: usize, file: &Path) -> Option<String> {
     let what = match count {
         0 => return None,
         1 => "1 setting can't be read and isn't used".to_owned(),
+        many if many >= MAX_PROBLEMS => {
+            format!("At least {many} settings can't be read and aren't used")
+        }
         many => format!("{many} settings can't be read and aren't used"),
     };
     let file = isolate(&file.display().to_string());
@@ -319,6 +354,77 @@ mod tests {
         // Mended, and broken again.
         assert_eq!(troubles.news(&read("")), None);
         assert!(troubles.news(&read(&two)).is_some());
+    }
+
+    #[test]
+    fn a_full_list_of_problems_says_that_there_can_be_more() {
+        let words = |count| problem_words(count, Path::new("/settings.toml")).unwrap();
+        assert!(words(MAX_PROBLEMS - 1).starts_with("63 settings can't"));
+        assert!(words(MAX_PROBLEMS).starts_with("At least 64 settings can't be read"));
+    }
+
+    /// Settings that can't be read any more while the program runs are as good as damaged ones; so is a
+    /// mistake of ours in reading them, and neither ends the following.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_that_stop_being_readable_make_the_vault_careful() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Disk {
+            Gone,
+            Well,
+            Mistake,
+        }
+        let root = tempfile::tempdir().unwrap();
+        let folders = Folders::below(root.path());
+        std::fs::create_dir_all(&folders.settings).unwrap();
+        let text = "[security]\nlock_after = \"never\"\nlock_with_screen = false\n";
+        std::fs::write(folders.settings.join(SETTINGS_FILE), text).unwrap();
+        let disk = Arc::new(std::sync::Mutex::new(Disk::Gone));
+        let looks = {
+            let disk = Arc::clone(&disk);
+            move |known| {
+                let disk = *disk.lock().unwrap();
+                match disk {
+                    Disk::Gone => Err(SettingsError::NoLocation),
+                    Disk::Well => look(known, &folders),
+                    Disk::Mistake => panic!("made up"),
+                }
+            }
+        };
+        let preferences = Preferences::unread();
+        let mut changes = preferences.changes();
+        let hour = Duration::from_secs(3600);
+        let following = tokio::spawn(follow(preferences.clone(), looks, hour));
+        let mut troubles = Troubles::new(PathBuf::from("/settings.toml"));
+        for (now, told) in [
+            // Also when they could not be read once.
+            (Disk::Gone, true),
+            (Disk::Well, false),
+            (Disk::Gone, true),
+            (Disk::Well, false),
+            (Disk::Mistake, true),
+            (Disk::Well, false),
+        ] {
+            *disk.lock().unwrap() = now;
+            preferences.look_again();
+            let wanted = |loaded: &Option<Loaded>| {
+                loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.unusable.is_none() == (now == Disk::Well))
+            };
+            let found = tokio::time::timeout(PROMPTLY, changes.wait_for(wanted)).await;
+            let loaded = found.expect("in time").unwrap().clone().unwrap();
+            let policy = lock_policy(Some(&loaded));
+            if now == Disk::Well {
+                assert_eq!((policy.after, policy.with_session), (None, false));
+            } else {
+                assert_eq!(policy, LockPolicy::default(), "{now:?}");
+                assert!(loaded.settings.credentials_unknown);
+            }
+            assert_eq!(troubles.news(&loaded).is_some(), told, "{now:?}");
+            // The same again is no news.
+            assert_eq!(troubles.news(&loaded), None);
+        }
+        following.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

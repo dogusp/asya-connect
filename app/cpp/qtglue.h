@@ -72,8 +72,11 @@ bool qt_private_api_matches();
 void install_accessibility();
 
 // Takes the text out of `field`, a text field with a secret in it, and empties the field. `field` may be
-// null. On the Qt thread.
-void take_typed(QObject *field, Typed &into);
+// null. False when Qt's copy could not be wiped, as somebody else holds it. On the Qt thread.
+bool take_typed(QObject *field, Typed &into);
+
+// Lets `into` read what was typed into `field`, which keeps it. `field` may be null. On the Qt thread.
+void read_typed(const QObject *field, Typed &into);
 
 // Whether the same was typed into both fields, which keep it. False when one of them is null. On the Qt
 // thread.

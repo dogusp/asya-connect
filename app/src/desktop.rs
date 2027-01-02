@@ -60,12 +60,23 @@ pub const APPEARANCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What the settings say while nothing tells Asya Connect that the screen was locked.
 pub const LOCK_NOT_HEARD: &str = "This computer does not tell Asya Connect when its screen is \
-                                  locked. The vault locks only after its own time without use.";
+                                  locked, so the vault does not lock with it. It still locks after \
+                                  its own time without use.";
 
 /// What the settings say while it is not known yet whether it will be told.
 pub const LOCK_IF_REPORTED: &str = "The vault locks with the screen only if this desktop reports \
                                     it, and it has not reported a lock yet. In any case the vault \
                                     locks after its own time without use.";
+
+/// What the settings say while nothing tells Asya Connect that the computer goes to sleep.
+pub const SLEEP_NOT_HEARD: &str = "This computer does not tell Asya Connect when it goes to sleep, so \
+                                   the vault may stay open meanwhile. It still locks after its own \
+                                   time without use.";
+
+/// What the settings say while it may not be told.
+pub const SLEEP_IF_REPORTED: &str = "This computer may not tell Asya Connect when it goes to sleep; the \
+                                     vault then stays open meanwhile. It still locks after its own \
+                                     time without use.";
 
 /// What the settings say about how well the lock of the screen is heard; nothing when it is.
 #[must_use]
@@ -74,6 +85,16 @@ pub fn lock_words(heard: LockHeard) -> &'static str {
         LockHeard::Heard => "",
         LockHeard::IfReported => LOCK_IF_REPORTED,
         LockHeard::NotHeard => LOCK_NOT_HEARD,
+    }
+}
+
+/// The same of the computer going to sleep.
+#[must_use]
+pub fn sleep_words(heard: LockHeard) -> &'static str {
+    match heard {
+        LockHeard::Heard => "",
+        LockHeard::IfReported => SLEEP_IF_REPORTED,
+        LockHeard::NotHeard => SLEEP_NOT_HEARD,
     }
 }
 
@@ -262,6 +283,8 @@ pub trait Window: Send + Sync + 'static {
     fn session_locked(&self) -> bool;
     /// How well the lock of the screen is heard from now on ([`lock_words`]).
     fn session_lock_heard(&self, heard: LockHeard) -> bool;
+    /// How well it is heard from now on that the computer goes to sleep ([`sleep_words`]).
+    fn sleep_heard(&self, heard: LockHeard) -> bool;
     /// Whether a file dialog is open, which the window then says.
     fn dialog_open(&self, open: bool) -> bool;
     /// Why notifications do not work, or `None`.
@@ -293,6 +316,10 @@ impl Window for NoWindow {
         false
     }
 
+    fn sleep_heard(&self, _heard: LockHeard) -> bool {
+        false
+    }
+
     fn dialog_open(&self, _open: bool) -> bool {
         false
     }
@@ -302,13 +329,14 @@ impl Window for NoWindow {
     }
 }
 
-/// What the window tells back, on Windows, where the lock of the screen comes as a message to it.
-/// Elsewhere these do nothing.
+/// What the window tells back, on Windows, where the lock of the screen and the computer's going to sleep
+/// come as messages to it. Elsewhere these do nothing.
 #[derive(Debug)]
 pub struct WindowFeed(sys::WindowFeed);
 
 impl WindowFeed {
-    /// A native message to the window: its number and its `wParam`.
+    /// A native message to the window: its number and its `wParam`. Before the computer sleeps it returns
+    /// once the vault was told to lock, or after a second.
     pub fn message(&self, number: u32, parameter: usize) {
         self.0.message(number, parameter);
     }
@@ -459,8 +487,28 @@ async fn follow_lock(
     window: Arc<dyn Window>,
 ) {
     let mut watch = watch.await;
+    let mut sleep = watch.sleep_heard();
     tell_heard(watch.heard(), &*window);
-    while let Some(event) = watch.next().await {
+    let mut told = *sleep.borrow_and_update();
+    tell_sleep(told, &*window);
+    loop {
+        let event = tokio::select! {
+            // A lock before all else.
+            biased;
+            event = watch.next() => event,
+            // What tells of it can go before the last event is read.
+            Ok(()) = sleep.changed() => {
+                let heard = *sleep.borrow_and_update();
+                if heard != told {
+                    told = heard;
+                    tell_sleep(heard, &*window);
+                }
+                continue;
+            }
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event {
             SessionLockEvent::Locked => {
                 lock_vault();
@@ -474,6 +522,20 @@ async fn follow_lock(
     if watch.heard() != LockHeard::NotHeard {
         tell_heard(LockHeard::NotHeard, &*window);
     }
+    if told != LockHeard::NotHeard {
+        tell_sleep(LockHeard::NotHeard, &*window);
+    }
+}
+
+fn tell_sleep(heard: LockHeard, window: &dyn Window) {
+    match heard {
+        LockHeard::Heard => tracing::info!("the computer's going to sleep is heard"),
+        LockHeard::IfReported | LockHeard::NotHeard => tracing::warn!(
+            ?heard,
+            "the computer may go to sleep without telling: the vault is then locked only by its own time"
+        ),
+    }
+    window.sleep_heard(heard);
 }
 
 fn tell_heard(heard: LockHeard, window: &dyn Window) {
@@ -712,6 +774,9 @@ mod tests {
         assert_eq!(lock_words(LockHeard::Heard), "");
         assert_eq!(lock_words(LockHeard::IfReported), LOCK_IF_REPORTED);
         assert_eq!(lock_words(LockHeard::NotHeard), LOCK_NOT_HEARD);
+        assert_eq!(sleep_words(LockHeard::Heard), "");
+        assert_eq!(sleep_words(LockHeard::IfReported), SLEEP_IF_REPORTED);
+        assert_eq!(sleep_words(LockHeard::NotHeard), SLEEP_NOT_HEARD);
     }
 
     #[test]

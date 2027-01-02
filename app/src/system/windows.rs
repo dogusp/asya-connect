@@ -10,3 +10,8 @@ pub(super) const TRAITS: Traits = Traits {
     shortcut_prefix: "Ctrl+Shift+",
     shortcut_text: "Ctrl+Shift+",
 };
+
+/// Nothing hides them: what is installed here is no sandbox of another's.
+pub(super) fn security_keys_need() -> Option<&'static str> {
+    None
+}
