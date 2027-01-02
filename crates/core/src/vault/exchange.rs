@@ -289,11 +289,15 @@ async fn accept(
 }
 
 /// Asks the helper and follows it until its answer. The helper must be one whose lock was checked.
-pub(super) async fn exchange(
+///
+/// `then` makes of the answer what the caller wants of it, in the very step that decodes it. If this is
+/// dropped meanwhile, what it made is dropped too, and can see to a token that nobody will keep.
+pub(super) async fn exchange<T: Send + 'static>(
     client: AsyncVaultClient,
     question: Question<'_>,
     carried: &mut Carried,
-) -> Result<VaultAnswer, Ended> {
+    then: impl FnOnce(VaultAnswer) -> Result<T, VaultClientError> + Send + 'static,
+) -> Result<T, Ended> {
     let Question {
         request,
         mut secrets,
@@ -356,18 +360,18 @@ pub(super) async fn exchange(
                 FromVaultClient::Took { .. } | FromVaultClient::StreamDone { .. } => {}
                 FromVaultClient::Done { len } => {
                     // It is larger than what the runtime's own thread should copy and decode.
-                    let answer = tokio::task::spawn_blocking(move || -> Result<VaultAnswer, Error> {
-                        let bytes = room.take(len.get())?;
-                        VaultAnswer::decode(&bytes)
-                    })
-                    .await
-                    .map_err(|_| VaultClientError::Interrupted)?
-                    .map_err(|error| protocol(format!("the answer: {error}")))?;
-                    if !answer.answers(&operation) {
-                        let (given, asked) = (answer.name(), operation.name());
-                        return Err(protocol(format!("{given} answering {asked}")).into());
-                    }
-                    return Ok(answer);
+                    let made = tokio::task::spawn_blocking(move || -> Result<T, VaultClientError> {
+                        let answer = room
+                            .take(len.get())
+                            .and_then(|bytes| VaultAnswer::decode(&bytes))
+                            .map_err(|error| protocol(format!("the answer: {error}")))?;
+                        if !answer.answers(&operation) {
+                            let (given, asked) = (answer.name(), operation.name());
+                            return Err(protocol(format!("{given} answering {asked}")));
+                        }
+                        then(answer)
+                    });
+                    return Ok(made.await.map_err(|_| VaultClientError::Interrupted)??);
                 }
                 FromVaultClient::Failed { failure } => {
                     return Err(Ended::Failed(plain_failure(failure)));

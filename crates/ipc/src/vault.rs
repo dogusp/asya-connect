@@ -1256,8 +1256,8 @@ pub enum TlsProblem {
     /// The handshake failed for another reason.
     #[error("the TLS handshake failed")]
     Handshake,
-    /// The CA file holds no usable certificate.
-    #[error("the CA file holds no usable certificate")]
+    /// The CA file holds no usable certificate that is valid today.
+    #[error("the CA file holds no usable certificate that is valid today")]
     CaFile,
     /// The system's store yielded no certificate.
     #[error("no trusted certificate authorities were found on this computer")]

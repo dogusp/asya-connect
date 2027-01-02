@@ -24,6 +24,15 @@ use super::*;
 
 const SOON: Duration = Duration::from_secs(10);
 
+/// With the answer as it is.
+async fn exchange(
+    client: AsyncVaultClient,
+    question: Question<'_>,
+    carried: &mut Carried,
+) -> Result<VaultAnswer, Ended> {
+    super::exchange(client, question, carried, Ok).await
+}
+
 /// A report of this system. What it says is not looked at here.
 fn report() -> SandboxReport {
     if cfg!(windows) {
@@ -362,6 +371,39 @@ async fn a_secret_is_gone_once_nobody_waits_for_the_helper() {
     assert!(stopped.is_err());
     let credential = secrets.credential.unwrap().read_and_wipe().unwrap();
     assert_eq!(credential.as_slice(), [0; 9]);
+}
+
+#[tokio::test]
+async fn what_an_answer_became_goes_with_whoever_waited_for_it() {
+    struct Made(std::sync::mpsc::Sender<()>);
+    impl Drop for Made {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (client, helper) = talking().await;
+    let (question, _server) = revoke().await;
+    let (begun, has_begun) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel();
+    let (dropped, was_dropped) = std::sync::mpsc::channel();
+    let then = move |_answer: VaultAnswer| {
+        begun.send(()).unwrap();
+        may_go_on.recv().unwrap();
+        Ok(Made(dropped))
+    };
+    let mut carried = Carried::default();
+    let helping = async {
+        let (_, secrets) = helper.asked().await;
+        helper.answers(secrets, &VaultAnswer::Revoked).await;
+        has_begun.await.unwrap();
+    };
+    // Cancelled while the answer is being decoded.
+    tokio::select! {
+        _ = super::exchange(client, question, &mut carried, then) => panic!("it has not gone on"),
+        () = helping => {}
+    }
+    go_on.send(()).unwrap();
+    was_dropped.recv_timeout(SOON).unwrap();
 }
 
 #[tokio::test]

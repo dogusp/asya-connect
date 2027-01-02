@@ -33,8 +33,12 @@
 //!   Where a store can still be at work after it did not answer in time
 //!   ([`SecretStoreError::StillStoring`]), its next answer comes after that work, so a token that is
 //!   not found then will not appear later.
+//! - **A sign-in cancelled after the server gave its token** revokes that token: until it is on its
+//!   way into the store it is in the hands of a guard (`Fresh`). What cannot be caught is a token that
+//!   the helper had and we had not yet.
 //! - A store that kept the new token and could not remove the older one has done what a sign-in
-//!   needs: the account is signed in, and told ([`AccountEvent::OldTokenRemains`]).
+//!   needs: the account is signed in, and told ([`AccountEvent::OldTokenRemains`]). The next start tries
+//!   to remove it again.
 //! - **Tokens that Asya Connect obtained** by a sign-in are revoked when they are not kept, and when
 //!   another sign-in replaced them, in the background and best effort. A token the user gave
 //!   ([`TokenOrigin::Given`]) is theirs and may be in use elsewhere: only a sign-out revokes it.
@@ -393,10 +397,16 @@ pub enum AccountEvent {
         error: VaultAccountError,
     },
     /// A sign-in succeeded and its token is kept, but an older token could not be removed from the
-    /// credential store, where another program of the user may still read it. One that Asya Connect
-    /// obtained itself is revoked; one the user gave stays valid. The next sign-in and the sign-out
-    /// try to remove it again.
+    /// credential store, where another program of the user may still read it. The next start, the next
+    /// sign-in and the sign-out try to remove it again. After a start it says that this failed once
+    /// more.
     OldTokenRemains {
+        /// Whether what remains may still be of use to whoever reads it. False when it is only tokens
+        /// of earlier sign-ins that Asya Connect revokes now, as far as the server can be reached. True
+        /// when a token is among them that the user gave, or when nobody can tell, and always after a
+        /// sign-in with a token the user gave: nothing is revoked then, as the new token may have been
+        /// made with the old one.
+        may_be_valid: bool,
         /// Why.
         error: TokenStoreError,
     },
@@ -654,6 +664,53 @@ impl<S: TokenStore> Inner<S> {
         }
     }
 
+    /// Tries again to remove the tokens that are older than `current`, which the account was just signed
+    /// in with and which the store gave. Asks the user nothing.
+    async fn clear_older(self: &Arc<Self>, current: &KeptToken) {
+        // What is locked, or does not answer, is for the next time.
+        let Ok(kept) = self.store.load_all(&self.server, Prompting::Never).await else {
+            return;
+        };
+        // The one that counts comes first. Another one there is newer: somebody else signed in.
+        let mut tokens = kept.tokens.into_iter();
+        if !tokens
+            .next()
+            .is_some_and(|first| first.token.is_same(&current.token))
+        {
+            return;
+        }
+        let older: Vec<KeptToken> = tokens
+            .filter(|one| !one.token.is_same(&current.token))
+            .collect();
+        if older.is_empty() {
+            return;
+        }
+        let tokens: Vec<&VaultToken> = older.iter().map(|one| &one.token).collect();
+        let deleted = self
+            .store
+            .delete(&self.server, &tokens, false, Prompting::Never)
+            .await;
+        // As at a sign-in: never while a token of the user's counts, which may have been made with one
+        // of them. They may have been revoked before, which changes nothing.
+        let revokes = current.origin == TokenOrigin::SignIn;
+        let may_be_valid = !revokes || older.iter().any(|one| one.origin == TokenOrigin::Given);
+        if revokes {
+            self.revoke_later(
+                older
+                    .into_iter()
+                    .filter(|one| one.origin == TokenOrigin::SignIn)
+                    .map(|one| Arc::new(one.token))
+                    .collect(),
+            );
+        }
+        if let Err(error) = deleted {
+            self.event(AccountEvent::OldTokenRemains {
+                may_be_valid,
+                error,
+            });
+        }
+    }
+
     /// Revokes `tokens` in the background, best effort: nobody waits for it, and each expires by
     /// itself if the server cannot be reached now.
     fn revoke_later(self: &Arc<Self>, tokens: Vec<Arc<VaultToken>>) {
@@ -671,6 +728,55 @@ impl<S: TokenStore> Inner<S> {
                 }
             }
         });
+    }
+}
+
+/// A token that a sign-in got and that is not on its way into the store yet. Dropped as it is, because
+/// the sign-in was cancelled, it revokes the token if Asya Connect obtained it.
+struct Fresh<S: TokenStore> {
+    inner: Arc<Inner<S>>,
+    /// `None` once it is on its way.
+    token: Option<Arc<VaultToken>>,
+    origin: TokenOrigin,
+    lease: TokenLease,
+}
+
+impl<S: TokenStore> Fresh<S> {
+    fn new(
+        inner: Arc<Inner<S>>,
+        token: VaultToken,
+        origin: TokenOrigin,
+        lease: TokenLease,
+    ) -> Self {
+        Self {
+            inner,
+            token: Some(Arc::new(token)),
+            origin,
+            lease,
+        }
+    }
+
+    /// Puts it among the unsettled ones, which the renewal sees to from then on. `None` never comes:
+    /// nobody else takes the token out.
+    fn pend(mut self) -> Option<Arc<VaultToken>> {
+        let token = self.token.take()?;
+        self.inner.pending().push(Pending {
+            token: Arc::clone(&token),
+            origin: self.origin,
+            lease: self.lease,
+            replaced: Vec::new(),
+        });
+        Some(token)
+    }
+}
+
+impl<S: TokenStore> Drop for Fresh<S> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take()
+            && self.origin == TokenOrigin::SignIn
+        {
+            self.inner.revoke_later(vec![token]);
+        }
     }
 }
 
@@ -798,8 +904,8 @@ impl<S: TokenStore> VaultAccount<S> {
             store,
             ..
         } = &*self.inner;
-        let token = match store.load(server, Prompting::Allowed).await {
-            Ok(Some(kept)) => kept.token,
+        let kept = match store.load(server, Prompting::Allowed).await {
+            Ok(Some(kept)) => kept,
             Ok(None) => {
                 stopped.changed(None);
                 return Ok(Resumed::Nothing);
@@ -810,10 +916,12 @@ impl<S: TokenStore> VaultAccount<S> {
             }
             Err(error) => return Err(error.into()),
         };
-        let refusal = match client.lookup_self(server, &token).await {
+        let token = &kept.token;
+        let refusal = match client.lookup_self(server, token).await {
             Ok(status) => {
                 let lease = status.lease;
                 stopped.changed(Some(Held::first(lease)));
+                self.inner.clear_older(&kept).await;
                 return Ok(Resumed::SignedIn {
                     lease,
                     status: Some(status),
@@ -826,9 +934,10 @@ impl<S: TokenStore> VaultAccount<S> {
             },
         };
         if let Some(refused) = refusal {
-            match client.renew_self(server, &token, None).await {
+            match client.renew_self(server, token, None).await {
                 Ok(renewed) if !renewed.lease.ttl().is_zero() => {
                     stopped.changed(Some(Held::first(renewed.lease)));
+                    self.inner.clear_older(&kept).await;
                     return Ok(Resumed::SignedIn {
                         lease: renewed.lease,
                         status: None,
@@ -846,7 +955,7 @@ impl<S: TokenStore> VaultAccount<S> {
                 },
             }
         }
-        self.inner.forget_dead(&token).await;
+        self.inner.forget_dead(token).await;
         stopped.changed(None);
         Ok(Resumed::Expired)
     }
@@ -862,7 +971,9 @@ impl<S: TokenStore> VaultAccount<S> {
             .client
             .lookup_self(&self.inner.server, &token)
             .await?;
-        self.keep(token, TokenOrigin::Given, status.lease).await?;
+        let inner = Arc::clone(&self.inner);
+        self.keep(Fresh::new(inner, token, TokenOrigin::Given, status.lease))
+            .await?;
         Ok(status)
     }
 
@@ -878,14 +989,21 @@ impl<S: TokenStore> VaultAccount<S> {
         username: &Name,
         password: &SecretText,
     ) -> Result<TokenLease, VaultAccountError> {
-        let signed_in = self
+        let inner = Arc::clone(&self.inner);
+        let fresh = self
             .inner
             .client
-            .sign_in_password(&self.inner.server, method, mount, username, password)
+            .sign_in_password_then(
+                &self.inner.server,
+                method,
+                mount,
+                username,
+                password,
+                |got| Fresh::new(inner, got.token, TokenOrigin::SignIn, got.lease),
+            )
             .await?;
-        let lease = signed_in.lease;
-        self.keep(signed_in.token, TokenOrigin::SignIn, lease)
-            .await?;
+        let lease = fresh.lease;
+        self.keep(fresh).await?;
         Ok(lease)
     }
 
@@ -902,14 +1020,22 @@ impl<S: TokenStore> VaultAccount<S> {
         wait: Duration,
         opener: &dyn UrlOpener,
     ) -> Result<TokenLease, VaultAccountError> {
-        let signed_in = self
+        let inner = Arc::clone(&self.inner);
+        let fresh = self
             .inner
             .client
-            .sign_in_oidc(&self.inner.server, mount, role, redirect, wait, opener)
+            .sign_in_oidc_then(
+                &self.inner.server,
+                mount,
+                role,
+                redirect,
+                wait,
+                opener,
+                |got| Fresh::new(inner, got.token, TokenOrigin::SignIn, got.lease),
+            )
             .await?;
-        let lease = signed_in.lease;
-        self.keep(signed_in.token, TokenOrigin::SignIn, lease)
-            .await?;
+        let lease = fresh.lease;
+        self.keep(fresh).await?;
         Ok(lease)
     }
 
@@ -1050,43 +1176,39 @@ impl<S: TokenStore> VaultAccount<S> {
     /// Keeps a sign-in's token and starts its renewal. The old token's renewal has ended before
     /// the new token is stored; if it cannot be stored, the old sign-in goes on. A token from a
     /// sign-in that is not kept is revoked, and so are the ones it replaces.
-    async fn keep(
-        &self,
-        token: VaultToken,
-        origin: TokenOrigin,
-        lease: TokenLease,
-    ) -> Result<(), VaultAccountError> {
+    async fn keep(&self, fresh: Fresh<S>) -> Result<(), VaultAccountError> {
         let _turn = self.turn.lock().await;
         // Dropped at the end of this function, which starts the renewal for what is held then.
         let _stopped = self.stop_renewal().await;
         let inner = &self.inner;
-        let token = Arc::new(token);
+        let origin = fresh.origin;
         // From here on a cancelled sign-in leaves this to the renewal, which finds out what the
         // store holds.
-        inner.pending().push(Pending {
-            token: Arc::clone(&token),
-            origin,
-            lease,
-            replaced: Vec::new(),
-        });
-        match self.replaced(origin).await {
-            Ok(replaced) => {
+        let Some(token) = fresh.pend() else {
+            return Ok(());
+        };
+        let may_be_valid = match self.replaced(origin).await {
+            Ok((replaced, all)) => {
                 if let Some(pending) = inner.pending().last_mut() {
                     pending.replaced = replaced;
                 }
+                !all
             }
             Err(error) => {
                 inner.not_kept(&token);
                 return Err(error.into());
             }
-        }
+        };
         let Err(error) = inner.store.store(&inner.server, &token, origin).await else {
             inner.kept(&token);
             return Ok(());
         };
         if error.is_after_storing() {
             inner.kept(&token);
-            inner.event(AccountEvent::OldTokenRemains { error });
+            inner.event(AccountEvent::OldTokenRemains {
+                may_be_valid,
+                error,
+            });
             return Ok(());
         }
         if error.is_before_storing() {
@@ -1103,15 +1225,19 @@ impl<S: TokenStore> VaultAccount<S> {
 
     /// The kept tokens to revoke once a token of `origin` has replaced them: those of earlier
     /// sign-ins. None for a token the user gave: it may have been made with the kept one, and
-    /// Vault revokes a token's children with it. A sign-in's token has no parent.
+    /// Vault revokes a token's children with it. A sign-in's token has no parent. And whether they are
+    /// all that is kept.
     ///
     /// # Errors
     ///
     /// Only when the user dismissed the prompt of the keyring the token is to be stored in, which
     /// storing would show again.
-    async fn replaced(&self, origin: TokenOrigin) -> Result<Vec<Arc<VaultToken>>, TokenStoreError> {
+    async fn replaced(
+        &self,
+        origin: TokenOrigin,
+    ) -> Result<(Vec<Arc<VaultToken>>, bool), TokenStoreError> {
         if origin == TokenOrigin::Given {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let Inner { server, store, .. } = &*self.inner;
         // Only the keyring that storing needs anyway: an old token in another one is no reason to
@@ -1121,16 +1247,22 @@ impl<S: TokenStore> VaultAccount<S> {
         {
             return Err(error);
         }
-        let kept = store
-            .load_all(server, Prompting::Never)
-            .await
-            .unwrap_or_default();
-        Ok(kept
+        let Ok(kept) = store.load_all(server, Prompting::Never).await else {
+            return Ok((Vec::new(), false));
+        };
+        let all = kept.unreadable.is_none()
+            && kept.locked == 0
+            && kept
+                .tokens
+                .iter()
+                .all(|kept| kept.origin == TokenOrigin::SignIn);
+        let replaced = kept
             .tokens
             .into_iter()
             .filter(|kept| kept.origin == TokenOrigin::SignIn)
             .map(|kept| Arc::new(kept.token))
-            .collect())
+            .collect();
+        Ok((replaced, all))
     }
 
     /// Starts the renewal of what the account holds, if it is signed in, and finding out what the

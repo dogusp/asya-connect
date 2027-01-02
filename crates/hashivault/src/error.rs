@@ -211,8 +211,9 @@ pub enum TlsError {
     /// an alert from the server).
     #[error("the TLS handshake failed")]
     Handshake,
-    /// The CA file holds no certificate, or more than allowed, or one that cannot be used.
-    #[error("the CA file holds no usable certificate")]
+    /// The CA file holds no certificate that can be used and is valid today, or more than allowed, or a
+    /// damaged one.
+    #[error("the CA file holds no usable certificate that is valid today")]
     CaFile,
     /// The system's CA store yielded no certificate.
     #[error("no trusted certificate authorities were found on this computer")]

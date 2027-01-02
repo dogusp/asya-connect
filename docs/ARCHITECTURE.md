@@ -1247,9 +1247,14 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   one that exists but cannot be read fails, never falling back to another bundle.
   On Windows and macOS the main process reads whom the system trusts, as a locked process cannot, and
   sends it as a CA file, anew for every request (2027-01-02). Windows: the user's `ROOT` store, what is
-  valid now and may identify a server, without `Disallowed`. macOS: the trust settings of the user, the
-  computer and the system, in this order, only what is trusted as a root for TLS; a setting that
-  cannot be read counts as distrust. If a store cannot be read there is no request. Windows fetches
+  valid now and may identify a server, without what Microsoft withdrew (the notes beside a root:
+  distrusted from a day on, or for servers) and without `Disallowed`. A root trusted only for what it
+  signed up to a day is left out whole, as our TLS library knows no such day. macOS: the trust settings
+  of the user, the computer and the system, in this order. Only a setting for TLS servers or for
+  everything, without any limit (host, program, use of the key, forgiven error), makes an authority;
+  one that denies, or that cannot be understood, wins over all others of its domain. On every system
+  the helper leaves out an authority whose own certificate is not valid today, in the system's bundle,
+  in a chosen CA file and in what the main process sends: `rustls-webpki` does not look at those dates. If a store cannot be read there is no request. Windows fetches
   rarely used authorities only when one of its own programs meets them; such a server is refused until
   its CA file is chosen.
 - **Inside Flatpak** (checked 2026-12-22 on `org.freedesktop.Platform` 25.08): `/etc` in the
@@ -1428,7 +1433,12 @@ parses nothing the server sent:
   that the token has expired: only a lookup or a sign-in says 0 for a token that never expires,
   and a lookup that says 0 together with an `expire_time` is a token in its last second.
   A store that kept the new token but could not remove the older one counts as signed in, and the
-  account says so (`OldTokenRemains`).
+  account says so (`OldTokenRemains`), with whether the older one may still be valid: not when it is
+  from an earlier sign-in, which is revoked (best effort), but always after a token the user gave. The
+  next start tries to remove it again, without a prompt. A sign-in cancelled after its answer arrived
+  revokes the new token; one cancelled while the token is being stored is settled by reading the store
+  back. A token that the helper had received and the main process had not is lost, and expires by
+  itself.
   - **Who refused** (2027-01-02). Only a 403 whose body is Vault's `{"errors": [...]}` with at least
     one message is Vault's refusal. A 401, or a 403 with any other body, is a proxy's, a firewall's
     or a captive portal's (`NotVault`): it counts as no answer, so the timer tries again, a start
@@ -1834,6 +1844,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `rustls`, `tokio-rustls` | 0.23, 0.26 | Apache-2.0/ISC/MIT, MIT/Apache-2.0 | hashivault; worker (tests only) | TLS 1.3 and 1.2, verified, never optional (4.5) |
   | `aws-lc-rs` (through `rustls`) | 1.20 | ISC AND (Apache-2.0 OR ISC); AWS-LC: Apache-2.0, ISC, MIT, BSD-3-Clause | hashivault | rustls's default provider, with post-quantum hybrid key exchange (4.5) |
   | `rustls-pki-types` | 1.16 | MIT/Apache-2.0 | hashivault; worker (tests only) | certificates, server names, and PEM decoding of the system's CA bundle and of a chosen CA file (`rustls-native-certs` was not taken: it lets `SSL_CERT_FILE` choose the trusted CAs, 4.5) |
+  | `der` | 0.8 | MIT/Apache-2.0 | hashivault | the dates of an authority's certificate; already in the tree |
   | `schannel` | 0.1 | MIT | core, Windows only | the certificate stores: whom the system trusts |
   | `security-framework-sys` | 2.17 | MIT/Apache-2.0 | core, macOS only | counts a certificate's trust settings, which the safe crate does not tell |
   | `objc2-core-foundation`, `objc2-core-services` | 0.3 | MIT/Apache-2.0/Zlib | sources, macOS only | declarations of Apple's headers for File System Events, from the project of `objc2` |

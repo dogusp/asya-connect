@@ -156,6 +156,8 @@ http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
 rcgen = { version = "0.14.12", default-features = false }
+# The dates of an authority's certificate (crates/hashivault).
+der = { version = "0.8.3", default-features = false }
 rustls = { version = "0.23.49", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }

@@ -54,6 +54,12 @@ type Failure = fn() -> SecretStoreError;
 struct Shelf {
     /// What it holds.
     holds: Mutex<Option<String>>,
+    /// Older ones that could not be removed.
+    older: Mutex<Vec<String>>,
+    /// At which call it hangs.
+    hangs_at: Option<&'static str>,
+    /// How deleting ends.
+    deleting: Option<Failure>,
     /// How storing ends.
     storing: Option<Failure>,
     /// Whether it keeps the token although storing failed.
@@ -64,6 +70,14 @@ struct Shelf {
     appears_after: Option<usize>,
     reads: AtomicUsize,
     late: Mutex<Option<String>>,
+}
+
+impl Shelf {
+    async fn hang(&self, call: &str) {
+        if self.hangs_at == Some(call) {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl TokenStore for Arc<Shelf> {
@@ -93,8 +107,13 @@ impl TokenStore for Arc<Shelf> {
         server: &VaultServer,
         prompting: Prompting,
     ) -> Result<KeptTokens, TokenStoreError> {
+        self.hang("load_all").await;
+        let mut tokens: Vec<KeptToken> = self.load(server, prompting).await?.into_iter().collect();
+        for older in self.older.lock().unwrap().iter() {
+            tokens.push(decode(older.as_bytes())?);
+        }
         Ok(KeptTokens {
-            tokens: self.load(server, prompting).await?.into_iter().collect(),
+            tokens,
             ..KeptTokens::default()
         })
     }
@@ -105,6 +124,7 @@ impl TokenStore for Arc<Shelf> {
         token: &VaultToken,
         origin: TokenOrigin,
     ) -> Result<(), TokenStoreError> {
+        self.hang("store").await;
         let text = encode(token, origin).expose_secret().to_owned();
         let Some(failure) = self.storing else {
             *self.holds.lock().unwrap() = Some(text);
@@ -116,17 +136,27 @@ impl TokenStore for Arc<Shelf> {
     }
 
     async fn unlock(&self) -> Result<(), TokenStoreError> {
+        self.hang("unlock").await;
         Ok(())
     }
 
     async fn delete(
         &self,
         _server: &VaultServer,
-        _tokens: &[&VaultToken],
+        tokens: &[&VaultToken],
         _unreadable: bool,
         _prompting: Prompting,
     ) -> Result<(), TokenStoreError> {
-        *self.holds.lock().unwrap() = None;
+        if let Some(failure) = self.deleting {
+            return Err(failure().into());
+        }
+        let stays = |text: &String| {
+            let kept = decode(text.as_bytes()).unwrap();
+            !tokens.iter().any(|token| token.is_same(&kept.token))
+        };
+        self.older.lock().unwrap().retain(stays);
+        let mut holds = self.holds.lock().unwrap();
+        *holds = holds.take().filter(stays);
         Ok(())
     }
 }
@@ -149,10 +179,192 @@ fn account(shelf: Shelf) -> (VaultAccount<Arc<Shelf>>, mpsc::Receiver<AccountEve
 
 /// Signs in with a token the user gave, which never expires: nothing of it goes to the server.
 async fn keep(account: &VaultAccount<Arc<Shelf>>) -> Result<(), VaultAccountError> {
+    account.keep(fresh(account, TokenOrigin::Given)).await
+}
+
+/// A token that the server just gave, or the user.
+fn fresh(account: &VaultAccount<Arc<Shelf>>, origin: TokenOrigin) -> Fresh<Arc<Shelf>> {
     let lease = TokenLease::new(Duration::ZERO, false, std::time::Instant::now());
-    account
-        .keep(token("hvs.new"), TokenOrigin::Given, lease)
-        .await
+    Fresh::new(Arc::clone(&account.inner), token("hvs.new"), origin, lease)
+}
+
+/// How many requests the account has made of its server, answered or not.
+fn requests(account: &VaultAccount<Arc<Shelf>>) -> u64 {
+    account.inner.client.next_id.load(Ordering::Relaxed)
+}
+
+/// Whether there is another request than the `before` ones: what runs in the background gets its turn.
+async fn asks_again(account: &VaultAccount<Arc<Shelf>>, before: u64) -> bool {
+    for _ in 0..50 {
+        if requests(account) != before {
+            return true;
+        }
+        tokio::task::yield_now().await;
+    }
+    false
+}
+
+/// Goes on with `step` as far as it gets without waiting, and cancels it there.
+async fn cancelled_at_its_first_wait<T>(step: impl Future<Output = T>) {
+    let mut step = pin!(step);
+    let waits =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(step.as_mut().poll(cx).is_pending()));
+    assert!(waits.await, "it did not wait");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_cancelled_before_it_has_its_turn_revokes_its_token() {
+    for (origin, revokes) in [(TokenOrigin::SignIn, true), (TokenOrigin::Given, false)] {
+        let (account, _events) = account(Shelf::default());
+        let before = requests(&account);
+        // Another sign-in or sign-out is under way.
+        let turn = account.turn.lock().await;
+        cancelled_at_its_first_wait(account.keep(fresh(&account, origin))).await;
+        drop(turn);
+        assert!(account.inner.pending().is_empty());
+        assert_eq!(asks_again(&account, before).await, revokes, "{origin:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_cancelled_while_the_old_renewal_ends_revokes_its_token() {
+    for (origin, revokes) in [(TokenOrigin::SignIn, true), (TokenOrigin::Given, false)] {
+        let (account, _events) = account(Shelf::default());
+        let before = requests(&account);
+        *account.renewal.lock().unwrap() = Some(tokio::spawn(std::future::pending()));
+        cancelled_at_its_first_wait(account.keep(fresh(&account, origin))).await;
+        assert!(account.inner.pending().is_empty());
+        assert_eq!(asks_again(&account, before).await, revokes, "{origin:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_cancelled_at_the_store_is_settled_and_revoked() {
+    for call in ["unlock", "load_all", "store"] {
+        let (account, _events) = account(Shelf {
+            hangs_at: Some(call),
+            ..Shelf::default()
+        });
+        let before = requests(&account);
+        cancelled_at_its_first_wait(account.keep(fresh(&account, TokenOrigin::SignIn))).await;
+        // It may be in the store: that is found out first.
+        assert_eq!(account.inner.pending().len(), 1, "{call}");
+        assert_eq!(requests(&account), before, "{call}");
+        tokio::time::sleep(RETRY_EVERY * 4).await;
+        assert!(account.inner.pending().is_empty(), "{call}");
+        assert!(asks_again(&account, before).await, "{call}");
+    }
+}
+
+#[tokio::test]
+async fn a_token_nobody_took_is_revoked() {
+    let (account, _events) = account(Shelf::default());
+    let before = requests(&account);
+    drop(fresh(&account, TokenOrigin::SignIn));
+    assert!(asks_again(&account, before).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_token_that_stays_is_called_valid_unless_it_is_revoked() {
+    for (old, origin, valid) in [
+        ("hvs.old sign-in", TokenOrigin::SignIn, false),
+        ("hvs.old", TokenOrigin::SignIn, true),
+        ("hvs.old sign-in", TokenOrigin::Given, true),
+        ("hvs.old", TokenOrigin::Given, true),
+    ] {
+        let (account, mut events) = account(Shelf {
+            holds: Mutex::new(Some(old.to_owned())),
+            storing: Some(old_remains),
+            keeps: true,
+            ..Shelf::default()
+        });
+        let before = requests(&account);
+        account.keep(fresh(&account, origin)).await.unwrap();
+        let Some(AccountEvent::OldTokenRemains { may_be_valid, .. }) = events.recv().await else {
+            panic!("nothing was told of {old}");
+        };
+        assert_eq!(may_be_valid, valid, "{old} {origin:?}");
+        // Only what is called dead is revoked.
+        assert_eq!(
+            asks_again(&account, before).await,
+            !valid,
+            "{old} {origin:?}"
+        );
+    }
+    // Nobody knows what is there.
+    let (account, mut events) = account(Shelf {
+        reading: Some(|| SecretStoreError::Locked),
+        storing: Some(old_remains),
+        keeps: true,
+        ..Shelf::default()
+    });
+    let signed_in = account.keep(fresh(&account, TokenOrigin::SignIn));
+    signed_in.await.unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(AccountEvent::OldTokenRemains {
+            may_be_valid: true,
+            ..
+        })
+    ));
+}
+
+/// What a start does once the kept token works.
+#[tokio::test(start_paused = true)]
+async fn a_start_removes_older_tokens_that_remained() {
+    for (current, older, revokes) in [
+        ("hvs.new sign-in", "hvs.old sign-in", true),
+        ("hvs.new sign-in", "hvs.old", false),
+        // It may have been made with the old one.
+        ("hvs.new", "hvs.old sign-in", false),
+    ] {
+        let (account, mut events) = account(Shelf {
+            holds: Mutex::new(Some(current.to_owned())),
+            older: Mutex::new(vec![older.to_owned()]),
+            ..Shelf::default()
+        });
+        let before = requests(&account);
+        let kept = decode(current.as_bytes()).unwrap();
+        account.inner.clear_older(&kept).await;
+        let shelf = &account.inner.store;
+        assert!(shelf.older.lock().unwrap().is_empty());
+        assert_eq!(shelf.holds.lock().unwrap().as_deref(), Some(current));
+        assert_eq!(asks_again(&account, before).await, revokes, "{current}");
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_cannot_remove_an_older_token_tells_it() {
+    for (older, valid) in [("hvs.old sign-in", false), ("hvs.old", true)] {
+        let (account, mut events) = account(Shelf {
+            holds: Mutex::new(Some("hvs.new sign-in".to_owned())),
+            older: Mutex::new(vec![older.to_owned()]),
+            deleting: Some(failed),
+            ..Shelf::default()
+        });
+        let kept = decode(b"hvs.new sign-in").unwrap();
+        account.inner.clear_older(&kept).await;
+        let Ok(AccountEvent::OldTokenRemains { may_be_valid, .. }) = events.try_recv() else {
+            panic!("nothing was told of {older}");
+        };
+        assert_eq!(may_be_valid, valid, "{older}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_touches_nothing_when_somebody_else_signed_in_since() {
+    let (account, _events) = account(Shelf {
+        holds: Mutex::new(Some("hvs.newest sign-in".to_owned())),
+        older: Mutex::new(vec!["hvs.new sign-in".to_owned()]),
+        ..Shelf::default()
+    });
+    let before = requests(&account);
+    let kept = decode(b"hvs.new sign-in").unwrap();
+    account.inner.clear_older(&kept).await;
+    assert_eq!(account.inner.store.older.lock().unwrap().len(), 1);
+    assert!(account.inner.store.holds.lock().unwrap().is_some());
+    assert!(!asks_again(&account, before).await);
 }
 
 fn failed() -> SecretStoreError {
@@ -207,6 +419,7 @@ async fn an_older_token_that_stays_is_told_and_no_failure() {
     assert!(matches!(
         events.recv().await,
         Some(AccountEvent::OldTokenRemains {
+            may_be_valid: true,
             error: TokenStoreError::Store(SecretStoreError::OldRemains { .. })
         })
     ));

@@ -48,7 +48,11 @@ rustix = { workspace = true, features = ["std", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 # Waiting for a worker's end (`RegisterWaitForSingleObject`).
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+] }
 # Whom this computer trusts, for a HashiCorp Vault server: the system's certificate store.
 schannel.workspace = true
 

@@ -37,6 +37,7 @@ mod exchange;
 mod roots;
 
 use std::collections::BTreeMap;
+use std::convert::identity;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -496,6 +497,9 @@ impl VaultClient {
 
     /// Signs in with a user name and password (`userpass` or `ldap`).
     ///
+    /// If this is dropped when the server has given a token, the token is lost and lives on at the
+    /// server until it expires. [`VaultAccount::sign_in_password`] revokes it then.
+    ///
     /// # Errors
     ///
     /// [`VaultClientError`].
@@ -507,6 +511,21 @@ impl VaultClient {
         username: &Name,
         password: &SecretText,
     ) -> Result<SignedIn, VaultClientError> {
+        self.sign_in_password_then(server, method, mount, username, password, identity)
+            .await
+    }
+
+    /// As [`sign_in_password`](Self::sign_in_password), with the token given to `then` as soon as it
+    /// is there. What that makes of it is dropped when this is.
+    async fn sign_in_password_then<T: Send + 'static>(
+        &self,
+        server: &VaultServer,
+        method: PasswordMethod,
+        mount: &MountPath,
+        username: &Name,
+        password: &SecretText,
+        then: impl FnOnce(SignedIn) -> T + Send + 'static,
+    ) -> Result<T, VaultClientError> {
         let operation = Operation::SignInPassword {
             method,
             mount: text(mount, "mount path")?,
@@ -516,13 +535,16 @@ impl VaultClient {
             credential: Some(password.expose_secret().as_bytes()),
             oidc: None,
         };
-        let answer = self.run(server, operation, extras).await?;
-        signed_in(answer)
+        self.run_then(server, operation, extras, |answer| {
+            signed_in(answer).map(then)
+        })
+        .await
     }
 
     /// Signs in through OIDC in the browser: `opener` opens the provider's page, the browser
     /// comes back to `redirect` on this computer, waited for at most `wait` (shortened to
-    /// [`MAX_CALLBACK_TIMEOUT`]).
+    /// [`MAX_CALLBACK_TIMEOUT`]). Dropped late it loses the token, as
+    /// [`sign_in_password`](Self::sign_in_password) does.
     ///
     /// # Errors
     ///
@@ -537,6 +559,26 @@ impl VaultClient {
         wait: Duration,
         opener: &dyn UrlOpener,
     ) -> Result<SignedIn, VaultClientError> {
+        self.sign_in_oidc_then(server, mount, role, redirect, wait, opener, identity)
+            .await
+    }
+
+    /// As [`sign_in_oidc`](Self::sign_in_oidc), with `then` as in
+    /// [`sign_in_password_then`](Self::sign_in_password_then).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "those of `sign_in_oidc`, and what becomes of the token"
+    )]
+    async fn sign_in_oidc_then<T: Send + 'static>(
+        &self,
+        server: &VaultServer,
+        mount: &MountPath,
+        role: Option<&Name>,
+        redirect: RedirectUri,
+        wait: Duration,
+        opener: &dyn UrlOpener,
+        then: impl FnOnce(SignedIn) -> T + Send + 'static,
+    ) -> Result<T, VaultClientError> {
         let wait = wait.min(MAX_CALLBACK_TIMEOUT).as_secs().max(1);
         let (listen_on, callback_host) = match redirect.host() {
             CallbackHost::Localhost => (LoopbackHost::Localhost, CallbackHostKind::Localhost),
@@ -571,8 +613,10 @@ impl VaultClient {
                 listeners,
             }),
         };
-        let answer = self.run(server, operation, extras).await?;
-        signed_in(answer)
+        self.run_then(server, operation, extras, |answer| {
+            signed_in(answer).map(then)
+        })
+        .await
     }
 
     /// Looks `token` up: how a token the user gives is checked, and how long it still lives.
@@ -690,6 +734,19 @@ impl VaultClient {
         operation: Operation,
         extras: Extras<'_>,
     ) -> Result<VaultAnswer, VaultClientError> {
+        self.run_then(server, operation, extras, Ok).await
+    }
+
+    /// As [`run`](Self::run), with what `then` makes of the answer as soon as it is there
+    /// ([`exchange`]). It is dropped when this is, also while the helper's end is waited for.
+    async fn run_then<T: Send + 'static>(
+        &self,
+        server: &VaultServer,
+        operation: Operation,
+        extras: Extras<'_>,
+        then: impl FnOnce(VaultAnswer) -> Result<T, VaultClientError> + Send + 'static,
+    ) -> Result<T, VaultClientError> {
+        let asked = operation.name();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (trust, ca_file) = trusted(&server.trust).await?;
         let credential = extras
@@ -717,15 +774,26 @@ impl VaultClient {
         let (mut process, client) = self.start().await?;
         let mut carried = Carried::default();
         let outcome = self
-            .ask(id, server, client, request, ca_file, extras, &mut carried)
+            .ask(
+                id,
+                server,
+                client,
+                request,
+                ca_file,
+                extras,
+                &mut carried,
+                then,
+            )
             .await;
         let grace = self.config.timeouts.shutdown_grace;
         match outcome {
-            Ok(answer) => {
-                let exit = process.end(Some(grace)).await;
-                carried.end(grace).await;
-                debug!(request = id, %exit, answer = answer.name(), "vault request done");
-                Ok(answer)
+            Ok(made) => {
+                let end = async {
+                    let exit = process.end(Some(grace)).await;
+                    carried.end(grace).await;
+                    debug!(request = id, %exit, asked, "vault request done");
+                };
+                Ok(holding(made, end).await)
             }
             Err(ended) => {
                 // The page that says why may still be on its way to the browser.
@@ -763,7 +831,7 @@ impl VaultClient {
         clippy::too_many_arguments,
         reason = "the parts of one request, used once"
     )]
-    async fn ask(
+    async fn ask<T: Send + 'static>(
         &self,
         id: u64,
         server: &VaultServer,
@@ -772,7 +840,8 @@ impl VaultClient {
         ca_file: Option<OutgoingSecret>,
         extras: Extras<'_>,
         carried: &mut Carried,
-    ) -> Result<VaultAnswer, Ended> {
+        then: impl FnOnce(VaultAnswer) -> Result<T, VaultClientError> + Send + 'static,
+    ) -> Result<T, Ended> {
         let socket = self.connect(id, &server.address).await?;
         let wait = match &request.operation {
             Operation::SignInOidc(sign_in) => Some(sign_in.wait_secs.get()),
@@ -802,10 +871,16 @@ impl VaultClient {
             }),
         };
         let after = self.deadline(wait);
-        tokio::time::timeout(after, exchange(client, question, carried))
+        tokio::time::timeout(after, exchange(client, question, carried, then))
             .await
             .unwrap_or(Err(Ended::Error(VaultClientError::TimedOut { after })))
     }
+}
+
+/// `made`, once `end` is over. It is dropped when this is.
+async fn holding<T>(made: T, end: impl Future<Output = ()>) -> T {
+    end.await;
+    made
 }
 
 /// Whom the helper is to trust, and what has to go with the request for it.
@@ -1130,6 +1205,26 @@ fn checked_certificate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn what_is_held_goes_when_nobody_waits_any_more() {
+        struct Made(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Made {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let dropped = std::sync::Arc::default();
+        let made = Made(std::sync::Arc::clone(&dropped));
+        // The helper does not end, and the sign-in is cancelled.
+        let waited = tokio::time::timeout(
+            Duration::from_millis(1),
+            holding(made, std::future::pending()),
+        );
+        assert!(waited.await.is_err());
+        assert!(dropped.load(Ordering::Relaxed));
+        assert_eq!(holding(7, std::future::ready(())).await, 7);
+    }
 
     #[test]
     fn failures_are_made_plain_whatever_the_helper_sent() {

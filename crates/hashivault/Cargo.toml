@@ -22,6 +22,8 @@ fuzzing = []
 base64ct = { workspace = true, features = ["alloc"] }
 # The request and response bodies' buffer type (`Buf`), as hyper needs it.
 bytes = { workspace = true, features = ["std"] }
+# The dates of an authority's certificate, which `rustls-webpki` does not read.
+der.workspace = true
 # The client nonce of the OIDC sign-in, from the kernel.
 getrandom.workspace = true
 # Request and response types (methods, headers, status codes) shared by hyper.

@@ -14,6 +14,9 @@
 //! - [`Trust::from_pem`]: only the authorities in a CA file, the one the user chose for a server
 //!   with a private CA that the system does not trust, or the one the main process wrote.
 //!
+//! An authority counts only while its own certificate is valid, in all of these. `rustls` does not look
+//! at those dates, so it is done here, where the certificates are decoded, on every system.
+//!
 //! There is no way to accept any certificate: every handshake is verified by `rustls`'s WebPKI
 //! verifier against one of these, for the host name of the address. TLS 1.3 and 1.2 (rustls's
 //! safe defaults: forward-secret key exchange, AEAD ciphers only), with the aws-lc-rs provider,
@@ -28,6 +31,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use base64ct::{Base64, Encoding};
 use rustls::{ClientConfig, RootCertStore};
@@ -36,6 +40,7 @@ use rustls_pki_types::pem::PemObject;
 
 use crate::error::TlsError;
 
+mod dates;
 #[cfg_attr(target_os = "linux", path = "tls/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "tls/macos.rs")]
 #[cfg_attr(windows, path = "tls/windows.rs")]
@@ -61,13 +66,13 @@ pub struct Trust {
 
 impl Trust {
     /// The system's CA store: the first of [`SYSTEM_BUNDLES`] that exists, whatever the
-    /// environment says. Certificates in it that cannot be used are skipped, as the system's
-    /// own TLS libraries do.
+    /// environment says. Certificates in it that cannot be used, or are not valid today, are
+    /// skipped, as the system's own TLS libraries do.
     ///
     /// # Errors
     /// [`TlsError::NoSystemRoots`] always on Windows and macOS (see the module); elsewhere if no
     /// bundle was found, the first one found cannot be read (never falling back to a later path),
-    /// it is larger than [`MAX_SYSTEM_BUNDLE`], or it holds no usable certificate.
+    /// it is larger than [`MAX_SYSTEM_BUNDLE`], or it holds no usable certificate that is valid today.
     pub fn system() -> Result<Self, TlsError> {
         Self::from_bundles(SYSTEM_BUNDLES.iter().map(Path::new))
     }
@@ -109,7 +114,8 @@ impl Trust {
     /// skipped). At most [`MAX_CA_FILE`] bytes and [`MAX_CA_CERTIFICATES`] certificates.
     ///
     /// # Errors
-    /// [`TlsError::CaFile`] if the file is too large, damaged, or holds no usable certificate.
+    /// [`TlsError::CaFile`] if the file is too large, damaged, or holds no usable certificate that is
+    /// valid today.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TlsError> {
         if pem.len() > MAX_CA_FILE {
             return Err(TlsError::CaFile);
@@ -125,15 +131,19 @@ impl Trust {
         Self::from_certificates(certificates)
     }
 
-    /// Only the given DER certificates.
+    /// Only the given DER certificates, without those that are not valid today.
     ///
     /// # Errors
     /// [`TlsError::CaFile`] if none of them can be used as an authority.
     pub fn from_certificates(
         certificates: impl IntoIterator<Item = CertificateDer<'static>>,
     ) -> Result<Self, TlsError> {
+        let now = SystemTime::now();
+        let valid = certificates
+            .into_iter()
+            .filter(|certificate| dates::is_valid_at(certificate, now));
         let mut roots = RootCertStore::empty();
-        let (added, _ignored) = roots.add_parsable_certificates(certificates);
+        let (added, _ignored) = roots.add_parsable_certificates(valid);
         if added == 0 {
             return Err(TlsError::CaFile);
         }
@@ -223,6 +233,41 @@ mod tests {
         assert_eq!(again, certificates);
         assert_eq!(Trust::from_pem(&encoded).unwrap().len(), 2);
         assert!(encode_pem([]).is_empty());
+    }
+
+    /// A CA that is valid between two days.
+    pub(super) fn ca_valid(from: (i32, u8, u8), to: (i32, u8, u8)) -> rcgen::Certificate {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+        params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
+        params.self_signed(&key).unwrap()
+    }
+
+    #[test]
+    fn an_authority_that_ran_out_is_not_trusted() {
+        let old = ca_valid((2000, 1, 1), (2001, 1, 1)).pem();
+        let future = ca_valid((3000, 1, 1), (3001, 1, 1)).pem();
+        // Alone: no authority at all, in a CA file as in a system's bundle.
+        for alone in [&old, &future] {
+            assert_eq!(
+                Trust::from_pem(alone.as_bytes()).unwrap_err(),
+                TlsError::CaFile
+            );
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path().join("bundle.pem");
+        std::fs::write(&bundle, &old).unwrap();
+        assert_eq!(
+            Trust::from_bundles([bundle.as_path()]).unwrap_err(),
+            TlsError::NoSystemRoots
+        );
+        // Among others: left out.
+        let all = old + &generated_ca() + &future;
+        assert_eq!(Trust::from_pem(all.as_bytes()).unwrap().len(), 1);
+        std::fs::write(&bundle, &all).unwrap();
+        assert_eq!(Trust::from_bundles([bundle.as_path()]).unwrap().len(), 1);
     }
 
     pub(super) fn generated_ca() -> String {

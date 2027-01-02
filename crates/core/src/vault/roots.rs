@@ -3,8 +3,8 @@
 //! | | Who reads them | What counts |
 //! | --- | --- | --- |
 //! | Linux | the helper itself, from a file, before it locks itself in | the distribution's bundle |
-//! | Windows | this process | the user's `ROOT` store, which has the computer's too: what is valid now and may identify a server, without what is in `Disallowed` |
-//! | macOS | this process | the trust settings of the user, then of the computer, then of the system: what is trusted as a root for TLS |
+//! | Windows | this process | the user's `ROOT` store, which has the computer's too: what is valid now and may identify a server, without what Microsoft withdrew and what is in `Disallowed` |
+//! | macOS | this process | the trust settings of the user, then of the computer, then of the system: what is trusted as a root for every TLS server, not for one host or program alone |
 //!
 //! On Windows and macOS only libraries and services that a locked process cannot have know whom the
 //! user trusts. What is read there goes to the helper as a CA file does. It was written by the system
@@ -23,6 +23,10 @@ use std::io;
 
 use asya_connect_hashivault::{MAX_CA_CERTIFICATES, MAX_CA_FILE, encode_pem};
 
+#[cfg(any(windows, test))]
+mod marks;
+#[cfg(any(target_os = "macos", test))]
+mod settings;
 #[cfg_attr(target_os = "linux", path = "roots/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "roots/macos.rs")]
 #[cfg_attr(windows, path = "roots/windows.rs")]
