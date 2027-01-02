@@ -188,6 +188,7 @@ async fn what_the_server_says_of_itself_is_told() {
     assert_eq!(version, 3);
     assert_eq!((limits.read, limits.handles), (261_120, Some(1019)));
     assert!(can.posix_rename && can.fsync && can.fstatvfs && !can.statvfs && !can.hardlink);
+    assert!(can.lsetstat);
     let plain = connect(Disk::new([]), Manner::plain()).await.info;
     assert_eq!((plain.limits.read, plain.limits.write), (32_768, 32_768));
     assert_eq!(plain.can, asya_connect_sftp::Extensions::default());

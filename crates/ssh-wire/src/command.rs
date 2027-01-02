@@ -12,7 +12,7 @@ use crate::error::WireError;
 use crate::files::FileCommand;
 use crate::types::{
     Algorithm, Attempt, KeyBlob, MAX_PROMPTS, SignatureBlob, Step, TerminalId, TunnelKey,
-    check_algorithm, check_host,
+    check_algorithm, check_blob, check_host,
 };
 
 /// The most algorithms for host keys in a [`Connect`], plain ones and certificates each.
@@ -206,7 +206,8 @@ pub enum Method {
         /// The public key, or the certificate where it is one.
         key: KeyBlob,
     },
-    /// The password beside the message.
+    /// The password beside the message. There is no empty one: where nothing was typed or saved, this
+    /// way is not tried (docs/SSH.md section 5.5).
     Password,
     /// The server asks.
     KeyboardInteractive,
@@ -266,9 +267,11 @@ pub enum TunnelTo {
 pub enum Companion {
     /// Nothing.
     Nothing,
-    /// A secret. Nothing in its place if it is empty.
+    /// A secret of at least one byte. That there is none is a mistake, never an empty secret: the
+    /// message itself does not say that the user typed nothing.
     Secret,
-    /// A secret of exactly this many bytes. Nothing in its place if that is 0.
+    /// A secret of exactly this many bytes. Nothing in its place if that is 0: the message says so
+    /// itself.
     SecretOf(u32),
     /// An open file.
     File,
@@ -279,7 +282,7 @@ impl Companion {
     pub fn is(self, carries: Carries) -> bool {
         match self {
             Companion::Nothing | Companion::SecretOf(0) => carries == Carries::Nothing,
-            Companion::Secret => carries != Carries::File,
+            Companion::Secret => matches!(carries, Carries::Secret { len: 1.. }),
             Companion::SecretOf(len) => carries == Carries::Secret { len },
             Companion::File => carries == Carries::File,
         }
@@ -460,9 +463,15 @@ impl Check for SshCommand {
         match self {
             SshCommand::Connect(connect) => connect.check(),
             SshCommand::SignIn {
-                method: Method::PublicKey { algorithm, .. },
+                method: Method::PublicKey { algorithm, key },
                 ..
-            } => check_algorithm(algorithm),
+            } => {
+                check_algorithm(algorithm)?;
+                check_blob(key)
+            }
+            SshCommand::Signed { signature, .. } => signature.as_ref().map_or(Ok(()), check_blob),
+            SshCommand::ProveHostKey { key } => check_blob(key),
+            SshCommand::AgentAnswer { answer, .. } => answer.check(),
             SshCommand::Probe { seconds } => require(*seconds > 0, "a wait of no time"),
             SshCommand::OpenTerminal { terminal, options } => {
                 terminal.check()?;
@@ -491,13 +500,10 @@ impl Check for SshCommand {
             SshCommand::Files(command) => command.check(),
             SshCommand::HostKey { .. }
             | SshCommand::SignIn { .. }
-            | SshCommand::Signed { .. }
             | SshCommand::Answers { .. }
             | SshCommand::AskRsaHash { .. }
-            | SshCommand::ProveHostKey { .. }
             | SshCommand::Disconnect
-            | SshCommand::Given { .. }
-            | SshCommand::AgentAnswer { .. } => Ok(()),
+            | SshCommand::Given { .. } => Ok(()),
         }
     }
 }

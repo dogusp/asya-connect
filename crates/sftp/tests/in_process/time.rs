@@ -64,9 +64,9 @@ async fn a_slow_transfer_goes_on_for_as_long_as_answers_come() {
     };
     let session = connect(Disk::new([("/srv/a", file(&data))]), slow()).await;
     assert!(get(&session.files, "/srv/a").await.as_ref() == Ok(&data));
-    let mut upload = session.files.put(b"/srv/b", 0).await.unwrap();
+    let mut upload = session.files.put(b"/srv/b", None).await.unwrap();
     write_all(&mut upload, &data).await.unwrap();
-    let _ = upload.finish(Some(0o644)).await.unwrap();
+    let _ = upload.finish(Some(0o644), None).await.unwrap();
     assert!(session.disk().data("/srv/b") == data);
 }
 
@@ -86,9 +86,9 @@ async fn a_flush_has_five_minutes_and_others_go_on_beside_it() {
     let files = session.files.clone();
     let begun = Instant::now();
     let upload = tokio::spawn(async move {
-        let mut upload = files.put(b"/srv/a", 0).await?;
+        let mut upload = files.put(b"/srv/a", None).await?;
         upload.write(b"a").await?;
-        upload.finish(None).await
+        upload.finish(None, None).await
     });
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(session.files.look(b"/srv", false).await.is_ok());

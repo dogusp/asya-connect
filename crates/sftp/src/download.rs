@@ -25,6 +25,9 @@ const BEYOND: u64 = 1 << 30;
 ///
 /// Answers may come in any order; what [`Download::next`] gives is in the file's order and without a
 /// gap. Only 4 MiB are asked for and not taken yet, so whoever takes nothing holds the server back.
+///
+/// A file that ends before the size the server stated ends in [`FileError::Short`] and never like a
+/// whole one: the two cannot be taken for each other.
 #[derive(Debug)]
 pub struct Download {
     files: Files,
@@ -99,8 +102,8 @@ impl Download {
         })
     }
 
-    /// What the server said of the file when it was opened. Its size is for a progress line: the file is
-    /// read to its end, wherever that is.
+    /// What the server said of the file when it was opened. The file is read to its end, wherever that is:
+    /// its size is for a progress line, and to tell a file that is short.
     pub fn attributes(&self) -> &Attributes {
         &self.attributes
     }
@@ -110,13 +113,14 @@ impl Download {
         self.position
     }
 
-    /// The next bytes, from [`Download::position`] on; none at the end of the file. The future can be
-    /// dropped and the call made again. After an error every further call gives the same.
+    /// The next bytes, from [`Download::position`] on; none at the end of a file that has at least the
+    /// size the server stated, or of which it stated none. The future can be dropped and the call made
+    /// again. After an error every further call gives the same.
     ///
     /// # Errors
     ///
-    /// What the server says, [`FileError::Timeout`], or [`FileError::TooLarge`] when it sends far more
-    /// than it stated.
+    /// What the server says; [`FileError::Timeout`]; [`FileError::TooLarge`] when it sends far more than it
+    /// stated; [`FileError::Short`] at an end before the stated size, after the last bytes were given out.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, FileError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
@@ -190,13 +194,13 @@ impl Download {
                     // A file gives less than was asked for only at its end (draft section 6.4). Where
                     // that is also the stated one, it need not be asked for again.
                     if self.attributes.size == Some(end) {
-                        return Ok(self.give_last());
+                        return self.give_last();
                     }
                     self.piece = self.piece.min(count.max(LEAST_READ));
                 }
                 Reply::Status {
                     code: status::EOF, ..
-                } => return Ok(self.give_last()),
+                } => return self.give_last(),
                 other => return Err(other.failure()),
             }
         }
@@ -221,11 +225,21 @@ impl Download {
         Some(data)
     }
 
-    /// The same, when the file ends with it. What was asked for behind it is not waited for.
-    fn give_last(&mut self) -> Option<Vec<u8>> {
+    /// The same, when the file ends with it. What was asked for behind it is not waited for. That the file
+    /// is short is told by itself, after its last bytes.
+    fn give_last(&mut self) -> Result<Option<Vec<u8>>, FileError> {
         let last = self.give().filter(|data| !data.is_empty());
         self.end();
-        last
+        let arrived = self.position;
+        let Some(stated) = self.attributes.size.filter(|stated| *stated > arrived) else {
+            return Ok(last);
+        };
+        let short = FileError::Short { stated, arrived };
+        if last.is_none() {
+            return Err(short);
+        }
+        self.failed = Some(short);
+        Ok(last)
     }
 
     fn end(&mut self) {

@@ -12,8 +12,8 @@ use crate::error::WireError;
 use crate::files::{FileEvent, FileFailure};
 use crate::text::Plain;
 use crate::types::{
-    Algorithm, Attempt, KeyBlob, MAX_PROMPTS, SignatureBlob, Step, TerminalId, TunnelKey,
-    check_algorithm,
+    Algorithm, Attempt, KeyBlob, MAX_PROMPTS, SESSION_ID, SignatureBlob, Step, TerminalId,
+    TunnelKey, check_algorithm, check_blob,
 };
 
 /// The most keys that can still come after the first one of [`SshEvent::HostKeysOffered`]: a server
@@ -244,7 +244,7 @@ pub enum RsaBest {
 pub struct Binding {
     /// The plain key, also where a certificate was shown.
     pub host_key: KeyBlob,
-    /// The session's identifier.
+    /// The session's identifier, [`SESSION_ID`] bytes: another length is refused.
     pub session_id: BoundedBytes<64>,
     /// The signature.
     pub signature: SignatureBlob,
@@ -691,14 +691,31 @@ impl fmt::Debug for SshEvent {
 impl Check for SshEvent {
     fn check(&self) -> Result<(), WireError> {
         match self {
-            SshEvent::Secured { algorithms, .. } => algorithms.check(),
-            SshEvent::HostKeysOffered { keys_left, .. } => {
-                require(*keys_left <= MAX_KEYS_LEFT, "more host keys than may come")
+            SshEvent::Secured {
+                algorithms,
+                binding,
+                ..
+            } => {
+                algorithms.check()?;
+                binding.check()
+            }
+            SshEvent::AgentAsked { ask, .. } => ask.check(),
+            SshEvent::HostKey { presented, .. } => check_blob(presented),
+            SshEvent::HostKeysOffered { keys_left, key } => {
+                require(*keys_left <= MAX_KEYS_LEFT, "more host keys than may come")?;
+                check_blob(key)
+            }
+            SshEvent::HostKeyProof { key, signature } => {
+                check_blob(key)?;
+                signature.as_ref().map_or(Ok(()), check_blob)
+            }
+            SshEvent::OutputSaved { terminal, result } => {
+                terminal.check()?;
+                result.as_ref().map_or_else(FileFailure::check, |_| Ok(()))
             }
             SshEvent::TerminalOpened { terminal }
             | SshEvent::TerminalFailed { terminal, .. }
             | SshEvent::Terminal { terminal, .. }
-            | SshEvent::OutputSaved { terminal, .. }
             | SshEvent::TerminalClosed { terminal, .. } => terminal.check(),
             SshEvent::TunnelFailed { tunnel, .. }
             | SshEvent::Remote { tunnel, .. }
@@ -709,21 +726,29 @@ impl Check for SshEvent {
             } => tunnel.check(),
             SshEvent::Files(event) => event.check(),
             SshEvent::Server { .. }
-            | SshEvent::HostKey { .. }
             | SshEvent::Banner { .. }
             | SshEvent::Tried { .. }
             | SshEvent::SignatureWanted { .. }
             | SshEvent::Asked { .. }
             | SshEvent::RsaHash { .. }
-            | SshEvent::HostKeyProof { .. }
             | SshEvent::Quiet { .. }
             | SshEvent::Lost { .. }
             | SshEvent::WayOpen { .. }
             | SshEvent::WayFailed { .. }
             | SshEvent::Wants { .. }
-            | SshEvent::AgentAsked { .. }
             | SshEvent::Note { .. } => Ok(()),
         }
+    }
+}
+
+impl Check for Binding {
+    fn check(&self) -> Result<(), WireError> {
+        check_blob(&self.host_key)?;
+        check_blob(&self.signature)?;
+        require(
+            SESSION_ID.contains(&self.session_id.len()),
+            "a session's identifier of a length that none has",
+        )
     }
 }
 

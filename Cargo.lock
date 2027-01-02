@@ -478,6 +478,7 @@ dependencies = [
 name = "asya-connect-sftp"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-terminal-wire",
  "proptest",
  "tempfile",
  "thiserror 2.0.21",

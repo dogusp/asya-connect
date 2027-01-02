@@ -1,5 +1,7 @@
 //! The numbers and bytes that several messages use.
 
+use std::ops::RangeInclusive;
+
 use asya_connect_ipc::{BoundedBytes, BoundedString};
 use serde::{Deserialize, Serialize};
 
@@ -22,12 +24,24 @@ pub type Attempt = u32;
 /// One step of signing in, within an attempt.
 pub type Step = u32;
 
-/// A public key or a certificate in the form SSH sends it (RFC 4253 section 6.6).
+/// A public key or a certificate in the form SSH sends it (RFC 4253 section 6.6). One of no bytes is
+/// refused in every message, encoding and decoding.
 pub type KeyBlob = BoundedBytes<{ 32 * 1024 }>;
 
-/// A signature in the form SSH sends it. ML-DSA-87 with P-384 needs about 4.8 KiB, RSA with 16,384
+/// The bytes a session's identifier can have: it is the hash of the first key exchange (RFC 4253
+/// section 7.2), from SHA-1 to SHA-512. Ours end with SHA-256, SHA-384 or SHA-512; a session that is
+/// bound to the user's agent can be another program's.
+pub const SESSION_ID: RangeInclusive<usize> = 20..=64;
+
+/// A signature in the form SSH sends it, never of no bytes, as [`KeyBlob`]. ML-DSA-87 with P-384 needs about 4.8 KiB, RSA with 16,384
 /// bits 2 KiB.
 pub type SignatureBlob = BoundedBytes<{ 8 * 1024 }>;
+
+/// Both begin with the name of their kind (RFC 4253 section 6.6), so none is empty. What else is wrong
+/// with one, its parser finds.
+pub(crate) fn check_blob<const MAX: usize>(blob: &BoundedBytes<MAX>) -> Result<(), WireError> {
+    require(!blob.is_empty(), "a key or a signature of no bytes")
+}
 
 /// The name of an algorithm (RFC 4251 section 6).
 pub type Algorithm = BoundedString<64>;

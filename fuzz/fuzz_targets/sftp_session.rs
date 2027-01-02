@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use asya_connect_sftp::{Client, ClientLimits, Files, SftpError};
+use asya_connect_sftp::{Client, ClientLimits, FileError, Files, SftpError};
 use libfuzzer_sys::fuzz_target;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
@@ -46,6 +46,7 @@ fn version(extensions: bool) -> Vec<u8> {
             ("posix-rename@openssh.com", "1"),
             ("fsync@openssh.com", "1"),
             ("fstatvfs@openssh.com", "2"),
+            ("lsetstat@openssh.com", "1"),
         ] {
             body.extend(string(name.as_bytes()));
             body.extend(string(data.as_bytes()));
@@ -185,24 +186,45 @@ async fn use_it(files: Files) {
         let mut position = 7;
         // Dropped in the middle, if there is so much.
         for _ in 0..40 {
-            let Ok(Some(data)) = download.next().await else {
-                break;
+            let data = match download.next().await {
+                Ok(Some(data)) => data,
+                // A file that ends like a whole one has what was stated.
+                Ok(None) => {
+                    let stated = download.attributes().size.unwrap_or(0);
+                    assert!(stated <= position);
+                    break;
+                }
+                Err(FileError::Short { stated, arrived }) => {
+                    assert!(arrived == position && stated > arrived);
+                    break;
+                }
+                Err(_) => break,
             };
             assert!(!data.is_empty());
             position += data.len() as u64;
             assert_eq!(download.position(), position);
         }
     }
-    if let Ok(mut upload) = files.put(b"/srv/b", 0).await {
+    if let Ok(mut upload) = files.put(b"/srv/b", None).await {
         let data = vec![1; 100_000];
-        if upload.write(&data).await.is_ok() && upload.finish(Some(0o644)).await.is_ok() {
+        if upload.write(&data).await.is_ok() && upload.finish(Some(0o644), Some(5)).await.is_ok() {
             assert_eq!(upload.arrived(), 100_000);
         }
         assert!(upload.arrived() <= upload.position());
+        if let Some(partial) = upload.partial() {
+            assert_eq!(partial.offset, upload.arrived());
+            assert!(partial.offset > 0 && partial.offset <= partial.sent);
+            if let Ok(mut rest) = files.put(b"/srv/b", Some(partial)).await {
+                assert_eq!(rest.position(), partial.offset);
+                let _ = rest.write(&data[..1000]).await;
+                let _ = rest.finish(None, None).await;
+            }
+        }
     }
     let _ = files.rename(b"/srv/b", b"/srv/a", true).await;
     let _ = files.make_folder(b"/srv/c", 0o755).await;
     let _ = files.look(b"/srv/c", false).await;
+    let _ = files.set(b"/srv/c", false, Some(0o700), None).await;
 }
 
 fuzz_target!(|bytes: &[u8]| {

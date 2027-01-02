@@ -25,7 +25,12 @@
 //! What breaks the protocol (an answer nobody asked for, more data than asked for, a name with a
 //! slash) ends the client with [`SftpError`]: after it nothing the server says can be matched to a
 //! question. What the server refuses is a [`FileError`] of that one request. Neither holds what is in
-//! a file.
+//! a file, and a server's words are in it as [`ServerText`] only, which is plain.
+//!
+//! Somebody else who may write in the same folder on the server is no friend either. A path can lead to
+//! another file each time it is used, and version 3 cannot open one without following a link. So
+//! [`Files::put`] goes on only with the file it knows again, and [`Files::set`] changes what a link leads
+//! to only when told; each says what it cannot rule out.
 //!
 //! # Dropping
 //!
@@ -70,8 +75,8 @@ pub mod wire;
 
 pub use client::{Client, ClientLimits, Limits, ServerInfo};
 pub use download::Download;
-pub use entry::{Entry, Kind, LinkTo, Mark};
-pub use error::{FileError, SftpError};
+pub use entry::{Entry, Kind, LinkTo, Mark, Partial};
+pub use error::{FileError, ServerText, SftpError};
 pub use files::{Files, Renamed};
 pub use job::Job;
 pub use listing::{Listing, Page};

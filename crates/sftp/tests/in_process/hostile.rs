@@ -98,9 +98,9 @@ async fn breaks(manner: Manner, expected: WireError) {
         let mut listing = files.list(b"/srv").await?;
         listing.next(10).await?;
         get(&files, "/srv/a").await?;
-        let mut upload = files.put(b"/srv/b", 0).await?;
+        let mut upload = files.put(b"/srv/b", None).await?;
         upload.write(b"b").await?;
-        let _ = upload.finish(None).await?;
+        let _ = upload.finish(None, None).await?;
         files.real_path(b".").await
     };
     assert_eq!(asked.await, Err(FileError::Ended), "{expected:?}");
@@ -212,5 +212,5 @@ async fn the_words_of_a_server_are_kept_short() {
     let Err(FileError::Server { code: 4, text }) = session.files.real_path(b".").await else {
         panic!("no failure");
     };
-    assert_eq!(text.len(), 1024);
+    assert_eq!(text.as_str().len(), 1024);
 }

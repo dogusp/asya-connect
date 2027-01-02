@@ -365,6 +365,7 @@ dependencies = [
 name = "asya-connect-sftp"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-terminal-wire",
  "thiserror",
  "tokio",
 ]

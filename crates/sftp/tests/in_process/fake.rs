@@ -37,6 +37,10 @@ pub const NAME: u8 = 104;
 pub const ATTRS: u8 = 105;
 pub const EXTENDED_REPLY: u8 = 201;
 
+pub const LSETSTAT: &str = "lsetstat@openssh.com";
+/// When everything here is that was written just now.
+pub const NOW: u32 = 1_800_000_000;
+
 pub const HOME: &[u8] = b"/home/deploy";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +129,19 @@ impl Disk {
         self.seen.iter().filter(|seen| seen.kind == kind).count()
     }
 
+    /// How many requests came for an extension.
+    pub fn asked(&self, name: &str) -> usize {
+        let name = name.as_bytes();
+        self.seen.iter().filter(|seen| seen.name == name).count()
+    }
+
+    pub fn modified(&self, path: &str) -> u32 {
+        match self.nodes.get(path.as_bytes()) {
+            Some(Node::File { modified, .. }) => *modified,
+            other => panic!("{path} is {other:?}"),
+        }
+    }
+
     pub fn data(&self, path: &str) -> &[u8] {
         match self.nodes.get(path.as_bytes()) {
             Some(Node::File { data, .. }) => data,
@@ -186,6 +203,7 @@ impl Default for Manner {
                 ("fstatvfs@openssh.com", "2"),
                 ("fsync@openssh.com", "1"),
                 ("limits@openssh.com", "1"),
+                (LSETSTAT, "1"),
             ],
             limits: [262_144, 261_120, 261_120, 1019],
             order: Order::AsAsked,
@@ -485,13 +503,17 @@ fn parse(packet: &[u8]) -> Seen {
         }
         EXTENDED => {
             seen.name = take_string(&mut rest);
-            match &seen.name[..] {
+            match &seen.name.clone()[..] {
                 b"posix-rename@openssh.com" => {
                     seen.path = take_string(&mut rest);
                     seen.to = take_string(&mut rest);
                 }
                 b"fsync@openssh.com" | b"fstatvfs@openssh.com" => {
                     seen.handle = take_handle(&mut rest);
+                }
+                b"lsetstat@openssh.com" => {
+                    seen.path = take_string(&mut rest);
+                    attributes(&mut rest, &mut seen);
                 }
                 _ => {}
             }
@@ -528,6 +550,23 @@ fn follow(disk: &Disk, path: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// An answer to a look that says this of a file, whatever is there.
+pub fn says_file(id: u32, size: u64, owner: u32, modified: u32) -> Vec<u8> {
+    frame(
+        ATTRS,
+        id,
+        &[
+            &0x0f_u32.to_be_bytes(),
+            &size.to_be_bytes(),
+            &owner.to_be_bytes(),
+            &100_u32.to_be_bytes(),
+            &0o100_644_u32.to_be_bytes(),
+            &modified.to_be_bytes(),
+            &modified.to_be_bytes(),
+        ],
+    )
 }
 
 fn attributes(node: &Node) -> Vec<u8> {
@@ -597,7 +636,7 @@ fn answer(seen: &Seen, disk: &mut Disk, manner: &Manner) -> Vec<u8> {
                         Node::File {
                             data: Vec::new(),
                             mode: seen.mode.unwrap_or(0o644),
-                            modified: 1_800_000_000,
+                            modified: NOW,
                         },
                     );
                 }
@@ -653,9 +692,11 @@ fn answer(seen: &Seen, disk: &mut Disk, manner: &Manner) -> Vec<u8> {
                 }
                 *room -= length;
             }
-            let Some(Node::File { data, .. }) = disk.nodes.get_mut(&of_handle.unwrap()) else {
+            let Some(Node::File { data, modified, .. }) = disk.nodes.get_mut(&of_handle.unwrap())
+            else {
                 return status(id, 4);
             };
+            *modified = NOW;
             let from = usize::try_from(seen.offset).unwrap();
             let end = from + seen.data.len();
             if data.len() < end {
@@ -703,26 +744,7 @@ fn answer(seen: &Seen, disk: &mut Disk, manner: &Manner) -> Vec<u8> {
             } else {
                 of_handle
             };
-            match path.and_then(|path| disk.nodes.get_mut(&path)) {
-                Some(Node::File {
-                    data,
-                    mode,
-                    modified,
-                }) => {
-                    if let Some(size) = seen.size {
-                        data.resize(usize::try_from(size).unwrap(), 0);
-                    }
-                    *mode = seen.mode.unwrap_or(*mode);
-                    *modified = seen.times.map_or(*modified, |(_, changed)| changed);
-                    status(id, 0)
-                }
-                Some(Node::Folder { mode }) => {
-                    *mode = seen.mode.unwrap_or(*mode);
-                    status(id, 0)
-                }
-                Some(_) => status(id, 4),
-                None => status(id, 2),
-            }
+            change(disk, path, seen)
         }
         REMOVE => match disk.nodes.get(&full(&seen.path)) {
             Some(Node::Folder { .. }) => status(id, 4),
@@ -770,6 +792,7 @@ fn answer(seen: &Seen, disk: &mut Disk, manner: &Manner) -> Vec<u8> {
         EXTENDED => match &seen.name[..] {
             b"posix-rename@openssh.com" => rename(disk, seen, true),
             b"fsync@openssh.com" => status(id, 0),
+            b"lsetstat@openssh.com" => change(disk, Some(full(&seen.path)), seen),
             b"limits@openssh.com" => {
                 let numbers: Vec<u8> = manner.limits.iter().flat_map(|n| n.to_be_bytes()).collect();
                 frame(EXTENDED_REPLY, id, &[&numbers])
@@ -785,6 +808,33 @@ fn answer(seen: &Seen, disk: &mut Disk, manner: &Manner) -> Vec<u8> {
             _ => status(id, 8),
         },
         _ => status(id, 8),
+    }
+}
+
+/// Changes what is at `path` itself.
+fn change(disk: &mut Disk, path: Option<Vec<u8>>, seen: &Seen) -> Vec<u8> {
+    match path.and_then(|path| disk.nodes.get_mut(&path)) {
+        Some(Node::File {
+            data,
+            mode,
+            modified,
+        }) => {
+            if let Some(size) = seen.size {
+                data.resize(usize::try_from(size).unwrap(), 0);
+                *modified = NOW;
+            }
+            *mode = seen.mode.unwrap_or(*mode);
+            *modified = seen.times.map_or(*modified, |(_, changed)| changed);
+            status(seen.id, 0)
+        }
+        Some(Node::Folder { mode }) => {
+            *mode = seen.mode.unwrap_or(*mode);
+            status(seen.id, 0)
+        }
+        // Linux has no rights of links; their time can be changed.
+        Some(Node::Link(_)) if seen.mode.is_none() => status(seen.id, 0),
+        Some(_) => status(seen.id, 4),
+        None => status(seen.id, 2),
     }
 }
 

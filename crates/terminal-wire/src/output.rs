@@ -14,8 +14,8 @@ pub enum TerminalOutput {
     Rows(RowsChunk),
     /// The end of a frame.
     Frame(FrameEnd),
-    /// The server set the title (already plain: controls made visible, bidirectional controls
-    /// removed); `None` puts back the default (the connection's name).
+    /// The server set the title (already plain: controls and what draws nothing made visible,
+    /// bidirectional controls removed); `None` puts back the default (the connection's name).
     Title(Option<BoundedString<MAX_TITLE_BYTES>>),
     /// The server rang the bell (once per frame at most).
     Bell,

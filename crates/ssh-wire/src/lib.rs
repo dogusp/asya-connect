@@ -13,7 +13,8 @@
 //! - every field whose length the other side chooses is bounded by its type, and the bound is
 //!   checked before anything is allocated;
 //! - what a type cannot say is checked when a message is decoded, and when it is encoded
-//!   ([`WireError::Value`]): numbers of terminals and tunnels, names of algorithms, names of files;
+//!   ([`WireError::Value`]): numbers of terminals and tunnels, names of algorithms, names of files, the
+//!   length of a session's identifier;
 //! - decoding refuses bytes that are left over;
 //! - a server's text is [`Plain`]: made so by the worker, and made so again while decoding;
 //! - a server's file names and paths are bytes ([`RemoteName`], [`RemotePath`]), never text.
@@ -56,10 +57,10 @@ pub use event::{
 };
 pub use files::{
     Extensions, FileCommand, FileEvent, FileFailure, Limits, LinkTo, MAX_PAGE_ENTRIES, Mark,
-    NoSftp, RemoteEntry, RemoteKind,
+    NoSftp, Partial, RemoteEntry, RemoteKind,
 };
 pub use text::Plain;
 pub use types::{
     Algorithm, Attempt, JobId, KeyBlob, MAX_PROMPTS, MAX_TERMINALS, MAX_TUNNELS, RemoteName,
-    RemotePath, SignatureBlob, Step, TerminalId, TunnelKey,
+    RemotePath, SESSION_ID, SignatureBlob, Step, TerminalId, TunnelKey,
 };

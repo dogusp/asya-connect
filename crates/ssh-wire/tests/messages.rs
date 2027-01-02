@@ -55,6 +55,15 @@ fn binding() -> Binding {
     }
 }
 
+fn partial() -> Partial {
+    Partial {
+        offset: 20_000,
+        sent: 60_000,
+        owner: Some((1000, 100)),
+        modified: Some(1_700_000_000),
+    }
+}
+
 fn entry(name: &[u8]) -> RemoteEntry {
     RemoteEntry {
         name: bytes(name),
@@ -337,12 +346,19 @@ fn the_largest_events_fit() {
         job: JobId(u32::MAX),
         bytes: u64::MAX,
         mode_refused: true,
+        modified_refused: true,
         left_behind: Some(full()),
     }));
     event_fits(&SshEvent::Files(FileEvent::Trouble {
         job: JobId(u32::MAX),
         what: FileFailure::Displaced { at: full() },
         bytes: u64::MAX,
+        partial: Some(Partial {
+            offset: u64::MAX,
+            sent: u64::MAX,
+            owner: Some((u32::MAX, u32::MAX)),
+            modified: Some(u32::MAX),
+        }),
     }));
 }
 
@@ -449,8 +465,8 @@ fn numbers_over_their_limit_are_refused_when_decoding() {
     assert!(value(&[12, MAX_TERMINALS]));
     assert!(SshEvent::decode(&[20, 63, 1]).is_ok());
     assert!(value(&[20, 64, 1]));
-    assert!(SshEvent::decode(&[8, MAX_KEYS_LEFT, 0]).is_ok());
-    assert!(value(&[8, MAX_KEYS_LEFT + 1, 0]));
+    assert!(SshEvent::decode(&[8, MAX_KEYS_LEFT, 1, 7]).is_ok());
+    assert!(value(&[8, MAX_KEYS_LEFT + 1, 1, 7]));
     // Tried (variant 4): Refused with the highest bit there is, and with one there is not.
     assert!(SshEvent::decode(&[4, 1, 1, 1, 0, 0x3f]).is_ok());
     assert!(SshEvent::decode(&[4, 1, 1, 1, 0, 0x40]).is_err());
@@ -621,13 +637,19 @@ fn files_have_paths_and_entries_have_names() {
             job: JobId(1),
             bytes: 0,
             mode_refused: false,
+            modified_refused: false,
             left_behind: Some(bytes(path)),
         }));
         refused_event(SshEvent::Files(FileEvent::Trouble {
             job: JobId(1),
             what: FileFailure::Displaced { at: bytes(path) },
             bytes: 0,
+            partial: None,
         }));
+        refused_event(SshEvent::OutputSaved {
+            terminal: TerminalId(0),
+            result: Err(FileFailure::Displaced { at: bytes(path) }),
+        });
     }
     for mode in [0o10000, 0o100_644, u32::MAX] {
         refused_command(SshCommand::Files(FileCommand::MakeFolder {
@@ -638,7 +660,15 @@ fn files_have_paths_and_entries_have_names() {
         refused_command(SshCommand::Files(FileCommand::Set {
             job: JobId(1),
             path: bytes(b"/srv/www"),
+            follow: false,
             mode: Some(mode),
+            modified: None,
+        }));
+        refused_command(SshCommand::Files(FileCommand::Put {
+            job: JobId(1),
+            path: bytes(b"/srv/www"),
+            partial: None,
+            mode,
             modified: None,
         }));
     }
@@ -682,15 +712,247 @@ fn files_have_paths_and_entries_have_names() {
 }
 
 #[test]
+fn what_an_upload_left_has_something_in_it() {
+    let put = |partial| {
+        SshCommand::Files(FileCommand::Put {
+            job: JobId(1),
+            path: bytes(b"/srv/www/.a.0123abcd.part"),
+            partial,
+            mode: 0o644,
+            modified: Some(u32::MAX),
+        })
+    };
+    let trouble = |what, partial| {
+        SshEvent::Files(FileEvent::Trouble {
+            job: JobId(1),
+            what,
+            bytes: 20_000,
+            partial,
+        })
+    };
+    let all = Partial {
+        sent: 20_000,
+        ..partial()
+    };
+    for good in [None, Some(partial()), Some(all)] {
+        command_fits(&put(good));
+        event_fits(&trouble(FileFailure::Lost, good));
+    }
+    let nothing = Partial {
+        offset: 0,
+        ..partial()
+    };
+    let less = Partial {
+        sent: 19_999,
+        ..partial()
+    };
+    for bad in [nothing, less] {
+        refused_command(put(Some(bad)));
+        refused_event(trouble(FileFailure::Lost, Some(bad)));
+    }
+    // A file that is short is shorter than was said.
+    let short = |stated| {
+        let arrived = 2;
+        trouble(FileFailure::Short { stated, arrived }, None)
+    };
+    event_fits(&short(4096));
+    refused_event(short(2));
+    refused_event(short(1));
+}
+
+#[test]
+fn a_session_is_named_by_a_hash() {
+    let named = |length: usize| Binding {
+        session_id: bytes(&vec![7; length]),
+        ..binding()
+    };
+    let secured = |length| SshEvent::Secured {
+        attempt: 1,
+        algorithms: Agreed {
+            kex: string("mlkem768x25519-sha256"),
+            host_key: string("ssh-ed25519"),
+            cipher: string("aes256-gcm@openssh.com"),
+            mac: Algorithm::default(),
+        },
+        binding: named(length),
+    };
+    let asked = |length| SshEvent::AgentAsked {
+        request: 1,
+        channel: 0,
+        ask: AgentAsk::Bind(named(length), false),
+    };
+    // SHA-1, SHA-256, SHA-384, SHA-512.
+    for length in [20, 32, 48, 64] {
+        event_fits(&secured(length));
+        event_fits(&asked(length));
+    }
+    for length in [0, 1, 19] {
+        refused_event(secured(length));
+        refused_event(asked(length));
+    }
+    // And when it comes: the same bytes with a shorter identifier, which no honest side encodes.
+    let short = [&[23_u8, 1, 0, 2, 1, 7, 19][..], &[7; 19], &[1, 7, 0]].concat();
+    assert!(matches!(
+        SshEvent::decode(&short),
+        Err(WireError::Value { .. })
+    ));
+    let whole = [&[23_u8, 1, 0, 2, 1, 7, 20][..], &[7; 20], &[1, 7, 0]].concat();
+    assert!(SshEvent::decode(&whole).is_ok());
+}
+
+#[test]
+fn a_key_and_a_signature_are_never_empty() {
+    let none = || bytes(b"");
+    let line = |key: &[u8]| AgentKeyLine {
+        key: bytes(key),
+        comment: Plain::new("anna@example.internal"),
+    };
+    let agents = |answer| SshCommand::AgentAnswer { request: 1, answer };
+    let keys = |lines| agents(AgentAnswer::Keys(BoundedVec::new(lines).unwrap()));
+    for command in [
+        sign_in(Method::PublicKey {
+            algorithm: string("ssh-ed25519"),
+            key: none(),
+        }),
+        SshCommand::Signed {
+            attempt: 1,
+            step: 2,
+            signature: Some(bytes(b"")),
+        },
+        SshCommand::ProveHostKey { key: none() },
+        // Also behind a good one.
+        keys(vec![line(b"key"), line(b"")]),
+        agents(AgentAnswer::Signature(bytes(b""))),
+    ] {
+        refused_command(command);
+    }
+    // That there is none is said otherwise.
+    command_fits(&SshCommand::Signed {
+        attempt: 1,
+        step: 2,
+        signature: None,
+    });
+    command_fits(&keys(vec![]));
+
+    let asked = |ask| SshEvent::AgentAsked {
+        request: 1,
+        channel: 0,
+        ask,
+    };
+    let sign = |key: &[u8]| {
+        asked(AgentAsk::Sign {
+            key: bytes(key),
+            data: bytes(b""),
+            flags: 0,
+        })
+    };
+    let proof = |key: &[u8], signature| SshEvent::HostKeyProof {
+        key: bytes(key),
+        signature,
+    };
+    let bind = |host_key: &[u8], signature: &[u8]| {
+        asked(AgentAsk::Bind(
+            Binding {
+                host_key: bytes(host_key),
+                signature: bytes(signature),
+                ..binding()
+            },
+            false,
+        ))
+    };
+    for event in [
+        SshEvent::HostKey {
+            attempt: 1,
+            presented: none(),
+        },
+        SshEvent::HostKeysOffered {
+            keys_left: 0,
+            key: none(),
+        },
+        proof(b"", None),
+        proof(b"key", Some(bytes(b""))),
+        bind(b"", b"signature"),
+        bind(b"key", b""),
+        sign(b""),
+    ] {
+        refused_event(event);
+    }
+    event_fits(&proof(b"key", None));
+    event_fits(&bind(b"key", b"signature"));
+    // What is to be signed may be anything.
+    event_fits(&sign(b"key"));
+
+    // And when it comes, encoded by hand: ProveHostKey (6), HostKey (1), Signed (3) with one.
+    for bytes in [&[6_u8, 0][..], &[3, 1, 2, 1, 0]] {
+        assert!(
+            matches!(SshCommand::decode(bytes), Err(WireError::Value { .. })),
+            "{bytes:?}"
+        );
+    }
+    assert!(SshCommand::decode(&[6, 1, 7]).is_ok());
+    assert!(matches!(
+        SshEvent::decode(&[1, 1, 0]),
+        Err(WireError::Value { .. })
+    ));
+    assert!(SshEvent::decode(&[1, 1, 1, 7]).is_ok());
+
+    // One of an agent's that is empty does not take the others with it.
+    let (answer, left_out) =
+        AgentAnswer::keys(vec![line(b"one"), line(b""), line(b"two")]).unwrap();
+    assert_eq!(left_out, 1);
+    assert!(matches!(&answer, AgentAnswer::Keys(keys) if keys.len() == 2));
+    command_fits(&agents(answer));
+}
+
+#[test]
+fn every_text_of_a_server_is_plain() {
+    // It is encoded by hand, as a worker that was taken over would.
+    let hostile = "\u{1b}[2J\u{202e}a\u{200b}";
+    let plain = "\u{241b}[2Ja\u{fffd}";
+    let text = [
+        &[u8::try_from(hostile.len()).unwrap()][..],
+        hostile.as_bytes(),
+    ]
+    .concat();
+    // TerminalClosed (variant 16) by a signal; Files (24), Trouble (7), Server (9) with its code.
+    let signal = [&[16_u8, 0, 1][..], &text].concat();
+    assert!(matches!(
+        SshEvent::decode(&signal).unwrap(),
+        SshEvent::TerminalClosed { exit: Exit::Signal(name), .. } if name.as_str() == plain
+    ));
+    let failed = [&[24_u8, 7, 1, 9, 4][..], &text, &[0, 0]].concat();
+    assert!(matches!(
+        SshEvent::decode(&failed).unwrap(),
+        SshEvent::Files(FileEvent::Trouble {
+            what: FileFailure::Server { code: 4, text },
+            ..
+        }) if text.as_str() == plain
+    ));
+    // OutputSaved (15), which failed (1).
+    let unsaved = [&[15_u8, 0, 1, 9, 4][..], &text].concat();
+    assert!(matches!(
+        SshEvent::decode(&unsaved).unwrap(),
+        SshEvent::OutputSaved {
+            result: Err(FileFailure::Server { code: 4, text }),
+            ..
+        } if text.as_str() == plain
+    ));
+}
+
+#[test]
 fn every_command_says_what_travels_beside_it() {
     let secret = |len| Carries::Secret { len };
     let accepts = |command: &SshCommand, carries| command.check_companion(carries).is_ok();
 
     let password = sign_in(Method::Password);
-    assert!(accepts(&password, secret(1)));
-    // An empty password.
-    assert!(accepts(&password, Carries::Nothing));
-    assert!(!accepts(&password, Carries::File));
+    assert!(accepts(&password, secret(1)) && accepts(&password, secret(u32::MAX)));
+    // One that was forgotten is not an empty one.
+    for wrong in [Carries::Nothing, secret(0), Carries::File] {
+        assert!(matches!(
+            password.check_companion(wrong),
+            Err(WireError::Companion { message: "SignIn" })
+        ));
+    }
 
     let two = answers(&[3, 0, 4]);
     assert!(accepts(&two, secret(7)));
@@ -714,8 +976,9 @@ fn every_command_says_what_travels_beside_it() {
     let put = SshCommand::Files(FileCommand::Put {
         job: JobId(1),
         path: bytes(b"/srv/www/index.html"),
-        offset: 0,
+        partial: None,
         mode: 0o644,
+        modified: None,
     });
     for with_file in [save, put, SshCommand::Files(get(b"/srv/log"))] {
         assert!(accepts(&with_file, Carries::File));

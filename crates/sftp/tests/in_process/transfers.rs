@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use asya_connect_sftp::wire::status;
-use asya_connect_sftp::{Download, FileError, Files, Finished, Mark, Upload};
+use asya_connect_sftp::{Download, FileError, Files, Finished, Mark, Partial, Upload};
 
 use crate::fake::{
-    ATTRS, Act, CLOSE, DATA, Disk, EXTENDED, FSETSTAT, FSTAT, Manner, Node, OPEN, Order, READ,
-    STAT, WRITE, connect, file, frame, string,
+    ATTRS, Act, CLOSE, DATA, Disk, EXTENDED, FSETSTAT, FSTAT, LSETSTAT, Manner, Node, OPEN, Order,
+    READ, SETSTAT, STAT, WRITE, connect, file, frame, string,
 };
 
 /// Bytes that differ from place to place, so that none can stand for another.
@@ -87,9 +87,9 @@ async fn no_more_than_64_requests_or_4_mib_are_under_way() {
         assert_eq!(session.disk().most_waiting, most, "reading");
 
         session.disk().most_waiting = 0;
-        let mut upload = session.files.put(b"/srv/b", 0).await.unwrap();
+        let mut upload = session.files.put(b"/srv/b", None).await.unwrap();
         write_all(&mut upload, &data).await.unwrap();
-        let _ = upload.finish(None).await.unwrap();
+        let _ = upload.finish(None, None).await.unwrap();
         assert_eq!(session.disk().most_waiting, most, "writing");
         assert!(session.disk().data("/srv/b") == data);
         session.is_clean().await;
@@ -140,23 +140,93 @@ async fn a_server_that_gives_less_than_asked_is_asked_for_the_rest() {
 
 #[tokio::test(start_paused = true)]
 async fn the_stated_size_is_not_believed() {
-    for stated in [0_u64, 10, 99_999, 100_001, u64::MAX] {
+    for stated in [0_u64, 10, 99_999, 100_000] {
         let data = content(100_000);
-        let session = connect(
-            Disk::new([("/proc/a", file(&data))]),
-            Manner::with_fault(move |seen, _| match seen.kind {
-                STAT | FSTAT => Act::Say(frame(
-                    ATTRS,
-                    seen.id,
-                    &[&1_u32.to_be_bytes(), &stated.to_be_bytes()],
-                )),
-                _ => Act::AsItShould,
-            }),
-        )
-        .await;
+        let session = connect(Disk::new([("/proc/a", file(&data))]), states(stated)).await;
         assert!(get(&session.files, "/proc/a").await == Ok(data), "{stated}");
         session.is_clean().await;
     }
+}
+
+/// A server that says this size of every file.
+fn states(size: u64) -> Manner {
+    Manner::with_fault(move |seen, _| match seen.kind {
+        STAT | FSTAT => Act::Say(frame(
+            ATTRS,
+            seen.id,
+            &[&1_u32.to_be_bytes(), &size.to_be_bytes()],
+        )),
+        _ => Act::AsItShould,
+    })
+}
+
+/// Everything a download gives, and how it ended.
+async fn all_of(download: &mut Download) -> (Vec<u8>, Option<FileError>) {
+    let mut all = Vec::new();
+    loop {
+        match download.next().await {
+            Ok(Some(data)) => all.extend(data),
+            Ok(None) => return (all, None),
+            Err(error) => return (all, Some(error)),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_ends_too_early_does_not_end_like_a_whole_one() {
+    let data = content(100_000);
+    for (stated, has) in [
+        (100_001, 100_000),
+        (u64::MAX, 100_000),
+        (4096, 2),
+        (1, 0),
+        // Just at the end of a part.
+        (600_000, 261_120),
+    ] {
+        let data = content(has);
+        let session = connect(Disk::new([("/sys/a", file(&data))]), states(stated)).await;
+        let mut download = session.files.get(b"/sys/a", 0, None).await.unwrap();
+        let (found, end) = all_of(&mut download).await;
+        let short = FileError::Short {
+            stated,
+            arrived: has as u64,
+        };
+        assert!(found == data, "{stated}");
+        assert_eq!(end, Some(short.clone()));
+        // It stays so.
+        assert_eq!(download.next().await, Err(short));
+        assert_eq!(download.position(), has as u64);
+        session.is_clean().await;
+    }
+
+    // And one that is cut while it is read.
+    let mut reads = 0;
+    let session = connect(
+        Disk::new([("/srv/log", file(&data))]),
+        Manner {
+            fault: Box::new(move |seen, disk| {
+                reads += usize::from(seen.kind == READ);
+                if reads == 2
+                    && let Some(Node::File { data: here, .. }) =
+                        disk.nodes.get_mut(&b"/srv/log"[..])
+                {
+                    here.truncate(40_000);
+                }
+                Act::AsItShould
+            }),
+            ..Manner::plain()
+        },
+    )
+    .await;
+    let mut download = session.files.get(b"/srv/log", 0, None).await.unwrap();
+    let (found, end) = all_of(&mut download).await;
+    assert!(found == data[..40_000]);
+    let short = FileError::Short {
+        stated: 100_000,
+        arrived: 40_000,
+    };
+    assert_eq!(end, Some(short));
+    session.is_clean().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -254,8 +324,14 @@ async fn only_files_are_opened() {
     for path in [&b"/srv/pipe"[..], b"/srv/link", b"/srv"] {
         let got = session.files.get(path, 0, None).await;
         assert_eq!(got.err(), Some(FileError::NotAFile));
-        let put = session.files.put(path, 5).await;
-        assert_eq!(put.err(), Some(FileError::NotAFile));
+        let partial = Partial {
+            offset: 1,
+            sent: u64::MAX,
+            owner: Some((1000, 100)),
+            modified: Some(0),
+        };
+        let put = session.files.put(path, Some(partial)).await;
+        assert_eq!(put.err(), Some(FileError::Changed));
     }
     let gone = session.files.get(b"/srv/none", 0, None).await;
     assert_eq!(gone.err(), Some(FileError::NotFound));
@@ -266,7 +342,7 @@ async fn only_files_are_opened() {
 async fn an_upload_is_private_until_it_is_whole() {
     let data = content(2_000_000);
     let session = connect(Disk::new([]), shuffled(5)).await;
-    let mut upload = session.files.put(b"/srv/a", 0).await.unwrap();
+    let mut upload = session.files.put(b"/srv/a", None).await.unwrap();
     assert_eq!(upload.piece(), 261_120);
     upload.write(&data[..1_500_000]).await.unwrap();
     assert_eq!(upload.position(), 1_500_000);
@@ -274,12 +350,13 @@ async fn an_upload_is_private_until_it_is_whole() {
     assert_eq!(session.disk().mode("/srv/a"), 0o600);
     upload.write(&data[1_500_000..]).await.unwrap();
     assert!(upload.arrived() >= 1_044_480, "{}", upload.arrived());
-    let finished = upload.finish(Some(0o100_755)).await;
+    let finished = upload.finish(Some(0o100_755), Some(1_234_567_890)).await;
     assert_eq!(
         finished,
         Ok(Finished {
             length: 2_000_000,
             mode_refused: false,
+            modified_refused: false,
         })
     );
     assert_eq!(upload.arrived(), 2_000_000);
@@ -287,30 +364,38 @@ async fn an_upload_is_private_until_it_is_whole() {
         let disk = session.disk();
         assert!(disk.data("/srv/a") == data);
         assert_eq!(disk.mode("/srv/a"), 0o755);
-        // The rights, the flush and the close, in this order, after the last byte.
+        // No write came after it.
+        assert_eq!(disk.modified("/srv/a"), 1_234_567_890);
+        // The rights, the time, the flush and the close, in this order, after the last byte.
         let end: Vec<u8> = disk
             .seen
             .iter()
             .rev()
-            .take(4)
+            .take(5)
             .map(|seen| seen.kind)
             .collect();
-        assert_eq!(end, [CLOSE, EXTENDED, FSETSTAT, WRITE]);
+        assert_eq!(end, [CLOSE, EXTENDED, FSETSTAT, FSETSTAT, WRITE]);
     }
     session.is_clean().await;
     // Finished is finished.
     assert_eq!(upload.write(b"x").await, Err(FileError::Ended));
-    assert_eq!(upload.finish(None).await, Err(FileError::Ended));
+    assert_eq!(upload.finish(None, None).await, Err(FileError::Ended));
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_upload_replaces_nothing() {
     let session = connect(Disk::new([("/srv/a", file(b"old"))]), Manner::default()).await;
-    let there = session.files.put(b"/srv/a", 0).await;
+    let there = session.files.put(b"/srv/a", None).await;
     assert_eq!(there.err(), Some(FileError::Exists));
-    let nowhere = session.files.put(b"/srv/none", 7).await;
-    assert_eq!(nowhere.err(), Some(FileError::NotFound));
+    // A link that leads nowhere is a name that is taken too.
+    session
+        .disk()
+        .nodes
+        .insert(b"/srv/l".to_vec(), Node::Link(b"/home/deploy/new".to_vec()));
+    let through = session.files.put(b"/srv/l", None).await;
+    assert_eq!(through.err(), Some(FileError::Exists));
     assert_eq!(session.disk().data("/srv/a"), b"old");
+    assert!(!session.disk().has("/home/deploy/new"));
     session.is_clean().await;
 }
 
@@ -321,13 +406,20 @@ async fn an_upload_goes_on_over_what_has_holes() {
     let mut partial = data[..20_000].to_vec();
     partial.resize(60_000, 0);
     let session = connect(Disk::new([("/srv/a", file(&partial))]), Manner::default()).await;
-    let mut upload = session.files.put(b"/srv/a", 20_000).await.unwrap();
+    let partial = Partial {
+        offset: 20_000,
+        sent: 60_000,
+        owner: Some((1000, 100)),
+        modified: Some(1_700_000_000),
+    };
+    let mut upload = session.files.put(b"/srv/a", Some(partial)).await.unwrap();
+    assert_eq!((upload.position(), upload.arrived()), (20_000, 20_000));
     upload.write(&data[20_000..]).await.unwrap();
-    let finished = upload.finish(None).await.unwrap();
+    // It is cut, and only then it gets its time.
+    let finished = upload.finish(None, Some(77)).await.unwrap();
     assert_eq!(finished.length, 50_000);
+    assert_eq!(session.disk().modified("/srv/a"), 77);
     assert!(session.disk().data("/srv/a") == data);
-    let short = session.files.put(b"/srv/a", 50_001).await;
-    assert_eq!(short.err(), Some(FileError::Changed));
     session.is_clean().await;
 }
 
@@ -336,14 +428,17 @@ async fn refused_rights_are_told_and_are_no_error() {
     let session = connect(
         Disk::new([]),
         Manner::with_fault(|seen, _| match seen.kind {
-            FSETSTAT => Act::Refuse(status::PERMISSION_DENIED),
+            FSETSTAT | SETSTAT => Act::Refuse(status::PERMISSION_DENIED),
+            EXTENDED if seen.name == LSETSTAT.as_bytes() => Act::Refuse(status::PERMISSION_DENIED),
             _ => Act::AsItShould,
         }),
     )
     .await;
-    let mut upload = session.files.put(b"/srv/a", 0).await.unwrap();
+    let mut upload = session.files.put(b"/srv/a", None).await.unwrap();
     upload.write(b"abc").await.unwrap();
-    assert!(upload.finish(Some(0o644)).await.unwrap().mode_refused);
+    let finished = upload.finish(Some(0o644), None).await.unwrap();
+    // What was not asked for was not refused.
+    assert!(finished.mode_refused && !finished.modified_refused);
     assert_eq!(session.disk().mode("/srv/a"), 0o600);
     session.is_clean().await;
 }
@@ -360,10 +455,10 @@ async fn a_full_disk_is_called_one() {
             Manner::plain()
         };
         let session = connect(disk, manner).await;
-        let mut upload = session.files.put(b"/srv/a", 0).await.unwrap();
+        let mut upload = session.files.put(b"/srv/a", None).await.unwrap();
         let mut written = write_all(&mut upload, &data).await;
         if written.is_ok() {
-            written = upload.finish(None).await.map(|_| ());
+            written = upload.finish(None, None).await.map(|_| ());
         }
         assert_eq!(written, Err(expected.clone()));
         // Up to here the server has everything.
@@ -402,10 +497,10 @@ async fn a_failed_part_leaves_no_gap_in_what_arrived() {
         },
     )
     .await;
-    let mut upload = session.files.put(b"/srv/a", 0).await.unwrap();
+    let mut upload = session.files.put(b"/srv/a", None).await.unwrap();
     let mut written = write_all(&mut upload, &data).await;
     if written.is_ok() {
-        written = upload.finish(None).await.map(|_| ());
+        written = upload.finish(None, None).await.map(|_| ());
     }
     assert_eq!(written, Err(failure()));
     assert_eq!(upload.arrived(), 60_000);
@@ -421,7 +516,7 @@ async fn two_transfers_run_and_the_third_waits() {
     .await;
     let files = &session.files;
     let first = files.get(b"/srv/a", 0, None).await.unwrap();
-    let _second = files.put(b"/srv/c", 0).await.unwrap();
+    let _second = files.put(b"/srv/c", None).await.unwrap();
     let wait = Duration::from_secs(5);
     let third = tokio::time::timeout(wait, files.get(b"/srv/b", 0, None)).await;
     assert!(third.is_err());

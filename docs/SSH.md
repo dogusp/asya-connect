@@ -185,6 +185,7 @@ pub enum ReceivedExtra { Nothing, Secret(ReceivedSecret), File(File) }
   itself bounds what it sends: bytes of a paste wait for `Pasted`, files go through handles, at most 64 connections are on their way.
   From the worker: `core/session.rs` reads nothing while nobody takes its events, as today.
 - A secret beside a message has at least one byte. A missing one is a mistake and is never read as an empty secret. Only where the message itself gives the length (`SecretOf`) does 0 mean that nothing comes.
+- A key or a signature of no bytes is refused in every message; that there is none is said with `None`.
 - The SSH side's decoder refuses trailing bytes. A message that decodes but breaks a rule of this document ends the session as `ProtocolViolation`.
 
 ### 3.2 `crates/ssh-wire`: every message
@@ -995,9 +996,10 @@ pub enum FileCommand {
     Set { job: JobId, path: RemotePath, follow: bool, mode: Option<u32>, modified: Option<u32> },
     /// From the server into the File it carries, beginning at `offset`.
     Get { job: JobId, path: RemotePath, offset: u64, expected: Option<Mark> },
-    /// From the File it carries into a new file, or on into what an earlier one left. A new one is made 0600; `mode` is the
-    /// final one, set (`FSETSTAT`) after the last byte and before the close. Its failure is `Done`'s `mode_refused`.
-    Put { job: JobId, path: RemotePath, partial: Option<Partial>, mode: u32 },
+    /// From the File it carries into a new file, or on into what an earlier one left. A new one is made 0600; `mode` and
+    /// `modified` are the final ones, set by the open file (`FSETSTAT`) after the last byte and before the close. `Done` says with
+    /// `mode_refused` and `modified_refused` what the server did not take.
+    Put { job: JobId, path: RemotePath, partial: Option<Partial>, mode: u32, modified: Option<u32> },
     Stop { job: JobId },
 }
 pub enum FileEvent {
@@ -1006,7 +1008,7 @@ pub enum FileEvent {
     Page { job: JobId, entries: BoundedVec<RemoteEntry, 256>, last: bool },
     Found { job: JobId, entry: RemoteEntry }, RealPath { job: JobId, path: RemotePath },
     Progress { job: JobId, bytes: u64 },                      // all before it has arrived, without a gap; 4 a second at most
-    Done { job: JobId, bytes: u64, mode_refused: bool, left_behind: Option<RemotePath> },      // left_behind: the replaced file, if it could not be removed; the local file is flushed and closed by now
+    Done { job: JobId, bytes: u64, mode_refused: bool, modified_refused: bool, left_behind: Option<RemotePath> },      // left_behind: the replaced file, if it could not be removed; the local file is flushed and closed by now
     Trouble { job: JobId, what: FileFailure, bytes: u64, partial: Option<Partial> },
 }
 /// What an upload left: `offset` bytes arrived without a gap, `sent` were on their way; offset > 0 and sent >= offset.
@@ -1023,7 +1025,8 @@ pub enum FileFailure { NotFound, Denied, Exists, NoSpace, NotSupported, Changed,
 ```
 
 Version 3 follows links when it opens a file and has no flag against it. So an upload goes on only in a file that `LSTAT` shows as a regular one with the remembered owner, a possible size and a possible time, and that `FSTAT` on the open handle shows as
-the same. Nothing is written before. Every difference is `Changed`. `Set` follows a link only with `follow`, for a link the user chose as one. The three steps of a replacement follow no link, but have only names.
+the same. Nothing is written before. Every difference is `Changed`. `Set` follows a link only with `follow`, for a link the user chose as one. Without it, `lsetstat@openssh.com` is used where the server has it (OpenSSH since 8.0). Where it is missing, or fails without a reason (old C libraries can't change rights that way), the thing is looked at
+again and `SETSTAT` is used. Rights and time of an upload go by the open file, the time after everything that changes it. What a server refuses there is tried by the path once the file is closed, without following a link and only on a regular file of the same length and owner. The three steps of a replacement follow no link, but have only names.
 
 ```rust
 // crates/sftp: no russh, no tokio runtime of its own
@@ -1117,7 +1120,7 @@ In the list every name is shown with `terminal_wire::text::plain`, and everythin
     tool that does not write in place.
   - If the server refuses to set it, the file stays 0600 and the line says "Only deploy can read it: web-01 didn't let its permissions be set."
 - **Download**: 9.2. What the server says of the size is only for the progress line: the file is read to its end, and stops with an error at 16 TiB or at ten times the stated size and 1 GiB more, whichever comes first. The worker stops there, and the main process looks itself (9.2).
-- **Times** are kept both ways, in whole seconds (version 3 has no finer ones; 1970 to 2106).
+- **Times** are kept both ways, in whole seconds (version 3 has no finer ones; 1970 to 2106). If the server does not take the time of an upload, the file keeps the time its last byte came. That is no error.
 - **A folder is asked about before it is downloaded**: "**Download releases?**" · "214 files, 1.2 GB, into Downloads." (counted for 2 s at most, then "more than 4,000 files") · check box "Keep permissions", off, "Files you can run there can be run here, by you alone." · Cancel · **Download** (focus). On Windows without the check box. An upload of a folder isn't asked about.
 - **Trees**: the main process lists folder by folder and makes the folders. On the server: 0700 first, and the local folder's mode & 0777 (Windows: 0755) when everything in it is there; one that was there before keeps its own. Here: as the files, 0700 while they arrive, then 0777 without the umask and, for the group and others, what the server's folder gives. At most 64 deep and 1,000,000 entries; then it stops and says so. **Links inside a tree are left out**, in both directions, and counted: "3 links were left out". A link chosen by itself is followed. Devices, pipes and sockets are left out.
   After an error in one file the others go on, and the end says "211 of 214 files arrived" with the three and **Try again**.

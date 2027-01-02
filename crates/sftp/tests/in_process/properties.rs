@@ -61,9 +61,9 @@ proptest! {
             let found = read_to_end(&mut download).await;
             assert!(found.as_deref() == Ok(&data[offset..]));
 
-            let mut upload = session.files.put(b"/srv/b", 0).await.unwrap();
+            let mut upload = session.files.put(b"/srv/b", None).await.unwrap();
             write_all(&mut upload, &data).await.unwrap();
-            let _ = upload.finish(Some(0o640)).await.unwrap();
+            let _ = upload.finish(Some(0o640), None).await.unwrap();
             assert!(session.disk().data("/srv/b") == data);
             assert!(session.disk().most_waiting <= 64);
             session.is_clean().await;
@@ -125,21 +125,25 @@ proptest! {
         block_on(async {
             let breaks = until(manner(seed, piece, usize::MAX), WRITE, last);
             let session = connect(Disk::new([]), breaks).await;
-            let mut upload = session.files.put(b"/srv/a", 0).await.unwrap();
+            let mut upload = session.files.put(b"/srv/a", None).await.unwrap();
             let mut sent = write_all(&mut upload, &data).await;
             if sent.is_ok() {
-                sent = upload.finish(None).await.map(|_| ());
+                sent = upload.finish(None, None).await.map(|_| ());
             }
             let arrived = upload.arrived() as usize;
             let node = session.disk().nodes.get(&b"/srv/a"[..]).cloned().unwrap();
             let Node::File { data: there, .. } = &node else { panic!("{node:?}") };
             assert!(there[..arrived] == data[..arrived]);
-            if sent == Err(FileError::Ended) && arrived > 0 {
+            let partial = upload.partial();
+            // There is something to go on with after a loss, and only then.
+            assert_eq!(partial.is_some(), sent.is_err() && arrived > 0);
+            if sent == Err(FileError::Ended) && let Some(partial) = partial {
+                assert_eq!(partial.offset, arrived as u64);
                 let disk = Disk::new([("/srv/a", node.clone())]);
                 let session = connect(disk, manner(seed, piece, usize::MAX)).await;
-                let mut upload = session.files.put(b"/srv/a", arrived as u64).await.unwrap();
+                let mut upload = session.files.put(b"/srv/a", Some(partial)).await.unwrap();
                 write_all(&mut upload, &data[arrived..]).await.unwrap();
-                let _ = upload.finish(None).await.unwrap();
+                let _ = upload.finish(None, None).await.unwrap();
                 assert!(session.disk().data("/srv/a") == data);
             }
         });

@@ -2134,8 +2134,10 @@ nothing in `crates/` depends on the interface toolkit).
   what the user meant to copy.
 - SFTP version 3 opens and changes files by path and follows links. In a folder of the server where somebody
   else may write, they can put a link or a hard link to a file of the user's in the place of a partial upload;
-  it is written to only if its owner, size and time are also the expected ones. Between the look and a change of
-  rights or time, a link put there is followed. A pipe put there stops the file service until its time limit.
+  it is written to only if its owner, size and time are also the expected ones. Where the
+  server lacks `lsetstat@openssh.com`, or fails with it, a link that is put there between the look and a change of
+  rights or time is followed. Where a server refuses rights and time for an open file, they go by the path, and another
+  file of the same length and owner that was put there gets them. A pipe put there stops the file service until its time limit.
 - A path in a connection file can lead to another computer without looking like it: a drive letter
   the user gave to a network folder (`Z:\…`), a mounted share (`/Volumes/…`, `/mnt/…`), or a folder
   an automounter fills when it is opened. For the first two the server is one the user chose, and the

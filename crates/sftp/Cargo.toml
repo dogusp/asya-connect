@@ -11,6 +11,8 @@ publish.workspace = true
 # No SSH and no runtime of its own (docs/SSH.md section 9.1): the client is a future over any
 # `AsyncRead + AsyncWrite`.
 [dependencies]
+# How a server's words are made plain: the one rule for it.
+asya-connect-terminal-wire = { path = "../terminal-wire" }
 thiserror.workspace = true
 # The stream's traits, the bounded queue of requests and its answers, and the time limits.
 tokio = { workspace = true, features = ["sync", "time"] }

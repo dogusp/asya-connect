@@ -72,14 +72,14 @@ async fn nothing_is_lost_when_waiting_is_given_up() {
 async fn a_dropped_upload_writes_into_no_other_file() {
     // OpenSSH's server gives the number of a closed handle to the next file.
     let session = connect(Disk::new([]), slow()).await;
-    let mut upload = session.files.put(b"/srv/a", 0).await.unwrap();
+    let mut upload = session.files.put(b"/srv/a", None).await.unwrap();
     let data = vec![1; 3_000_000];
     let write = upload.write(&data);
     assert!(timeout(Duration::from_millis(1500), write).await.is_err());
     drop(upload);
-    let mut other = session.files.put(b"/srv/b", 0).await.unwrap();
+    let mut other = session.files.put(b"/srv/b", None).await.unwrap();
     other.write(b"mine").await.unwrap();
-    let _ = other.finish(None).await.unwrap();
+    let _ = other.finish(None, None).await.unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
     session.is_clean().await;
     let disk = session.disk();

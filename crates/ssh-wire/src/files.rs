@@ -93,6 +93,9 @@ pub enum FileCommand {
         job: JobId,
         /// The thing.
         path: RemotePath,
+        /// What a link leads to. Without it a link is an error ([`FileFailure::Changed`]): somebody put
+        /// it in the place of what the user saw.
+        follow: bool,
         /// Its new rights.
         mode: Option<u32>,
         /// Its new time, in seconds since 1970.
@@ -110,19 +113,27 @@ pub enum FileCommand {
         /// same.
         expected: Option<Mark>,
     },
-    /// From the file it carries into a new file, or from `offset` into the one that is there.
+    /// From the file it carries into a new file, or on into what an earlier one left.
     ///
-    /// A new one is made with the rights 0600. `mode` is what it has in the end, set after the last
-    /// byte and before it is closed; if that fails, [`FileEvent::Done`] says so.
+    /// [`FileFailure::Changed`] says that what lies at `path` is not what the earlier one left. It is
+    /// somebody else's then: it stays as it is, and the transfer starts again with a new name.
+    ///
+    /// A new one is made with the rights 0600. `mode` and `modified` are what it has in the end, set after
+    /// the last byte and before it is closed; if that fails, [`FileEvent::Done`] says so. Nothing is to be
+    /// set by its path afterwards: where that helps, the worker did it.
     Put {
         /// Names this transfer.
         job: JobId,
         /// The server's file.
         path: RemotePath,
-        /// Where to begin, in both files.
-        offset: u64,
+        /// What the earlier one left ([`FileEvent::Trouble`]); both files go on at its `offset`. `None`
+        /// makes a new file, from the beginning.
+        partial: Option<Partial>,
         /// The rights it has in the end.
         mode: u32,
+        /// The time of its last change it has in the end, in seconds since 1970. `None` leaves it at when
+        /// the last byte came.
+        modified: Option<u32>,
     },
     /// Stop this job.
     Stop {
@@ -189,6 +200,8 @@ pub enum FileEvent {
         bytes: u64,
         /// The file arrived, and the server did not take its rights.
         mode_refused: bool,
+        /// The same for the time of its last change.
+        modified_refused: bool,
         /// Where the file that was replaced lies now, if it could not be removed.
         left_behind: Option<RemotePath>,
     },
@@ -200,6 +213,9 @@ pub enum FileEvent {
         what: FileFailure,
         /// Everything before this has arrived, without a gap.
         bytes: u64,
+        /// What an upload left on the server and can go on with. `None` if there is nothing like that,
+        /// and for everything else.
+        partial: Option<Partial>,
     },
 }
 
@@ -310,6 +326,20 @@ pub struct Mark {
     pub modified: Option<u32>,
 }
 
+/// What an upload that did not end left on the server: how far it is good, and how to know it again.
+/// Only the worker makes one; the main process gives it back as it came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Partial {
+    /// The server has everything before this, without a gap. Never 0.
+    pub offset: u64,
+    /// It can have no more than this, never less than `offset`.
+    pub sent: u64,
+    /// The numbers of its owner and its group.
+    pub owner: Option<(u32, u32)>,
+    /// A time at which it was there already, in seconds since 1970 by the server's clock.
+    pub modified: Option<u32>,
+}
+
 /// Why something with a file failed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileFailure {
@@ -355,6 +385,15 @@ pub enum FileFailure {
     Displaced {
         /// Where the old one is now.
         at: RemotePath,
+    },
+    /// The server's file ended before the size the server stated. Everything it gave is in the local
+    /// file, which is flushed and closed. A file of a system that only seems to have a size (`/sys`) ends
+    /// so always; any other one was cut meanwhile.
+    Short {
+        /// The size it stated.
+        stated: u64,
+        /// Where the file ended.
+        arrived: u64,
     },
 }
 
@@ -403,8 +442,18 @@ impl FileCommand {
             | FileCommand::Real { path, .. }
             | FileCommand::Remove { path, .. }
             | FileCommand::Get { path, .. } => check_path(path),
-            FileCommand::MakeFolder { path, mode, .. } | FileCommand::Put { path, mode, .. } => {
+            FileCommand::MakeFolder { path, mode, .. } => {
                 check_mode(*mode)?;
+                check_path(path)
+            }
+            FileCommand::Put {
+                path,
+                partial,
+                mode,
+                ..
+            } => {
+                check_mode(*mode)?;
+                check_partial(partial.as_ref())?;
                 check_path(path)
             }
             FileCommand::Set { path, mode, .. } => {
@@ -501,10 +550,36 @@ impl FileEvent {
             FileEvent::RealPath { path, .. } => check_path(path),
             FileEvent::Failed { .. } | FileEvent::Progress { .. } => Ok(()),
             FileEvent::Done { left_behind, .. } => left_behind.as_ref().map_or(Ok(()), check_path),
-            FileEvent::Trouble { what, .. } => match what {
-                FileFailure::Displaced { at } => check_path(at),
-                _ => Ok(()),
-            },
+            FileEvent::Trouble { what, partial, .. } => {
+                check_partial(partial.as_ref())?;
+                what.check()
+            }
+        }
+    }
+}
+
+impl FileFailure {
+    pub(crate) fn check(&self) -> Result<(), WireError> {
+        match self {
+            FileFailure::Displaced { at } => check_path(at),
+            FileFailure::Short { stated, arrived } => {
+                require(arrived < stated, "a file that is short and is not")
+            }
+            FileFailure::NotFound
+            | FileFailure::Denied
+            | FileFailure::Exists
+            | FileFailure::NoSpace
+            | FileFailure::NotSupported
+            | FileFailure::Changed
+            | FileFailure::LocalDisk(_)
+            | FileFailure::Timeout
+            | FileFailure::Lost
+            | FileFailure::Server { .. }
+            | FileFailure::NotAFile
+            | FileFailure::TooLarge { .. }
+            | FileFailure::Busy
+            | FileFailure::BadPath
+            | FileFailure::Nonsense => Ok(()),
         }
     }
 }
@@ -517,6 +592,13 @@ impl RemoteEntry {
         )?;
         self.link.as_ref().map_or(Ok(()), check_path)
     }
+}
+
+fn check_partial(partial: Option<&Partial>) -> Result<(), WireError> {
+    require(
+        partial.is_none_or(|partial| partial.offset > 0 && partial.sent >= partial.offset),
+        "a partial file with nothing in it, or with less than it has",
+    )
 }
 
 fn check_mode(mode: u32) -> Result<(), WireError> {

@@ -9,8 +9,8 @@ use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 
 /// Text that a server wrote, at most `MAX` bytes and plain: control characters are pictures of
-/// themselves, a line break among them, and characters that turn the direction of the text around are
-/// gone ([`text::plain`]).
+/// themselves, a line break among them, characters that draw nothing are U+FFFD, and characters that
+/// turn the direction of the text around are gone ([`text::plain`]).
 ///
 /// There is no other way to one than through that function, decoding included: a worker that was
 /// taken over can send anything, and what comes out here is plain all the same. Its `Debug` says how
@@ -84,6 +84,15 @@ mod tests {
         let plain = "\u{241b}[2J\u{240a}ok";
         assert_eq!(Plain::<16>::new(hostile).as_str(), plain);
         assert_eq!(decoded(hostile).unwrap().as_str(), plain);
+        // And one that would not be seen.
+        assert_eq!(
+            Plain::<16>::new("pass\u{200b}word").as_str(),
+            "pass\u{fffd}word"
+        );
+        assert_eq!(
+            decoded("pass\u{200b}word").unwrap().as_str(),
+            "pass\u{fffd}word"
+        );
     }
 
     #[test]
@@ -110,10 +119,10 @@ mod tests {
         fn what_is_plain_stays_as_it_is(
             characters in proptest::collection::vec(any::<char>(), 0..100),
         ) {
-            let text = String::from_iter(characters);
-            let once = Plain::<64>::new(&text);
+            let once = Plain::<64>::new(&String::from_iter(characters));
             prop_assert!(once.len() <= 64);
-            prop_assert!(!once.chars().any(char::is_control));
+            prop_assert!(!once.chars().any(|c| c.is_control() || text::is_bidi_control(c)));
+            prop_assert!(!once.chars().any(text::is_invisible));
             prop_assert_eq!(&Plain::<64>::new(&once), &once);
             let bytes = postcard::to_allocvec(&once).unwrap();
             prop_assert_eq!(postcard::from_bytes::<Plain<64>>(&bytes).unwrap(), once);

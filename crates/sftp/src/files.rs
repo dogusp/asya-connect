@@ -1,5 +1,6 @@
 //! What everybody but the client itself holds: one call for each thing that can be asked.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::client::{ClientLimits, Limits, ServerInfo};
 use crate::download::Download;
-use crate::entry::{Entry, Kind, LinkTo, Mark, may_be_a_file};
+use crate::entry::{Entry, Kind, LinkTo, Mark, Partial, may_be_a_file, same_file};
 use crate::error::FileError;
 use crate::handle::Handle;
 use crate::job::{Answered, Ask, Job, Reply, Waiting, Work};
@@ -55,12 +56,22 @@ pub struct Files {
 }
 
 /// How a renaming ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` says how long the path is, and not what it says.
+#[derive(Clone, PartialEq, Eq)]
 #[must_use = "a file can have been left behind"]
 pub struct Renamed {
     /// Where the file lies that was replaced, if it could not be removed: only on servers without
     /// `posix-rename@openssh.com`.
     pub left_behind: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Renamed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Renamed")
+            .field("left_behind", &self.left_behind.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 impl Files {
@@ -148,6 +159,10 @@ impl Files {
     /// `to` is moved aside, `from` takes its place, and the old one is removed; if the second step
     /// fails, the first is undone. These go on to their end also when this future is dropped.
     ///
+    /// No step follows a link at `from` or `to`: links are renamed and removed as links. But each step
+    /// has only names. Somebody else who may write in the folder can put something of their own at
+    /// `from` right before, or at the name the old file was moved to, and that is renamed or removed then.
+    ///
     /// # Errors
     ///
     /// [`FileError::Exists`] if `to` is there and is not to be replaced, or is a folder.
@@ -206,16 +221,30 @@ impl Files {
         self.ask(&request, None).await?.done()
     }
 
-    /// Changes the rights, the time of the last change, or both. Of a link what it leads to. Version 3
-    /// has the time of the last use only together with that of the last change, so both become
-    /// `modified`.
+    /// Changes the rights, the time of the last change, or both. Version 3 has the time of the last use
+    /// only together with that of the last change, so both become `modified`.
+    ///
+    /// Of a link what it leads to, if `follow` is true: for a link the user chose as one. Otherwise a
+    /// link is an error, as somebody put it where the user saw something else, and it can lead to a
+    /// file of the user's that nobody else may read. It is looked at right before.
+    ///
+    /// # A link that comes after the look
+    ///
+    /// `lsetstat@openssh.com` (OpenSSH's `PROTOCOL` section 4.7) follows none, and is used where the server
+    /// has it. What changes then is at most the time of that link. `SSH_FXP_SETSTAT` follows links, and
+    /// there is no handle to check. It is what is left for a server without the extension, and for one that
+    /// has it and fails with it without a reason: with glibc before 2.32 the system cannot change rights
+    /// without following, even those of a file (RHEL 8, Debian 11, Ubuntu 20.04). Before it the thing is
+    /// looked at again. So there a link is followed that comes just between a look and the change.
     ///
     /// # Errors
     ///
-    /// What the server says. It may have done one of the two.
+    /// [`FileError::Changed`] for a link that is not to be followed, or what the server says. It may have
+    /// done one of the two.
     pub async fn set(
         &self,
         path: &[u8],
+        follow: bool,
         mode: Option<u32>,
         modified: Option<u32>,
     ) -> Result<(), FileError> {
@@ -228,14 +257,55 @@ impl Files {
         if attributes == Attributes::default() {
             return Ok(());
         }
+        if follow {
+            return self
+                .ask(&Request::SetStat { path, attributes }, None)
+                .await?
+                .done();
+        }
+        let no_link = |found: &Attributes| !matches!(Kind::of(found), Kind::Link { .. });
+        self.set_here(path, attributes, no_link).await
+    }
+
+    /// Changes what is at `path` itself ([`Files::set`]), if `fits` says of it that it is the right thing.
+    /// It can be asked twice, and the change can be half done by then.
+    pub(crate) async fn set_here(
+        &self,
+        path: &[u8],
+        attributes: Attributes,
+        fits: impl Fn(&Attributes) -> bool + Sync,
+    ) -> Result<(), FileError> {
+        if !fits(&self.link_stat(path).await?) {
+            return Err(FileError::Changed);
+        }
+        if self.can.lsetstat {
+            let request = Request::LinkSetStat { path, attributes };
+            match self.ask(&request, None).await?.done() {
+                Err(error) if error.is_vague() || error == FileError::NotSupported => {}
+                done => return done,
+            }
+            // It fails so for a link that is there by now too.
+            if !fits(&self.link_stat(path).await?) {
+                return Err(FileError::Changed);
+            }
+        }
         self.ask(&Request::SetStat { path, attributes }, None)
             .await?
             .done()
     }
 
+    async fn link_stat(&self, path: &[u8]) -> Result<Attributes, FileError> {
+        self.ask(&Request::LinkStat { path }, None)
+            .await?
+            .attributes()
+    }
+
     /// Opens a file to be read from `offset` on. A link is followed. Waits while two transfers run.
     ///
-    /// `expected` is what the file was when an earlier part of it was read.
+    /// `expected` is what the file was when an earlier part of it was read. It is compared with the file
+    /// that is open, not with what the path leads to. Somebody else who may write in the folder can
+    /// still make one of the same size and time: then the parts do not fit together, which is no more than
+    /// they could do with the whole file.
     ///
     /// # Errors
     ///
@@ -270,41 +340,83 @@ impl Files {
 
     /// Opens a file to be written. Waits while two transfers run.
     ///
-    /// From 0 on it is a new file, made with the rights 0600: it is an error if the name is taken. From
-    /// any other `offset` it is the one that is there and has at least that length.
+    /// Without `partial` it is a new file, made with the rights 0600: it is an error if the name is taken,
+    /// by a link too. With it the upload goes on at its `offset` in the file that an earlier one left
+    /// ([`Upload::partial`]).
+    ///
+    /// # Going on, where others may write
+    ///
+    /// Version 3 follows links when it opens a file, and has no way not to (draft section 6.3 has no such
+    /// flag). In a folder where somebody else may write, such as `/tmp`, they could put a link to a file
+    /// of the user's in the place of the partial one, and it would be written over. So `path` is looked
+    /// at first without following it (`SSH_FXP_LSTAT`), and has to be a regular file with the owner, a size
+    /// and a time the partial one can have. After it was opened, the open file (`SSH_FXP_FSTAT`) has to be
+    /// the one that was looked at, in kind, size, owner and time. Nothing was written until then, and
+    /// opening alone changes nothing. Anything else is [`FileError::Changed`]: start again with a new file
+    /// of another name, and leave alone what is there.
+    ///
+    /// What is left: somebody who puts a link, or a second name (a hard link), of a file of the user's there
+    /// whose owner, size and time all are what they should be; and somebody who puts a pipe there
+    /// between the look and the opening, which stops the file service until [`FileError::Timeout`].
     ///
     /// # Errors
     ///
-    /// [`FileError::Exists`]; [`FileError::Changed`] if the file is shorter than `offset`;
-    /// [`FileError::NotAFile`]; or what the server says.
-    pub async fn put(&self, path: &[u8], offset: u64) -> Result<Upload, FileError> {
+    /// [`FileError::Exists`]; [`FileError::Changed`]; or what the server says.
+    pub async fn put(&self, path: &[u8], partial: Option<Partial>) -> Result<Upload, FileError> {
         check_path(path)?;
         let permit = self.transfer().await?;
-        if offset == 0 {
-            let request = Request::Open {
-                path,
-                flags: open::WRITE | open::CREATE | open::EXCLUSIVE,
-                mode: Some(ARRIVING),
-            };
-            let opened = self.ask(&request, None).await?.handle();
-            let handle = self.or_exists(opened, path).await?;
-            return Upload::new(self.clone(), handle, 0, 0, permit);
+        if let Some(partial) = partial {
+            return self.go_on(path, partial, permit).await;
         }
-        // As in `get`: no pipe is opened.
-        let found = self.ask(&Request::Stat { path }, None).await?;
-        check_file(&found.attributes()?)?;
+        let request = Request::Open {
+            path,
+            flags: open::WRITE | open::CREATE | open::EXCLUSIVE,
+            mode: Some(ARRIVING),
+        };
+        let opened = self.ask(&request, None).await?.handle();
+        let handle = self.or_exists(opened, path).await?;
+        // Only to know it again after a loss. The file is made by now, so a failure is not told here: it
+        // would leave a file behind that nobody knows of. If the service is over, the next call says so.
+        let attributes = match self.file_stat(&handle).await {
+            Ok(reply) => reply.attributes().ok(),
+            Err(_) => None,
+        };
+        Upload::new(self.clone(), path, handle, 0, attributes, permit)
+    }
+
+    /// See [`Files::put`].
+    async fn go_on(
+        &self,
+        path: &[u8],
+        partial: Partial,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Upload, FileError> {
+        // A name that is gone is another thing by now too. And without these two requests nothing can be
+        // known again.
+        let or_changed = |error| match error {
+            FileError::NotFound | FileError::NotSupported => FileError::Changed,
+            error => error,
+        };
+        let found = self.ask(&Request::LinkStat { path }, None).await?;
+        let found = found.attributes().map_err(or_changed)?;
+        if !partial.can_be(&found) {
+            return Err(FileError::Changed);
+        }
         let request = Request::Open {
             path,
             flags: open::WRITE,
             mode: None,
         };
-        let handle = self.ask(&request, None).await?.handle()?;
-        let attributes = self.what_is_open(&handle, path).await?;
-        check_file(&attributes)?;
-        match attributes.size {
-            Some(size) if size >= offset => Upload::new(self.clone(), handle, offset, size, permit),
-            _ => Err(FileError::Changed),
+        let opened = self.ask(&request, None).await?;
+        let handle = opened.handle().map_err(or_changed)?;
+        // Never by the path, as `what_is_open` does where it must: that would be asked of a link again.
+        let opened = self.file_stat(&handle).await?;
+        let opened = opened.attributes().map_err(or_changed)?;
+        if !same_file(&found, &opened) {
+            return Err(FileError::Changed);
         }
+        let offset = partial.offset;
+        Upload::new(self.clone(), path, handle, offset, Some(opened), permit)
     }
 
     /// Asks and waits for the answer.
@@ -429,15 +541,19 @@ impl Files {
         handle: &Arc<Handle>,
         path: &[u8],
     ) -> Result<Attributes, FileError> {
-        let request = Request::FileStat {
-            handle: handle.bytes(),
-        };
-        match self.ask(&request, Some(handle)).await?.attributes() {
+        match self.file_stat(handle).await?.attributes() {
             Err(FileError::NotSupported) => {
                 self.ask(&Request::Stat { path }, None).await?.attributes()
             }
             attributes => attributes,
         }
+    }
+
+    async fn file_stat(&self, handle: &Arc<Handle>) -> Answered {
+        let request = Request::FileStat {
+            handle: handle.bytes(),
+        };
+        self.ask(&request, Some(handle)).await
     }
 
     /// Replaces a failure without a reason by [`FileError::Exists`], if something is at `path`.
@@ -516,7 +632,7 @@ impl LinkAnswers {
     /// Enters the answers; what the server does not tell stays open.
     async fn answered(mut self, entry: &mut Entry) -> Result<(), FileError> {
         entry.link = match self.link.answer().await {
-            Ok(Reply::Path(link)) => Some(link),
+            Ok(Reply::Path(link)) => Some(link.0),
             Err(FileError::Ended) => return Err(FileError::Ended),
             _ => None,
         };

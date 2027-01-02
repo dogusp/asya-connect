@@ -1,8 +1,10 @@
 //! What a server sends.
 
+use std::fmt;
+
 use super::{
-    Attributes, Contents, MAX_HANDLE, MAX_MESSAGE, MAX_NAME, MAX_PATH, VERSION, WireError, attr,
-    extension, kind, status,
+    Attributes, Contents, Length, MAX_HANDLE, MAX_MESSAGE, MAX_NAME, MAX_PATH, VERSION, WireError,
+    attr, extension, kind, status,
 };
 
 /// The least an entry of a folder takes in a packet: two empty strings and no attributes.
@@ -38,7 +40,9 @@ pub enum Expects {
 }
 
 /// A server's answer, checked from end to end.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` says how long handles, paths, names, words and data are, and not what they are.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Answer<'a> {
     /// The server's first packet.
     Version(Version),
@@ -58,6 +62,24 @@ pub enum Answer<'a> {
     Limits(ServerLimits),
     /// The room on a disk.
     Room(Room),
+}
+
+impl fmt::Debug for Answer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Answer::Version(version) => f.debug_tuple("Version").field(version).finish(),
+            Answer::Status(status) => f.debug_tuple("Status").field(status).finish(),
+            Answer::Handle(handle) => f.debug_tuple("Handle").field(&Length(handle)).finish(),
+            Answer::Data(data) => f.debug_tuple("Data").field(data).finish(),
+            Answer::Items(items) => f.debug_tuple("Items").field(items).finish(),
+            Answer::Path(path) => f.debug_tuple("Path").field(&Length(path)).finish(),
+            Answer::Attributes(attributes) => {
+                f.debug_tuple("Attributes").field(attributes).finish()
+            }
+            Answer::Limits(limits) => f.debug_tuple("Limits").field(limits).finish(),
+            Answer::Room(room) => f.debug_tuple("Room").field(room).finish(),
+        }
+    }
 }
 
 /// The server's first packet.
@@ -83,15 +105,29 @@ pub struct Extensions {
     pub statvfs: bool,
     /// The same, by an open file (`fstatvfs@openssh.com`, 2).
     pub fstatvfs: bool,
+    /// Change a thing without following a link (`lsetstat@openssh.com`, 1).
+    pub lsetstat: bool,
 }
 
 /// How a request ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` says how long the server's words are, and not what they say.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Status<'a> {
     /// A number of [`status`].
     pub code: u32,
-    /// The server's words, [`MAX_MESSAGE`] bytes of them at most; should be UTF-8 and need not be.
+    /// The server's words as they came, [`MAX_MESSAGE`] bytes of them at most; should be UTF-8 and need
+    /// not be. [`ServerText`](crate::ServerText) makes them fit to be shown.
     pub message: &'a [u8],
+}
+
+impl fmt::Debug for Status<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Status")
+            .field("code", &self.code)
+            .field("message", &Length(self.message))
+            .finish()
+    }
 }
 
 /// What a server takes at once (`limits@openssh.com`), as it says it. 0 is "no limit of mine".
@@ -125,7 +161,9 @@ impl Room {
 
 /// An entry of a folder. What the server writes of it for people (`longname`) is not read: clients
 /// "SHOULD NOT attempt to parse" it (draft section 7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` says how long its name is, and not what it says.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Item<'a> {
     /// Its name: 1 to [`MAX_NAME`] bytes without a slash or a NUL. `.` and `..` are names too.
     pub name: &'a [u8],
@@ -133,11 +171,30 @@ pub struct Item<'a> {
     pub attributes: Attributes,
 }
 
+impl fmt::Debug for Item<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Item")
+            .field("name", &Length(self.name))
+            .field("attributes", &self.attributes)
+            .finish()
+    }
+}
+
 /// The entries of a folder in one answer. They were all checked before this was given out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` says how many are left.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Items<'a> {
     left: u32,
     rest: Reader<'a>,
+}
+
+impl fmt::Debug for Items<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Items")
+            .field("left", &self.left)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Iterator for Items<'a> {
@@ -228,7 +285,7 @@ pub fn decode(packet: &[u8], expects: Expects) -> Result<Answer<'_>, WireError> 
 }
 
 /// What is left of a packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -284,6 +341,7 @@ impl<'a> Reader<'a> {
                 (extension::HARDLINK, b"1") => can.hardlink = true,
                 (extension::STATVFS, b"2") => can.statvfs = true,
                 (extension::FSTATVFS, b"2") => can.fstatvfs = true,
+                (extension::LSETSTAT, b"1") => can.lsetstat = true,
                 (extension::LIMITS, b"1") => limits = true,
                 // "MUST silently ignore any extensions whose name they do not recognize".
                 _ => {}

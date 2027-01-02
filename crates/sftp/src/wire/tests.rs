@@ -76,6 +76,20 @@ fn requests_are_written_as_the_draft_has_them() {
         ]
         .concat()
     );
+    // PROTOCOL section 4.7: the name, the path, and the attributes as in `SSH_FXP_SETSTAT`.
+    assert_eq!(
+        encoded(&Request::LinkSetStat {
+            path: b"/a",
+            attributes: Attributes::with_mode(0o600),
+        }),
+        [
+            &[0, 0, 0, 43, 200, 0, 0, 0, 7][..],
+            &string(b"lsetstat@openssh.com"),
+            &string(b"/a"),
+            &[0, 0, 0, 4, 0, 0, 1, 0x80],
+        ]
+        .concat()
+    );
 }
 
 #[test]
@@ -128,6 +142,7 @@ fn a_version_says_what_the_server_can() {
         ("fsync@openssh.com", "2"),
         ("newline@example.internal", "\r\n"),
         ("limits@openssh.com", "1"),
+        ("lsetstat@openssh.com", "1"),
     ] {
         version.extend(string(name.as_bytes()));
         version.extend(string(data.as_bytes()));
@@ -138,6 +153,7 @@ fn a_version_says_what_the_server_can() {
             can: Extensions {
                 posix_rename: true,
                 statvfs: true,
+                lsetstat: true,
                 ..Extensions::default()
             },
             limits: true,
@@ -268,6 +284,89 @@ fn what_is_in_a_file_is_not_in_debug_output() {
         !shown.contains("hunter2") && !shown.contains("104, 117"),
         "{shown}"
     );
+}
+
+/// Whether `shown` has these bytes as text or as numbers.
+fn shows(shown: &str, bytes: &str) -> bool {
+    let numbers = format!("{:?}", bytes.as_bytes());
+    shown.contains(bytes) || shown.contains(numbers.trim_matches(['[', ']']))
+}
+
+#[test]
+fn names_paths_and_handles_are_not_in_debug_output() {
+    let said = b"salaries";
+    let attributes = Attributes::with_mode(0o600);
+    let (path, handle, from, to) = (said, said, said, said);
+    let requests = [
+        Request::Open {
+            path,
+            flags: open::READ,
+            mode: None,
+        },
+        Request::Close { handle },
+        Request::Read {
+            handle,
+            offset: 1,
+            length: 2,
+        },
+        Request::Write {
+            handle,
+            offset: 1,
+            data: Contents(said),
+        },
+        Request::LinkStat { path },
+        Request::Stat { path },
+        Request::FileStat { handle },
+        Request::SetStat { path, attributes },
+        Request::FileSetStat { handle, attributes },
+        Request::OpenFolder { path },
+        Request::ReadFolder { handle },
+        Request::Remove { path },
+        Request::MakeFolder { path, mode: 0o700 },
+        Request::RemoveFolder { path },
+        Request::RealPath { path },
+        Request::Rename { from, to },
+        Request::ReadLink { path },
+        Request::PosixRename { from, to },
+        Request::LinkSetStat { path, attributes },
+        Request::Sync { handle },
+        Request::Room { handle },
+    ];
+    for request in &requests {
+        let shown = format!("{request:?} {request:#?}");
+        assert!(!shows(&shown, "salaries"), "{shown}");
+        assert!(shown.contains("8 bytes"), "{shown}");
+    }
+    assert_eq!(format!("{:?}", Request::Limits), "Limits");
+    assert_eq!(
+        format!("{:?}", Request::Rename { from, to: b"x" }),
+        "Rename { from: [8 bytes], to: [1 bytes] }"
+    );
+
+    let listed = packet(kind::NAME, &[ONE, &item(said)]);
+    for (packet, expects) in [
+        (packet(kind::HANDLE, &[&string(said)]), Expects::Handle),
+        (
+            packet(kind::DATA, &[&string(said)]),
+            Expects::Data { most: 9 },
+        ),
+        (listed.clone(), Expects::Items),
+        (listed.clone(), Expects::Path),
+        (
+            packet(kind::STATUS, &[ONE, &string(said), &string(b"")]),
+            Expects::Done,
+        ),
+    ] {
+        let answer = decode(&packet, expects).unwrap();
+        let shown = format!("{answer:?} {answer:#?}");
+        assert!(!shows(&shown, "salaries"), "{shown}");
+    }
+    let Ok(Answer::Items(mut items)) = decode(&listed, Expects::Items) else {
+        panic!("not accepted");
+    };
+    let item = items.next().unwrap();
+    let shown = format!("{item:?}");
+    assert!(!shows(&shown, "salaries") && shown.contains("[8 bytes]"));
 }
 
 /// One entry in a packet of names.

@@ -8,9 +8,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::entry::Entry;
-use crate::error::FileError;
+use crate::error::{FileError, ServerText};
 use crate::handle::{Closing, Handle};
-use crate::wire::{Answer, Attributes, Expects, Room, status};
+use crate::wire::{Answer, Attributes, Expects, OwnPath, Room, status};
 
 /// One thing for [`Client::run`](crate::Client::run) to do. Only [`Files`](crate::Files) makes them.
 pub struct Job(pub(crate) Work);
@@ -48,19 +48,19 @@ pub(crate) struct Ask {
 
 pub(crate) type Answered = Result<Reply, FileError>;
 
-/// An [`Answer`] that owns what it holds.
+/// An [`Answer`] that owns what it holds. Its `Debug` shows as little as that of an answer.
 #[derive(Debug)]
 pub(crate) enum Reply {
     Done,
     /// Anything but success.
     Status {
         code: u32,
-        text: String,
+        text: ServerText,
     },
     Handle(Arc<Handle>),
     Data(Data),
     Items(Vec<Entry>),
-    Path(Vec<u8>),
+    Path(OwnPath),
     Attributes(Attributes),
     Room(Room),
     /// What only the client itself asks for.
@@ -82,7 +82,7 @@ impl Reply {
             Answer::Status(status) if status.code == status::OK => Reply::Done,
             Answer::Status(status) => Reply::Status {
                 code: status.code,
-                text: String::from_utf8_lossy(status.message).into_owned(),
+                text: ServerText::new(status.message),
             },
             Answer::Handle(handle) => Reply::Handle(Arc::new(Handle::new(handle, closing))),
             Answer::Data(data) => Reply::Data(Data(data.0.to_vec())),
@@ -91,7 +91,7 @@ impl Reply {
                     .map(|item| Entry::new(item.name, &item.attributes))
                     .collect(),
             ),
-            Answer::Path(path) => Reply::Path(path.to_vec()),
+            Answer::Path(path) => Reply::Path(OwnPath(path.to_vec())),
             Answer::Attributes(attributes) => Reply::Attributes(attributes),
             Answer::Room(room) => Reply::Room(room),
             Answer::Version(_) | Answer::Limits(_) => Reply::Own,
@@ -114,7 +114,7 @@ impl Reply {
 
     pub(crate) fn path(self) -> Result<Vec<u8>, FileError> {
         match self {
-            Reply::Path(path) => Ok(path),
+            Reply::Path(path) => Ok(path.0),
             other => Err(other.failure()),
         }
     }

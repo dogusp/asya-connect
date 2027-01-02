@@ -11,7 +11,7 @@ use crate::error::FileError;
 use crate::files::Files;
 use crate::handle::Handle;
 use crate::job::{Reply, Waiting};
-use crate::wire::{Request, status};
+use crate::wire::{OwnPath, Request, status};
 
 /// The most entries of one page.
 const LARGEST_PAGE: usize = 1024;
@@ -22,10 +22,12 @@ const MOST_BARREN: u8 = 2;
 /// An open folder ([`Files::list`]). It holds one answer of the server at most and asks for the next only
 /// when a page needs it, so a folder without an end costs nothing that is not looked at. Dropping it
 /// closes it.
+///
+/// `Debug` says how long its path and the names in it are, and not what they say.
 #[derive(Debug)]
 pub struct Listing {
     files: Files,
-    folder: Vec<u8>,
+    folder: OwnPath,
     /// None when the server has no more; the folder is closed then.
     open: Option<(Arc<Handle>, OwnedSemaphorePermit)>,
     /// The next entries were asked for.
@@ -55,7 +57,7 @@ impl Listing {
     ) -> Self {
         Listing {
             files,
-            folder: folder.to_vec(),
+            folder: OwnPath(folder.to_vec()),
             open: Some((handle, permit)),
             asked: None,
             entries: VecDeque::new(),
@@ -82,7 +84,7 @@ impl Listing {
             return Err(error);
         }
         self.files
-            .follow_links(&self.folder, &mut self.page)
+            .follow_links(&self.folder.0, &mut self.page)
             .await?;
         Ok(Page {
             entries: mem::take(&mut self.page),

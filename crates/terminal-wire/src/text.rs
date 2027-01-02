@@ -1,6 +1,6 @@
 //! Text a server wrote, made safe to show as plain text (DESIGN principle 7, the
-//! `untrusted-remote` skill): control characters made visible, bidirectional controls removed,
-//! length bounded.
+//! `untrusted-remote` skill): control characters and characters that draw nothing made visible,
+//! bidirectional controls removed, length bounded.
 
 /// Whether `c` is a bidirectional formatting control (embeddings, overrides, isolates and the
 /// directional marks). These reorder the text around them, so a server could make a title or a
@@ -81,27 +81,56 @@ pub fn hides_where_it_stands(previous: Option<char>, c: char, next: Option<char>
 }
 
 /// `c` as something visible if it is a control character: C0 controls and DEL become their
-/// Unicode control pictures (`␛`, `␤`…), C1 controls the replacement character. Bidirectional
-/// controls become nothing. Anything else is returned as it is.
+/// Unicode control pictures (`␛`, `␤`…), C1 controls the replacement character, and so does a
+/// character that draws nothing ([`is_invisible`]). Bidirectional controls become nothing.
+/// Anything else is returned as it is, a joiner or a variation selector too: whether one hides
+/// depends on its neighbours, which [`plain`] looks at.
 pub fn visible(c: char) -> Option<char> {
     match c {
         '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32),
         '\u{7f}' => Some('\u{2421}'),
         '\u{80}'..='\u{9f}' => Some('\u{FFFD}'),
         c if is_bidi_control(c) => None,
+        c if is_invisible(c) => Some(HIDDEN),
         c => Some(c),
     }
 }
 
-/// `text` with every control character made visible ([`visible`]), cut at a character boundary
-/// to at most `max_bytes` bytes.
+/// What stands for a character that could not be seen.
+const HIDDEN: char = '\u{FFFD}';
+
+/// Whether [`visible`] can have put `c` in the place of another character. No script continues
+/// after one.
+fn is_stand_in(c: char) -> bool {
+    matches!(c, HIDDEN | '\u{2400}'..='\u{241F}' | '\u{2421}')
+}
+
+/// `text` with every character made visible that cannot be seen: controls and characters that draw
+/// nothing ([`visible`]), and joiners and variation selectors where no script and no emoji needs
+/// them ([`hides_where_it_stands`]). Cut at a character boundary to at most `max_bytes` bytes.
+///
+/// What is plain stays as it is when it is made plain again with the same bound: both sides of a
+/// worker do that.
 pub fn plain(text: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_bytes));
-    for c in text.chars().filter_map(visible) {
+    // The neighbours are those in what is shown, so that a second pass judges alike.
+    let mut previous = None;
+    let mut rest = text.chars().filter_map(visible).peekable();
+    while let Some(c) = rest.next() {
+        // One that will be cut off is no neighbour.
+        let next = rest
+            .peek()
+            .copied()
+            .filter(|next| out.len() + c.len_utf8() + next.len_utf8() <= max_bytes);
+        let joins = is_joiner(c) || is_variation_selector(c);
+        let hides = hides_where_it_stands(previous, c, next)
+            || (joins && previous.is_some_and(is_stand_in));
+        let c = if hides { HIDDEN } else { c };
         if out.len() + c.len_utf8() > max_bytes {
             break;
         }
         out.push(c);
+        previous = Some(c);
     }
     out
 }
@@ -137,10 +166,46 @@ mod tests {
 
     #[test]
     fn plain_text_is_unchanged() {
+        for text in [
+            "İstanbul: vim ~/notes 漢字 👩‍👧",
+            // A selector, a joiner after it, and a keycap.
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525} 1\u{FE0F}\u{20E3}",
+            // Persian with a non-joiner, Devanagari with a joiner.
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+            "\u{915}\u{94D}\u{200D}\u{937}",
+            // An ideographic variation sequence.
+            "\u{845B}\u{E0100}",
+        ] {
+            assert_eq!(plain(text, 100), text);
+        }
+    }
+
+    #[test]
+    fn what_draws_nothing_is_shown() {
+        for hidden in [
+            '\u{200B}',  // zero width space
+            '\u{AD}',    // soft hyphen
+            '\u{2060}',  // word joiner
+            '\u{FEFF}',  // byte order mark
+            '\u{3164}',  // Hangul filler
+            '\u{2028}',  // line separator
+            '\u{E0041}', // tag
+            '\u{200D}',  // a joiner after a Latin letter
+            '\u{FE0F}',  // and a selector there
+        ] {
+            let text = format!("report{hidden}.pdf");
+            assert_eq!(plain(&text, 100), "report\u{FFFD}.pdf", "{hidden:?}");
+        }
+        // Nothing hides behind what was made visible, nor behind what was taken away.
         assert_eq!(
-            plain("İstanbul: vim ~/notes 漢字 👩‍👧", 100),
-            "İstanbul: vim ~/notes 漢字 👩‍👧"
+            plain("a\u{200D}\u{200D}\u{200D}", 100),
+            "a\u{FFFD}\u{FFFD}\u{FFFD}"
         );
+        assert_eq!(plain("\n\u{FE0F}", 100), "\u{240A}\u{FFFD}");
+        assert_eq!(plain("a\u{202E}\u{200D}", 100), "a\u{FFFD}");
+        // A selector whose keycap is cut off would hide.
+        assert_eq!(plain("1\u{FE0F}\u{20E3}", 7), "1\u{FE0F}\u{20E3}");
+        assert_eq!(plain("1\u{FE0F}\u{20E3}", 6), "1\u{FFFD}");
     }
 
     #[test]
@@ -219,6 +284,33 @@ mod tests {
             let out = plain(&text, max);
             prop_assert!(out.len() <= max);
             prop_assert!(!out.chars().any(|c| c.is_control() || is_bidi_control(c)));
+        }
+
+        #[test]
+        fn plain_output_hides_nothing_and_stays_as_it_is(
+            characters in proptest::collection::vec(
+                prop_oneof![
+                    any::<char>(),
+                    prop::sample::select(vec![
+                        'a', '1', '#', '\n', '\u{7F}', '\u{9B}', '\u{AD}', '\u{200B}', '\u{200C}',
+                        '\u{200D}', '\u{202E}', '\u{20E3}', '\u{2420}', '\u{FE0F}', '\u{FFFD}',
+                        '\u{E0100}', '\u{E0041}', '👩', '\u{94D}',
+                    ]),
+                ],
+                0..24,
+            ),
+            max in 0usize..64,
+        ) {
+            let out = plain(&String::from_iter(characters), max);
+            prop_assert!(out.len() <= max);
+            prop_assert_eq!(plain(&out, max), out.as_str());
+            prop_assert_eq!(plain(&out, usize::MAX), out.as_str());
+            let shown: Vec<char> = out.chars().collect();
+            for (at, &c) in shown.iter().enumerate() {
+                prop_assert!(!c.is_control() && !is_bidi_control(c) && !is_invisible(c));
+                let previous = at.checked_sub(1).map(|before| shown[before]);
+                prop_assert!(!hides_where_it_stands(previous, c, shown.get(at + 1).copied()));
+            }
         }
     }
 }

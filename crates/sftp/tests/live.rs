@@ -24,7 +24,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use asya_connect_sftp::{
-    Client, ClientLimits, Download, FileError, Files, Kind, Mark, Renamed, ServerInfo, SftpError,
+    Client, ClientLimits, Download, FileError, Files, Kind, Mark, Partial, Renamed, ServerInfo,
+    SftpError,
 };
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -126,11 +127,18 @@ async fn get(files: &Files, path: &[u8]) -> Result<Vec<u8>, FileError> {
     read_to_end(&mut files.get(path, 0, None).await?).await
 }
 
+/// The time the files get that [`put`] makes.
+const THEN: u32 = 1_500_000_000;
+
 async fn put(files: &Files, path: &[u8], data: &[u8], mode: u32) {
-    let mut upload = files.put(path, 0).await.unwrap();
+    let mut upload = files.put(path, None).await.unwrap();
     upload.write(data).await.unwrap();
-    let finished = upload.finish(Some(mode)).await.unwrap();
+    let finished = upload.finish(Some(mode), Some(THEN)).await.unwrap();
     assert_eq!(finished.length, data.len() as u64);
+    assert!(!finished.modified_refused);
+    // By its handle, and closing it did not change it again.
+    let found = files.look(path, false).await.unwrap();
+    assert_eq!(found.modified, Some(THEN));
 }
 
 /// Everything that is the same on every server.
@@ -144,6 +152,7 @@ async fn everything(server: &Server) {
         let piece = if release >= (8, 5) { 261_120 } else { 32_768 };
         assert_eq!((info.limits.read, info.limits.write), (piece, piece));
         assert!(info.can.posix_rename && info.can.fsync && info.can.fstatvfs);
+        assert_eq!(info.can.lsetstat, release >= (8, 0));
     }
     assert!(files.real_path(b".").await.unwrap().starts_with(b"/"));
 
@@ -174,11 +183,21 @@ async fn content_goes_and_comes(server: &Server, files: &Files) {
     assert_eq!(gone.err(), Some(FileError::NotFound));
 
     put(files, &path, b"first", 0o644).await;
-    let taken = files.put(&path, 0).await;
+    let taken = files.put(&path, None).await;
     assert_eq!(taken.err(), Some(FileError::Exists));
-    files.set(&path, None, Some(1_600_000_000)).await.unwrap();
+    files
+        .set(&path, false, None, Some(1_600_000_000))
+        .await
+        .unwrap();
     let found = files.look(&path, true).await.unwrap();
     assert_eq!(found.modified, Some(1_600_000_000));
+    // Rights too, which is where `lsetstat@openssh.com` fails on some systems.
+    if cfg!(unix) {
+        files.set(&path, false, Some(0o604), None).await.unwrap();
+        let found = files.look(&path, false).await.unwrap();
+        assert_eq!(found.mode.map(|mode| mode & 0o777), Some(0o604));
+        assert_eq!(found.modified, Some(1_600_000_000));
+    }
     files.remove(&path, false).await.unwrap();
 }
 
@@ -256,22 +275,38 @@ async fn a_lost_transfer_goes_on(server: &Server) {
     let path = server.path("large");
 
     let mut session = server.connect().await;
-    let mut upload = session.files.put(&path, 0).await.unwrap();
+    let mut upload = session.files.put(&path, None).await.unwrap();
     upload.write(&data[..10_000_000]).await.unwrap();
     session.child.kill().await.unwrap();
     let mut lost = upload.write(&data[10_000_000..]).await;
     if lost.is_ok() {
-        lost = upload.finish(None).await.map(|_| ());
+        lost = upload.finish(None, None).await.map(|_| ());
     }
     assert_eq!(lost, Err(FileError::Ended));
     let arrived = upload.arrived();
     assert!(arrived > 0 && arrived < 20_000_000);
+    let partial = upload.partial().expect("the server says what a file is");
+    assert_eq!(partial.offset, arrived);
 
     let mut session = server.connect().await;
-    let mut upload = session.files.put(&path, arrived).await.unwrap();
+    // Another owner's, or an older one.
+    for other in [
+        Partial {
+            owner: partial.owner.map(|(user, group)| (user ^ 1, group)),
+            ..partial
+        },
+        Partial {
+            modified: partial.modified.map(|time| time + 1_000_000),
+            ..partial
+        },
+    ] {
+        let refused = session.files.put(&path, Some(other)).await;
+        assert_eq!(refused.err(), Some(FileError::Changed));
+    }
+    let mut upload = session.files.put(&path, Some(partial)).await.unwrap();
     let rest = &data[usize::try_from(arrived).unwrap()..];
     upload.write(rest).await.unwrap();
-    let finished = upload.finish(Some(0o644)).await.unwrap();
+    let finished = upload.finish(Some(0o644), None).await.unwrap();
     assert_eq!(finished.length, 20_000_000);
 
     let mut download = session.files.get(&path, 0, None).await.unwrap();
@@ -297,7 +332,11 @@ async fn a_lost_transfer_goes_on(server: &Server) {
     drop(download);
 
     // Another file by now.
-    session.files.set(&path, None, Some(5)).await.unwrap();
+    session
+        .files
+        .set(&path, false, None, Some(5))
+        .await
+        .unwrap();
     let changed = session.files.get(&path, position, mark).await;
     assert_eq!(changed.err(), Some(FileError::Changed));
     session.files.remove(&path, false).await.unwrap();
@@ -310,7 +349,7 @@ async fn without_writing(server: &Server) {
     let files = &session.files;
     let path = server.path("denied");
     assert_eq!(
-        files.put(&path, 0).await.err(),
+        files.put(&path, None).await.err(),
         Some(FileError::Denied),
         "writing"
     );
@@ -371,6 +410,24 @@ async fn special_files(server: &Server, folder: &str) {
     assert_eq!(get(files, &path("pipe")).await, Err(FileError::NotAFile));
     assert_eq!(get(files, &path("folder")).await, Err(FileError::NotAFile));
     assert_eq!(get(files, &path("closed")).await, Err(FileError::Denied));
+    // A link in the place of a partial file, which would be the right one by everything else.
+    let hello = files.look(&path("to-file"), true).await.unwrap();
+    let partial = Partial {
+        offset: 1,
+        sent: 5,
+        owner: hello.uid.zip(hello.gid),
+        modified: hello.modified,
+    };
+    let through = files.put(&path("to-file"), Some(partial)).await;
+    assert_eq!(through.err(), Some(FileError::Changed));
+    let through = files.put(&path("to-nowhere"), None).await;
+    assert_eq!(through.err(), Some(FileError::Exists));
+    for (mode, modified) in [(None, Some(5)), (Some(0o666), None)] {
+        let changed = files.set(&path("to-file"), false, mode, modified).await;
+        assert_eq!(changed, Err(FileError::Changed));
+    }
+    let after = files.look(&path("to-file"), true).await;
+    assert_eq!(after, Ok(hello));
     drop(listing);
     session.finish().await;
 }
@@ -424,6 +481,19 @@ async fn this_systems_own_server() {
         std::fs::write(folder.path().join("down"), &data).unwrap();
         assert!(get(&session.files, &server.path("down")).await.unwrap() == data);
         session.finish().await;
+
+        // A file that says it has a page and has a few digits.
+        #[cfg(target_os = "linux")]
+        {
+            let session = server.connect().await;
+            let short = get(&session.files, b"/sys/kernel/uevent_seqnum").await;
+            assert!(
+                matches!(short, Err(FileError::Short { stated, arrived })
+                    if arrived > 0 && arrived < stated),
+                "{short:?}"
+            );
+            session.finish().await;
+        }
 
         #[cfg(unix)]
         {
@@ -513,10 +583,10 @@ async fn a_small_disk_is_full(server: &Server) {
     let session = server.connect().await;
     let files = &session.files;
     let path = b"/small/a";
-    let mut upload = files.put(path, 0).await.unwrap();
+    let mut upload = files.put(path, None).await.unwrap();
     let mut written = upload.write(&content(3_000_000)).await;
     if written.is_ok() {
-        written = upload.finish(None).await.map(|_| ());
+        written = upload.finish(None, None).await.map(|_| ());
     }
     assert_eq!(written, Err(FileError::NoSpace));
     assert!(upload.arrived() > 0 && upload.arrived() <= 1024 * 1024);

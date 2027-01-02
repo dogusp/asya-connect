@@ -4,17 +4,28 @@
 //! is sent after the handle was closed, which would be worse than a fault of form (draft section 6):
 //! OpenSSH's server gives the number to the next file, and a write that came late would land there.
 
+use std::fmt;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Waker};
 
+use crate::wire::Length;
+
 /// An open file or folder on the server. Dropping the last owner has it closed.
-#[derive(Debug)]
 pub(crate) struct Handle {
     bytes: Vec<u8>,
     closed: AtomicBool,
     closing: Arc<Closing>,
+}
+
+impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle")
+            .field("bytes", &Length(&self.bytes))
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Handle {
@@ -46,10 +57,10 @@ impl Drop for Handle {
 
 /// Handles nobody uses any more, for the client to close. There are never more than the server gave, and
 /// it gives one only for a request.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Closing(Mutex<Left>);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Left {
     handles: Vec<Vec<u8>>,
     waker: Option<Waker>,

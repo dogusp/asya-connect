@@ -13,7 +13,7 @@ Every server the user connects to, and every file they import, may be written by
   queries that echo input, hyperlinks (OSC 8) shown with their real target and opened only on a
   click.
 - **Banners and messages** (SSH banners, error strings, RDP server messages) are shown as plain
-  text, with control characters made visible, never as rich text.
+  text, with control characters and characters that draw nothing made visible, never as rich text.
 - **Clipboard sync** (RDP, VNC) is per connection and can be turned off; files over the clipboard
   are never opened by themselves.
 - **File transfer** (SFTP, RDP drive redirection): remote names cannot escape the target folder

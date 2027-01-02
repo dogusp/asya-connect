@@ -109,6 +109,7 @@ mod extension {
     pub(super) const HARDLINK: &[u8] = b"hardlink@openssh.com";
     pub(super) const FSYNC: &[u8] = b"fsync@openssh.com";
     pub(super) const LIMITS: &[u8] = b"limits@openssh.com";
+    pub(super) const LSETSTAT: &[u8] = b"lsetstat@openssh.com";
 }
 
 /// What is wrong with what a server sent. Each ends the file service. None quotes it.
@@ -161,6 +162,25 @@ pub struct Contents<'a>(
 impl fmt::Debug for Contents<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Contents({} bytes)", self.0.len())
+    }
+}
+
+/// A name, a path or a handle for `Debug`: how long it is, and not what it says. A handle counts too, as
+/// a server may make it out of the path.
+pub(crate) struct Length<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Debug for Length<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} bytes]", self.0.len())
+    }
+}
+
+/// A path that is kept, and that no `Debug` shows.
+pub(crate) struct OwnPath(pub(crate) Vec<u8>);
+
+impl fmt::Debug for OwnPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&Length(&self.0), f)
     }
 }
 

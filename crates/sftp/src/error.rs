@@ -1,8 +1,10 @@
 //! What can go wrong: with the file service as a whole, and with one thing asked of it.
 
-use std::io;
+use std::{fmt, io};
 
-use crate::wire::{WireError, status};
+use asya_connect_terminal_wire::text::plain;
+
+use crate::wire::{Length, MAX_MESSAGE, WireError, status};
 
 /// Why the file service is over. Nothing more can be asked of it; the rest of the SSH connection goes
 /// on.
@@ -37,11 +39,46 @@ pub enum SftpError {
     Unneeded,
 }
 
+/// What a server said in words, plain: control characters and what draws nothing are made visible,
+/// characters that turn the direction of text around are gone
+/// ([`plain`]), and it has [`MAX_MESSAGE`] bytes at most.
+///
+/// There is no other way to one than through that function. Its `Debug` says how long it is and not what
+/// it says.
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
+pub struct ServerText(String);
+
+impl ServerText {
+    /// `words` made plain. What is not UTF-8 in them becomes U+FFFD.
+    pub fn new(words: &[u8]) -> Self {
+        ServerText(plain(&String::from_utf8_lossy(words), MAX_MESSAGE))
+    }
+
+    /// The words, to be shown as plain text and as the server's.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for ServerText {
+    fn from(words: &str) -> Self {
+        Self::new(words.as_bytes())
+    }
+}
+
+impl fmt::Debug for ServerText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[text of {} bytes]", self.0.len())
+    }
+}
+
 /// Why one thing asked of the file service failed.
 ///
 /// Version 3 has few numbers for what went wrong: `SSH_FX_FAILURE` stands for a name that is taken and
 /// for a full disk alike (draft section 7). Where it matters the client looks again and says which.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+///
+/// Neither `Debug` nor `Display` shows a server's words or a path.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileError {
     /// It is not there.
     #[error("it is not there")]
@@ -58,9 +95,22 @@ pub enum FileError {
     /// The server cannot do this.
     #[error("the server cannot do this")]
     NotSupported,
-    /// The server's file is not the one the transfer began with.
-    #[error("the file is no longer the one the transfer began with")]
+    /// What lies there is not what was there before: another file than the one a transfer began with, or
+    /// a link where there was none. Whoever asked starts again. For an upload
+    /// ([`Files::put`](crate::Files::put)) that is with a new name, and what lies there is left alone:
+    /// it is somebody else's.
+    #[error("it is no longer what was there before")]
     Changed,
+    /// A file ended before the size the server stated when it was opened. Everything it gave was given
+    /// out. Either it was cut meanwhile, or it lies in a file system that only makes sizes up, as Linux'
+    /// `/sys` does: then there is no more.
+    #[error("the file ended after {arrived} of {stated} bytes")]
+    Short {
+        /// The size the server stated.
+        stated: u64,
+        /// Where the file ended.
+        arrived: u64,
+    },
     /// It is a folder, a device, a pipe or a socket, and only the content of a file can be moved.
     #[error("it is not a file")]
     NotAFile,
@@ -99,16 +149,58 @@ pub enum FileError {
     Server {
         /// Its number (draft section 7).
         code: u32,
-        /// Its words, as they came: to be made plain before anybody sees them.
-        text: String,
+        /// Its words.
+        text: ServerText,
     },
+}
+
+impl fmt::Debug for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            FileError::NotFound => "NotFound",
+            FileError::Denied => "Denied",
+            FileError::Exists => "Exists",
+            FileError::NoSpace => "NoSpace",
+            FileError::NotSupported => "NotSupported",
+            FileError::Changed => "Changed",
+            FileError::Short { .. } => "Short",
+            FileError::NotAFile => "NotAFile",
+            FileError::TooLarge { .. } => "TooLarge",
+            FileError::BadPath => "BadPath",
+            FileError::Busy => "Busy",
+            FileError::Timeout => "Timeout",
+            FileError::Ended => "Ended",
+            FileError::Nonsense => "Nonsense",
+            FileError::Displaced { .. } => "Displaced",
+            FileError::Server { .. } => "Server",
+        };
+        // Without a field it writes the name alone.
+        let mut shown = f.debug_struct(name);
+        match self {
+            FileError::Short { stated, arrived } => {
+                shown.field("stated", stated).field("arrived", arrived);
+            }
+            FileError::TooLarge { most } => {
+                shown.field("most", most);
+            }
+            FileError::Displaced { at, why } => {
+                shown.field("at", &Length(at));
+                shown.field("why", why);
+            }
+            FileError::Server { code, text } => {
+                shown.field("code", code).field("text", text);
+            }
+            _ => {}
+        }
+        shown.finish()
+    }
 }
 
 impl FileError {
     /// What a status other than success says. Numbers over 8 belong to later versions
     /// (draft-ietf-secsh-filexfer-13 section 9.1); servers that speak those send some of them in
     /// version 3 too.
-    pub(crate) fn from_status(code: u32, text: String) -> Self {
+    pub(crate) fn from_status(code: u32, text: ServerText) -> Self {
         match code {
             status::NO_SUCH_FILE | status::NO_SUCH_PATH => FileError::NotFound,
             status::PERMISSION_DENIED | status::WRITE_PROTECT => FileError::Denied,
@@ -128,5 +220,52 @@ impl FileError {
                 ..
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_servers_words_are_plain_and_short() {
+        let words = b"no\x1b[2J\n\xe2\x80\xaegpj\xe2\x80\x8b\xff";
+        let plain = "no\u{241b}[2J\u{240a}gpj\u{fffd}\u{fffd}";
+        assert_eq!(ServerText::new(words).as_str(), plain);
+        // Each becomes three bytes, and none is cut in two.
+        let many = ServerText::new(&[b'\n'; 5000]);
+        assert_eq!(many.as_str().len(), MAX_MESSAGE / 3 * 3);
+    }
+
+    #[test]
+    fn no_error_shows_words_or_paths() {
+        let server = FileError::Server {
+            code: 4,
+            text: "hunter2".into(),
+        };
+        assert_eq!(
+            format!("{server:?}"),
+            "Server { code: 4, text: [text of 7 bytes] }"
+        );
+        assert_eq!(server.to_string(), "the server answered with number 4");
+        let displaced = FileError::Displaced {
+            at: b"/srv/.hunter2.0.old".to_vec(),
+            why: Box::new(server),
+        };
+        assert_eq!(
+            format!("{displaced:?}"),
+            "Displaced { at: [19 bytes], why: Server { code: 4, text: [text of 7 bytes] } }"
+        );
+        assert!(!displaced.to_string().contains("hunter2"));
+        // The others are shown as a derived one would.
+        assert_eq!(format!("{:?}", FileError::Changed), "Changed");
+        let short = FileError::Short {
+            stated: 9,
+            arrived: 2,
+        };
+        assert_eq!(format!("{short:?}"), "Short { stated: 9, arrived: 2 }");
+        assert_eq!(short.to_string(), "the file ended after 2 of 9 bytes");
+        let large = FileError::TooLarge { most: 5 };
+        assert_eq!(format!("{large:?}"), "TooLarge { most: 5 }");
     }
 }

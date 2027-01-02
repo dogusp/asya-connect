@@ -1,6 +1,8 @@
 //! What the client sends.
 
-use super::{Attributes, Contents, Expects, MAX_PACKET, VERSION, attr, extension, kind};
+use std::fmt;
+
+use super::{Attributes, Contents, Expects, Length, MAX_PACKET, VERSION, attr, extension, kind};
 
 /// How a file is opened (`SSH_FXF_…`, draft section 6.3).
 pub mod open {
@@ -15,7 +17,9 @@ pub mod open {
 }
 
 /// Everything the client asks (draft sections 4, 6 and 8; OpenSSH's `PROTOCOL` section 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` says how long paths, handles and data are, and not what they are.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
     /// The client's first packet, the only one without an id.
     Init,
@@ -131,6 +135,13 @@ pub enum Request<'a> {
         /// Its new path.
         to: &'a [u8],
     },
+    /// Change a thing; a link is the link (`lsetstat@openssh.com`).
+    LinkSetStat {
+        /// The thing.
+        path: &'a [u8],
+        /// What changes. A size is refused.
+        attributes: Attributes,
+    },
     /// Flush a file to its disk (`fsync@openssh.com`).
     Sync {
         /// Its handle.
@@ -168,7 +179,36 @@ impl Request<'_> {
             | Request::RemoveFolder { .. }
             | Request::Rename { .. }
             | Request::PosixRename { .. }
+            | Request::LinkSetStat { .. }
             | Request::Sync { .. } => Expects::Done,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Request::Init => "Init",
+            Request::Open { .. } => "Open",
+            Request::Close { .. } => "Close",
+            Request::Read { .. } => "Read",
+            Request::Write { .. } => "Write",
+            Request::LinkStat { .. } => "LinkStat",
+            Request::Stat { .. } => "Stat",
+            Request::FileStat { .. } => "FileStat",
+            Request::SetStat { .. } => "SetStat",
+            Request::FileSetStat { .. } => "FileSetStat",
+            Request::OpenFolder { .. } => "OpenFolder",
+            Request::ReadFolder { .. } => "ReadFolder",
+            Request::Remove { .. } => "Remove",
+            Request::MakeFolder { .. } => "MakeFolder",
+            Request::RemoveFolder { .. } => "RemoveFolder",
+            Request::RealPath { .. } => "RealPath",
+            Request::Rename { .. } => "Rename",
+            Request::ReadLink { .. } => "ReadLink",
+            Request::PosixRename { .. } => "PosixRename",
+            Request::LinkSetStat { .. } => "LinkSetStat",
+            Request::Sync { .. } => "Sync",
+            Request::Room { .. } => "Room",
+            Request::Limits => "Limits",
         }
     }
 
@@ -193,10 +233,72 @@ impl Request<'_> {
             Request::Rename { .. } => kind::RENAME,
             Request::ReadLink { .. } => kind::READLINK,
             Request::PosixRename { .. }
+            | Request::LinkSetStat { .. }
             | Request::Sync { .. }
             | Request::Room { .. }
             | Request::Limits => kind::EXTENDED,
         }
+    }
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct(self.name());
+        match *self {
+            Request::Init | Request::Limits => {}
+            Request::Open { path, flags, mode } => {
+                shown.field("path", &Length(path));
+                shown.field("flags", &flags).field("mode", &mode);
+            }
+            Request::Close { handle }
+            | Request::FileStat { handle }
+            | Request::ReadFolder { handle }
+            | Request::Sync { handle }
+            | Request::Room { handle } => {
+                shown.field("handle", &Length(handle));
+            }
+            Request::Read {
+                handle,
+                offset,
+                length,
+            } => {
+                shown.field("handle", &Length(handle));
+                shown.field("offset", &offset).field("length", &length);
+            }
+            Request::Write {
+                handle,
+                offset,
+                data,
+            } => {
+                shown.field("handle", &Length(handle));
+                shown.field("offset", &offset).field("data", &data);
+            }
+            Request::LinkStat { path }
+            | Request::Stat { path }
+            | Request::OpenFolder { path }
+            | Request::Remove { path }
+            | Request::RemoveFolder { path }
+            | Request::RealPath { path }
+            | Request::ReadLink { path } => {
+                shown.field("path", &Length(path));
+            }
+            Request::SetStat { path, attributes } | Request::LinkSetStat { path, attributes } => {
+                shown.field("path", &Length(path));
+                shown.field("attributes", &attributes);
+            }
+            Request::FileSetStat { handle, attributes } => {
+                shown.field("handle", &Length(handle));
+                shown.field("attributes", &attributes);
+            }
+            Request::MakeFolder { path, mode } => {
+                shown.field("path", &Length(path)).field("mode", &mode);
+            }
+            Request::Rename { from, to } | Request::PosixRename { from, to } => {
+                shown.field("from", &Length(from));
+                shown.field("to", &Length(to));
+            }
+        }
+        shown.finish()
     }
 }
 
@@ -276,6 +378,11 @@ pub fn encode(request: &Request<'_>, id: u32, out: &mut Vec<u8>) {
             put_string(out, extension::POSIX_RENAME);
             put_string(out, from);
             put_string(out, to);
+        }
+        Request::LinkSetStat { path, attributes } => {
+            put_string(out, extension::LSETSTAT);
+            put_string(out, path);
+            put_attributes(out, &attributes);
         }
         Request::Sync { handle } => {
             put_string(out, extension::FSYNC);
