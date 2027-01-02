@@ -32,11 +32,11 @@ use crate::store::{
     Outcome, Paths, Save, Saved, Standing, VaultFile,
 };
 use crate::strength::check_new_password;
-pub use aside::{Overwritten, Unsaved};
+pub use aside::{CopyWaysIn, Overwritten, Unsaved};
 pub use costs::{CostsToRaise, RaisedCosts};
 pub use export::{
-    EXPORT_FORMAT_VERSION, EXPORT_MAGIC, ExportError, Exported, Import, ImportItem, Imported, Take,
-    Taken,
+    EXPORT_FORMAT_VERSION, EXPORT_MAGIC, ExportError, Exported, Import, ImportItem, Imported,
+    NotPutBack, Take, Taken,
 };
 
 /// The most a security key's record takes in the contents: a map of three fields, with an id of 16
@@ -90,6 +90,8 @@ pub struct Vault {
     outcome: Outcome,
     /// The last save found another program's version in the vault file's place.
     changed_on_disk: bool,
+    /// And that one may open with something else ([`Vault::ways_in_differ`]).
+    ways_in_differ: bool,
     /// Higher costs for the password, which the next save writes ([`Vault::raise_costs`]).
     raised: Option<RaisedCosts>,
     /// How sure the last save of this vault is ([`Vault::saved`]).
@@ -468,6 +470,7 @@ impl Vault {
             dirty: false,
             outcome: Outcome::Saved,
             changed_on_disk: false,
+            ways_in_differ: false,
             raised: None,
             saved,
             disk_keyring: None,
@@ -710,6 +713,7 @@ impl Vault {
             dirty: recovered.is_some(),
             outcome: Outcome::NotSaved,
             changed_on_disk: false,
+            ways_in_differ: false,
             raised: None,
             recovered,
             pending: Vec::new(),
@@ -1619,6 +1623,7 @@ impl Vault {
     pub(crate) fn save_with(&mut self, hook: Hook<'_>) -> Result<Saved, VaultError> {
         let result = self.save_over_this(None, hook);
         self.changed_on_disk = matches!(result, Err(VaultError::ChangedOnDisk));
+        self.ways_in_differ = self.changed_on_disk && self.file_opens_otherwise();
         result
     }
 

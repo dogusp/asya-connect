@@ -122,7 +122,7 @@ pub use strength::{
     MIN_PASSWORD_CHARS, PasswordAdvice, PasswordHint, PasswordStrength, check_new_password,
 };
 pub use vault::{
-    CostsToRaise, EXPORT_FORMAT_VERSION, EXPORT_MAGIC, ExportError, Exported, Import, ImportItem,
-    Imported, KeyringUpdate, NotChanged, NotRestored, Opened, Overwritten, RaisedCosts, Recovery,
-    Take, Taken, Unsaved, Vault,
+    CopyWaysIn, CostsToRaise, EXPORT_FORMAT_VERSION, EXPORT_MAGIC, ExportError, Exported, Import,
+    ImportItem, Imported, KeyringUpdate, NotChanged, NotPutBack, NotRestored, Opened, Overwritten,
+    RaisedCosts, Recovery, Take, Taken, Unsaved, Vault,
 };

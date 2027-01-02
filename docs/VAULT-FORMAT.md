@@ -475,9 +475,12 @@ makes the result *unconfirmed* (section 9.2), not a failure.
 ### 8.2 The keyring slot
 
 **Adding** ("unlock automatically" turned on, with no keyring slot) draws a new random 32-byte
-keyring KEK and wraps the present vault key under it. No password is needed and the vault key
-stays: no earlier copy of the file has this slot, so nothing old opens with the new key. Adding
-is refused when a keyring slot exists.
+keyring KEK and wraps the present vault key under it. The format needs no password for it and the vault
+key stays: no earlier copy of the file has this slot, so nothing old opens with the new key. Adding
+is refused when a keyring slot exists. Asya Connect asks for the password all the same and checks it
+first, as for every way in that lasts: whoever finds the vault open for a moment must not leave with one.
+Only a vault that is being made, with a password that was typed just then, gets the slot without a second
+question.
 
 **Replacing** (the Secret Service lost the key, or it may have leaked) and **removing** ("unlock
 automatically" turned off) need the password, because both draw a **new vault key**, as a
@@ -687,7 +690,10 @@ told the file and the reason. If it cannot be moved, it is not overwritten and t
 file with the very same bytes exists already, as when a program that keeps folders in step brings the same
 backup again and again, no second one is made and the backup may be overwritten; a backup that cannot be
 read cannot be compared. Nothing deletes a kept file by itself: the interface lists them with their number
-and sizes and offers to delete them; each opens as a vault of its own with the password it had.
+and sizes and offers to delete them; each opens as a vault of its own with the password it had. The list
+says of each what opens it, as far as its header tells: the present password (the same salt) or another, a
+keyring key, which security keys, and whether one of these is no longer the vault's. It is shown again
+whenever a new one is made.
 
 **What the generation cannot tell.** It counts saves, and does not say from which version each went on.
 When two computers went on from one version and a program brings one's file to the other, the two are side
@@ -709,11 +715,18 @@ When a save stops with *changed on disk*, neither version is given up by itself.
   there. Its generation is one above the higher of the two, unless the other says more than 2^63, which is
   not believed. A file that is no vault is kept in the same way; one that is too large for a vault is
   moved aside as `.damaged-*`.
+  **What opens the vault is then what opened this version.** A password that was changed in the other one is
+  the old one again, and a security key that was removed there opens the vault again. So the headers of the
+  two are compared: when their password slots, keyring slots and security key slots (without the keys'
+  names) are not the same bytes, or the other version cannot be read, Asya Connect says so before the user
+  chooses and after it is done. Other costs for the same password, or a new vault key, count as a difference
+  too: a header does not say why it changed, and is not proved (section 9.3).
 - **Open the other.** The open vault is locked.
 - **The vault is locked while its changes cannot be saved**, for this or any other reason (a full disk, a
   folder that is gone). Asya Connect writes the vault as it is to `<vault>.kept-<unix seconds>` beside the
   vault file, which it leaves alone, and says where it is. That copy is a vault of its own and opens with
-  the password the open vault had. When the save failed after the vault file was replaced (section 9.2, step
+  the password the open vault had, and with its keyring key and security keys; when the vault file's ways in
+  are not the same, that is said as above. When the save failed after the vault file was replaced (section 9.2, step
   5), no copy is needed. When the copy cannot be written either, the changes are lost, and the user is
   told.
 
@@ -903,8 +916,16 @@ An export can be anybody's, who then chose its password and everything in it. So
 has to pass the **writer's** text rule (section 4.2), every credential gets a new id, and none takes the
 place of one in the vault unless the user says so for that name. An import is done whole or not at all.
 
+Where a name is taken, the user is told which differ: the user name, the secret (with its kind and what
+belongs to it) and the notes. To replace replaces all three and keeps the vault's id, name and time of
+creation. What was replaced stays in the memory of the open vault for one *Undo*, until the vault is locked.
+Answers count only for the reading of the file they were given for. The names offered instead of taken ones
+are found in a time that grows with their number and not with its square, however they were chosen.
+
 ### 14.3 Writing
 
 Asya Connect asks for the vault's own password first, though the vault is open: an export takes every
 secret away at once. The export's password is a new one in the sense of section 2. The file is written for the user alone where the folder allows that, whole or not at
-all, and never in the place of the vault or of a file beside it (section 9).
+all, and never in the place of the vault or of a file beside it (section 9). Where the folder does not allow
+it, as on a memory stick or in a folder that others may write to, the user is told that others may read the
+file and that only its password protects it.

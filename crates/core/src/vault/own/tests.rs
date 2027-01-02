@@ -207,8 +207,10 @@ impl SecurityKeys for Arc<Desk> {
 struct Ended {
     reason: LockReason,
     unsaved: Option<VaultError>,
-    copy: Option<PathBuf>,
+    copy: Option<OldCopy>,
+    ways_in_differ: bool,
     kept_backup: Option<KeptBackup>,
+    old_copies: OldCopies,
     keyring_lost: bool,
 }
 
@@ -295,7 +297,9 @@ impl Room {
                 reason,
                 unsaved,
                 copy,
+                ways_in_differ,
                 kept_backup,
+                old_copies,
                 keyring_lost,
             } = self.events.recv().await.unwrap()
             {
@@ -303,7 +307,9 @@ impl Room {
                     reason,
                     unsaved,
                     copy,
+                    ways_in_differ,
                     kept_backup,
+                    old_copies,
                     keyring_lost,
                 };
             }
@@ -580,7 +586,8 @@ async fn what_could_not_be_saved_is_kept_and_saved_by_the_lock() {
         assert_eq!(ended.reason, LockReason::Asked);
         if mended {
             assert!(ended.unsaved.is_none(), "{:?}", ended.unsaved);
-            assert!(ended.copy.is_none());
+            assert!(ended.copy.is_none() && !ended.ways_in_differ);
+            assert_eq!(ended.old_copies, OldCopies::default());
             room.reopen().await;
             assert_eq!(room.names().await, ["typed", "web"]);
         } else {
@@ -588,7 +595,12 @@ async fn what_could_not_be_saved_is_kept_and_saved_by_the_lock() {
             assert_eq!(fs::read(room.path()).unwrap(), b"somebody else's");
             // What was typed is beside it, and opens.
             let copy = ended.copy.unwrap();
-            let copy = Vault::open_with_password(&copy, &pw(PASSWORD)).unwrap();
+            // The other version does not say what opens it.
+            assert!(ended.ways_in_differ);
+            let told = ended.old_copies.kept.iter().find(|old| old.copy == copy);
+            let ways = told.unwrap().opens_with.as_ref().unwrap();
+            assert!(ways.present_password && !ways.keyring && ways.security_keys.is_empty());
+            let copy = Vault::open_with_password(&copy.path, &pw(PASSWORD)).unwrap();
             assert!(copy.vault.entry("typed").is_some());
         }
     }
@@ -1081,12 +1093,19 @@ async fn the_keyring_follows_the_vault() {
     // No keyring: nothing is changed.
     room.shelf.refuses.store(true, Ordering::SeqCst);
     assert!(matches!(
-        vault.turn_on_keyring().await,
+        vault.turn_on_keyring(pw(PASSWORD)).await,
         Err(OwnVaultError::Keyring(SecretStoreError::Dismissed))
     ));
     assert!(!vault.details().await.unwrap().keyring);
     room.shelf.refuses.store(false, Ordering::SeqCst);
-    assert!(vault.turn_on_keyring().await.unwrap().keyring.is_none());
+    assert!(
+        vault
+            .turn_on_keyring(pw(PASSWORD))
+            .await
+            .unwrap()
+            .keyring
+            .is_none()
+    );
     let first = room.shelf.kept().unwrap();
     vault.lock();
     vault.open_with_keyring(Prompting::Never).await.unwrap();
@@ -1140,7 +1159,7 @@ async fn a_keyring_that_asks_holds_up_nothing_and_the_lock_takes_its_key_away() 
     let mut room = Room::open().await;
     room.shelf.asks.store(true, Ordering::SeqCst);
     let vault = room.vault.clone();
-    let turning_on = tokio::spawn(async move { vault.turn_on_keyring().await });
+    let turning_on = tokio::spawn(async move { vault.turn_on_keyring(pw(PASSWORD)).await });
     while room.shelf.stored.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -1166,7 +1185,7 @@ async fn a_keyring_that_asks_holds_up_nothing_and_the_lock_takes_its_key_away() 
 
 #[tokio::test]
 async fn nothing_secret_and_no_name_is_printed() {
-    let room = Room::open().await;
+    let mut room = Room::open().await;
     let mut printed = String::new();
     let mut talk = room.adding("Blue key");
     printed += &format!("{talk:?}{:?}", room.vault);
@@ -1188,9 +1207,27 @@ async fn nothing_secret_and_no_name_is_printed() {
     printed += &format!("{:?}", room.vault.details().await.unwrap());
     printed += &format!("{:?}", room.vault.ways_in().await.unwrap());
     fs::copy(room.path(), room.dir.path().join("vault.asyc.kept-1")).unwrap();
-    printed += &format!("{:?}", room.vault.old_copies().await.unwrap());
-    room.desk.plug_in(9);
+    let copies = room.vault.old_copies().await.unwrap();
+    let ways = copies.kept[0].opens_with.as_ref().unwrap();
+    assert_eq!(ways.security_keys, ["Blue key"]);
+    printed += &format!("{copies:?}");
+    room.type_in_vain().await;
+    printed += &format!("{:?}", room.vault.save_over().await.unwrap());
+    fs::write(room.path(), b"somebody else's").unwrap();
+    room.vault
+        .add("more".to_owned(), secret("s3cret"), String::new())
+        .await
+        .unwrap_err();
     room.vault.lock();
+    loop {
+        let event = room.events.recv().await.unwrap();
+        printed += &format!("{event:?}");
+        if let OwnVaultEvent::Locked { copy, .. } = event {
+            fs::copy(copy.unwrap().path, room.path()).unwrap();
+            break;
+        }
+    }
+    room.desk.plug_in(9);
     let mut talk = room.vault.open_with_security_key(None);
     let error = to_its_end(&mut talk).await.unwrap_err();
     printed += &format!("{error:?}{error}");

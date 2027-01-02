@@ -193,10 +193,13 @@ pub enum TlsError {
     #[error("the server's certificate is not signed by an authority this computer trusts")]
     UnknownIssuer,
     /// The server shows a certificate that says it is an authority's, as `openssl req -x509` makes them, and
-    /// that is not in the CA file. Chosen as the CA file, exactly this certificate is accepted.
+    /// that is not in the CA file: nobody vouches for it, and anybody can make one. Chosen as the CA file,
+    /// exactly this certificate is accepted, so it has to come from the server's administrator or from the
+    /// server itself, never from this connection.
     #[error(
-        "the server uses a certificate authority's certificate as its own; choose exactly that \
-         certificate as the CA file, or give the server one made with CA:FALSE"
+        "nobody this computer trusts vouches for this server, and it may be somebody else's; if it is \
+         yours, get its certificate from the server's administrator or from the server itself, never over \
+         this connection, and choose it as the CA file, or give the server one made with CA:FALSE"
     )]
     AuthorityAsServer,
     /// The certificate is not for the host name in the address.
@@ -278,5 +281,13 @@ mod tests {
         assert_eq!(error.to_string(), "not found (HTTP 404)");
         assert_eq!(ServerErrorKind::from_status(599), ServerErrorKind::Internal);
         assert_eq!(ServerErrorKind::from_status(418), ServerErrorKind::Other);
+    }
+
+    /// Whoever stands between shows such a certificate too: the warning comes before the way out.
+    #[test]
+    fn an_unknown_servers_certificate_is_never_recommended() {
+        let text = TlsError::AuthorityAsServer.to_string();
+        assert!(text.starts_with("nobody this computer trusts vouches for this server"));
+        assert!(text.contains("never over this connection"));
     }
 }

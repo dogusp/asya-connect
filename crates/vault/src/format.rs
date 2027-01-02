@@ -108,6 +108,19 @@ pub(crate) struct Header {
 }
 
 impl Header {
+    /// Whether exactly the same opens both versions. Any change of a way in gives a new vault key or a new
+    /// slot, so the slots themselves are compared; a security key's name opens nothing.
+    pub(crate) fn has_ways_in_of(&self, other: &Self) -> bool {
+        let keys = |header: &Self| -> Vec<_> {
+            let slots = header.security_keys.iter();
+            slots.map(|key| (key.slot.id, key.sealed.clone())).collect()
+        };
+        self.vault_id == other.vault_id
+            && self.password == other.password
+            && self.keyring == other.keyring
+            && keys(self) == keys(other)
+    }
+
     fn prefix(&self) -> [u8; PREFIX_LEN] {
         let mut prefix = [0u8; PREFIX_LEN];
         let (magic, rest) = prefix.split_at_mut(8);

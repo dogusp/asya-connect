@@ -9,7 +9,7 @@
 //! and checked as something typed is, no entry keeps the id the file gives it, and nothing in the vault is
 //! replaced unless the caller says which.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -95,6 +95,9 @@ pub struct Exported {
     pub entries: usize,
     /// Whether it is known to outlive a power cut, or a memory stick that is pulled out.
     pub saved: Saved,
+    /// Nobody else on this computer can read it. `false`: others can, or may, as on a memory stick or in a
+    /// shared folder, and then only its password protects it: tell the user.
+    pub private: bool,
 }
 
 /// How the password's key is derived, and the nonce of the body. The costs are bounded as a vault's are.
@@ -262,10 +265,34 @@ impl fmt::Debug for Import {
 pub enum Taken {
     /// No.
     No,
-    /// Yes, with the same secret and the same notes: there is nothing to take over.
+    /// Yes, with the same secret, user name and notes: there is nothing to take over.
     Same,
-    /// Yes, and it is another.
-    Other,
+    /// Yes, and it is another. What differs is what [`Take::Replace`] changes.
+    Other {
+        /// The user name.
+        user: bool,
+        /// The secret, its kind or what belongs to it, as a key's certificate.
+        secret: bool,
+        /// The notes.
+        notes: bool,
+    },
+}
+
+impl Taken {
+    fn by(own: &Entry, entry: &Entry) -> Self {
+        let user = own.secret.user() != entry.secret.user();
+        let secret = !contents::is_same_secret(&own.secret, &entry.secret);
+        let notes = own.notes != entry.notes;
+        if user || secret || notes {
+            Self::Other {
+                user,
+                secret,
+                notes,
+            }
+        } else {
+            Self::Same
+        }
+    }
 }
 
 /// A credential in an export, without its secret.
@@ -303,8 +330,8 @@ pub enum Take {
     Leave,
     /// It is added under this name, which must be free.
     As(String),
-    /// Its secret and its notes take the place of those of the vault's credential with its name, which
-    /// keeps its id.
+    /// Its secret, its user name and its notes take the place of those of the vault's credential with its
+    /// name, which keeps its id. What was there comes back from [`Vault::import`], for an Undo.
     Replace,
 }
 
@@ -328,7 +355,21 @@ pub struct Imported {
     pub replaced: usize,
 }
 
+/// Replaced credentials that could not be put back ([`Vault::undo_replace`]).
+#[derive(Debug)]
+pub struct NotPutBack {
+    /// All of them, for another try.
+    pub replaced: Vec<Entry>,
+    /// Why.
+    pub error: VaultError,
+}
+
 impl Import {
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn of(entries: Vec<Entry>) -> Self {
+        Self { entries }
+    }
+
     /// Reads the export at `path`, which the user chose: links in it are followed. This derives a key from
     /// the password: call it off the interface thread.
     ///
@@ -355,29 +396,22 @@ impl Import {
     /// What is in it, by name, and how it goes with `vault` as that is now.
     #[must_use]
     pub fn items(&self, vault: &Vault) -> Vec<ImportItem> {
-        let mut names: BTreeSet<String> = vault
-            .entries()
-            .chain(&self.entries)
-            .map(|entry| entry.name.clone())
-            .collect();
+        self.items_beside(
+            vault,
+            &mut FreeNames::new(vault.entries().chain(&self.entries)),
+        )
+    }
+
+    fn items_beside(&self, vault: &Vault, names: &mut FreeNames) -> Vec<ImportItem> {
         self.entries
             .iter()
             .map(|entry| {
-                let taken = match vault.entry(&entry.name) {
-                    None => Taken::No,
-                    Some(own)
-                        if own.notes == entry.notes
-                            && contents::is_same_secret(&own.secret, &entry.secret) =>
-                    {
-                        Taken::Same
-                    }
-                    Some(_) => Taken::Other,
-                };
+                let own = vault.entry(&entry.name);
+                let taken = own.map_or(Taken::No, |own| Taken::by(own, entry));
                 let free_name = match taken {
                     Taken::No => entry.name.clone(),
-                    _ => free_name(&entry.name, &names),
+                    _ => names.beside(&entry.name),
                 };
-                names.insert(free_name.clone());
                 ImportItem {
                     name: entry.name.clone(),
                     kind: entry.kind(),
@@ -391,19 +425,55 @@ impl Import {
     }
 }
 
-/// `name (2)`, or the next that is not in `names`.
-fn free_name(name: &str, names: &BTreeSet<String>) -> String {
-    let mut number = 2_usize;
-    loop {
-        let end = format!(" ({number})");
-        let room = MAX_NAME_CHARS.saturating_sub(end.chars().count());
-        let start: String = name.chars().take(room).collect();
-        let free = format!("{}{end}", start.trim_end());
-        // There are fewer names than numbers.
-        if !names.contains(&free) {
-            return free;
+/// Names that nobody has, for credentials whose own name is taken.
+struct FreeNames {
+    taken: BTreeSet<String>,
+    /// The next number to try after each beginning. Names that are cut to make room can share one: without
+    /// it, an export of such names would be tried with every number for each of them.
+    next: HashMap<String, usize>,
+    #[cfg(test)]
+    tries: usize,
+}
+
+impl FreeNames {
+    fn new<'a>(entries: impl Iterator<Item = &'a Entry>) -> Self {
+        Self {
+            taken: entries.map(|entry| entry.name.clone()).collect(),
+            next: HashMap::new(),
+            #[cfg(test)]
+            tries: 0,
         }
-        number += 1;
+    }
+
+    /// `name (2)`, or the next that is free. It is taken from then on.
+    fn beside(&mut self, name: &str) -> String {
+        let mut number = 2_usize;
+        loop {
+            let digits = number.to_string().len();
+            // ` (`, the number and `)`.
+            let room = MAX_NAME_CHARS.saturating_sub(digits + 3);
+            let cut: String = name.chars().take(room).collect();
+            let start = cut.trim_end();
+            let next = self.next.entry(start.to_owned()).or_insert(number);
+            if *next > number {
+                number = *next;
+                if number.to_string().len() != digits {
+                    // A longer number leaves room for less.
+                    continue;
+                }
+            }
+            *next = number + 1;
+            #[cfg(test)]
+            {
+                self.tries += 1;
+            }
+            let free = format!("{start} ({number})");
+            // There are fewer names than numbers.
+            if self.taken.insert(free.clone()) {
+                return free;
+            }
+            number += 1;
+        }
     }
 }
 
@@ -448,7 +518,7 @@ impl Vault {
             return Err(EntryError::NotFound.into());
         }
         // Before the seconds of the key derivations.
-        let (folder, name) = self.place_for_export(to)?;
+        let (folder, name, private) = self.place_for_export(to)?;
         self.check_password(password)?;
         let header = ExportHeader {
             params,
@@ -466,36 +536,44 @@ impl Vault {
                 Synced::Done => Saved::Confirmed,
                 Synced::NotOffered | Synced::Failed => Saved::Unconfirmed,
             },
+            private,
         })
     }
 
     /// Opens the folder an export goes to. Where the folder allows it, nobody else can read the file; a
     /// memory stick, or a folder others may write to, does not, and what protects the export there is its
-    /// password.
-    fn place_for_export(&self, to: &Path) -> Result<(Folder, FileName), ExportError> {
+    /// password. Which of the two it is comes third.
+    fn place_for_export(&self, to: &Path) -> Result<(Folder, FileName, bool), ExportError> {
         let place = place_of(to).map_err(file(true))?;
-        let folder = match Folder::open(&place.folder, Privacy::Private) {
+        let (folder, private) = match Folder::open(&place.folder, Privacy::Private) {
             Err(FsError::NoRights | FsError::Unsafe(_)) => {
-                Folder::open(&place.folder, Privacy::AsTheFolder)
+                (Folder::open(&place.folder, Privacy::AsTheFolder), false)
             }
-            opened => opened,
-        }
-        .map_err(file(true))?;
+            opened => (opened, true),
+        };
+        let folder = folder.map_err(file(true))?;
         if store::is_own_place(&self.paths, &folder, &place.name) {
             return Err(ExportError::VaultsPlace);
         }
-        Ok((folder, place.name))
+        Ok((folder, place.name, private))
     }
 
     /// Takes credentials over from an export, all that `takes` says or, on an error, none: `takes` has one
     /// answer for each of [`Import::items`], in their order. Those that are added get ids of their own, and
     /// keep their times. `import` is empty after it, unless this fails.
     ///
+    /// The credentials that were replaced come back as they were, for [`Vault::undo_replace`]; dropping them
+    /// wipes their secrets.
+    ///
     /// # Errors
     /// [`EntryError::NotFound`] when `takes` does not fit, or nothing is there to replace;
     /// [`EntryError::DuplicateName`], [`EntryError::InvalidName`] and the other checks of what is taken;
     /// [`EntryError::TooManyEntries`]; [`VaultError::TooLarge`], [`VaultError::Random`].
-    pub fn import(&mut self, import: &mut Import, takes: &[Take]) -> Result<Imported, VaultError> {
+    pub fn import(
+        &mut self,
+        import: &mut Import,
+        takes: &[Take],
+    ) -> Result<(Imported, Vec<Entry>), VaultError> {
         if takes.len() != import.entries.len() {
             return Err(EntryError::NotFound.into());
         }
@@ -531,6 +609,7 @@ impl Vault {
         fits(len, count)?;
 
         let (mut imported, mut ids) = (Imported::default(), ids.into_iter());
+        let mut replaced = Vec::new();
         for (entry, take) in std::mem::take(&mut import.entries).into_iter().zip(takes) {
             match take {
                 Take::Leave => {}
@@ -546,21 +625,87 @@ impl Vault {
                 Take::Replace => {
                     let at = self.contents.position(&entry.name).ok();
                     if let Some(own) = at.and_then(|at| self.contents.entries.get_mut(at)) {
-                        own.secret = entry.secret;
-                        own.notes = entry.notes;
-                        own.modified = now();
+                        let new = Entry {
+                            id: own.id,
+                            name: entry.name,
+                            notes: entry.notes,
+                            secret: entry.secret,
+                            created: own.created,
+                            modified: now(),
+                        };
+                        replaced.push(std::mem::replace(own, new));
                         imported.replaced += 1;
                     }
                 }
             }
         }
         if imported != Imported::default() {
-            // Each was counted above, so none fails.
-            let lens = self.contents.entries.iter().map(contents::entry_len);
-            self.entries_len = lens.filter_map(Result::ok).sum();
-            self.dirty = true;
+            self.entries_changed();
         }
-        Ok(imported)
+        Ok((imported, replaced))
+    }
+
+    /// Counts again what several entries take. Each was counted before, so none fails.
+    fn entries_changed(&mut self) {
+        let lens = self.contents.entries.iter().map(contents::entry_len);
+        self.entries_len = lens.filter_map(Result::ok).sum();
+        self.dirty = true;
+    }
+
+    /// Gives the credentials that [`Vault::import`] replaced their secret, user name and notes of before, all
+    /// or, on an error, none. They are found by their ids, so one that was renamed since keeps its new
+    /// name; one that was removed since comes back with its old one. What was changed in them since is
+    /// replaced too: offer this only until the next change.
+    ///
+    /// # Errors
+    /// [`EntryError::DuplicateName`] when another has the name of one that was removed,
+    /// [`EntryError::TooManyEntries`], [`VaultError::TooLarge`].
+    pub fn undo_replace(&mut self, replaced: Vec<Entry>) -> Result<(), NotPutBack> {
+        if let Err(error) = self.check_undo(&replaced) {
+            return Err(NotPutBack { replaced, error });
+        }
+        if replaced.is_empty() {
+            return Ok(());
+        }
+        let mut replaced: BTreeMap<_, _> = replaced.into_iter().map(|old| (old.id, old)).collect();
+        for own in &mut self.contents.entries {
+            if let Some(old) = replaced.remove(&own.id) {
+                own.secret = old.secret;
+                own.notes = old.notes;
+                own.modified = old.modified;
+            }
+        }
+        // Those that were removed since.
+        for old in replaced.into_values() {
+            if let Err(at) = self.contents.position(&old.name) {
+                self.contents.entries.insert(at, old);
+            }
+        }
+        self.entries_changed();
+        Ok(())
+    }
+
+    fn check_undo(&self, replaced: &[Entry]) -> Result<(), VaultError> {
+        let (mut count, mut len) = (self.contents.entries.len(), self.entries_len);
+        let present: BTreeMap<_, _> = self.entries().map(|own| (own.id, own)).collect();
+        for old in replaced {
+            let name = if let Some(own) = present.get(&old.id) {
+                len = len.saturating_sub(contents::entry_len(own)?);
+                &own.name
+            } else if self.entry(&old.name).is_some() {
+                return Err(EntryError::DuplicateName.into());
+            } else {
+                count += 1;
+                &old.name
+            };
+            // The longer of its times for both: no less than it will take.
+            let time = old.created.max(old.modified);
+            len = len.saturating_add(contents::entry_len_as(old, name, time)?);
+        }
+        if count > MAX_ENTRIES {
+            return Err(EntryError::TooManyEntries { max: MAX_ENTRIES }.into());
+        }
+        fits(len, count)
     }
 }
 

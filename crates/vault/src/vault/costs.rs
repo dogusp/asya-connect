@@ -51,24 +51,36 @@ impl std::fmt::Debug for RaisedCosts {
 
 impl CostsToRaise {
     /// Derives the password's key at the higher costs, after checking the password at the present ones: a
-    /// wrong one would lock the user out. Two key derivations: call it off the interface thread.
+    /// wrong one would lock the user out. Two key derivations: call it off the interface thread. `go_on` is
+    /// asked before each, and when it says no, this ends with `None`: a vault that was locked meanwhile
+    /// keeps no password in memory for longer than the derivation that is under way.
     ///
     /// # Errors
     /// [`VaultError::WrongPassword`], [`VaultError::EmptyPassword`], [`VaultError::NotEnoughMemory`],
     /// [`VaultError::OutOfMemory`], [`VaultError::Random`].
-    pub fn derive(self, password: &SecretString) -> Result<RaisedCosts, VaultError> {
+    pub fn derive(
+        self,
+        password: &SecretString,
+        go_on: impl Fn() -> bool,
+    ) -> Result<Option<RaisedCosts>, VaultError> {
         let password = password_bytes(password)?;
+        if !go_on() {
+            return Ok(None);
+        }
         let present = kdf::derive_kek(password, &self.slot.salt, &self.slot.params)?;
         crypto::unwrap_key(&present, &self.slot.nonce, &self.aad, &self.slot.wrapped)
             .map_err(|_| VaultError::WrongPassword)?;
         drop(present);
+        if !go_on() {
+            return Ok(None);
+        }
         let salt = crypto::random()?;
-        Ok(RaisedCosts {
+        Ok(Some(RaisedCosts {
             of: self.slot.salt,
             params: self.params,
             salt,
             kek: kdf::derive_kek(password, &salt, &self.params)?,
-        })
+        }))
     }
 }
 

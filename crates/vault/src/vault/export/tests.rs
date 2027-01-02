@@ -119,7 +119,8 @@ fn every_kind_goes_out_and_comes_in() {
         .iter()
         .map(|item| Take::As(item.free_name.clone()))
         .collect();
-    let imported = empty.import(&mut import, &takes).unwrap();
+    let (imported, replaced) = empty.import(&mut import, &takes).unwrap();
+    assert!(replaced.is_empty());
     assert_eq!((imported.added, imported.replaced), (takes.len(), 0));
     assert!(import.entries.is_empty() && empty.is_dirty());
     empty.save().unwrap();
@@ -388,7 +389,14 @@ fn names_that_are_taken_are_the_users_choice() {
         [
             (Taken::No, "new"),
             (Taken::Same, "same (2)"),
-            (Taken::Other, "web (4)"),
+            (
+                Taken::Other {
+                    user: false,
+                    secret: true,
+                    notes: true,
+                },
+                "web (4)"
+            ),
             (Taken::No, "web (3)"),
         ]
     );
@@ -398,7 +406,7 @@ fn names_that_are_taken_are_the_users_choice() {
         Take::Replace,
         Take::As("web (3)".to_owned()),
     ];
-    let imported = vault.import(&mut import, &takes).unwrap();
+    let (imported, _) = vault.import(&mut import, &takes).unwrap();
     assert_eq!((imported.added, imported.replaced), (2, 1));
     let names: Vec<_> = vault.entries().map(Entry::name).collect();
     assert_eq!(names, ["renamed", "same", "web", "web (2)", "web (3)"]);
@@ -412,7 +420,7 @@ fn names_that_are_taken_are_the_users_choice() {
     let mut import = import_of(&entries);
     let nothing = [const { Take::Leave }; 4];
     assert_eq!(
-        vault.import(&mut import, &nothing).unwrap(),
+        vault.import(&mut import, &nothing).unwrap().0,
         Imported::default()
     );
     assert!(!vault.is_dirty());
@@ -450,6 +458,138 @@ fn an_import_is_done_whole_or_not_at_all() {
     assert_eq!(vault.entries().len(), 3);
 }
 
+/// User name, secret and notes apart; what a key has beside it counts as its secret.
+#[test]
+fn what_differs_is_told() {
+    let with = |name: &str, user: Option<&str>, secret: &str, notes: &str| Entry {
+        notes: notes.to_owned(),
+        secret: Secret::Password {
+            user: user.map(str::to_owned),
+            password: SecretBytes::copy_from(secret.as_bytes()),
+        },
+        ..entry(name, "")
+    };
+    let (_dir, vault) = vault(vec![with("web", Some("me"), "s", "n")]);
+    let differs = |entry: Entry| import_of(&[entry]).items(&vault)[0].taken;
+    for user in [Some("me"), Some("root"), None] {
+        for secret in ["s", "other"] {
+            for notes in ["n", ""] {
+                let taken = differs(with("web", user, secret, notes));
+                let want = Taken::Other {
+                    user: user != Some("me"),
+                    secret: secret != "s",
+                    notes: notes != "n",
+                };
+                let same = Taken::Other {
+                    user: false,
+                    secret: false,
+                    notes: false,
+                };
+                let want = if want == same { Taken::Same } else { want };
+                assert_eq!(taken, want, "{user:?} {secret} {notes}");
+            }
+        }
+    }
+    let token = Entry {
+        secret: Secret::Token {
+            user: Some("me".to_owned()),
+            token: SecretBytes::copy_from(b"s"),
+        },
+        ..with("web", None, "", "n")
+    };
+    assert!(matches!(
+        differs(token),
+        Taken::Other {
+            user: false,
+            secret: true,
+            notes: false
+        }
+    ));
+    for (one, same) in sample().entries.iter().zip(&sample().entries) {
+        assert!(contents::is_same_secret(&one.secret, &same.secret));
+    }
+    let key = |passphrase: Option<&[u8]>, public: Option<&str>| Secret::SshKey {
+        user: None,
+        private_key: SecretBytes::copy_from(b"key"),
+        passphrase: passphrase.map(SecretBytes::copy_from),
+        public_key: public.map(str::to_owned),
+        certificate: None,
+    };
+    let plain = key(None, None);
+    assert!(contents::is_same_secret(&plain, &key(None, None)));
+    for other in [key(Some(b"p"), None), key(None, Some("ssh-ed25519 A"))] {
+        assert!(!contents::is_same_secret(&plain, &other), "{other:?}");
+    }
+}
+
+#[test]
+fn what_was_replaced_can_be_put_back() {
+    let (_dir, mut vault) = named(&[("a", "1"), ("b", "2"), ("c", "3")]);
+    vault.set_notes("a", "mine").unwrap();
+    vault.save().unwrap();
+    let state = |vault: &Vault| -> Vec<_> {
+        vault
+            .entries()
+            .map(|entry| {
+                let secret = secret_of(vault, entry.name()).to_vec();
+                let (name, notes) = (entry.name().to_owned(), entry.notes().to_owned());
+                (
+                    entry.id(),
+                    name,
+                    notes,
+                    secret,
+                    entry.created(),
+                    entry.modified(),
+                )
+            })
+            .collect()
+    };
+    let before = state(&vault);
+    let import = |vault: &mut Vault| {
+        let mut import = import_of(&[entry("a", "x"), entry("b", "y"), entry("new", "z")]);
+        let takes = [Take::Replace, Take::Replace, Take::As("new".to_owned())];
+        let (imported, replaced) = vault.import(&mut import, &takes).unwrap();
+        assert_eq!((imported.replaced, replaced.len()), (2, 2));
+        replaced
+    };
+    let replaced = import(&mut vault);
+    assert_eq!(secret_of(&vault, "a"), b"x");
+    vault.save().unwrap();
+    vault.undo_replace(replaced).unwrap();
+    assert!(vault.is_dirty());
+    // What was added stays.
+    vault.remove("new").unwrap();
+    assert_eq!(state(&vault), before);
+    assert_eq!(
+        crate::vault::contents_len(vault.entries_len, vault.entries().len()),
+        contents::encode(&vault.contents).unwrap().as_slice().len()
+    );
+
+    // One was renamed since, and another removed.
+    let replaced = import(&mut vault);
+    vault.rename("a", "renamed").unwrap();
+    vault.remove("b").unwrap();
+    // Its name is another's now: nothing is put back, and nothing is lost.
+    vault.add("b", password("other"), "").unwrap();
+    let failed = vault.undo_replace(replaced).unwrap_err();
+    assert!(matches!(
+        failed.error,
+        VaultError::Entry(EntryError::DuplicateName)
+    ));
+    assert!(!format!("{failed:?}").contains("mine"));
+    assert_eq!(secret_of(&vault, "renamed"), b"x");
+    vault.remove("b").unwrap();
+    vault.undo_replace(failed.replaced).unwrap();
+    assert_eq!(secret_of(&vault, "renamed"), b"1");
+    assert_eq!(vault.entry("renamed").unwrap().notes(), "mine");
+    assert_eq!(secret_of(&vault, "b"), b"2");
+    assert!(vault.entries().is_sorted_by(|a, b| a.name < b.name));
+
+    vault.save().unwrap();
+    vault.undo_replace(Vec::new()).unwrap();
+    assert!(!vault.is_dirty());
+}
+
 #[test]
 fn no_import_makes_a_vault_too_large() {
     let (_dir, mut vault) = vault(Vec::new());
@@ -482,14 +622,38 @@ fn a_free_name_is_a_name() {
     let long = "n".repeat(MAX_NAME_CHARS);
     // A space is where it is cut off.
     let spaced = format!("{} {}", "n".repeat(MAX_NAME_CHARS - 5), "n".repeat(4));
-    let names = BTreeSet::from([long.clone(), spaced.clone()]);
-    for name in [&long, &spaced] {
-        let free = free_name(name, &names);
+    let taken = [long.as_str(), &spaced, "a", "a (2)", "a (4)"].map(|name| entry(name, ""));
+    let mut names = FreeNames::new(taken.iter());
+    let mut given: BTreeSet<String> = taken.iter().map(|entry| entry.name.clone()).collect();
+    for name in [&long, &spaced, &long, &spaced] {
+        let free = names.beside(name);
         validate_name(&free).unwrap();
-        assert!(!names.contains(&free));
+        assert!(given.insert(free));
     }
-    let taken = BTreeSet::from(["a".to_owned(), "a (2)".to_owned()]);
-    assert_eq!(free_name("a", &taken), "a (3)");
+    assert_eq!(names.beside("a"), "a (3)");
+    assert_eq!(names.beside("a"), "a (5)");
+}
+
+/// Names that are all the same where they are cut: an export made for it must not keep the vault busy.
+#[test]
+fn many_names_with_one_beginning_are_not_tried_over_and_over() {
+    const COUNT: usize = 5_000;
+    let start = "n".repeat(MAX_NAME_CHARS - 7);
+    let all = |secret: &str| -> Vec<Entry> {
+        (0..COUNT)
+            .map(|number| entry(&format!("{start}{number:07}"), secret))
+            .collect()
+    };
+    let (_dir, mut vault) = vault(Vec::new());
+    vault.contents.entries = all("mine");
+    let import = Import { entries: all("s") };
+    let mut names = FreeNames::new(vault.entries());
+    let items = import.items_beside(&vault, &mut names);
+    let free: BTreeSet<&str> = items.iter().map(|item| item.free_name.as_str()).collect();
+    assert_eq!(free.len(), COUNT);
+    assert!(free.iter().all(|name| validate_name(name).is_ok()));
+    assert!(free.iter().all(|name| vault.entry(name).is_none()));
+    assert!(names.tries < COUNT + 10, "{} tries", names.tries);
 }
 
 /// A file with the export where the user wants it, and nothing beside it.

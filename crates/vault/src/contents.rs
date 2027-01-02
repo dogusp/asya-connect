@@ -409,19 +409,52 @@ pub(crate) fn entry_len_as(entry: &Entry, name: &str, time: u64) -> Result<usize
     Ok(counter.0)
 }
 
-/// Whether two secrets are the same, with the facts that belong to them.
+/// Whether two secrets are the same, with the facts that belong to them, but for the user name.
 pub(crate) fn is_same_secret(a: &Secret, b: &Secret) -> bool {
-    let encoded = Counter::of(a)
-        .and_then(SecretBuf::with_capacity)
-        .and_then(|mut buffer| encode_secret(&mut buffer, a).map(|()| buffer));
-    let Ok(encoded) = encoded else {
-        return false;
-    };
-    let mut compare = Compare {
-        rest: encoded.as_slice(),
-        same: true,
-    };
-    encode_secret(&mut compare, b).is_ok() && compare.same && compare.rest.is_empty()
+    let same = |a: &SecretBytes, b: &SecretBytes| a.expose_secret() == b.expose_secret();
+    match (a, b) {
+        (Secret::Password { password: a, .. }, Secret::Password { password: b, .. })
+        | (Secret::Token { token: a, .. }, Secret::Token { token: b, .. }) => same(a, b),
+        (
+            Secret::KeyPassphrase {
+                key_file: file,
+                passphrase: a,
+                ..
+            },
+            Secret::KeyPassphrase {
+                key_file: other_file,
+                passphrase: b,
+                ..
+            },
+        ) => file == other_file && same(a, b),
+        (
+            Secret::SshKey {
+                private_key: a,
+                passphrase,
+                public_key,
+                certificate,
+                ..
+            },
+            Secret::SshKey {
+                private_key: b,
+                passphrase: other_passphrase,
+                public_key: other_public,
+                certificate: other_certificate,
+                ..
+            },
+        ) => {
+            let same_passphrase = match (passphrase, other_passphrase) {
+                (Some(a), Some(b)) => same(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            same(a, b)
+                && same_passphrase
+                && public_key == other_public
+                && certificate == other_certificate
+        }
+        _ => false,
+    }
 }
 
 // ----- Where encoded bytes go -----
@@ -433,14 +466,6 @@ trait Sink {
 
 /// Counts bytes and keeps none of them.
 struct Counter(usize);
-
-impl Counter {
-    fn of(secret: &Secret) -> Result<usize, VaultError> {
-        let mut counter = Self(0);
-        encode_secret(&mut counter, secret)?;
-        Ok(counter.0)
-    }
-}
 
 impl Sink for Counter {
     fn put(&mut self, bytes: &[u8]) -> Result<(), VaultError> {

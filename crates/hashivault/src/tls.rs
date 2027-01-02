@@ -30,7 +30,15 @@
 //! it is in the CA file and the server shows exactly these bytes, it is taken all the same, for the names
 //! and the dates in it: whoever has its key could as well make a certificate for the same server with it,
 //! so nobody gets in who could not before. From a server whose certificate is not in the CA file it is an
-//! error of its own ([`TlsError::AuthorityAsServer`]), as the user can do something about it.
+//! error of its own ([`TlsError::AuthorityAsServer`]), as the user can do something about it. Such a
+//! certificate proves nothing by itself, as anybody can make one with the server's name: the one for the CA
+//! file comes from the server's administrator or from the server itself, never over the connection that
+//! was refused.
+//!
+//! On Windows and macOS the authorities of the system arrive as a CA file ([`encode_pem`]), so this holds for
+//! them too: a server that shows exactly the certificate of an authority that the system trusts is taken for
+//! the names in it. That weakens nothing, as whoever has that key can sign a certificate for any server. The
+//! main process leaves a server's own certificates out of that file, as is done here for a bundle.
 //!
 //! There is no way to accept any certificate: every handshake is verified by `rustls`'s WebPKI
 //! verifier against one of these, for the host name of the address. TLS 1.3 and 1.2 (rustls's

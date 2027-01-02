@@ -6,14 +6,16 @@
 //! [`check_new_password`].
 //!
 //! **The advice** ([`PasswordAdvice::of`]) is an estimate of the guesses it takes somebody who knows how people
-//! make passwords: known words first, then rows of the keyboard and the alphabet, repetitions and years, and
-//! for the rest the characters one by one, where a word that is not known costs less than random
-//! letters. It is meant to err on the low side, and it is advice: nobody's password is refused for it.
+//! make passwords: known sayings and words first, then rows of the keyboard and the alphabet, repetitions and
+//! years, and for the rest the characters one by one, where a word that is not known costs less than random
+//! letters. Of all the ways to put the password together from these, the cheapest counts. It is meant to
+//! err on the low side, and it is advice: nobody's password is refused for it.
 //!
 //! Written here and not taken from the `zxcvbn` crate (read at 3.1.2), which knows more words, but copies
 //! the password and its parts into ordinary strings that nothing wipes, one for each pattern it looks for, and
 //! brings a regular expression engine and 800 KB of word lists. This one reads the password where it is and
-//! keeps nothing of it: what it returns says how strong and why, in words that are the same for everybody.
+//! keeps nothing of its text: while it works it holds lengths and costs, and what it returns says how strong
+//! and why, in words that are the same for everybody.
 
 use std::fmt;
 
@@ -95,7 +97,7 @@ impl fmt::Display for PasswordStrength {
 pub enum PasswordHint {
     /// It has fewer than [`MIN_PASSWORD_CHARS`] characters.
     TooShort,
-    /// Most of it are words that are tried first.
+    /// Most of it are words or sayings that are tried first.
     Common,
     /// Most of it is a row of the keyboard, of the alphabet or of numbers.
     Row,
@@ -109,7 +111,7 @@ impl fmt::Display for PasswordHint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooShort => write!(f, "Use at least {MIN_PASSWORD_CHARS} characters."),
-            Self::Common => f.write_str("Common words and names are tried first."),
+            Self::Common => f.write_str("Common words, names and sayings are tried first."),
             Self::Row => f.write_str("Rows such as 1234 or qwerty are tried first."),
             Self::Repeats => f.write_str("Repeating something adds little."),
             Self::Longer => f.write_str("Add a word or two: longer is stronger."),
@@ -141,7 +143,7 @@ impl PasswordAdvice {
         let strength = match found.tenths / 10 {
             ..32 => PasswordStrength::Weak,
             32..50 => PasswordStrength::Fair,
-            50..70 => PasswordStrength::Strong,
+            50..65 => PasswordStrength::Strong,
             _ => PasswordStrength::VeryStrong,
         };
         Self {
@@ -152,7 +154,7 @@ impl PasswordAdvice {
 }
 
 /// What a password is made of: how many characters of each kind, and what guessing it takes.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Found {
     /// The guesses' logarithm to base 2, in tenths.
     tenths: u32,
@@ -163,6 +165,23 @@ struct Found {
 }
 
 impl Found {
+    fn with_character(mut self, tenths: u32) -> Self {
+        self.tenths += tenths;
+        self.chars += 1;
+        self
+    }
+
+    fn with_part(mut self, part: &Part) -> Self {
+        self.tenths += part.tenths;
+        self.chars += part.chars;
+        match part.hint {
+            PasswordHint::Common => self.common += part.chars,
+            PasswordHint::Row => self.row += part.chars,
+            _ => self.repeats += part.chars,
+        }
+        self
+    }
+
     fn hint(&self) -> PasswordHint {
         let kinds = [
             (self.common, PasswordHint::Common),
@@ -184,55 +203,82 @@ struct Part {
     tenths: u32,
 }
 
+/// The cheapest way to a place in the password, for each of the states of [`Letters`] there.
+type Ways = [Option<Found>; Letters::STATES];
+
+fn take_cheaper(way: &mut Option<Found>, other: Found) {
+    if way.is_none_or(|way| other.tenths < way.tenths) {
+        *way = Some(other);
+    }
+}
+
+fn cheapest(ways: &Ways) -> Option<Found> {
+    ways.iter().flatten().min_by_key(|way| way.tenths).copied()
+}
+
+/// The cheapest way to put `text` together, place by place from its beginning.
 fn estimate(text: &str) -> Found {
+    let count = text.chars().take(MAX_LOOKED_AT).count();
     let end = text
         .char_indices()
-        .nth(MAX_LOOKED_AT)
+        .nth(count)
         .map_or(text.len(), |(at, _)| at);
     let text = text.get(..end).unwrap_or(text);
-    let mut found = Found::default();
-    let mut letters = Letters::default();
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        let before = text.len() - rest.len();
-        let parts = [
-            common_word(rest),
-            row(rest),
-            year(rest),
-            repetition(text, before),
-        ];
-        let part = parts.into_iter().flatten().max_by_key(|part| part.chars);
-        let chars = if let Some(part) = part {
-            found.tenths += part.tenths;
-            match part.hint {
-                PasswordHint::Common => found.common += part.chars,
-                PasswordHint::Row => found.row += part.chars,
-                _ => found.repeats += part.chars,
-            }
-            letters = Letters::default();
-            part.chars
-        } else {
-            found.tenths += letters.cost(first);
-            1
-        };
-        found.chars += chars;
-        let next = rest
-            .char_indices()
-            .nth(chars)
-            .map_or(rest.len(), |(at, _)| at);
-        rest = rest.get(next..).unwrap_or_default();
+    let mut ways: Vec<Ways> = vec![[None; Letters::STATES]; count + 1];
+    if let Some([way, ..]) = ways.first_mut() {
+        *way = Some(Found::default());
     }
-    found
+    for (place, (at, character)) in text.char_indices().enumerate() {
+        let (Some(here), Some(rest)) = (ways.get(place).copied(), text.get(at..)) else {
+            break;
+        };
+        for (state, way) in here.iter().enumerate() {
+            let Some(way) = way else { continue };
+            let mut letters = Letters::of_state(state);
+            let next = way.with_character(letters.cost(character));
+            let to = ways
+                .get_mut(place + 1)
+                .and_then(|ways| ways.get_mut(letters.state()));
+            if let Some(to) = to {
+                take_cheaper(to, next);
+            }
+        }
+        let Some(here) = cheapest(&here) else {
+            continue;
+        };
+        let others = [saying(rest), row(rest), year(rest), repetition(text, at)];
+        for part in words(rest).chain(others.into_iter().flatten()) {
+            // No word goes on after it.
+            if let Some([to, ..]) = ways.get_mut(place + part.chars) {
+                take_cheaper(to, here.with_part(&part));
+            }
+        }
+    }
+    ways.last().and_then(cheapest).unwrap_or_default()
 }
 
 /// The letters just before, which make the next one easier to guess in a word.
 #[derive(Default)]
 struct Letters {
-    count: u32,
+    /// At most two: more make no difference.
+    count: usize,
     after_lower: bool,
 }
 
 impl Letters {
+    const STATES: usize = 6;
+
+    const fn state(&self) -> usize {
+        self.count * 2 + self.after_lower as usize
+    }
+
+    const fn of_state(state: usize) -> Self {
+        Self {
+            count: state / 2,
+            after_lower: state % 2 == 1,
+        }
+    }
+
     /// What one character costs that belongs to nothing known.
     fn cost(&mut self, character: char) -> u32 {
         if character.is_alphabetic() {
@@ -241,16 +287,17 @@ impl Letters {
                 // A capital in the middle: no word goes on here.
                 self.count = 0;
             }
-            self.count += 1;
             self.after_lower = !upper;
-            return match self.count {
-                1 | 2 => 47 + if upper { 10 } else { 0 },
-                _ => 15,
-            };
+            if self.count == 2 {
+                return 15;
+            }
+            self.count += 1;
+            return 47 + if upper { 10 } else { 0 };
         }
         *self = Self::default();
         match character {
-            ' ' | '-' | '_' | '.' => 15,
+            ' ' => 5,
+            '-' | '_' | '.' => 15,
             '0'..='9' => 33,
             _ => 50,
         }
@@ -262,41 +309,81 @@ fn bits(number: usize) -> u32 {
     (usize::BITS - number.leading_zeros()) * 10
 }
 
-/// The longest known word `rest` begins with, in any case and with the usual digits for letters.
-fn common_word(rest: &str) -> Option<Part> {
-    COMMON
-        .split_ascii_whitespace()
-        .filter_map(|word| {
-            let mut characters = rest.chars();
-            let mut changed = false;
-            for letter in word.chars() {
-                let typed = characters.next()?;
-                if typed != letter {
-                    changed = true;
-                    if typed.to_ascii_lowercase() != letter && !stands_for(typed, letter) {
-                        return None;
-                    }
-                }
-            }
-            Some(Part {
-                hint: PasswordHint::Common,
-                chars: word.len(),
-                tenths: 90 + if changed { 15 } else { 0 },
-            })
-        })
-        .max_by_key(|part| part.chars)
+/// The known words `rest` begins with, in any case and with the usual digits for letters.
+fn words(rest: &str) -> impl Iterator<Item = Part> {
+    let short = listed(rest, SHORT, |letters| if letters > 2 { 60 } else { 50 });
+    listed(rest, COMMON, |_| 90).chain(short)
 }
 
-fn stands_for(typed: char, letter: char) -> bool {
-    matches!(
-        (typed, letter),
-        ('0', 'o')
-            | ('1' | '!', 'i' | 'l')
-            | ('3', 'e')
-            | ('4' | '@', 'a')
-            | ('5' | '$', 's')
-            | ('7', 't')
-    )
+fn listed(rest: &str, list: &'static str, cost: fn(usize) -> u32) -> impl Iterator<Item = Part> {
+    list.split_ascii_whitespace()
+        .filter_map(move |word| word_part(rest, word, cost(word.len())))
+}
+
+fn word_part(rest: &str, word: &str, tenths: u32) -> Option<Part> {
+    let mut characters = rest.chars();
+    let mut changed = false;
+    for letter in word.chars() {
+        let typed = characters.next()?;
+        if !is_letter(typed, letter) {
+            return None;
+        }
+        changed |= typed != letter;
+    }
+    Some(Part {
+        hint: PasswordHint::Common,
+        chars: word.len(),
+        tenths: tenths + if changed { 15 } else { 0 },
+    })
+}
+
+/// Whether `typed` stands for the small letter `letter`.
+fn is_letter(typed: char, letter: char) -> bool {
+    plain(typed) == letter || stands_for(typed, letter)
+}
+
+/// The small letter without its marks, for the languages of [`SAYINGS`].
+fn plain(typed: char) -> char {
+    match typed {
+        '\u{e0}'..='\u{e4}' | '\u{c0}'..='\u{c4}' => 'a',
+        '\u{e7}' | '\u{c7}' => 'c',
+        '\u{e8}'..='\u{eb}' | '\u{c8}'..='\u{cb}' => 'e',
+        '\u{11f}' | '\u{11e}' => 'g',
+        '\u{ec}'..='\u{ef}' | '\u{cc}'..='\u{cf}' | '\u{131}' | '\u{130}' => 'i',
+        '\u{f1}' | '\u{d1}' => 'n',
+        '\u{f2}'..='\u{f6}' | '\u{d2}'..='\u{d6}' => 'o',
+        '\u{15f}' | '\u{15e}' | '\u{df}' => 's',
+        '\u{f9}'..='\u{fc}' | '\u{d9}'..='\u{dc}' => 'u',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// The longest beginning of a known saying that `rest` begins with, whatever is between its letters: blanks,
+/// other signs or nothing.
+fn saying(rest: &str) -> Option<Part> {
+    SAYINGS
+        .iter()
+        .filter_map(|saying| {
+            let mut letters = saying.chars().peekable();
+            let (mut found, mut chars) = (0_usize, 0);
+            for (at, typed) in rest.chars().enumerate() {
+                let Some(letter) = letters.peek() else { break };
+                if is_letter(typed, *letter) {
+                    letters.next();
+                    found += 1;
+                    chars = at + 1;
+                } else if found == 0 || typed.is_alphanumeric() {
+                    break;
+                }
+            }
+            (found >= LEAST_OF_A_SAYING).then_some(chars)
+        })
+        .max()
+        .map(|chars| Part {
+            hint: PasswordHint::Common,
+            chars,
+            tenths: 120,
+        })
 }
 
 /// A row that `rest` begins with: of the alphabet or the numbers, up or down, or of a keyboard.
@@ -394,6 +481,88 @@ const KEYBOARD: [&str; 9] = [
     "1qaz2wsx3edc4rfv5tgb6yhn7ujm",
 ];
 
+/// So many letters of a saying are one.
+const LEAST_OF_A_SAYING: usize = 10;
+
+/// What many people think of when they are told to use a sentence: quotations, pangrams, lines of songs and
+/// prayers, and the examples of advice on passwords. Small letters without marks, and nothing between them.
+const SAYINGS: &[&str] = &[
+    "correcthorsebatterystaple",
+    "tobeornottobethatisthequestion",
+    "nottobethatisthequestion",
+    "thequickbrownfoxjumpsoverthelazydog",
+    "thequickbrownfoxjumpedoverthelazydog",
+    "packmyboxwithfivedozenliquorjugs",
+    "loremipsumdolorsitametconsecteturadipiscingelit",
+    "maytheforcebewithyou",
+    "inthebeginninggodcreatedtheheavenandtheearth",
+    "inthebeginningwastheword",
+    "forgodsolovedtheworld",
+    "ourfatherwhoartinheavenhallowedbethyname",
+    "thelordismyshepherdishallnotwant",
+    "fourscoreandsevenyearsago",
+    "wethepeopleoftheunitedstates",
+    "ihaveadreamthatoneday",
+    "ithinkthereforeiam",
+    "cogitoergosum",
+    "venividivici",
+    "allyouneedislove",
+    "anappleadaykeepsthedoctoraway",
+    "romeoromeowhereforeartthouromeo",
+    "onceuponatimeinalandfarfaraway",
+    "itwasthebestoftimesitwastheworstoftimes",
+    "callmeishmael",
+    "twinkletwinklelittlestarhowiwonderwhatyouare",
+    "maryhadalittlelamb",
+    "happybirthdaytoyou",
+    "rowrowrowyourboatgentlydownthestream",
+    "openthepodbaydoorshal",
+    "winteriscoming",
+    "hakunamatata",
+    "supercalifragilisticexpialidocious",
+    "hellomynameisinigomontoya",
+    "onesmallstepforman",
+    "theanswerisfortytwo",
+    "thisismypassword",
+    "mypasswordis",
+    "franzjagtimkomplettverwahrlostentaxiquerdurchbayern",
+    "seinodernichtseindasisthierdiefrage",
+    "alleswirdgutwerden",
+    "allemeineentchenschwimmenaufdemsee",
+    "portezcevieuxwhiskyaujugeblondquifume",
+    "etreounepasetretelleestlaquestion",
+    "jepensedoncjesuis",
+    "seronoserestaeslacuestion",
+    "enunlugardelamanchadecuyonombrenoquieroacordarme",
+    "essereononesserequestoeilproblema",
+    "nelmezzodelcammindinostravita",
+    "korkmasonmezbusafaklardayuzenalsancak",
+    "pijamalihastayagizsoforecabucakguvendi",
+    "olmakyadaolmamakistebutunmesele",
+];
+
+/// The words that sentences are made of, in small letters.
+const SHORT: &str = "
+    a i an as at am be by do go he hi if in is it me my no of oh ok on or so to up us we
+    the and are but can did for get god had has her him his how its let man may new not now old one our out
+    own see she sun ten too two use was way who why yes you all any big boy car cat dad day dog eat end far few
+    fun guy hot job mom red run sea six sky
+    also away baby back been best blue body book born call came city come cool dark days dead dear does done
+    door down each ever eyes face fire five food four free from full game girl give gone good hand hard hate
+    have head hear help here high hope hour into just keep kids kill kind know last late left life like line
+    live long look love made make many mine moon more most much must name near need never next nice night only
+    open other over play please rain read real right room said same says send show some soon stay stop sure
+    take talk tell than thank thanks that their them then there these they thing think this time today true
+    under very wait walk want warm water week well were what when where which while will wind wish with word
+    world worst year years your about after again always because before being better could every first found
+    great happy heart house little money people place question really should small still those three
+    would wrong young
+    ich du er sie es wir ihr der die das ein eine und ist bin nicht mein dein mit auf von zu im am liebe dich mir
+    je tu il elle nous vous le la les un une et est mon ma mes ton pas que qui pour avec dans sur de du aime
+    yo el los las una es soy mi tu no que por para con amo te quiero muy
+    io lui lei noi sono sei ti amo mio mia che non per di
+    ben sen biz siz bu bir ve cok en iyi seni seviyorum benim senin hayat ask";
+
 /// Words and names that are in every list of leaked passwords, in small letters.
 const COMMON: &str = "
     password passwort passwords passw0rd pass parola sifre secret welcome admin administrator root user guest
@@ -485,9 +654,9 @@ mod tests {
         for (text, strength) in [
             ("xK9$vTq2", PasswordStrength::Fair),
             ("quiet marble lantern", PasswordStrength::Fair),
-            ("xK9$vTq2Rm!7", PasswordStrength::Strong),
+            ("xK9$vTq2Rz%7", PasswordStrength::Strong),
             ("quiet marble lantern voyage", PasswordStrength::Strong),
-            ("xK9$vTq2Rm!7bW#4", PasswordStrength::VeryStrong),
+            ("xK9$vTq2Rz%7bW#4", PasswordStrength::VeryStrong),
             (
                 "quiet marble lantern voyage cactus",
                 PasswordStrength::VeryStrong,
@@ -501,14 +670,54 @@ mod tests {
                 "{text}"
             );
         }
+        // Spaces are for free, or nearly.
+        let spaced = estimate("quiet marble lantern").tenths;
+        assert!(spaced < estimate("quietmarblelantern").tenths + 120);
         // To say it all again is not.
         let once = estimate("quiet marble").tenths;
         assert!(estimate("quiet marblequiet marble").tenths < once + 120);
     }
 
+    /// Sentences that everybody knows, and some that are made of nothing but the commonest words.
+    #[test]
+    fn a_sentence_is_not_strong_for_its_length() {
+        for text in [
+            "to be or not to be that is the question",
+            "To be, or not to be, that is the question.",
+            "tobeornottobethatisthequestion",
+            "to be or not to be",
+            "thequickbrownfoxjumpsoverthelazydog",
+            "The quick brown fox jumps over the lazy dog!",
+            "correct horse battery staple",
+            "correct-horse-battery-staple",
+            "correcthorsebatterystaple",
+            "C0rrect H0rse Battery Staple",
+            "May the Force be with you",
+            "Sein oder nicht sein, das ist hier die Frage",
+            "\u{ca}tre ou ne pas \u{ea}tre, telle est la question",
+            "Korkma, s\u{f6}nmez bu \u{15f}afaklarda y\u{fc}zen al sancak",
+            "i am the best of all",
+            "iamthebestofall",
+            "i love you so much",
+            "ich liebe dich",
+            "seni \u{e7}ok seviyorum",
+        ] {
+            let advice = advice(text);
+            assert!(
+                advice.strength <= PasswordStrength::Fair,
+                "{text}: {} tenths",
+                estimate(text).tenths
+            );
+            assert!(advice.hint.is_some(), "{text}");
+        }
+        // A saying is one part among others.
+        let more = estimate("to be or not to be xK9$vTq2Rz%7").tenths;
+        assert!(more > estimate("xK9$vTq2Rz%7").tenths);
+    }
+
     #[test]
     fn a_long_text_is_looked_at_in_part() {
-        let long = "xK9$vTq2Rm!7bW#4".repeat(100_000);
+        let long = "xK9$vTq2Rz%7bW#4".repeat(100_000);
         assert!(estimate(&long).chars <= MAX_LOOKED_AT);
         let random: String = ('!'..='~')
             .cycle()
@@ -520,10 +729,16 @@ mod tests {
 
     #[test]
     fn the_words_are_as_they_are_looked_for() {
-        for word in COMMON.split_ascii_whitespace() {
-            assert!(word.len() >= 4, "{word}");
-            let plain = |c: char| c.is_ascii_lowercase() || c == '0';
-            assert!(word.chars().all(plain), "{word}");
+        let words = COMMON
+            .split_ascii_whitespace()
+            .chain(SHORT.split_ascii_whitespace());
+        for word in words.chain(SAYINGS.iter().copied()) {
+            let known = |c: char| c.is_ascii_lowercase() || c == '0';
+            assert!(word.chars().all(known), "{word}");
+        }
+        for saying in SAYINGS {
+            assert!(saying.len() >= LEAST_OF_A_SAYING, "{saying}");
+            assert_eq!(estimate(saying).common, saying.len(), "{saying}");
         }
     }
 

@@ -123,3 +123,26 @@ fn a_backup_that_cannot_be_replaced_in_a_read_only_folder_is_replaced_later() {
     vault.save().unwrap();
     assert_eq!(fs::read(&bak).unwrap(), fs::read(&path).unwrap());
 }
+
+/// An export in a folder of the user's own is the user's alone; in one that others may write to, they may
+/// take it, and the user is told.
+#[test]
+fn an_export_others_may_read_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, mut vault) = create(dir.path());
+    vault.add("a", password(b"pa"), "").unwrap();
+    for (bits, private) in [(0o700, true), (0o777, false)] {
+        let out = dir.path().join(format!("{bits:o}"));
+        fs::create_dir(&out).unwrap();
+        fs::set_permissions(&out, Permissions::from_mode(bits)).unwrap();
+        let file = out.join("credentials");
+        let exported = vault
+            .export(&pw(PASSWORD), None, &pw("long enough"), PARAMS, &file)
+            .unwrap();
+        assert_eq!(exported.private, private, "{bits:o}");
+        if private {
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+    }
+}

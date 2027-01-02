@@ -69,9 +69,10 @@ pub use session::{
     SessionId, SessionManager, Timeouts,
 };
 pub use vault::own::{
-    Changed, CredentialInfo, KeyConversation, KeyDone, KeyEvent, KeyStep, LockPolicy, LockReason,
-    NotSaved, OldCopies, OwnVault, OwnVaultDetails, OwnVaultError, OwnVaultEvent, OwnVaultOpened,
-    PinQuestion, PinTrouble, SecurityKeyError, SecurityKeyInfo, StillOpens, WaysIn,
+    Changed, CreatedWithKeyring, CredentialInfo, ImportId, KeyConversation, KeyDone, KeyEvent,
+    KeyStep, LockPolicy, LockReason, NotSaved, OldCopies, OldVersion, OldWaysIn, OwnVault,
+    OwnVaultDetails, OwnVaultError, OwnVaultEvent, OwnVaultOpened, PinQuestion, PinTrouble,
+    ReadExport, SavedOver, SecurityKeyError, SecurityKeyInfo, StillOpens, WaysIn,
 };
 pub use vault::{
     AccountEvent, KeptToken, KeptTokens, OpenLinkFailed, Prompting,

@@ -1,13 +1,18 @@
 //! Entry points for the fuzz targets in `fuzz/` (feature `fuzzing`, which the product never
 //! enables). They reach the decoders behind authentication, which random bytes cannot get
-//! past; nothing here opens a vault or relaxes a check.
+//! past; nothing here relaxes a check.
 
-use crate::contents;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use secrecy::SecretString;
+
+use crate::contents::{self, Secret};
 use crate::error::VaultError;
 use crate::format::{self, VaultInfo};
-use crate::kdf::Policy;
-use crate::secret::KeyringKey;
-use crate::vault::{Unlock, export, unlock_bytes};
+use crate::kdf::{KdfParams, Policy};
+use crate::secret::{KeyringKey, SecretBytes};
+use crate::vault::{Import, Take, Taken, Unlock, Vault, export, unlock_bytes};
 
 /// Decodes `bytes` as decrypted contents. Returns `false` only if a decoded value breaks an
 /// invariant: the decoder accepts the deterministic encoding only, so whatever it accepts must
@@ -51,6 +56,87 @@ pub fn export_is_sound(bytes: &[u8]) -> bool {
     };
     let entries: Vec<_> = entries.iter().collect();
     contents::encode_entries(&entries).is_ok_and(|encoded| encoded.as_slice() == bytes)
+}
+
+/// A small vault that takes over whatever an export holds.
+pub struct Importing(Vault);
+
+impl Importing {
+    /// Makes the vault at `path`, where nothing may be yet. It is never saved after this.
+    ///
+    /// # Errors
+    /// Whatever [`Vault::create`] and [`Vault::add`] return.
+    pub fn new(path: &Path) -> Result<Self, VaultError> {
+        let password = SecretString::from("only for fuzzing");
+        let mut vault = Vault::create(path, &password, KdfParams::MINIMUM)?;
+        for (name, notes) in [("a", ""), ("web", "notes"), ("web (2)", "")] {
+            let secret = Secret::Password {
+                user: Some("user".to_owned()),
+                password: SecretBytes::copy_from(b"secret"),
+            };
+            vault.add(name, secret, notes)?;
+        }
+        Ok(Self(vault))
+    }
+
+    /// Takes over everything in `plaintext`, which is what an export encrypts: what is taken is replaced,
+    /// or added beside it if `beside`. Then takes it back. Returns `false` only if the items or the vault
+    /// break an invariant on the way.
+    #[must_use]
+    pub fn is_sound(&mut self, plaintext: &[u8], beside: bool) -> bool {
+        let Ok(entries) = export::read_contents(plaintext) else {
+            return true;
+        };
+        let vault = &mut self.0;
+        let before = state(vault);
+        let known: BTreeSet<&str> = before.iter().map(|(name, ..)| name.as_str()).collect();
+        let mut import = Import::of(entries);
+        let items = import.items(vault);
+        let mut free = known.clone();
+        if !items.iter().all(|item| free.insert(&item.free_name)) {
+            return false;
+        }
+        let takes: Vec<Take> = items
+            .iter()
+            .map(|item| match item.taken {
+                _ if item.problem.is_some() => Take::Leave,
+                Taken::Same | Taken::Other { .. } if !beside => Take::Replace,
+                _ => Take::As(item.free_name.clone()),
+            })
+            .collect();
+        let Ok((imported, replaced)) = vault.import(&mut import, &takes) else {
+            // All or nothing.
+            return state(vault) == before;
+        };
+        let taken = takes.iter().filter(|take| **take != Take::Leave).count();
+        let sound = imported.added + imported.replaced == taken
+            && imported.replaced == replaced.len()
+            && vault.entries().is_sorted_by(|a, b| a.name() < b.name());
+        let added: Vec<String> = vault
+            .entries()
+            .map(|entry| entry.name().to_owned())
+            .filter(|name| !known.contains(name.as_str()))
+            .collect();
+        added.iter().all(|name| vault.remove(name).is_ok())
+            && vault.undo_replace(replaced).is_ok()
+            && state(vault) == before
+            && sound
+    }
+}
+
+/// What is in the vault but its secrets, for comparing.
+fn state(vault: &Vault) -> Vec<(String, Option<String>, String, u64)> {
+    vault
+        .entries()
+        .map(|entry| {
+            (
+                entry.name().to_owned(),
+                entry.secret().user().map(str::to_owned),
+                entry.notes().to_owned(),
+                entry.modified(),
+            )
+        })
+        .collect()
 }
 
 fn resealed(bytes: &[u8]) -> Vec<u8> {

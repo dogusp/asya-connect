@@ -2379,3 +2379,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | Announced host keys are remembered, and trusted only by the user; `ssh-rsa` host keys and full X11 access are powers of their own, off | 3.4, 4.1, `docs/source-format.md` |
 | 2027-01-02 | A server's own certificate vouches for nobody else | 4.5, `docs/PORT.md` 6.8 |
 | 2027-01-02 | Exports have a format of their own; new passwords have at least 8 characters, strength is advice; a security key may replace a forgotten password, the keyring may not; the vault works without a credential store | 3.2, `docs/VAULT-FORMAT.md` 14 |
+| 2027-01-02 | Turning on the keyring asks for the vault's password, except for a vault being made; before one version is saved over another the user is told when the two open with different passwords or keys; answers for an export count only for the reading they were given for, and what an import replaced can be put back once | 3.2, `docs/VAULT-FORMAT.md` 8.2, 9.4, 14 |

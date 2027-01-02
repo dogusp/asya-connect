@@ -51,7 +51,9 @@ fn saving_over_another_version_keeps_that_one() {
     let over = vault.save_over().unwrap();
     assert!(!vault.is_changed_on_disk() && !vault.is_dirty());
     let other = over.other.unwrap();
-    assert_eq!(fs::read(&other).unwrap(), theirs);
+    assert_eq!(fs::read(&other.path).unwrap(), theirs);
+    assert_eq!(other.size, theirs.len() as u64);
+    assert!(!over.ways_in_differ, "only entries changed");
     assert_eq!(kept_bytes(&vault), [theirs.clone()]);
     // Whoever compares the two sees that this one is the later.
     let number = format::inspect_with(&theirs, Policy::TestVectors)
@@ -95,12 +97,131 @@ fn saving_over_works_whatever_is_there() {
             }
             let over = vault.save_over().unwrap();
             assert_eq!(over.other.is_some(), has_other, "{name}");
+            // What does not say what opens it may open with anything.
+            let unknown = ["garbage", "too large"].contains(&name);
+            assert_eq!(over.ways_in_differ, unknown, "{name}");
             let damaged = vault.damaged_copies().unwrap();
             assert_eq!(damaged.len(), usize::from(name == "too large"), "{name}");
             drop(vault);
             assert_eq!(passwords(&reopen(&path)), expected, "{name}");
         }
     }
+}
+
+type VaultChange = fn(&mut Vault);
+
+/// As [`changed_elsewhere`], with `change` made there.
+fn changed_by(dir: &Path, path: &Path, change: VaultChange) {
+    let elsewhere = snapshot(dir);
+    let file = elsewhere.path().join(path.file_name().unwrap());
+    let mut vault = reopen(&file);
+    change(&mut vault);
+    vault.save().unwrap();
+    drop(vault);
+    fs::copy(&file, path).unwrap();
+}
+
+/// A password that was changed elsewhere, or a security key that was removed there, comes back when this
+/// version wins: that is said before the choice, after it, and of a copy.
+#[test]
+fn it_is_said_when_the_other_version_opens_otherwise() {
+    let changes: [(&str, VaultChange, bool); 5] = [
+        (
+            "a credential",
+            |vault| vault.set_notes("a", "n").unwrap(),
+            false,
+        ),
+        (
+            "the password",
+            |vault| {
+                vault
+                    .change_password(&pw(PASSWORD), &pw("another one"), PARAMS)
+                    .unwrap();
+            },
+            true,
+        ),
+        (
+            "a key removed",
+            |vault| {
+                let id = vault.security_keys().next().unwrap().id();
+                vault.remove_security_key(&pw(PASSWORD), id).unwrap();
+            },
+            true,
+        ),
+        (
+            "a key renamed",
+            |vault| {
+                let id = vault.security_keys().next().unwrap().id();
+                vault.rename_security_key(id, "Other").unwrap();
+            },
+            false,
+        ),
+        (
+            "the keyring",
+            |vault| vault.add_keyring_slot().unwrap(),
+            true,
+        ),
+    ];
+    for (name, change, differs) in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = prepared(dir.path(), false);
+        add(&mut vault, "Blue", 1).unwrap();
+        vault.save().unwrap();
+        changed_by(dir.path(), &path, change);
+        vault.add("mine", password(b"typed"), "").unwrap();
+        assert!(!vault.ways_in_differ());
+        assert!(matches!(vault.save(), Err(VaultError::ChangedOnDisk)));
+        assert_eq!(vault.ways_in_differ(), differs, "{name}");
+        let unsaved = vault.save_or_copy().unwrap_err();
+        assert!(unsaved.copy.is_some(), "{name}");
+        assert_eq!(unsaved.ways_in_differ, differs, "{name}");
+        let over = vault.save_over().unwrap();
+        assert_eq!(over.ways_in_differ, differs, "{name}");
+        assert!(!vault.ways_in_differ(), "{name}");
+        drop(vault);
+        // This one's password and key are the vault's again.
+        assert_eq!(reopen(&path).security_keys().len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn a_copy_says_what_opens_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = prepared(dir.path(), false);
+    let blue = add(&mut vault, "Blue", 1).unwrap().id;
+    vault.add_keyring_slot().unwrap();
+    vault.save().unwrap();
+    let mut with_all = path.clone().into_os_string();
+    with_all.push(".kept-1");
+    fs::copy(&path, &with_all).unwrap();
+    let ways = |vault: &Vault| {
+        let copies = vault.kept_copies().unwrap();
+        let [copy] = &copies[..] else {
+            panic!("{copies:?}");
+        };
+        vault.copy_ways_in(copy)
+    };
+    let now = ways(&vault).unwrap();
+    assert!(now.present_password && now.keyring && !now.removed_security_key);
+    assert_eq!(now.security_keys[0].name(), "Blue");
+
+    vault.remove_security_key(&pw(PASSWORD), blue).unwrap();
+    vault
+        .change_password(&pw(PASSWORD), &pw("another one"), PARAMS)
+        .unwrap();
+    vault.save().unwrap();
+    let then = ways(&vault).unwrap();
+    assert!(!then.present_password && then.keyring && then.removed_security_key);
+    assert!(!format!("{then:?}").contains("Blue"));
+
+    fs::write(&with_all, b"by hand").unwrap();
+    assert!(ways(&vault).is_none());
+    // A file that is no copy of the vault's is not looked at.
+    let stray = OldCopy {
+        path: backup(&path),
+        size: 1,
+    };
+    assert!(vault.copy_ways_in(&stray).is_none());
 }
 
 /// A file that claims the highest number there is leaves numbers for the versions after it.
@@ -209,7 +330,7 @@ fn a_last_save_that_fails_writes_a_copy() {
     drop(vault);
     let copy = unsaved.copy.unwrap();
     assert_eq!(
-        passwords(&reopen(&copy)),
+        passwords(&reopen(&copy.path)),
         model(&[("a", "pa"), ("first", "1"), ("mine", "typed")])
     );
 
@@ -246,11 +367,33 @@ fn costs(bytes: &[u8]) -> KdfParams {
 
 fn raised(vault: &Vault, params: KdfParams) -> RaisedCosts {
     assert!(matches!(
-        vault.costs_to_raise(params).unwrap().derive(&pw("wrong")),
+        vault
+            .costs_to_raise(params)
+            .unwrap()
+            .derive(&pw("wrong"), || true),
         Err(VaultError::WrongPassword)
     ));
     let costs = vault.costs_to_raise(params).unwrap();
-    costs.derive(&pw(PASSWORD)).unwrap()
+    costs.derive(&pw(PASSWORD), || true).unwrap().unwrap()
+}
+
+/// A vault that is locked meanwhile keeps the password no longer than the derivation that is under way.
+#[test]
+fn raising_the_costs_stops_between_the_derivations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, vault) = prepared(dir.path(), false);
+    for yes in 0..2 {
+        let asked = std::cell::Cell::new(0);
+        let costs = vault.costs_to_raise(KdfParams::test(128, 2)).unwrap();
+        // Before the first derivation nobody knows yet that the password is wrong.
+        let typed = if yes == 0 { "wrong" } else { PASSWORD };
+        let raised = costs.derive(&pw(typed), || {
+            asked.set(asked.get() + 1);
+            asked.get() <= yes
+        });
+        assert!(raised.unwrap().is_none());
+        assert_eq!(asked.get(), yes + 1);
+    }
 }
 
 #[test]

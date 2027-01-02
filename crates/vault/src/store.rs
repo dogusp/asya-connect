@@ -912,13 +912,13 @@ fn same_copy(paths: &Paths) -> Result<Option<FileName>, VaultError> {
 }
 
 /// Writes a version of the vault to a name of its own beside it, `<vault>.kept-<seconds>`, whole or not at
-/// all, and returns its path. No other file is touched. When a copy has these bytes already, that one is
+/// all, and returns it. No other file is touched. When a copy has these bytes already, that one is
 /// it.
 pub(crate) fn write_copy(
     paths: &Paths,
     bytes: &[u8],
     hook: Hook<'_>,
-) -> Result<PathBuf, VaultError> {
+) -> Result<OldCopy, VaultError> {
     let name = match copy_of(paths, bytes)? {
         Some(name) => name,
         None => {
@@ -935,7 +935,10 @@ pub(crate) fn write_copy(
         }
     };
     sync_folder(paths, hook)?;
-    Ok(paths.dir.path().join(name))
+    Ok(OldCopy {
+        path: paths.dir.path().join(name),
+        size: bytes.len() as u64,
+    })
 }
 
 /// The kept copy with these bytes.

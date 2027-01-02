@@ -1267,8 +1267,9 @@ pub enum TlsProblem {
     Other,
     /// The server shows an authority's certificate as its own, and the CA file is not exactly that one.
     #[error(
-        "the server uses a certificate authority's certificate as its own; choose exactly that \
-         certificate as the CA file, or give the server one made with CA:FALSE"
+        "nobody this computer trusts vouches for this server, and it may be somebody else's; if it is \
+         yours, get its certificate from the server's administrator or from the server itself, never over \
+         this connection, and choose it as the CA file, or give the server one made with CA:FALSE"
     )]
     AuthorityAsServer,
 }
@@ -1611,6 +1612,14 @@ mod tests {
                 prop_assert_eq!(twice, Some(encoded));
             }
         }
+    }
+
+    /// Whoever stands between shows such a certificate too: the warning comes before the way out.
+    #[test]
+    fn an_unknown_servers_certificate_is_never_recommended() {
+        let text = TlsProblem::AuthorityAsServer.to_string();
+        assert!(text.starts_with("nobody this computer trusts vouches for this server"));
+        assert!(text.contains("never over this connection"));
     }
 
     #[test]

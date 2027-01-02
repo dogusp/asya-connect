@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use asya_connect_hashivault::{
     BrowserConnection, CallbackHost, Client, ClientConfig, Error, KvEntry, MountPath, Name,
-    Namespace, OidcError, OpenUrl, RedirectUri, SecretPath, SecretText, ServerErrorKind, Stage,
-    Timeouts, TlsError, Trust, VaultAddress, VaultToken, sign_in_oidc, wait_for_callback,
+    Namespace, OidcError, OpenUrl, RedirectUri, SYSTEM_BUNDLES, SecretPath, SecretText,
+    ServerErrorKind, Stage, Timeouts, TlsError, Trust, VaultAddress, VaultToken, sign_in_oidc,
+    wait_for_callback,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
@@ -596,7 +597,7 @@ async fn tls_is_verified() {
         "{error:?}"
     );
     // The system store does not know the test CA either.
-    if let Ok(system) = Trust::system() {
+    if let Some(system) = system_trust() {
         let mut system_config = config_https("vault.test");
         system_config.trust = system;
         let error = Client::connect(system_config, tls_server(ca, &["vault.test"], false))
@@ -737,7 +738,7 @@ async fn an_authority_certificate_counts_for_the_server_that_shows_it() {
     // Where it was not chosen, the error says what the server needs: with another CA file, and with the
     // system's store.
     let mut configs = vec![config("vault.test", &ca.pem)];
-    if let Ok(trust) = Trust::system() {
+    if let Some(trust) = system_trust() {
         configs.push(ClientConfig {
             trust,
             ..config_https("vault.test")
@@ -751,6 +752,19 @@ async fn an_authority_certificate_counts_for_the_server_that_shows_it() {
             matches!(error, Error::Tls(TlsError::AuthorityAsServer)),
             "{error:?}"
         );
+    }
+}
+
+/// The system's store. `None` only where the system keeps it in no file (Windows and macOS): there the
+/// authorities come as a CA file, which the tests with a CA file cover. A Linux computer without a store
+/// fails the test, rather than leaving a part of it out unsaid.
+fn system_trust() -> Option<Trust> {
+    match Trust::system() {
+        Ok(trust) => Some(trust),
+        Err(error) => {
+            assert_eq!(SYSTEM_BUNDLES.len(), 0, "no system store: {error:?}");
+            None
+        }
     }
 }
 

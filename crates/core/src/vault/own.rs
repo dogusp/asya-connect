@@ -48,7 +48,7 @@ use asya_connect_platform::secrets::{Prompting, SecretStoreError};
 use asya_connect_vault::{
     CostsToRaise, Entry, EntryError, EntryId, ExportError, Exported, Exposure, Import, ImportItem,
     Imported, KdfParams, KeptBackup, KeyringKey, KeyringUpdate, NewSecurityKey, NotChanged,
-    NotRestored, OldCopy, Opened, PasswordAdvice, Recovery, Saved, Secret, SecretKind,
+    NotPutBack, NotRestored, OldCopy, Opened, PasswordAdvice, Recovery, Saved, Secret, SecretKind,
     SecretString, SecurityKeyId, SecurityKeySecret, SecurityKeySlot, Take, Unsaved, Vault,
     VaultError, VaultId, check_new_password,
 };
@@ -130,9 +130,15 @@ pub enum OwnVaultEvent {
         unsaved: Option<VaultError>,
         /// The vault with those changes, written beside the vault file, which was left alone. It opens as
         /// a vault of its own, with the same password.
-        copy: Option<PathBuf>,
+        copy: Option<OldCopy>,
+        /// `copy` opens with something the vault file does not open with, or may: say so, as for
+        /// [`OwnVaultDetails::ways_in_differ`]. It is a file to delete when it is not needed.
+        ways_in_differ: bool,
         /// A backup that the last save moved aside, as it may hold what the vault does not.
         kept_backup: Option<KeptBackup>,
+        /// When there is a `copy` or a `kept_backup`: all the older versions that are beside the vault
+        /// now, as far as they can be listed, and what opens them. Otherwise empty.
+        old_copies: OldCopies,
         /// The keyring had not taken its new key yet, which is gone now: it opens the vault no more, until
         /// it is set up again ([`OwnVault::set_up_keyring_again`]).
         keyring_lost: bool,
@@ -317,6 +323,10 @@ pub struct OwnVaultDetails {
     /// ([`OwnVault::save_over`], or [`OwnVault::lock`] and the other version), nothing is saved: say so
     /// before a lock that the user asks for.
     pub changed_on_disk: bool,
+    /// That version opens with other things than this one, or may. To save over it makes what opened this
+    /// one count again, as a password that was changed there or a security key that was removed there: say
+    /// so in the question.
+    pub ways_in_differ: bool,
     /// The right password was given since the vault was opened. If it was not, as after the keyring or a
     /// security key opened it, the user may have forgotten it without noticing: ask for it
     /// ([`OwnVault::check_password`]) where it will be needed later.
@@ -356,11 +366,46 @@ pub struct StillOpens {
     pub certain: bool,
 }
 
+/// An earlier or another version of the vault beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldVersion {
+    /// The file.
+    pub copy: OldCopy,
+    /// What opens it, as it says itself. `None` when it cannot be read or does not say: then anything may.
+    pub opens_with: Option<OldWaysIn>,
+}
+
+/// What opens an [`OldVersion`]. Nothing of it is proved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OldWaysIn {
+    /// The vault's present password. `false`: another one, as from before it was changed, or the same from
+    /// before the vault raised what it costs to guess.
+    pub present_password: bool,
+    /// The key that was in the keyring then, if that is still anywhere.
+    pub keyring: bool,
+    /// The names of the security keys, made plain.
+    pub security_keys: Vec<String>,
+    /// One of these keys was removed from the vault since, or removed and added again.
+    pub removed_security_key: bool,
+}
+
+impl fmt::Debug for OldWaysIn {
+    /// Without the names.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OldWaysIn")
+            .field("present_password", &self.present_password)
+            .field("keyring", &self.keyring)
+            .field("security_keys", &self.security_keys.len())
+            .field("removed_security_key", &self.removed_security_key)
+            .finish()
+    }
+}
+
 /// The earlier versions of the vault beside it ([`OwnVault::old_copies`]).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct OldCopies {
     /// Versions that were kept, as they may hold what the vault does not.
-    pub kept: Vec<OldCopy>,
+    pub kept: Vec<OldVersion>,
     /// Damaged vault files.
     pub damaged: Vec<PathBuf>,
 }
@@ -373,6 +418,61 @@ impl fmt::Debug for OldCopies {
             .field("damaged", &self.damaged.len())
             .finish()
     }
+}
+
+impl OldCopies {
+    fn of(vault: &Vault) -> Result<Self, VaultError> {
+        let version = |copy: OldCopy| {
+            let opens_with = vault.copy_ways_in(&copy).map(|ways| OldWaysIn {
+                present_password: ways.present_password,
+                keyring: ways.keyring,
+                security_keys: keys::names(&ways.security_keys).to_vec(),
+                removed_security_key: ways.removed_security_key,
+            });
+            OldVersion { copy, opens_with }
+        };
+        Ok(Self {
+            kept: vault.kept_copies()?.into_iter().map(version).collect(),
+            damaged: vault.damaged_copies()?,
+        })
+    }
+}
+
+/// What [`OwnVault::save_over`] did with the other version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedOver {
+    /// Where it is now: a vault of its own, which opens with what it opened with. `None` when nothing was
+    /// there but this vault's own version, or something too large for a vault, which is then among
+    /// [`OldCopies::damaged`].
+    pub other: Option<OldCopy>,
+    /// It opened with other things than this one, or may have: what was changed there, as the password, no
+    /// longer holds, and has to be changed once more.
+    pub ways_in_differ: bool,
+    /// All the older versions that are beside the vault now, as far as they can be listed: offer to delete
+    /// them.
+    pub old_copies: OldCopies,
+}
+
+/// What [`OwnVault::create_with_keyring`] did. The vault was made, whatever the keyring said.
+#[derive(Debug)]
+pub struct CreatedWithKeyring {
+    /// As [`OwnVault::create`] returns it.
+    pub saved: Saved,
+    /// As [`OwnVault::turn_on_keyring`] returns it.
+    pub keyring: Result<Changed<()>, OwnVaultError>,
+}
+
+/// Which reading of an export it is: what the user answers for one is never taken for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImportId(u64);
+
+/// An export that was read ([`OwnVault::read_export`]).
+#[derive(Debug)]
+pub struct ReadExport {
+    /// For [`OwnVault::import`].
+    pub id: ImportId,
+    /// What is in it.
+    pub items: Vec<ImportItem>,
 }
 
 /// The user's own vault. Clones are the same vault.
@@ -426,7 +526,11 @@ struct State {
     /// The entry removed last, for Undo.
     removed: Option<Entry>,
     /// An export that was read and not taken over yet: its secrets go with the vault's.
-    import: Option<Import>,
+    import: Option<(ImportId, Import)>,
+    /// Counts the exports that were asked for or forgotten: only the last may wait.
+    imports: u64,
+    /// The entries that the last import replaced, for Undo.
+    replaced: Vec<Entry>,
     /// The right password was given since the opening.
     password_confirmed: bool,
     /// The conversation with a security key.
@@ -529,6 +633,7 @@ impl Inner {
         self.locks.send_modify(|locks| *locks += 1);
         state.removed = None;
         state.import = None;
+        state.replaced.clear();
         state.password_confirmed = false;
         if let Some(talk) = state.talk.take() {
             talk.stop(why);
@@ -573,7 +678,9 @@ impl Inner {
                     reason,
                     unsaved: None,
                     copy: None,
+                    ways_in_differ: false,
                     kept_backup: None,
+                    old_copies: OldCopies::default(),
                     keyring_lost,
                 });
                 drop(state);
@@ -587,6 +694,7 @@ impl Inner {
     /// it, nobody waits for the vault for ever.
     fn end(self: &Arc<Self>, mut vault: Box<Vault>, mut reason: LockReason) {
         let (mut unsaved, mut copy, mut kept_backup) = (None, None, None);
+        let (mut ways_in_differ, mut old_copies) = (false, OldCopies::default());
         let (mut keyring_lost, mut forget) = (false, None);
         // After a panic nobody knows what is in it.
         if reason != LockReason::Failed {
@@ -598,11 +706,17 @@ impl Inner {
                 None | Some(Ok(Ok(_))) => {}
                 // The vault file has it all; the next opening puts the rest in order.
                 Some(Ok(Err(failed))) if failed.in_file => {}
-                Some(Ok(Err(failed))) => (unsaved, copy) = (Some(failed.error), failed.copy),
+                Some(Ok(Err(failed))) => {
+                    (unsaved, copy) = (Some(failed.error), failed.copy);
+                    ways_in_differ = failed.ways_in_differ;
+                }
                 Some(Err(_)) => reason = LockReason::Failed,
             }
             if reason != LockReason::Failed {
                 kept_backup = newly_kept(before.as_ref(), &vault);
+                if copy.is_some() || kept_backup.is_some() {
+                    old_copies = OldCopies::of(&vault).unwrap_or_default();
+                }
                 (keyring_lost, forget) = left_for_keyring(&vault);
             }
         }
@@ -614,7 +728,9 @@ impl Inner {
             reason,
             unsaved,
             copy,
+            ways_in_differ,
             kept_backup,
+            old_copies,
             keyring_lost,
         });
         drop(state);
@@ -643,6 +759,25 @@ impl Inner {
         let mut state = self.state();
         if self.epoch() == epoch {
             state.password_confirmed = true;
+        }
+    }
+
+    /// A new reading of an export: what an earlier one left waiting is gone, and what it still brings is
+    /// thrown away.
+    fn next_import(&self) -> ImportId {
+        let mut state = self.state();
+        state.imports += 1;
+        let id = ImportId(state.imports);
+        let before = state.import.take();
+        drop(state);
+        drop(before);
+        id
+    }
+
+    /// The credential called `name` was changed by hand: an Undo of the import leaves it alone.
+    fn changed_by_hand(&self, vault: &Vault, name: &str) {
+        if let Some(entry) = vault.entry(name) {
+            self.state().replaced.retain(|old| old.id() != entry.id());
         }
     }
 
@@ -979,15 +1114,45 @@ impl Inner {
     }
 
     /// Raises what the password costs to guess, beside everything else; the next save writes it. When it does
-    /// not go, as with too little memory, the next opening tries again.
+    /// not go, as with too little memory, the next opening tries again. After a lock the password is not kept
+    /// for it: the derivation that is under way is the last.
     fn raise_costs(self: &Arc<Self>, epoch: u64, costs: CostsToRaise, password: SecretString) {
         let inner = Arc::clone(self);
         self.runtime.spawn(async move {
-            let raised = inner.blocking(move || Ok(costs.derive(&password)?)).await;
-            if let Ok(raised) = raised {
+            let at = Arc::clone(&inner);
+            let raised = inner
+                .blocking(move || Ok(costs.derive(&password, || at.epoch() == epoch)?))
+                .await;
+            if let Ok(Some(raised)) = raised {
                 let _ = inner.look(epoch, |vault| vault.raise_costs(raised)).await;
             }
         });
+    }
+
+    /// Makes the vault, and leaves it open.
+    async fn create(
+        self: &Arc<Self>,
+        epoch: u64,
+        password: SecretString,
+    ) -> Result<Saved, OwnVaultError> {
+        let params = self.params;
+        let saved = Arc::clone(self)
+            .open(epoch, None, move |path| {
+                let vault = Vault::create(path, &password, params())?;
+                let saved = vault.saved();
+                Ok((vault, saved))
+            })
+            .await?;
+        self.confirm(epoch);
+        Ok(saved)
+    }
+
+    /// Gives the vault a slot for the credential store. Whoever calls it knows that the user may.
+    async fn add_keyring(self: &Arc<Self>, epoch: u64) -> Result<Changed<()>, OwnVaultError> {
+        self.keyring.unlock().await?;
+        Arc::clone(self)
+            .change_ways_in(epoch, None, |vault| Ok(vault.add_keyring_slot()?))
+            .await
     }
 
     /// Begins a conversation with a security key; `converse` leads it.
@@ -1320,6 +1485,8 @@ impl OwnVault {
                 used: (Instant::now(), SystemTime::now()),
                 removed: None,
                 import: None,
+                imports: 0,
+                replaced: Vec::new(),
                 password_confirmed: false,
                 talk: None,
                 wanted: None,
@@ -1405,17 +1572,28 @@ impl OwnVault {
     /// As [`Vault::create`]. [`OwnVaultError::Locked`]: it was made, and locked meanwhile.
     pub async fn create(&self, password: SecretString) -> Result<Saved, OwnVaultError> {
         let inner = Arc::clone(&self.inner);
-        let (epoch, params) = (inner.epoch(), inner.params);
+        let epoch = inner.epoch();
+        self.to_the_end(async move { inner.create(epoch, password).await })
+            .await
+    }
+
+    /// [`create`](Self::create), and lets the system's credential store open the new vault, as
+    /// [`turn_on_keyring`](Self::turn_on_keyring) does: the password was given just now, so it is not asked
+    /// for twice.
+    ///
+    /// # Errors
+    /// As [`create`](Self::create): there is no vault. What went wrong with the keyring is in
+    /// [`CreatedWithKeyring::keyring`], and the vault is there without it.
+    pub async fn create_with_keyring(
+        &self,
+        password: SecretString,
+    ) -> Result<CreatedWithKeyring, OwnVaultError> {
+        let inner = Arc::clone(&self.inner);
+        let epoch = inner.epoch();
         self.to_the_end(async move {
-            let saved = Arc::clone(&inner)
-                .open(epoch, None, move |path| {
-                    let vault = Vault::create(path, &password, params())?;
-                    let saved = vault.saved();
-                    Ok((vault, saved))
-                })
-                .await?;
-            inner.confirm(epoch);
-            Ok(saved)
+            let saved = inner.create(epoch, password).await?;
+            let keyring = inner.add_keyring(epoch).await;
+            Ok(CreatedWithKeyring { saved, keyring })
         })
         .await
     }
@@ -1617,19 +1795,23 @@ impl OwnVault {
 
     /// Saves the vault over the version that another program put in its place
     /// ([`OwnVaultDetails::changed_on_disk`]), when the user chose this one. The other is kept beside it
-    /// first, and returned: a vault of its own, which opens with the password it had. `None` when nothing
-    /// was there but this vault's own version, or something too large for a vault, which is then among
-    /// [`OldCopies::damaged`].
+    /// first ([`SavedOver`]). From then on the vault opens with what opens this version: when
+    /// [`OwnVaultDetails::ways_in_differ`] says that the other opens otherwise, say so before.
     ///
     /// # Errors
     /// [`OwnVaultError::NotSaved`]: both versions are still there, this one in memory.
-    pub async fn save_over(&self) -> Result<Changed<Option<PathBuf>>, OwnVaultError> {
+    pub async fn save_over(&self) -> Result<Changed<SavedOver>, OwnVaultError> {
         let inner = Arc::clone(&self.inner);
         let epoch = inner.epoch();
         self.to_the_end(inner.change(epoch, Talk::IfFree, |vault, _| {
             let over = vault.save_over().map_err(not_saved)?;
             Ok(Done {
-                value: over.other,
+                value: SavedOver {
+                    other: over.other,
+                    ways_in_differ: over.ways_in_differ,
+                    // It is saved, whether they can be listed or not.
+                    old_copies: OldCopies::of(vault).unwrap_or_default(),
+                },
                 saved: over.saved,
                 unfinished: None,
             })
@@ -1660,8 +1842,12 @@ impl OwnVault {
         name: String,
         secret: Secret,
     ) -> Result<Changed<()>, OwnVaultError> {
-        self.edit(move |vault, _| Ok(vault.replace_secret(&name, secret)?))
-            .await
+        self.edit(move |vault, inner| {
+            vault.replace_secret(&name, secret)?;
+            inner.changed_by_hand(vault, &name);
+            Ok(())
+        })
+        .await
     }
 
     /// Replaces a credential's notes.
@@ -1673,8 +1859,12 @@ impl OwnVault {
         name: String,
         notes: String,
     ) -> Result<Changed<()>, OwnVaultError> {
-        self.edit(move |vault, _| Ok(vault.set_notes(&name, &notes)?))
-            .await
+        self.edit(move |vault, inner| {
+            vault.set_notes(&name, &notes)?;
+            inner.changed_by_hand(vault, &name);
+            Ok(())
+        })
+        .await
     }
 
     /// Renames a credential.
@@ -1697,6 +1887,7 @@ impl OwnVault {
     /// As [`Vault::remove`], and [`OwnVaultError::NotSaved`].
     pub async fn remove(&self, name: String) -> Result<Changed<()>, OwnVaultError> {
         self.edit(move |vault, inner| {
+            inner.changed_by_hand(vault, &name);
             let entry = vault.remove(&name)?;
             let mut state = inner.state();
             // Locked meanwhile: then nothing is held on to.
@@ -1742,7 +1933,8 @@ impl OwnVault {
     /// Writes credentials to an encrypted file of its own at `to`, in place of a file that is there, to take
     /// them elsewhere: those of `only`, or all. It takes every secret away at once, so the vault's own
     /// `password` is asked for it, though the vault is open. `export_password` opens the file, and nothing
-    /// else does. There is no export in the clear.
+    /// else does. There is no export in the clear. When [`Exported::private`] says that others can read the
+    /// file, or may, tell the user that only its password protects it.
     ///
     /// # Errors
     /// [`VaultError::WrongPassword`]: the vault's. [`VaultError::PasswordTooShort`]: the export's.
@@ -1765,66 +1957,121 @@ impl OwnVault {
     }
 
     /// Reads an export with its own password and says what is in it, for the user to choose; nothing is
-    /// taken over yet. It waits for [`import`](Self::import) until the next one is read,
+    /// taken over yet. It waits for [`import`](Self::import) until the next one is read, or is tried to be,
     /// [`forget_import`](Self::forget_import) or the lock.
     ///
     /// The file may be anybody's: the names in it are checked, and are shown as somebody else's text.
     ///
     /// # Errors
     /// [`OwnVaultError::Export`]: [`ExportError::WrongPassword`] is the export's.
+    /// [`OwnVaultError::Cancelled`]: another was read, or it was forgotten, before this one was ready.
     /// [`OwnVaultError::Locked`].
     pub async fn read_export(
         &self,
         path: PathBuf,
         export_password: SecretString,
-    ) -> Result<Vec<ImportItem>, OwnVaultError> {
+    ) -> Result<ReadExport, OwnVaultError> {
         let inner = Arc::clone(&self.inner);
         let epoch = inner.epoch();
         self.to_the_end(async move {
             inner.look(epoch, |_| ()).await?;
+            let id = inner.next_import();
             let import = inner
                 .blocking(move || Ok(Import::open(&path, &export_password)?))
                 .await?;
+            // Whoever made the file says how much work this is: nobody waits for it but other changes.
+            let _turn = inner.turn.lock().await;
             let (import, items) = inner
-                .look(epoch, move |vault| {
+                .on_vault(epoch, move |vault, _| {
                     let items = import.items(vault);
-                    (import, items)
+                    Ok((import, items))
                 })
                 .await?;
             let mut state = inner.state();
             inner.same(&state, epoch)?;
-            state.import = Some(import);
-            Ok(items)
+            if state.imports != id.0 {
+                return Err(OwnVaultError::Cancelled);
+            }
+            state.import = Some((id, import));
+            Ok(ReadExport { id, items })
         })
         .await
     }
 
-    /// Takes credentials over from the export that was read, all that `takes` says or none: one answer for
-    /// each of [`read_export`](Self::read_export)'s items, in their order.
+    /// Takes credentials over from the export that was read as `id`, all that `takes` says or none: one
+    /// answer for each of [`ReadExport::items`], in their order. Until the next import,
+    /// [`forget_replaced`](Self::forget_replaced) or the lock, [`undo_replace`](Self::undo_replace) gives
+    /// those that were replaced back what they had.
     ///
     /// # Errors
     /// As [`Vault::import`]: nothing was taken over, and it can be tried again.
-    /// [`EntryError::NotFound`] also when no export is waiting. [`OwnVaultError::NotSaved`]: it was.
-    pub async fn import(&self, takes: Vec<Take>) -> Result<Changed<Imported>, OwnVaultError> {
+    /// [`EntryError::NotFound`] also when that export is not waiting any more; one that was read since
+    /// still is. [`OwnVaultError::NotSaved`]: it was.
+    pub async fn import(
+        &self,
+        id: ImportId,
+        takes: Vec<Take>,
+    ) -> Result<Changed<Imported>, OwnVaultError> {
         self.edit(move |vault, inner| {
-            let waiting = inner.state().import.take();
-            let mut import = waiting.ok_or(VaultError::Entry(EntryError::NotFound))?;
-            let imported = vault.import(&mut import, &takes);
-            if imported.is_err() {
-                let mut state = inner.state();
-                if state.wanted.is_none() {
-                    state.import = Some(import);
+            let waiting = inner.state().import.take_if(|(waits, _)| *waits == id);
+            let (_, mut import) = waiting.ok_or(VaultError::Entry(EntryError::NotFound))?;
+            let done = vault.import(&mut import, &takes);
+            let mut state = inner.state();
+            // Locked meanwhile: then nothing is held on to.
+            let is_open = state.wanted.is_none();
+            match done {
+                Ok((imported, replaced)) => {
+                    state.replaced = if is_open { replaced } else { Vec::new() };
+                    Ok(imported)
+                }
+                Err(error) => {
+                    if is_open && state.imports == id.0 {
+                        state.import = Some((id, import));
+                    }
+                    Err(error.into())
                 }
             }
-            Ok(imported?)
         })
         .await
     }
 
-    /// Forgets the export that was read.
+    /// Forgets the export that was read, or is being read.
     pub fn forget_import(&self) {
-        let import = self.inner.state().import.take();
-        drop(import);
+        let _ = self.inner.next_import();
+    }
+
+    /// Gives the credentials that the last import replaced their secret, user name and notes of before, all
+    /// or none; how many. Those that were changed or removed since are left alone, and so is what the import
+    /// added.
+    ///
+    /// # Errors
+    /// [`EntryError::NotFound`] when there is nothing to put back; the others of [`Vault::undo_replace`]: it
+    /// can be tried again. [`OwnVaultError::NotSaved`]: it was done.
+    pub async fn undo_replace(&self) -> Result<Changed<usize>, OwnVaultError> {
+        self.edit(|vault, inner| {
+            let replaced = std::mem::take(&mut inner.state().replaced);
+            if replaced.is_empty() {
+                return Err(VaultError::Entry(EntryError::NotFound).into());
+            }
+            let count = replaced.len();
+            vault
+                .undo_replace(replaced)
+                .map_err(|NotPutBack { replaced, error }| {
+                    let mut state = inner.state();
+                    if state.wanted.is_none() {
+                        state.replaced = replaced;
+                    }
+                    error
+                })?;
+            Ok(count)
+        })
+        .await
+    }
+
+    /// Forgets what the last import replaced: its Undo is gone from the screen.
+    pub fn forget_replaced(&self) {
+        let replaced = std::mem::take(&mut self.inner.state().replaced);
+        drop(replaced);
     }
 
     // ----- Ways in -----
@@ -1847,6 +2094,7 @@ impl OwnVault {
                 .collect(),
             unsaved: vault.is_dirty(),
             changed_on_disk: vault.is_changed_on_disk(),
+            ways_in_differ: vault.ways_in_differ(),
             password_confirmed: false,
         });
         let details = looked.await?;
@@ -1929,20 +2177,33 @@ impl OwnVault {
         })
     }
 
-    /// Lets the system's credential store open the vault. A locked keyring asks the user first.
+    /// Lets the system's credential store open the vault. That is a way in that lasts, so the vault's
+    /// `password` is asked for it, though the vault is open: whoever sits at it for a moment adds none. After
+    /// that a locked keyring asks the user. For a new vault: [`create_with_keyring`](Self::create_with_keyring).
     ///
     /// # Errors
-    /// [`OwnVaultError::Keyring`]: there is none to store into, and nothing was changed. As
-    /// [`Vault::add_keyring_slot`].
-    pub async fn turn_on_keyring(&self) -> Result<Changed<()>, OwnVaultError> {
+    /// [`OwnVaultError::Keyring`]: there is none to store into, which is said first
+    /// ([`SecretStoreError::Unavailable`]), or it refused. [`VaultError::WrongPassword`]. As
+    /// [`Vault::add_keyring_slot`]. Nothing was changed.
+    pub async fn turn_on_keyring(
+        &self,
+        password: SecretString,
+    ) -> Result<Changed<()>, OwnVaultError> {
         let inner = Arc::clone(&self.inner);
         let epoch = inner.epoch();
         self.to_the_end(async move {
             inner.look(epoch, |_| ()).await?;
-            inner.keyring.unlock().await?;
-            inner
-                .change_ways_in(epoch, None, |vault| Ok(vault.add_keyring_slot()?))
-                .await
+            if !inner.keyring.is_there() {
+                return Err(SecretStoreError::Unavailable.into());
+            }
+            {
+                let _turn = inner.turn.lock().await;
+                inner
+                    .on_vault(epoch, move |vault, _| Ok(vault.check_password(&password)?))
+                    .await?;
+            }
+            inner.confirm(epoch);
+            inner.add_keyring(epoch).await
         })
         .await
     }
@@ -2012,7 +2273,8 @@ impl OwnVault {
     /// [`open_with_security_key`](Self::open_with_security_key).
     ///
     /// The conversation ends with an error and the vault as it was, or with the key added and saved
-    /// ([`KeyDone::Added`]).
+    /// ([`KeyDone::Added`]). With [`Changed::unfinished`] in that, the save did not get to its end: the key
+    /// opens the vault, or may already. Say so, and let the user try [`save`](Self::save) again.
     #[must_use = "dropping the conversation cancels it"]
     pub fn add_security_key(
         &self,
@@ -2068,18 +2330,14 @@ impl OwnVault {
         .await
     }
 
-    /// The older versions beside the vault.
+    /// The older versions beside the vault, and what opens them: a password that was changed since, or a
+    /// security key that was removed, may still open one until it is deleted
+    /// ([`remove_old_copies`](Self::remove_old_copies)).
     ///
     /// # Errors
     /// As [`Vault::kept_copies`].
     pub async fn old_copies(&self) -> Result<OldCopies, OwnVaultError> {
-        self.at_rest(|vault| {
-            Ok(OldCopies {
-                kept: vault.kept_copies()?,
-                damaged: vault.damaged_copies()?,
-            })
-        })
-        .await
+        self.at_rest(|vault| Ok(OldCopies::of(vault)?)).await
     }
 
     /// Deletes those of `paths` that are among [`old_copies`](Self::old_copies), and no other file; how many.
