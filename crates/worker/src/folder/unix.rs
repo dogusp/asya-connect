@@ -4,6 +4,9 @@
 //! somebody put there is refused, whoever put it there and wherever it leads. The lock holds besides; this
 //! is what keeps a session inside the folder where a lock has a wall missing.
 //!
+//! A file that is made or opened to be written is marked as downloaded before it is used, where the system
+//! has such a mark (macOS, `unix/mark_macos.rs`).
+//!
 //! A disk can take its time, and a share on a network can take for ever: so nothing here runs on the
 //! session's own thread, which has to answer the main process.
 
@@ -20,6 +23,16 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
 
 use super::{Asker, FolderError, How, MAX_ENTRIES};
+
+#[cfg_attr(target_os = "linux", path = "unix/mark_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "unix/mark_macos.rs")]
+mod mark;
+#[cfg(any(target_os = "macos", test))]
+#[path = "unix/quarantine.rs"]
+mod quarantine;
+
+/// How often a file is looked at and opened again when somebody else made or removed it in between.
+const TRIES: usize = 3;
 
 #[derive(Debug)]
 pub(super) struct Folder {
@@ -175,13 +188,30 @@ fn only_a_file(stat: &Stat) -> Result<(), FolderProblem> {
 
 fn open(root: &OwnedFd, path: &FolderPath, how: How) -> Result<File, FolderProblem> {
     let (parent, name) = parent(root, path)?;
-    if !how.new {
-        match stat(&parent, name) {
-            Ok(there) => only_a_file(&there)?,
-            Err(Errno::NOENT) if how.create => {}
-            Err(error) => return Err(problem(error)),
+    let mut tries = TRIES;
+    loop {
+        tries -= 1;
+        match open_once(&parent, name, how) {
+            // It was made or removed after the look at it, and either is fine with who asks.
+            Err(FolderProblem::Exists | FolderProblem::NotFound)
+                if how.create && !how.new && tries > 0 => {}
+            opened => return opened,
         }
     }
+}
+
+/// Opens a file that is there, or makes one. Which of the two is known for certain, as a file that was
+/// made and cannot be used has to go again.
+fn open_once(parent: &OwnedFd, name: &str, how: How) -> Result<File, FolderProblem> {
+    let is_new = how.new
+        || match stat(parent, name) {
+            Ok(there) => {
+                only_a_file(&there)?;
+                false
+            }
+            Err(Errno::NOENT) if how.create => true,
+            Err(error) => return Err(problem(error)),
+        };
     let mut flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOCTTY;
     // A pipe put there this moment must not hold us up; for a file it means nothing.
     flags |= OFlags::NONBLOCK;
@@ -190,22 +220,48 @@ fn open(root: &OwnedFd, path: &FolderPath, how: How) -> Result<File, FolderProbl
     } else {
         OFlags::RDONLY
     };
-    if how.create || how.new {
-        flags |= OFlags::CREATE;
-    }
-    if how.new {
-        flags |= OFlags::EXCL;
+    if is_new {
+        flags |= OFlags::CREATE | OFlags::EXCL;
     }
     // As the user's own programs make files: never to be run, and the user's mask takes away from it.
     let file =
-        rustix::fs::openat(&parent, name, flags, Mode::from_raw_mode(0o666)).map_err(|error| {
+        rustix::fs::openat(parent, name, flags, Mode::from_raw_mode(0o666)).map_err(|error| {
             match error {
                 Errno::LOOP => FolderProblem::NotAllowed,
                 other => problem(other),
             }
         })?;
-    only_a_file(&rustix::fs::fstat(&file).map_err(problem)?)?;
+    let ready = make_ready(&file, how.write || is_new);
+    or_take_back((parent, name), &file, is_new, ready)?;
     Ok(File::from(file))
+}
+
+/// What is left to do with an open file before it is used.
+fn make_ready(file: &OwnedFd, is_marked: bool) -> Result<(), FolderProblem> {
+    only_a_file(&rustix::fs::fstat(file).map_err(problem)?)?;
+    if is_marked { mark::mark(file) } else { Ok(()) }
+}
+
+/// Passes `result` on. If it is an error and the file was made for it, the file goes again: nobody gets
+/// it, and the next try would find it there.
+fn or_take_back(
+    (parent, name): (&OwnedFd, &str),
+    file: &OwnedFd,
+    is_new: bool,
+    result: Result<(), FolderProblem>,
+) -> Result<(), FolderProblem> {
+    if is_new && result.is_err() {
+        // Only if the name is still this file's. An error leaves an empty file, which the user sees; the
+        // error that matters is the first one.
+        let is_ours = match (rustix::fs::fstat(file), stat(parent, name)) {
+            (Ok(ours), Ok(there)) => (ours.st_dev, ours.st_ino) == (there.st_dev, there.st_ino),
+            _ => false,
+        };
+        if is_ours {
+            let _ = rustix::fs::unlinkat(parent, name, AtFlags::empty());
+        }
+    }
+    result
 }
 
 fn list(root: &OwnedFd, path: &FolderPath, most: usize) -> Result<Vec<FolderEntry>, FolderError> {
@@ -469,6 +525,77 @@ mod tests {
             open(&root, &path(&["a", "b"]), How::READ).err(),
             Some(FolderProblem::NotAFolder)
         );
+    }
+
+    #[test]
+    fn a_file_that_was_made_and_cannot_be_used_is_removed_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = opened(folder.path());
+        let there = folder.path().join("a");
+        let full = Err(FolderProblem::Full);
+        let file = || OwnedFd::from(File::open(&there).unwrap());
+        std::fs::write(&there, "").unwrap();
+        // One that was there stays, and one that is fine.
+        assert_eq!(or_take_back((&root, "a"), &file(), false, full), full);
+        assert_eq!(or_take_back((&root, "a"), &file(), true, Ok(())), Ok(()));
+        assert!(there.exists());
+        // So does what somebody else put in its place.
+        let old = file();
+        std::fs::write(folder.path().join("b"), "other").unwrap();
+        std::fs::rename(folder.path().join("b"), &there).unwrap();
+        assert_eq!(or_take_back((&root, "a"), &old, true, full), full);
+        assert_eq!(std::fs::read(&there).unwrap(), b"other");
+        assert_eq!(or_take_back((&root, "a"), &file(), true, full), full);
+        assert!(!there.exists());
+    }
+
+    /// What a worker makes or may write is marked before it has the file, and nothing else is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_a_server_may_be_behind_is_marked_as_downloaded() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = opened(folder.path());
+        let marked = |name: &str| {
+            let file = File::open(folder.path().join(name)).unwrap();
+            let mut value = [0; 256];
+            rustix::fs::fgetxattr(&file, mark::NAME, &mut value)
+                .ok()
+                .map(|length| value[..length].to_vec())
+        };
+        let set = |name: &str, value: &[u8]| {
+            let file = File::open(folder.path().join(name)).unwrap();
+            let flags = rustix::fs::XattrFlags::empty();
+            rustix::fs::fsetxattr(&file, mark::NAME, value, flags).unwrap();
+        };
+        let asks = |name: &str| quarantine::asks(&marked(name).unwrap());
+        // Still open, and nothing written.
+        let new = open(&root, &path(&["new"]), How::NEW).unwrap();
+        assert!(asks("new"));
+        drop(new);
+        let only_made = How {
+            create: true,
+            ..How::READ
+        };
+        open(&root, &path(&["made"]), only_made).unwrap();
+        assert!(asks("made"));
+
+        std::fs::write(folder.path().join("there"), "text").unwrap();
+        open(&root, &path(&["there"]), How::READ).unwrap();
+        open(&root, &path(&["there"]), only_made).unwrap();
+        assert_eq!(marked("there"), None, "it was only read");
+        open(&root, &path(&["there"]), WRITE).unwrap();
+        assert!(asks("there"));
+        // One that says as much stays; one that the user approved was for another content.
+        let browser_s = b"0081;5f0a1b2c;Browser;made up";
+        set("there", browser_s);
+        open(&root, &path(&["there"]), WRITE).unwrap();
+        assert_eq!(marked("there").as_deref(), Some(&browser_s[..]));
+        set("there", b"00c1;5f0a1b2c;Browser;made up");
+        open(&root, &path(&["there"]), CREATE).unwrap();
+        assert!(asks("there"));
+        // It goes with the file.
+        rename(&root, &path(&["new"]), &path(&["new.app"]), false).unwrap();
+        assert!(asks("new.app"));
     }
 
     #[test]

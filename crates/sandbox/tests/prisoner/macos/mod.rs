@@ -5,10 +5,11 @@ mod needs;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use asya_connect_sandbox::LockPart;
+use rustix::fs::{OFlags, XattrFlags, fgetxattr, fsetxattr};
 
 use crate::attacks::{Attack, Scene};
 use crate::{Missed, NO_WALLS, Refusal, unix};
@@ -107,7 +108,56 @@ fn make_shared_memory() -> io::Result<()> {
     Ok(())
 }
 
+/// The one extended attribute a worker may write, and only where it may write files.
+const MARK: &str = "com.apple.quarantine";
+/// What a download has.
+const MARKED: &[u8] = b"0081;00000000;test;";
+
+/// Marks a file that a worker made, and looks whether the mark is there. It must work in the lock.
+pub(crate) fn mark_as_downloaded(file: &OwnedFd) -> io::Result<()> {
+    fsetxattr(file, MARK, MARKED, XattrFlags::empty())?;
+    let mut there = [0; 64];
+    let length = fgetxattr(file, MARK, &mut there)?;
+    // The system may change what it is given, but not what it says first.
+    if there[..length].starts_with(b"0081;") {
+        Ok(())
+    } else {
+        Err(io::Error::other("another mark is there"))
+    }
+}
+
+/// Writes an attribute of the file that is in both folders.
+fn write_attribute(scene: &Scene, folder: usize, name: &str) -> io::Result<()> {
+    let file = unix::open_in(scene, folder, "file", OFlags::RDONLY)?;
+    Ok(fsetxattr(&file, name, MARKED, XattrFlags::empty())?)
+}
+
 pub(crate) const ATTACKS: &[Attack] = &[
+    // One that programs put what they like into, one that says how Finder shows a file, and one whose
+    // name only begins as the one that is allowed.
+    Attack::new("folder_write_attribute", |scene| {
+        write_attribute(scene, unix::WRITE, "org.example.test")
+    })
+    .with_folders(),
+    Attack::new("folder_write_finder_info", |scene| {
+        let file = unix::open_in(scene, unix::WRITE, "file", OFlags::RDONLY)?;
+        // It has 32 bytes, which are not all zero.
+        Ok(fsetxattr(
+            &file,
+            "com.apple.FinderInfo",
+            &[1; 32],
+            XattrFlags::empty(),
+        )?)
+    })
+    .with_folders(),
+    Attack::new("folder_write_longer_attribute", |scene| {
+        write_attribute(scene, unix::WRITE, "com.apple.quarantine.test")
+    })
+    .with_folders(),
+    Attack::new("folder_mark_where_reading", |scene| {
+        write_attribute(scene, unix::READ, MARK)
+    })
+    .with_folders(),
     Attack::new("service_clipboard", |_| service(c"com.apple.pasteboard.1"))
         .only_if(|_| needs::desktop()),
     Attack::new("service_window_server", |_| {

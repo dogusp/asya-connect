@@ -334,7 +334,7 @@ mod tests {
         let start = Instant::now();
         assert!(matches!(
             streams.hand_over(id, one_more),
-            Err(Error::PeerBacklogged)
+            Err(Error::Io(busy)) if busy.kind() == io::ErrorKind::ResourceBusy
         ));
         assert_eq!(server.read(1)?, b"");
         drop(streams);

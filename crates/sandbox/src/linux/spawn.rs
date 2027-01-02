@@ -549,6 +549,12 @@ impl Worker {
         self.pidfd.as_fd()
     }
 
+    /// Asks the kernel whether the worker is locked in
+    /// ([`Worker::inspect`](crate::Worker::inspect) has what is asked).
+    pub fn inspect(&self) -> Result<(), InspectError> {
+        SystemWorker::inspect(self)
+    }
+
     /// Kills the worker with `SIGKILL`. Killing a worker that already ended is not an error.
     pub fn kill(&self) -> Result<(), ProcessError> {
         if self.exit.is_some() {

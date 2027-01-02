@@ -144,7 +144,9 @@ the user configured for that connection.
 **The broker** (`crates/broker`, 2026-12-22) connects by Happy Eyeballs v2 (RFC 8305): AAAA and
 A looked up in parallel through the system resolver (`getaddrinfo`, so `/etc/hosts`, nsswitch and
 systemd-resolved apply), on Linux each family in its own short-lived resolver helper process
-(section 2.3), killed when the lookup is cancelled or times out; on Windows (`GetAddrInfoExW`) and
+(section 2.3), killed when the lookup is cancelled or times out. It
+says when it has locked itself in; the main process then asks the kernel, as for every worker, and only
+after that sends the name, so a helper that is not locked in is ended and never learns it. On Windows (`GetAddrInfoExW`) and
 macOS (`getaddrinfo`) a service of the system reads the DNS replies, so no helper stands between
 (docs/PORT.md 6.1). At most 16 lookups at a time (no
 `AI_ADDRCONFIG`, which breaks `localhost` on machines without a global
@@ -244,8 +246,7 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   on TCP it is urgent data, which nothing of ours sends or reads (no `MSG_OOB` in our code,
   Tokio or mio; a call that used it would be killed in the tests). A golden test fixes the
   allow-list and each rule's conditions per architecture (x86_64 run in CI, aarch64 built in
-  CI). Extra calls a session kind needs come as typed groups (folder files, accepting
-  connections, socket options), never as hand-edited lists.
+  CI). Extra calls a session kind needs come as typed groups (folder files, socket options), never as hand-edited lists.
 - `sendmsg`'s destination is not filtered, so a worker could address datagrams anywhere on a UDP
   socket: the broker never hands a worker a UDP socket unless Landlock ABI 10 (UDP rules) is
   enforced.
@@ -399,8 +400,10 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
   process's `close` wait (`SO_LINGER`). The worker's
   lock therefore allows no `SO_LINGER` (Linux, macOS), and what was kept is closed on a thread that
   belongs to this one worker and is there before the worker gets anything; without it nothing is
-  handed over. A worker that holds up a close holds up only what it was given itself. At 64
-  connections on their way or waiting to be closed it gets no more, and the session ends. The main process makes the socket non-blocking
+  handed over. A worker that holds up a close holds up only what it was given itself. At 64 connections
+  on their way, or as many waiting to be closed, the next one is refused and closed, and the session
+  goes on: a program can open that many at once through a tunnel, and the worker is not to blame. A
+  worker that never takes them does not answer its liveness check either, and is ended for that. The main process makes the socket non-blocking
   before it hands it over.
 - **Secrets** (a credential, the vault-client's answer) travel in memory of their own, 1 byte to
   8 MiB, made by the main process for both directions and named in no message. The worker
@@ -417,14 +420,17 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
   waits in a buffer of four of the largest frames, and beyond that the worker is ended. On macOS and
   Windows that buffer is emptied while receiving, so an endpoint always has a receive waiting. A
   worker that produces faster than the window draws drops intermediate frames, never queues them.
-  Every receive takes part in the runtime's budget, so a worker that never stops sending cannot keep
+  Four events wait for the interface. While they
+  do, nothing more is read from the worker, but whoever gives a connection or ends the session is
+  answered all the same: asking and listening are two handles (`Session`, `SessionEvents`). Every
+  receive takes part in the runtime's budget, so a worker that never stops sending cannot keep
   other tasks from running.
 - **Any error ends the session**, whichever it is. Only when a send says that the worker is gone does
   the main process go on receiving, up to the end, as the last message may say why. A worker's last
   message is sent so that it arrives although the process ends; the panic hook has a way of its own
   that needs neither memory nor a runtime.
 - **Limits**: 2 framebuffers per session, 256 damage rectangles per message, sides of 1 to 16,384
-  pixels and at most 256 MiB per buffer, 64 connections on their way, 1,024 bytes of text in a
+  pixels and at most 256 MiB per buffer, 64 connections on their way (one more is refused), 1,024 bytes of text in a
   worker's fatal report, 4,096 custom metadata entries over all versions of a Vault secret. Bounded strings and lists refuse a stated length above their limit before
   allocating, and allocate once; decoding refuses trailing bytes.
 - **The hello is frozen**: message 0 in both directions is "index 0, then a varint version" and is
@@ -2002,6 +2008,19 @@ nothing in `crates/` depends on the interface toolkit).
   is replaced, but no system replaces a file only if it has certain contents.
 - On Linux a click on a notification does nothing after Asya Connect has quit, nor, outside a Flatpak
   with a portal older than 1.20, when it was not started from the desktop's menu.
+- **Files of a session, Windows.** When a worker is done with a file, the main process looks whether it
+  became a name for another place, and takes that off. If the main process dies first, nobody looks
+  again: such a file stays as it is until the user removes it. A session refuses to open it; other
+  programs may follow it.
+- A tag that is no name for another place is left, as the file's only content can hang on it. So a worker
+  that was taken over can leave a file that it could write with a tag it made up. No session opens it,
+  and it may be unreadable.
+- **Files of a session, macOS.** What a session makes or may write gets the mark of a download
+  (`com.apple.quarantine`), so that macOS asks before it is opened. The worker sets it, as the main
+  process does not hear of the files. It protects from a harmful file that comes through an honest
+  worker. A worker that was taken over can leave the mark out, take it off, or write one that says the
+  user has approved the file. A disk that cannot keep the mark gets the file without it. Linux has no
+  such mark.
 - On Windows a session that is locked and unlocked again in the moment in which Qt makes the window
   anew is not noticed; the vault's own time limit holds.
 - On macOS Asya Connect does not start when its lock or its socket cannot be made, for example when the

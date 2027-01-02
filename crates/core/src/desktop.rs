@@ -309,10 +309,7 @@ impl Keeper {
                 Life::Stopped => return,
                 Life::NoBus(reason) => {
                     warn!(%reason, "no portals: the portal helper cannot reach the session bus");
-                    let _ = self
-                        .events
-                        .send(PortalHelperEvent::Unavailable { reason })
-                        .await;
+                    self.tell(PortalHelperEvent::Unavailable { reason }).await;
                     return;
                 }
                 Life::Ended {
@@ -331,7 +328,7 @@ impl Keeper {
                         exit,
                         retry_in: retry,
                     };
-                    if self.events.send(event).await.is_err() {
+                    if !self.tell(event).await {
                         return;
                     }
                     tokio::select! {
@@ -341,6 +338,16 @@ impl Keeper {
                     retry = retry.saturating_mul(2).min(self.config.max_retry);
                 }
             }
+        }
+    }
+
+    /// Tells the interface something, and waits until there is room for it. `false` when there is nothing
+    /// to go on for: nobody listens any more, or the keeper was dropped, which also ends the wait.
+    async fn tell(&mut self, event: PortalHelperEvent) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.stop.recv() => false,
+            told = self.events.send(event) => told.is_ok(),
         }
     }
 
@@ -426,7 +433,7 @@ impl Keeper {
             ready,
             appearance,
         };
-        if self.events.send(event).await.is_err() {
+        if !self.tell(event).await {
             client.shutdown();
             process.end(Some(grace)).await;
             return Life::Stopped;
@@ -437,7 +444,7 @@ impl Keeper {
                     Some(PortalEvent::AppearanceChanged(appearance)) => {
                         *self.appearance.lock().unwrap_or_else(PoisonError::into_inner) =
                             client.appearance();
-                        if self.events.send(PortalHelperEvent::AppearanceChanged(appearance)).await.is_err() {
+                        if !self.tell(PortalHelperEvent::AppearanceChanged(appearance)).await {
                             client.shutdown();
                             process.end(Some(grace)).await;
                             return Life::Stopped;
@@ -506,5 +513,64 @@ mod tests {
         assert!(current.client().is_none());
         drop(sender);
         assert!(current.client().is_none());
+    }
+
+    fn event() -> PortalHelperEvent {
+        PortalHelperEvent::Unavailable {
+            reason: "made up".to_owned(),
+        }
+    }
+
+    /// A keeper of a program that is no helper, with room for one event, and who listens and stops it.
+    fn keeper() -> (Keeper, mpsc::Receiver<PortalHelperEvent>, mpsc::Sender<()>) {
+        let (current, _) = watch::channel(None);
+        let (events, heard) = mpsc::channel(1);
+        let (stop, stopped) = mpsc::channel(1);
+        let keeper = Keeper {
+            worker: WorkerProgram::open("/usr/bin/true").expect("the program opens"),
+            bus_address: "unix:path=/nonexistent/asya-connect-test".to_owned(),
+            config: PortalHelperConfig::default(),
+            current,
+            events,
+            stop: stopped,
+            appearance: Arc::new(Mutex::new(AppearanceStatus::unknown())),
+        };
+        (keeper, heard, stop)
+    }
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    #[tokio::test]
+    async fn a_keeper_that_is_dropped_does_not_wait_for_who_takes_no_events() {
+        let (mut keeper, heard, stop) = keeper();
+        assert!(keeper.tell(event()).await, "there was room");
+        let (told, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(keeper.tell(event()), async { drop(stop) })
+        })
+        .await
+        .expect("it does not wait for ever");
+        assert!(!told);
+        drop(heard);
+    }
+
+    #[tokio::test]
+    async fn a_keeper_ends_with_its_owner_although_its_events_wait() {
+        let (keeper, heard, stop) = keeper();
+        // The end of the first helper, which ends at once, finds no room any more.
+        keeper.events.send(event()).await.expect("there is room");
+        let running = tokio::spawn(keeper.run());
+        drop(stop);
+        tokio::time::timeout(LIMIT, running)
+            .await
+            .expect("it does not wait for ever")
+            .expect("it did not fail");
+        drop(heard);
+    }
+
+    #[tokio::test]
+    async fn nobody_who_listens_is_an_end_too() {
+        let (mut keeper, heard, _stop) = keeper();
+        drop(heard);
+        assert!(!keeper.tell(event()).await);
     }
 }

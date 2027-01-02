@@ -77,10 +77,10 @@ async fn sessions_leave_no_descriptors_or_processes() {
     }
 
     // One round first, so that what the runtime allocates once (its blocking pool) is in place.
-    let mut warm = start(&shipped).await;
+    let (warm, mut warm_events) = start(&shipped).await;
     warm.close();
-    ended(&mut warm, LIMIT).await;
-    drop(warm);
+    ended(&mut warm_events, LIMIT).await;
+    drop((warm, warm_events));
 
     let before = open_handles();
     if before.is_none() {
@@ -91,33 +91,33 @@ async fn sessions_leave_no_descriptors_or_processes() {
 
     for _ in 0..3 {
         // Closed.
-        let mut session = start(&shipped).await;
+        let (session, mut events) = start(&shipped).await;
         pids.push(session.pid());
         session.close();
-        assert_eq!(ended(&mut session, LIMIT).await.exit, WorkerExit::Ended);
+        assert_eq!(ended(&mut events, LIMIT).await.exit, WorkerExit::Ended);
 
         // Dropped.
-        let session = start(&shipped).await;
+        let (session, _events) = start(&shipped).await;
         pids.push(session.pid());
         drop(session);
 
         // Stopped by its sandbox, or refused.
-        let mut session = start(&test["connects-on-ping"]).await;
+        let (session, mut events) = start(&test["connects-on-ping"]).await;
         pids.push(session.pid());
         assert_eq!(
-            ended(&mut session, LIMIT).await.stopped_by_sandbox(),
+            ended(&mut events, LIMIT).await.stopped_by_sandbox(),
             cfg!(target_os = "linux")
         );
 
         // Killed as unresponsive.
-        let mut session = start(&test["unresponsive"]).await;
+        let (session, mut events) = start(&test["unresponsive"]).await;
         pids.push(session.pid());
-        assert_eq!(ended(&mut session, LIMIT).await.exit, WorkerExit::Killed);
+        assert_eq!(ended(&mut events, LIMIT).await.exit, WorkerExit::Killed);
 
         // Killed for breaking the protocol.
-        let mut session = start(&test["garbage-after-ready"]).await;
+        let (session, mut events) = start(&test["garbage-after-ready"]).await;
         pids.push(session.pid());
-        assert_eq!(ended(&mut session, LIMIT).await.exit, WorkerExit::Killed);
+        assert_eq!(ended(&mut events, LIMIT).await.exit, WorkerExit::Killed);
 
         // Killed at the handshake deadline, and at the ready deadline.
         let result = test["no-handshake"].start(Vec::new()).await;
@@ -156,7 +156,7 @@ async fn sessions_leave_no_descriptors_or_processes() {
         }
 
         // Ended with a connection open.
-        let mut session = start(&test["echoes"]).await;
+        let (session, mut events) = start(&test["echoes"]).await;
         pids.push(session.pid());
         let (socket, server) = connection(&test["echoes"]).await;
         session
@@ -164,7 +164,7 @@ async fn sessions_leave_no_descriptors_or_processes() {
             .await
             .expect("the session takes it");
         session.close();
-        assert_eq!(ended(&mut session, LIMIT).await.exit, WorkerExit::Ended);
+        assert_eq!(ended(&mut events, LIMIT).await.exit, WorkerExit::Ended);
         drop(server);
 
         // A start dropped half-way through the handshake.

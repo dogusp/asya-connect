@@ -1,13 +1,14 @@
 //! Linux: the roles this binary plays when the broker starts it again as its resolver helper, the
 //! real one and hostile ones, and the processes that are left.
 
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use asya_connect_broker::{
     RESOLVER_HELPER_FD, ResolverHelper, SystemResolver, run_resolver_helper,
 };
+use asya_connect_sandbox::linux::{Policy, confine};
 
 const HELPER_ROLE: &str = "--resolver-helper";
 
@@ -41,10 +42,30 @@ pub(crate) fn helper_from(
     ))
 }
 
+/// What a helper says when it is locked in (the wire format in `asya_connect_broker::helper`).
+const READY: [u8; 1] = [3];
+
 fn helper_role(role: &str) -> ExitCode {
     // SAFETY: the broker started this process with its channel on RESOLVER_HELPER_FD and
     // nothing else in this process owns that descriptor.
     let channel = unsafe { OwnedFd::from_raw_fd(RESOLVER_HELPER_FD) };
+    // All but these lock themselves in as the real one does, or they would be asked nothing.
+    if !matches!(role, "honest" | "unlocked" | "never-ready" | "silent-exit") {
+        let policy = Policy::new()
+            .for_name_resolution()
+            .keep_fd(channel.as_fd())
+            .max_open_files(64);
+        if confine(&policy).is_err() {
+            return ExitCode::from(3);
+        }
+        // Another first word than the one that is asked for.
+        let word: &[u8] = if role == "wrong-word" {
+            b"ready"
+        } else {
+            &READY
+        };
+        let _ = rustix::net::send(&channel, word, rustix::net::SendFlags::NOSIGNAL);
+    }
     let send = |bytes: &[u8]| {
         let mut request = [0u8; 512];
         let _ = rustix::net::recv(&channel, &mut request[..], rustix::net::RecvFlags::empty());
@@ -84,8 +105,19 @@ fn helper_role(role: &str) -> ExitCode {
             scripted(role, &channel);
             ExitCode::SUCCESS
         }
-        // Never answers.
-        "hang" => {
+        // Says that it is locked in and is not. If it is told a name all the same, it answers.
+        "unlocked" => {
+            let _ = rustix::net::send(&channel, &READY, rustix::net::SendFlags::NOSIGNAL);
+            send(&[1]);
+            ExitCode::SUCCESS
+        }
+        // Answers a question with a valid answer, which nobody asks after that first word.
+        "wrong-word" => {
+            send(&[1]);
+            ExitCode::SUCCESS
+        }
+        // Never answers, or never says that it is ready.
+        "hang" | "never-ready" => {
             std::thread::sleep(Duration::from_secs(60));
             ExitCode::SUCCESS
         }
@@ -124,11 +156,8 @@ fn scripted(role: &str, channel: &OwnedFd) {
         // Descriptors attached to the answer: never accepted by the main side.
         "fdpass" => {
             use std::mem::MaybeUninit;
-            use std::os::fd::AsFd;
-            let Ok(null) = std::fs::File::open("/dev/null") else {
-                return;
-            };
-            let fds = [null.as_fd(); 8];
+            // Its own end of the channel: locked in, it can open nothing.
+            let fds = [channel.as_fd(); 8];
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
             let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
             if !control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds)) {

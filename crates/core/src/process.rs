@@ -1,7 +1,8 @@
 //! One process of ours that runs the worker's program: starting it, checking its lock, waiting for
 //! its end and ending it, the same on every system (docs/PORT.md 2, 3.5 and 5.4).
 //!
-//! Every worker and helper is started here, in this order:
+//! Every worker and helper is started here, but for Linux's resolver helper, which the broker starts and
+//! asks the system about by the same rule (`asya_connect_broker::helper`). In this order:
 //!
 //! 1. [`Process::start`]: unless a missing wall is allowed, asks whether this computer can lock a
 //!    worker in at all; makes the channel; starts the program with its command line and its end of
@@ -24,13 +25,14 @@ use std::io;
 use std::time::Duration;
 
 use asya_connect_broker::SharedFolder;
+use asya_connect_ipc::report_bits::windows::SAID_LESS_PRIVILEGED;
 use asya_connect_ipc::{Channel, PeerProcess, SandboxReport};
 use asya_connect_sandbox::{
     DirAccess, GrantedFolder, ReducedIsolation, Support, Worker, WorkerCommand, WorkerProgram,
 };
 use asya_connect_worker::Invocation;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::error::{ProcessError, StartError};
 use crate::exit::WorkerExit;
@@ -161,7 +163,16 @@ impl Process {
                     killed: self.killed,
                 };
                 match seen {
-                    Ok(()) => return Ok((self, isolation)),
+                    Ok(()) => {
+                        if leaves_the_container_open(report) {
+                            debug!(
+                                pid = self.id(),
+                                "this Windows does not say whether a worker's container is a less \
+                                 privileged one"
+                            );
+                        }
+                        return Ok((self, isolation));
+                    }
                     Err(error) => ProcessError::NotConfined(error),
                 }
             }
@@ -212,6 +223,12 @@ impl Process {
             _ => WorkerExit::Unknown,
         }
     }
+}
+
+/// Whether the worker's Windows did not say that its container is a less privileged one. Older ones do
+/// not know the question; the container was asked for as one all the same, so this is for the log only.
+fn leaves_the_container_open(report: &SandboxReport) -> bool {
+    matches!(report, SandboxReport::Windows { tried, .. } if tried & SAID_LESS_PRIVILEGED == 0)
 }
 
 /// What a worker may do in a folder.

@@ -131,8 +131,6 @@ x86_64: + errno 13: open
 + renameat2
 + unlinkat
 + utimensat
-[AcceptConnections]
-+ accept4
 [SocketOptions]
 + setsockopt { arg_index: 1, arg_len: Dword, operator: Eq, value: 1 }, { arg_index: 2, arg_len: Dword, operator: Eq, value: 7 }
 + setsockopt { arg_index: 1, arg_len: Dword, operator: Eq, value: 1 }, { arg_index: 2, arg_len: Dword, operator: Eq, value: 8 }

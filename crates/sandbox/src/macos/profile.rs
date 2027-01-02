@@ -22,6 +22,9 @@ const NOTHING: &str = "(version 1)
 (when (defined? 'socket-option-set) (deny socket-option-set))
 ";
 
+/// The mark of what was downloaded.
+const MARK: &str = "com.apple.quarantine";
+
 /// A profile and the values of its parameters.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Profile {
@@ -34,10 +37,14 @@ pub(crate) struct Profile {
 /// The profile for a process that may use `folders` and nothing else.
 ///
 /// In a folder that may be written, files and folders can be made, changed, renamed and removed;
-/// never links, devices or pipes, and modes and extended attributes stay as they are.
+/// never links, devices or pipes, and modes stay as they are. Of the extended attributes one can be
+/// written, [`MARK`], by which a worker says that a file came from a server. The system has one right
+/// for setting an attribute and for removing it, so a worker could also take that mark off again.
 ///
 /// **Rests on M1**: that the rules for a folder mean what they say, for every name a folder can
-/// have, and that the system takes the rule about socket options. The rest of the part without a
+/// have, that the one about the attribute lets in this attribute and no other (the filters for an
+/// attribute's name are documented nowhere; WebKit's profile for web pages uses `xattr-prefix`), and that
+/// the system takes the rule about socket options. The rest of the part without a
 /// folder is measured.
 pub(crate) fn m1_profile(folders: &[GrantedFolder]) -> Result<Profile, NulError> {
     let mut text = NOTHING.to_owned();
@@ -55,6 +62,10 @@ pub(crate) fn m1_profile(folders: &[GrantedFolder]) -> Result<Profile, NulError>
             let _ = writeln!(
                 text,
                 "(allow file-write-create (require-all {place} (vnode-type REGULAR-FILE DIRECTORY)))"
+            );
+            let _ = writeln!(
+                text,
+                "(allow file-write-xattr (require-all {place} (xattr \"{MARK}\")))"
             );
         }
         parameters.push((
@@ -108,7 +119,8 @@ mod tests {
             "(allow file-read* (subpath (param \"FOLDER_0\")))\n\
              (allow file-read* (subpath (param \"FOLDER_1\")))\n\
              (allow file-write-data file-write-unlink file-write-times (subpath (param \"FOLDER_1\")))\n\
-             (allow file-write-create (require-all (subpath (param \"FOLDER_1\")) (vnode-type REGULAR-FILE DIRECTORY)))\n"
+             (allow file-write-create (require-all (subpath (param \"FOLDER_1\")) (vnode-type REGULAR-FILE DIRECTORY)))\n\
+             (allow file-write-xattr (require-all (subpath (param \"FOLDER_1\")) (xattr \"com.apple.quarantine\")))\n"
         );
         assert_eq!(
             profile.parameters,

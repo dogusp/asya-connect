@@ -19,6 +19,8 @@ const CLOUD: u32 = 0x9000_001A;
 const CLOUD_NUMBER: u32 = 0x0000_F000;
 /// `IO_REPARSE_TAG_DEDUP`.
 const DEDUP: u32 = 0x8000_0013;
+/// What `IsReparseTagNameSurrogate` asks for: the entry stands for another name, as a link does.
+const NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// 1970 in the time of Windows, which counts 100 nanoseconds since 1601.
 const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
@@ -41,8 +43,13 @@ pub(crate) enum Became {
     /// It names pieces in the disk's store, which belong to other files too. Nothing may be read
     /// through it. Not taken away: if it was Windows' own job after all, the content would be lost.
     Distrusted,
-    /// Anything else can name another place. It is taken away.
+    /// It is a name for another place, and only that: a link, a junction, a mounted disk. It is taken
+    /// away, and nothing but that name is lost.
     Removed,
+    /// Any other. It can be what some program of this computer made of the file, which keeps in it the
+    /// only way to the content (Azure File Sync, an archive, single instances, a compressed file), so
+    /// taking it away could lose the content for good. A session opens no such file, whoever made it.
+    LeftAlone,
 }
 
 #[cfg_attr(not(windows), allow(dead_code, reason = "asked only on Windows"))]
@@ -51,8 +58,10 @@ pub(crate) fn became(tag: u32) -> Became {
         Became::Kept
     } else if tag == DEDUP {
         Became::Distrusted
-    } else {
+    } else if tag & NAME_SURROGATE != 0 {
         Became::Removed
+    } else {
+        Became::LeftAlone
     }
 }
 
@@ -213,43 +222,55 @@ mod tests {
         0x9000_F01A,
     ];
 
-    /// Every other tag of Microsoft's that `winnt.h` names, and some that nobody has.
-    const OTHERS: [u32; 33] = [
+    /// Every other tag of Microsoft's that `winnt.h` names, and some that nobody has: those that are a
+    /// name for another place...
+    const NAMES: [u32; 11] = [
         0xA000_0003, // MOUNT_POINT: a junction or a mounted disk
+        0xA000_000C, // SYMLINK
+        0xA000_0019, // GLOBAL_REPARSE
+        0xA000_001D, // LX_SYMLINK
+        0xA000_001F, // WCI_TOMBSTONE
+        0xA000_0022, // PROJFS_TOMBSTONE
+        0xA000_0027, // WCI_LINK
+        0xA000_1027, // WCI_LINK_1
+        0xA000_0028, // DATALESS_CIM
+        0x2000_1234,
+        // Close to the cloud's.
+        0xB000_001A,
+    ];
+
+    /// ...and the others, whose content may be kept in them alone.
+    const CONTENTS: [u32; 23] = [
         0xC000_0004, // HSM
         0x8000_0006, // HSM2
         0x8000_0007, // SIS
         0x8000_0008, // WIM
         0x8000_0009, // CSV
         0x8000_000A, // DFS
-        0xA000_000C, // SYMLINK
         0x8000_0012, // DFSR
         0x8000_0014, // NFS
         0x8000_0015, // FILE_PLACEHOLDER
         0x8000_0017, // WOF
         0x8000_0018, // WCI
         0x9000_1018, // WCI_1
-        0xA000_0019, // GLOBAL_REPARSE
         0x8000_001B, // APPEXECLINK
         0x9000_001C, // PROJFS
-        0xA000_001D, // LX_SYMLINK
         0x8000_001E, // STORAGE_SYNC
-        0xA000_001F, // WCI_TOMBSTONE
         0x8000_0020, // UNHANDLED
         0x8000_0021, // ONEDRIVE: not the cloud's, and not used any more
-        0xA000_0022, // PROJFS_TOMBSTONE
         0x8000_0023, // AF_UNIX
         0x8000_0024, // LX_FIFO
-        0xA000_0027, // WCI_LINK
-        0xA000_1027, // WCI_LINK_1
-        0xA000_0028, // DATALESS_CIM
         0,
         0x0000_1234,
-        // Close to the cloud's: a name that stands for another one, and bits that are not its number.
-        0xB000_001A,
+        // Close to the cloud's: bits that are not its number.
         0x9001_001A,
         0x1000_001A,
     ];
+
+    /// What is neither a cloud's nor deduplicated. A session opens none of them.
+    fn others() -> impl Iterator<Item = u32> {
+        NAMES.into_iter().chain(CONTENTS)
+    }
 
     fn utf16(name: &str) -> Vec<u16> {
         name.encode_utf16().collect()
@@ -261,8 +282,11 @@ mod tests {
             assert_eq!(became(tag), Became::Kept, "{tag:#x}");
         }
         assert_eq!(became(DEDUP), Became::Distrusted);
-        for tag in OTHERS {
+        for tag in NAMES {
             assert_eq!(became(tag), Became::Removed, "{tag:#x}");
+        }
+        for tag in CONTENTS {
+            assert_eq!(became(tag), Became::LeftAlone, "{tag:#x}");
         }
     }
 
@@ -309,7 +333,7 @@ mod tests {
 
     #[test]
     fn whatever_leads_elsewhere_is_a_link() {
-        for tag in OTHERS {
+        for tag in others() {
             for more in [0, DIRECTORY, DEVICE, RECALL_ON_DATA_ACCESS] {
                 assert_eq!(
                     kind_of(REPARSE_POINT | more, tag),
@@ -359,7 +383,7 @@ mod tests {
             let folder = entries_in(&folder, false).unwrap().remove(0);
             assert_eq!(folder.info.kind, EntryKind::Folder, "{tag:#x}");
         }
-        for tag in OTHERS {
+        for tag in others() {
             let entry = listed_tag("elsewhere", 0, tag, 70_000);
             let info = entries_in(&entry, false).unwrap().remove(0).info;
             assert_eq!((info.kind, info.size), (EntryKind::Link, 0), "{tag:#x}");

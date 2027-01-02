@@ -18,14 +18,16 @@
 //!    descriptors but `/dev/null` on 0 to 2 and its end of the pair on [`RESOLVER_HELPER_FD`].
 //!    It gets no namespaces (its sandbox policy creates none): it needs the host's network to
 //!    reach the name server and the local resolver sockets.
-//! 3. The main side sends one request (the address family and the validated name); the helper
-//!    confines itself as below, reads it, calls `getaddrinfo` for that one family, answers with at
-//!    most [`MAX_ADDRESSES_PER_FAMILY`] addresses or an error
-//!    code, and exits.
-//! 4. The main side decodes the answer with fixed sizes and exact lengths and checks it (the
+//! 3. The helper confines itself as below and says that it is ready. The main side does not take its
+//!    word for it: it asks the kernel (`asya_connect_sandbox::linux::Worker::inspect`), and ends a
+//!    helper that is not locked in. Until then the helper knows no name.
+//! 4. The main side sends one request (the address family and the validated name); the helper reads
+//!    it, calls `getaddrinfo` for that one family, answers with at most
+//!    [`MAX_ADDRESSES_PER_FAMILY`] addresses or an error code, and exits.
+//! 5. The main side decodes the answer with fixed sizes and exact lengths and checks it (the
 //!    family asked for, a scope only on link-local addresses); anything else is
 //!    [`ResolveFailure::HelperInvalidAnswer`].
-//! 5. After the answer the helper gets 100 ms to exit by itself and is reaped; one that does not
+//! 6. After the answer the helper gets 100 ms to exit by itself and is reaped; one that does not
 //!    exit is killed. Cancelling the lookup (dropping the connect, or its resolve timeout) kills
 //!    the helper with `SIGKILL` through its pidfd at once and reaps it in the background: no
 //!    lookup outlives the connect that asked for it. Its permit is released only once it is
@@ -33,12 +35,12 @@
 //!
 //! # The wire format
 //!
-//! Request: one byte, `4` or `6`, then the name's ASCII bytes (1 to 254). Answer: `0`, a count
-//! `n` from 1 to 16, then `n` records of 21 bytes (a kind byte `4` or `6`, 16 address bytes, an
-//! IPv4 address in the first 4 with the rest zero, and a little-endian `u32` scope id); or `1`
-//! (no address of that family); or `2`, a failure code and a little-endian `i32` (`errno` or the
-//! `EAI_*` code). Every length is exact. Simple fixed records rather than a serde encoding: two
-//! messages, one direction each, nothing to version.
+//! Ready: one byte, `3`. Request: one byte, `4` or `6`, then the name's ASCII bytes (1 to 254).
+//! Answer: `0`, a count `n` from 1 to 16, then `n` records of 21 bytes (a kind byte `4` or `6`, 16
+//! address bytes, an IPv4 address in the first 4 with the rest zero, and a little-endian `u32` scope
+//! id); or `1` (no address of that family); or `2`, a failure code and a little-endian `i32` (`errno` or the
+//! `EAI_*` code). Every length is exact. Simple fixed records rather than a serde encoding: three
+//! messages, each in one direction, nothing to version.
 //!
 //! # Confinement
 //!
@@ -74,8 +76,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use asya_connect_sandbox::WorkerExit;
 use asya_connect_sandbox::linux::{Policy, Worker, WorkerCommand, WorkerProgram};
+use asya_connect_sandbox::{InspectError, WorkerExit};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -133,6 +135,8 @@ const KIND_V6: u8 = 6;
 const ANSWER_ADDRESSES: u8 = 0;
 const ANSWER_NOT_FOUND: u8 = 1;
 const ANSWER_FAILED: u8 = 2;
+/// What the helper says once it is locked in, before it is asked anything.
+const READY: [u8; 1] = [3];
 const RECORD_LEN: usize = 21;
 /// The longest request: the kind byte and a name with its final dot.
 const MAX_REQUEST_LEN: usize = 1 + MAX_NAME_LEN + 1;
@@ -356,6 +360,20 @@ impl Running {
         }
     }
 
+    /// Asks the kernel whether the helper is locked in, on a thread that may block. If this is given up
+    /// meanwhile, the helper ends there.
+    async fn inspect(self) -> Result<(Self, Result<(), InspectError>), ResolveFailure> {
+        tokio::task::spawn_blocking(move || {
+            let locked = match &self.worker {
+                Some(worker) => worker.inspect(),
+                None => Err(InspectError::Ended),
+            };
+            (self, locked)
+        })
+        .await
+        .map_err(|_| ResolveFailure::Interrupted)
+    }
+
     /// Ends the helper after its answer: waits up to [`EXIT_GRACE`] for it to exit and reaps it;
     /// one still running then is killed and reaped later. The exit, when it was reaped here.
     async fn finish(mut self) -> Option<WorkerExit> {
@@ -479,7 +497,24 @@ async fn lookup_in_helper(
         ResolveFailure::HelperUnavailable
     })?;
 
-    let answer = exchange(ours, request).await;
+    // SAFETY: an `OwnedFd` is a valid open descriptor that stays open, and refers to the same
+    // file description, until the `AsyncFd` is dropped; its `as_raw_fd` always returns it.
+    let channel =
+        unsafe { AsyncFd::register(ours) }.map_err(|_| ResolveFailure::HelperUnavailable)?;
+    let (running, answer) = match says_ready(&channel).await {
+        Ok(()) => {
+            let (running, locked) = running.inspect().await?;
+            match locked {
+                Ok(()) => (running, ask(&channel, request).await),
+                Err(InspectError::Ended) => (running, Err(ResolveFailure::HelperFailed)),
+                Err(error) => {
+                    tracing::warn!(%error, "the name resolver helper is not locked in, so it is ended");
+                    return Err(ResolveFailure::HelperFailed);
+                }
+            }
+        }
+        Err(failure) => (running, Err(failure)),
+    };
     // The helper's work is done either way: give it a moment to exit, kill it if it does not.
     let exit = running.finish().await;
     let (buffer, len) = match answer {
@@ -498,19 +533,36 @@ async fn lookup_in_helper(
     decode_answer(answer, family).ok_or(ResolveFailure::HelperInvalidAnswer)
 }
 
-/// Sends the request and receives one packet of the answer: its first [`MAX_ANSWER_LEN`] bytes
-/// and its whole length (`MSG_TRUNC`), so a longer one is told apart and refused. Descriptors
-/// the helper may attach are not accepted (no control buffer: the kernel closes them).
-async fn exchange(
-    ours: OwnedFd,
+/// Waits until the helper says that it locked itself in. Whether it did is asked elsewhere.
+async fn says_ready(channel: &AsyncFd<OwnedFd>) -> Result<(), ResolveFailure> {
+    let (buffer, len) = receive(channel).await?;
+    match buffer.get(..len) {
+        Some([]) => Err(ResolveFailure::HelperFailed),
+        Some(said) if said == READY => Ok(()),
+        _ => Err(ResolveFailure::HelperInvalidAnswer),
+    }
+}
+
+/// Sends the request and receives one packet of the answer.
+async fn ask(
+    channel: &AsyncFd<OwnedFd>,
     request: &[u8],
 ) -> Result<([u8; MAX_ANSWER_LEN], usize), ResolveFailure> {
-    rustix::net::send(&ours, request, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
-        .map_err(|_| ResolveFailure::HelperFailed)?;
-    // SAFETY: an `OwnedFd` is a valid open descriptor that stays open, and refers to the same
-    // file description, until the `AsyncFd` is dropped; its `as_raw_fd` always returns it.
-    let channel =
-        unsafe { AsyncFd::register(ours) }.map_err(|_| ResolveFailure::HelperUnavailable)?;
+    rustix::net::send(
+        channel.get_ref(),
+        request,
+        SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+    )
+    .map_err(|_| ResolveFailure::HelperFailed)?;
+    receive(channel).await
+}
+
+/// Receives one packet: its first [`MAX_ANSWER_LEN`] bytes and its whole length (`MSG_TRUNC`), so a
+/// longer one is told apart and refused. 0 if the helper closed its end. Descriptors the helper may
+/// attach are not accepted (no control buffer: the kernel closes them).
+async fn receive(
+    channel: &AsyncFd<OwnedFd>,
+) -> Result<([u8; MAX_ANSWER_LEN], usize), ResolveFailure> {
     let mut buffer = [0u8; MAX_ANSWER_LEN];
     loop {
         let mut ready = channel
@@ -533,12 +585,15 @@ async fn exchange(
 
 // --- The helper side -------------------------------------------------------------------------
 
-/// The resolver helper's whole life: hardens and confines the process, reads one request from `channel`,
-/// resolves it with `getaddrinfo`, answers and returns the exit code. The executable's resolver
+/// The resolver helper's whole life: hardens and confines the process, says so on `channel`, reads one
+/// request from it, resolves it with `getaddrinfo`, answers and returns the exit code. The executable's resolver
 /// role calls it with the descriptor [`RESOLVER_HELPER_FD`] and exits with what it returns.
 pub fn run_resolver_helper(channel: OwnedFd) -> ExitCode {
     if harden().is_err() || confine(channel.as_fd()).is_err() {
         return ExitCode::from(3);
+    }
+    if rustix::net::send(channel.as_fd(), &READY, SendFlags::NOSIGNAL).is_err() {
+        return ExitCode::from(4);
     }
     let mut request = [0u8; MAX_REQUEST_LEN];
     let len = match rustix::net::recv(&channel, &mut request[..], RecvFlags::TRUNC) {

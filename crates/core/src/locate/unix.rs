@@ -3,26 +3,19 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use asya_connect_worker::EXECUTABLE_NAME;
-
 /// The place the package named, next to the program, then in `libexec` beside its folder.
-pub(super) fn candidates(packaged: Option<&str>, program: &Path) -> Vec<PathBuf> {
+pub(super) fn candidates(packaged: Option<&str>, program: &Path, name: &str) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(folder) = packaged
         .map(Path::new)
         .filter(|folder| folder.is_absolute())
     {
-        candidates.push(folder.join(EXECUTABLE_NAME));
+        candidates.push(folder.join(name));
     }
     if let Some(folder) = program.parent() {
-        candidates.push(folder.join(EXECUTABLE_NAME));
+        candidates.push(folder.join(name));
         if let Some(prefix) = folder.parent() {
-            candidates.push(
-                prefix
-                    .join("libexec")
-                    .join("asya-connect")
-                    .join(EXECUTABLE_NAME),
-            );
+            candidates.push(prefix.join("libexec").join("asya-connect").join(name));
         }
     }
     candidates
@@ -38,9 +31,19 @@ pub(super) fn is_program(path: &Path) -> bool {
 mod tests {
     use std::fs;
 
-    use super::super::locate_with;
+    use asya_connect_worker::EXECUTABLE_NAME;
+
+    use super::super::locate_with as locate;
     use super::*;
     use crate::error::LocateError;
+
+    fn candidates(packaged: Option<&str>, program: &Path) -> Vec<PathBuf> {
+        super::candidates(packaged, program, EXECUTABLE_NAME)
+    }
+
+    fn locate_with(packaged: Option<&str>, program: &Path) -> Result<PathBuf, LocateError> {
+        locate(packaged, program, EXECUTABLE_NAME)
+    }
 
     #[test]
     fn candidates_are_next_to_the_program_then_in_libexec() {
@@ -110,7 +113,7 @@ mod tests {
 
         assert!(matches!(
             locate_with(None, &program),
-            Err(LocateError::NotFound { tried }) if tried.len() == 2
+            Err(LocateError::NotFound { tried, .. }) if tried.len() == 2
         ));
 
         write_file(&libexec.join(EXECUTABLE_NAME), 0o755)?;

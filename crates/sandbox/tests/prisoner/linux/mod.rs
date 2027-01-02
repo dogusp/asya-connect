@@ -4,7 +4,7 @@ mod filter;
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 
 use asya_connect_sandbox::LockPart;
 
@@ -52,6 +52,11 @@ pub(crate) fn memory_to_spare(_: u64) -> bool {
 
 /// What a locked prisoner has open: input, output, error, channel.
 pub(crate) const HANDLES: &str = "0,1,2,3";
+
+/// Linux has no such mark.
+pub(crate) fn mark_as_downloaded(_: &OwnedFd) -> io::Result<()> {
+    Ok(())
+}
 
 pub(crate) const ATTACKS: &[Attack] = &[
     Attack::new("reconnect_given_stream", |scene| {

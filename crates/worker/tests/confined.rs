@@ -17,7 +17,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 #[tokio::test]
 async fn the_kernel_says_that_the_worker_is_confined() {
     let manager = manager(fast_timeouts());
-    let mut session = start(&manager).await;
+    let (session, mut events) = start(&manager).await;
     let pid = session.pid();
 
     // What the kernel says about the worker, read from this side.
@@ -95,7 +95,7 @@ async fn the_kernel_says_that_the_worker_is_confined() {
     }
 
     session.close();
-    ended(&mut session, LIMIT).await;
+    ended(&mut events, LIMIT).await;
 }
 
 /// The devices the kernel creates in every new network namespace while the matching tunnel

@@ -51,6 +51,10 @@ pub(crate) const SCENARIOS: &[Scenario] = &[
         fixed_addresses_connect_without_any_lookup,
     ),
     (
+        "a_helper_that_is_not_locked_in_is_told_no_name",
+        a_helper_that_is_not_locked_in_is_told_no_name,
+    ),
+    (
         "a_helper_that_cannot_start_is_a_typed_error",
         a_helper_that_cannot_start_is_a_typed_error,
     ),
@@ -400,6 +404,7 @@ fn hostile_helper_answers_are_refused() -> TestResult {
         ("garbage", ResolveFailure::HelperInvalidAnswer),
         ("wrong-family", ResolveFailure::HelperInvalidAnswer),
         ("silent-exit", ResolveFailure::HelperFailed),
+        ("wrong-word", ResolveFailure::HelperInvalidAnswer),
     ] {
         match block_on(broker_with(role, |_| {})?.open(SessionId(12), &target))? {
             Err(ConnectError::ResolverFailed { failure, .. }) if failure == expected => {}
@@ -413,8 +418,29 @@ fn hostile_helper_answers_are_refused() -> TestResult {
     )
 }
 
+/// It says that it is ready, but the kernel knows of no lock: it is ended and gets no name. It would
+/// answer one, which would be the other error.
+fn a_helper_that_is_not_locked_in_is_told_no_name() -> TestResult {
+    let target = Target::parse("server.example", 22)?;
+    match block_on(broker_with("unlocked", |_| {})?.open(SessionId(18), &target))? {
+        Err(ConnectError::ResolverFailed {
+            failure: ResolveFailure::HelperFailed,
+            ..
+        }) => {}
+        other => return Err(format!("{other:?}").into()),
+    }
+    check_nothing_is_left()
+}
+
 fn a_helper_that_never_answers_is_killed_at_the_resolve_timeout() -> TestResult {
-    let broker = broker_with("hang", |c| {
+    for role in ["hang", "never-ready"] {
+        is_killed_at_the_resolve_timeout(role)?;
+    }
+    Ok(())
+}
+
+fn is_killed_at_the_resolve_timeout(role: &str) -> TestResult {
+    let broker = broker_with(role, |c| {
         c.timeouts.resolve = Duration::from_millis(500);
         c.timeouts.resolution_delay = Duration::from_millis(50);
     })?;

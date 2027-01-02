@@ -67,3 +67,27 @@ fn a_reports_wall_decides_and_not_the_process() {
     assert!(Isolation::from_report(&LOCKED_IN).is_some());
     assert!(Isolation::from_report(&NOT_LOCKED_IN).is_none());
 }
+
+#[test]
+fn only_a_windows_that_says_nothing_of_the_container_is_noted() {
+    let windows = |tried| SandboxReport::Windows {
+        container: true,
+        capabilities: 0,
+        restricted: true,
+        job: true,
+        mitigations: WindowsFacts::MITIGATIONS,
+        tried,
+    };
+    let said = WindowsFacts::SAID_LESS_PRIVILEGED;
+    assert!(!leaves_the_container_open(&windows(said)));
+    assert!(!leaves_the_container_open(&windows(
+        WindowsFacts::TRIED | said
+    )));
+    assert!(leaves_the_container_open(&windows(WindowsFacts::TRIED)));
+    // What another system says has no such bit.
+    assert!(!leaves_the_container_open(&linux(true)));
+    assert!(!leaves_the_container_open(&SandboxReport::Macos {
+        profile: true,
+        tried: 0,
+    }));
+}

@@ -23,19 +23,13 @@ pub enum SyscallGroup {
     /// set times and modes, lock. Added on its own when the policy allows a folder;
     /// Landlock decides which paths these calls reach.
     FolderFiles,
-    /// `accept4` on listening sockets the broker passed in (SSH local tunnels).
-    AcceptConnections,
     /// `setsockopt` on sockets the process holds (`TCP_NODELAY`, keep-alive).
     SocketOptions,
 }
 
 impl SyscallGroup {
     /// Every group, for tests and for documentation.
-    pub const ALL: [Self; 3] = [
-        Self::FolderFiles,
-        Self::AcceptConnections,
-        Self::SocketOptions,
-    ];
+    pub const ALL: [Self; 2] = [Self::FolderFiles, Self::SocketOptions];
 }
 
 /// The default limit on a confined process's open descriptors (`RLIMIT_NOFILE`, soft and hard).

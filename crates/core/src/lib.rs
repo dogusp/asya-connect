@@ -5,17 +5,20 @@
 //!
 //! - [`locate_worker`] finds the `asya-connect-worker` executable where the package put it (never
 //!   in `PATH`), and the caller opens it once with `asya_connect_sandbox::WorkerProgram::open`,
-//!   which checks it and pins the file every worker then runs;
+//!   which checks it and pins the file every worker then runs; on Windows `locate_dialogs` finds the
+//!   dialogs program in the same way, for `asya_connect_sandbox::UnconfinedProgram::open`;
 //! - [`SessionManager::start`] starts one confined worker per session, with its IPC channel and the
 //!   folders it may use and nothing else, does the version handshake with a deadline, reads the
 //!   worker's report of its lock into the session's [`Isolation`] with the sandbox's own rule, and
 //!   checks that the system says the same of it. On Linux a wall can be missing; such a session
 //!   starts only if the user allowed reduced isolation ([`SessionConfig::reduced_isolation`]). On
 //!   Windows and macOS there is a whole lock or no session;
-//! - a running [`Session`] is supervised by a task of its own: connections given to the worker,
+//! - a running session is supervised by a task of its own, and comes as two halves: a [`Session`] that
+//!   can be cloned asks things of it, and [`SessionEvents`] hears from it. Connections given to the worker,
 //!   framebuffers, folders, liveness checks with a timeout, a shutdown with a grace period and then
 //!   the end by force, the exit collected and classified ([`WorkerExit`]: ended, failed, stopped by
-//!   its sandbox, crashed, killed), all reported as typed [`SessionEvent`]s.
+//!   its sandbox, crashed, killed): all of it is the supervisor's, and what the interface has to know
+//!   comes as a typed [`SessionEvent`].
 //!
 //! - `PortalHelper` (Linux only) keeps the portal helper running (ARCHITECTURE 6): the `portal` role
 //!   of the same executable, which makes the portal calls the main process cannot make itself (the
@@ -45,11 +48,13 @@ pub use desktop::{PortalHelper, PortalHelperConfig, PortalHelperError, PortalHel
 pub use error::{ConfigError, LocateError, ProcessError, StartError};
 pub use exit::WorkerExit;
 pub use isolation::{Isolation, IsolationGap, IsolationLevel};
+#[cfg(windows)]
+pub use locate::locate_dialogs;
 pub use locate::{locate_worker, worker_candidates};
 pub use process::raise_open_files_limit;
 pub use session::{
-    ConnectionRefused, EndCause, Session, SessionConfig, SessionEnded, SessionEvent, SessionId,
-    SessionManager, Timeouts,
+    ConnectionRefused, EndCause, Session, SessionConfig, SessionEnded, SessionEvent, SessionEvents,
+    SessionId, SessionManager, Timeouts,
 };
 pub use vault::{
     AccountEvent, KeptToken, KeptTokens, OpenLinkFailed, Prompting,

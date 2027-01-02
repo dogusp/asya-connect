@@ -9,6 +9,7 @@ mod common;
 
 use std::time::Duration;
 
+use asya_connect_broker::SharedFolder;
 use asya_connect_core::{EndCause, ProcessError, StartError, Timeouts, WorkerExit};
 use asya_connect_ipc::{FatalKind, PROTOCOL_VERSION};
 use asya_connect_worker::exit_code;
@@ -165,8 +166,8 @@ async fn another_fatal_report_before_ready_is_a_worker_failure() {
 #[tokio::test]
 async fn garbage_after_ready_kills_the_worker() {
     let (_folder, manager) = misbehaving("garbage-after-ready", fast_timeouts());
-    let mut session = start(&manager).await;
-    let end = ended(&mut session, LIMIT).await;
+    let (_session, mut events) = start(&manager).await;
+    let end = ended(&mut events, LIMIT).await;
     assert!(
         matches!(end.cause, EndCause::ProtocolViolation(_)),
         "{end:?}"
@@ -194,8 +195,8 @@ async fn an_unknown_test_name_never_speaks_on_the_channel() {
 #[tokio::test]
 async fn a_worker_that_asks_for_a_file_without_a_folder_gets_none() {
     let (_folder, manager) = misbehaving("asks-for-a-file", fast_timeouts());
-    let mut session = start(&manager).await;
-    let end = ended(&mut session, LIMIT).await;
+    let (_session, mut events) = start(&manager).await;
+    let end = ended(&mut events, LIMIT).await;
     if cfg!(windows) {
         // The test worker asked outside of its own books, so it takes the answer for a broken protocol.
         assert!(matches!(end.cause, EndCause::WorkerFatal), "{end:?}");
@@ -206,4 +207,28 @@ async fn a_worker_that_asks_for_a_file_without_a_folder_gets_none() {
         );
         assert_eq!(end.exit, WorkerExit::Killed);
     }
+}
+
+/// It sends questions for as long as anybody reads them, and reads no answer. On Linux and macOS the
+/// first one is one too many. On Windows either as many wait as may, or its answers do.
+#[tokio::test]
+async fn a_worker_that_floods_folder_requests_is_ended() {
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder");
+    std::fs::write(folder.path().join("file"), "from the test").expect("a file");
+    let (_folder, manager) = misbehaving("floods-folder-requests", fast_timeouts());
+    let (_session, mut events) = manager
+        .start(vec![SharedFolder {
+            path: folder.path().to_owned(),
+            read_only: true,
+        }])
+        .await
+        .expect("the worker starts");
+    let end = ended(&mut events, LIMIT).await;
+    let expected = match end.cause {
+        EndCause::ProtocolViolation(_) => true,
+        EndCause::Unresponsive => cfg!(windows),
+        _ => false,
+    };
+    assert!(expected, "{end:?}");
+    assert_eq!(end.exit, WorkerExit::Killed);
 }

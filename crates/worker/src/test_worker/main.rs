@@ -22,7 +22,7 @@ mod system;
 #[path = "../worker/mod.rs"]
 mod worker;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -102,6 +102,11 @@ enum Behaviour {
     Echoes,
     /// Draws a picture, and another small change whenever it gets a buffer back.
     Draws,
+    /// Sends as many frames as it can without getting a buffer back, which takes a second size of the
+    /// screen, and answers on its connections as [`Self::Echoes`] only after that.
+    FloodsFrames,
+    /// Sends questions for its folder without end, and reads nothing.
+    FloodsFolderRequests,
     /// A vault-client helper that reports the whole lock without locking itself in.
     VaultClaimsFull,
     /// A vault-client helper that cannot be locked in, as [`Self::CannotLock`].
@@ -168,6 +173,8 @@ impl Behaviour {
         ("asks-for-a-file", Self::AsksForAFile),
         ("echoes", Self::Echoes),
         ("draws", Self::Draws),
+        ("floods-frames", Self::FloodsFrames),
+        ("floods-folder-requests", Self::FloodsFolderRequests),
         ("vault-claims-full", Self::VaultClaimsFull),
         ("vault-cannot-lock", Self::VaultCannotLock),
         ("vault-abort-before-lock", Self::VaultAbortBeforeLock),
@@ -209,6 +216,8 @@ fn main() -> ExitCode {
         own_file: given,
         drawn: Cell::new(false),
         came_back: Cell::new(false),
+        sent: Cell::new(0),
+        held: RefCell::new(Vec::new()),
     })
 }
 
@@ -221,6 +230,10 @@ struct Misbehave {
     drawn: Cell<bool>,
     /// Whether it got a buffer back since it drew last.
     came_back: Cell<bool>,
+    /// How many frames [`Behaviour::FloodsFrames`] has sent, and the connections it does not answer on
+    /// yet.
+    sent: Cell<usize>,
+    held: RefCell<Vec<ServerStream>>,
 }
 
 /// Holds whatever it is given and never returns.
@@ -290,6 +303,43 @@ impl Misbehave {
         ];
         let failed = tries.into_iter().find(|tried| *tried != AS_IT_MUST_BE);
         std::process::exit(failed.unwrap_or(AS_IT_MUST_BE))
+    }
+
+    /// Draws on with whatever buffer is free: two of the first size, two of the second. Then it answers on
+    /// its connections.
+    async fn flood(&self, endpoint: &mut AsyncWorkerEndpoint) -> Result<(), Error> {
+        const ALL: usize = 4;
+        let size = |width| BufferGeometry::new(width, 48, PixelFormat::Xrgb8888).ok();
+        if !self.drawn.replace(true)
+            && let Some(first) = size(64)
+        {
+            return endpoint.resize(first).await;
+        }
+        while self.sent.get() < ALL {
+            // The first frame of a size is all of it.
+            if self.sent.get() % 2 == 1
+                && let Some(rect) = DamageRect::new(1, 2, 3, 4)
+            {
+                endpoint.add_damage(rect)?;
+            }
+            let drawn = endpoint
+                .present(|mut frame| frame.pixels_mut().fill(0x5a))
+                .await?;
+            if !drawn {
+                // Called again when a buffer comes.
+                return Ok(());
+            }
+            self.sent.set(self.sent.get() + 1);
+            if self.sent.get() == ALL / 2
+                && let Some(second) = size(96)
+            {
+                endpoint.resize(second).await?;
+            }
+        }
+        for stream in self.held.take() {
+            tokio::spawn(echo(stream));
+        }
+        Ok(())
     }
 
     /// Whether the files of [`Self::open_files`] open now.
@@ -461,9 +511,13 @@ impl worker::Hooks for Misbehave {
                 tokio::spawn(echo(stream));
                 None
             }
-            (Behaviour::Echoes, MainCommand::StreamEnded { .. })
+            (Behaviour::FloodsFrames, MainCommand::Stream { stream, .. }) => {
+                self.held.borrow_mut().push(stream);
+                None
+            }
+            (Behaviour::Echoes | Behaviour::FloodsFrames, MainCommand::StreamEnded { .. })
             | (
-                Behaviour::Draws,
+                Behaviour::Draws | Behaviour::FloodsFrames,
                 MainCommand::BufferArrived { .. } | MainCommand::BufferReleased { .. },
             ) => None,
             (_, command) => Some(command),
@@ -481,6 +535,20 @@ impl worker::Hooks for Misbehave {
                 };
                 endpoint.request_folder(request).await
             }
+            Behaviour::FloodsFolderRequests => {
+                let mut id = 0_u32;
+                loop {
+                    let request = FolderRequest {
+                        id,
+                        folder: 0,
+                        path: path(&["file"]),
+                        what: FolderOp::Look,
+                    };
+                    endpoint.request_folder(request).await?;
+                    id = id.wrapping_add(1);
+                }
+            }
+            Behaviour::FloodsFrames => self.flood(endpoint).await,
             Behaviour::Draws => {
                 if !self.drawn.replace(true) {
                     let Ok(size) = BufferGeometry::new(64, 48, PixelFormat::Xrgb8888) else {

@@ -23,8 +23,9 @@ mod sys;
 
 pub use sys::ServerStream;
 
-/// The most connections that may be on their way to one worker. One more, and the worker does not
-/// read its messages.
+/// The most connections that may be on their way to one worker. The worker is not to blame for that
+/// many: a program can open them all at once, through a tunnel. Whoever gives them away refuses the
+/// next one before it is sent, and goes on.
 pub const MAX_UNTAKEN_STREAMS: usize = 64;
 
 /// The handles of one connection, before the receiver looked at them.
@@ -77,8 +78,8 @@ impl StreamHandles {
 ///
 /// What was kept is closed on a thread of this value's own, which is there before the first
 /// connection is given away: a receiver that makes a close wait holds up only what it was given
-/// itself, never the caller. What waits for that thread counts as on its way, so the receiver is
-/// given nothing more once [`MAX_UNTAKEN_STREAMS`] are held up.
+/// itself, never the caller. Once [`MAX_UNTAKEN_STREAMS`] wait for that thread, the receiver is given
+/// nothing more until it has closed some.
 #[derive(Debug, Default)]
 pub struct UntakenStreams {
     kept: BTreeMap<SocketId, Vec<sys::Kept>>,
@@ -103,10 +104,15 @@ impl UntakenStreams {
     ///
     /// # Errors
     ///
-    /// [`Error::StreamInUse`]; [`Error::PeerBacklogged`] when [`MAX_UNTAKEN_STREAMS`] are on their
-    /// way or wait to be closed: end the receiver then; [`Error::Io`] when the system refuses a
-    /// second handle, or the thread that closes. The receiver has got nothing of the connection
-    /// then, and it is closed.
+    /// The receiver has got nothing of the connection then, and it is closed.
+    ///
+    /// - [`Error::StreamInUse`];
+    /// - [`Error::PeerBacklogged`] when [`MAX_UNTAKEN_STREAMS`] are on their way: a caller that counts
+    ///   them, as it must, does not get here;
+    /// - [`Error::Io`] with [`io::ErrorKind::ResourceBusy`] when as many wait to be closed: nothing is
+    ///   wrong, and a later one may go;
+    /// - [`Error::Io`] with another kind when the system refuses a second handle, or the thread that
+    ///   closes.
     pub fn hand_over(
         &mut self,
         id: SocketId,
@@ -115,8 +121,11 @@ impl UntakenStreams {
         if self.kept.contains_key(&id) {
             return Err(Error::StreamInUse { id: id.0 });
         }
-        if self.kept.len() + self.keeper.closing() >= MAX_UNTAKEN_STREAMS {
+        if self.kept.len() >= MAX_UNTAKEN_STREAMS {
             return Err(Error::PeerBacklogged);
+        }
+        if self.keeper.closing() >= MAX_UNTAKEN_STREAMS {
+            return Err(Error::Io(io::ErrorKind::ResourceBusy.into()));
         }
         let kept = self.keep(&stream)?;
         self.kept.insert(id, kept);
@@ -236,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receiver_that_takes_nothing_is_noticed() -> Result<(), Error> {
+    fn so_many_are_on_their_way_and_no_more() -> Result<(), Error> {
         let mut streams = UntakenStreams::default();
         for id in 0..MAX_UNTAKEN_STREAMS {
             // What they are does not matter here.
@@ -249,6 +258,10 @@ mod tests {
             streams.hand_over(SocketId(u32::MAX), one_more),
             Err(Error::PeerBacklogged)
         ));
+        // One that was taken makes room, whatever still has to be done with it.
+        streams.took(SocketId(0))?;
+        let (next, _server) = connected_for_test()?;
+        streams.hand_over(SocketId(u32::MAX), next)?;
         Ok(())
     }
 }

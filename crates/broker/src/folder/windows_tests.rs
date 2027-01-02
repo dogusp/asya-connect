@@ -18,6 +18,7 @@ use windows_sys::Win32::Storage::CloudFilters::{
     CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
     CF_SYNC_REGISTRATION, CfConvertToPlaceholder, CfRegisterSyncRoot, CfUnregisterSyncRoot,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use super::*;
 use crate::folder::check::tests::{REFUSED, path, request};
@@ -252,7 +253,7 @@ fn a_file_that_stands_for_something_else_is_a_link() {
     let shared = shared();
     let placeholder = shared.inside.join("placeholder");
     fs::write(&placeholder, b"").unwrap();
-    set_reparse_point(&placeholder, &unknown_reparse_point());
+    set_reparse_point(&placeholder, &reparse_point(UNKNOWN));
     assert_is_never_followed(&shared, "placeholder");
 }
 
@@ -414,13 +415,16 @@ fn made_up_deduplication() -> Vec<u8> {
     buffer
 }
 
-/// A reparse point of a tag that is nobody's (not Microsoft's, so with a GUID).
-fn unknown_reparse_point() -> Vec<u8> {
-    const TAG: u32 = 0x0000_1234;
+/// Tags that are nobody's: one of a name for another place, and one that is not.
+const UNKNOWN_NAME: u32 = 0x2000_1234;
+const UNKNOWN: u32 = 0x0000_1234;
+
+/// A reparse point of one of these tags (not Microsoft's, so with a GUID).
+fn reparse_point(tag: u32) -> Vec<u8> {
     const DATA: &[u8] = b"made up!";
     // `REPARSE_GUID_DATA_BUFFER`: tag, length of the data, reserved, GUID, data.
     let mut buffer = Vec::new();
-    buffer.extend(TAG.to_ne_bytes());
+    buffer.extend(tag.to_ne_bytes());
     buffer.extend(u16::try_from(DATA.len()).unwrap().to_ne_bytes());
     buffer.extend([0; 2]);
     buffer.extend([0x5A; 16]);
@@ -438,6 +442,10 @@ fn set_reparse_point(path: &Path, buffer: &[u8]) {
 }
 
 fn set_reparse_point_of(file: &File, buffer: &[u8]) {
+    try_reparse_point_of(file, buffer).unwrap();
+}
+
+fn try_reparse_point_of(file: &File, buffer: &[u8]) -> io::Result<()> {
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
     let mut returned = 0;
@@ -454,7 +462,11 @@ fn set_reparse_point_of(file: &File, buffer: &[u8]) {
             std::ptr::null_mut(),
         )
     };
-    assert_ne!(result, 0, "{}", io::Error::last_os_error());
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[test]
@@ -651,6 +663,69 @@ fn a_file_that_was_there_is_marked_before_the_worker_can_write_it() {
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
 }
 
+#[test]
+fn a_mark_that_warns_as_much_stays_as_it_is() {
+    let shared = shared();
+    let mut clerk = shared.clerk(false);
+    let path = shared.inside.join("file");
+    let stream = shared.inside.join("file:Zone.Identifier");
+    for mark in [
+        "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.org/\r\nHostUrl=https://example.org/file\r\n",
+        "[ZoneTransfer]\r\nZoneId=4\r\n",
+    ] {
+        fs::write(&stream, mark).unwrap();
+        drop(file(&mut clerk, &["file"], opening(true, false, false)));
+        assert_eq!(mark_of(&path).as_deref(), Some(mark.as_bytes()));
+    }
+    // One that says less is replaced, also when it is the longer one.
+    for mark in [
+        "[ZoneTransfer]\r\nZoneId=2\r\nHostUrl=https://example.org/a/long/way/to/the/file\r\n",
+        "no mark",
+        "",
+    ] {
+        fs::write(&stream, mark).unwrap();
+        drop(file(&mut clerk, &["file"], opening(true, false, false)));
+        assert_eq!(mark_of(&path).as_deref(), Some(MARK), "{mark:?}");
+    }
+}
+
+#[test]
+fn a_file_that_was_made_and_cannot_be_handed_over_is_removed_again() {
+    let shared = shared();
+    let parent = open_root(&shared.inside).unwrap();
+    let name = |name: &str| {
+        let asked = crate::folder::check::check(
+            &request(&[name], opening(true, true, false)),
+            &[Grant { read_only: false }],
+        );
+        let Ok(crate::folder::check::Asked::Open { file, how }) = asked else {
+            panic!("{asked:?}");
+        };
+        (file.name, how)
+    };
+    // On the way to the handle...
+    let (new, how) = name("new");
+    let refused = open_file(parent.as_handle(), &new, how, |_| false);
+    assert_eq!(refused.err(), Some(FolderProblem::NotAllowed));
+    assert!(!shared.inside.join("new").exists());
+    // ...and behind it, as when it cannot be marked.
+    let (made, _, is_new) = open_file(parent.as_handle(), &new, how, |_| true).unwrap();
+    assert!(is_new);
+    assert_eq!(or_take_back(made.as_handle(), is_new, Ok(1)), Ok(1));
+    assert!(shared.inside.join("new").exists());
+    let full: Result<(), _> = Err(FolderProblem::Full);
+    assert_eq!(or_take_back(made.as_handle(), is_new, full), full);
+    assert!(!shared.inside.join("new").exists());
+    // One that was there stays.
+    let (there, how) = name("file");
+    let refused = open_file(parent.as_handle(), &there, how, |_| false);
+    assert_eq!(refused.err(), Some(FolderProblem::NotAllowed));
+    let (opened, _, is_new) = open_file(parent.as_handle(), &there, how, |_| true).unwrap();
+    assert!(!is_new);
+    assert_eq!(or_take_back(opened.as_handle(), is_new, full), full);
+    assert_eq!(fs::read(shared.inside.join("file")).unwrap(), b"inside");
+}
+
 /// The way around a mark that waited for the file to be closed.
 #[test]
 fn a_file_written_through_a_mapping_after_it_was_closed_is_marked() {
@@ -697,12 +772,12 @@ fn a_file_written_through_a_mapping_after_it_was_closed_is_marked() {
 
 /// A reparse point of a tag that is nobody's can be set by everybody who may write the file.
 #[test]
-fn a_file_that_became_a_reparse_point_is_an_ordinary_one_again() {
+fn a_file_that_became_a_name_for_another_place_is_an_ordinary_one_again() {
     let shared = shared();
     let mut clerk = shared.clerk(false);
     let worker_s = file(&mut clerk, &["new"], opening(true, true, true));
     (&worker_s).write_all(b"content").unwrap();
-    set_reparse_point_of(&worker_s, &unknown_reparse_point());
+    set_reparse_point_of(&worker_s, &reparse_point(UNKNOWN_NAME));
     // While it is one it is refused, also under the worker's own hands.
     for what in [opening(false, false, false), opening(true, true, false)] {
         assert_eq!(
@@ -721,15 +796,84 @@ fn a_file_that_became_a_reparse_point_is_an_ordinary_one_again() {
     assert_eq!(mark_of(&path).as_deref(), Some(MARK));
 }
 
-/// Its pieces can be those of files outside. If the system lets a worker set the tag at all, nothing is
-/// read through it, now or later in the session.
+/// What a program of this computer makes of a file can hold the only way to its content, and nobody here
+/// can tell it from what a worker made up.
 #[test]
+fn a_file_that_became_something_unknown_is_left_as_it_is_and_opened_no_more() {
+    let shared = shared();
+    let mut clerk = shared.clerk(false);
+    let worker_s = file(&mut clerk, &["new"], opening(true, true, true));
+    (&worker_s).write_all(b"content").unwrap();
+    set_reparse_point_of(&worker_s, &reparse_point(UNKNOWN));
+    drop(worker_s);
+    ask(&mut clerk, &[], FolderOp::Look);
+    assert!(clerk.is_idle(), "it was let go of");
+    for what in [opening(false, false, false), opening(true, true, false)] {
+        assert_eq!(
+            ask(&mut clerk, &["new"], what),
+            failed(FolderProblem::NotAllowed)
+        );
+    }
+    let itself = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(shared.inside.join("new"))
+        .unwrap();
+    assert_eq!(facts(itself.as_handle()).unwrap().tag, UNKNOWN);
+    let mut content = Vec::new();
+    (&itself).read_to_end(&mut content).unwrap();
+    assert_eq!(content, b"content");
+}
+
+/// Whether it became a deduplicated one cannot be told any more, so it is taken for one.
+#[test]
+fn a_file_that_cannot_be_looked_at_again_counts_as_a_deduplicated_one() {
+    let shared = shared();
+    let root = Root {
+        handle: open_root(&shared.inside).unwrap(),
+        read_only: false,
+    };
+    let mut folders = Folders::new(vec![root]);
+    let kept = |plain| Kept {
+        // A thread, which cannot be opened again as a file.
+        handle: std::thread::spawn(|| {}).into(),
+        plain,
+    };
+    // One that was only read is not looked at.
+    folders.let_go(kept(None));
+    assert!(!folders.no_deduplicated);
+    let id = (1, 2);
+    folders.plain.push(id);
+    let file = kept(Some(id));
+    assert!(what_it_became(file.handle.as_handle()).is_err());
+    folders.let_go(file);
+    assert!(folders.no_deduplicated);
+    assert!(folders.plain.is_empty());
+}
+
+/// Its pieces can be those of files outside. Nothing is read through it, now or later in the session.
+///
+/// Whether Windows lets a worker make one is not documented, and either answer will do; which one it
+/// was is printed. If it does not, the file is the worker's ordinary one, and there is nothing to refuse.
+#[test]
+#[allow(
+    clippy::print_stdout,
+    reason = "a test of two outcomes says which one it was"
+)]
 fn nothing_is_read_through_a_deduplication_a_worker_made_up() {
     let shared = shared();
     let mut clerk = shared.clerk(false);
     let worker_s = file(&mut clerk, &["new"], opening(true, true, true));
-    set_reparse_point_of(&worker_s, &made_up_deduplication());
     let reading = opening(false, false, false);
+    if let Err(error) = try_reparse_point_of(&worker_s, &made_up_deduplication()) {
+        println!("Windows lets nobody who may only write a file do this: {error}");
+        let path = shared.inside.join("new");
+        let now = facts(File::open(path).unwrap().as_handle()).unwrap();
+        assert_eq!(now.attributes & REPARSE_POINT, 0);
+        file(&mut clerk, &["new"], reading);
+        return;
+    }
+    println!("Windows lets everybody who may write a file do this");
     assert_eq!(
         ask(&mut clerk, &["new"], reading.clone()),
         failed(FolderProblem::NotAllowed)

@@ -532,7 +532,6 @@ fn group(list: &mut AllowList, group: SyscallGroup) -> Result<(), BackendError> 
                 )?,
             );
         }
-        SyscallGroup::AcceptConnections => list.allow(&[SYS_accept4]),
         SyscallGroup::SocketOptions => {
             list.allow_when(SYS_setsockopt, socket_options(&SETTABLE_SOCKET_OPTIONS)?);
         }
@@ -1037,8 +1036,17 @@ mod tests {
             assert!(!without.contains_key(&call));
             assert!(with.contains_key(&call));
         }
-        assert!(!without.contains_key(&libc::SYS_accept4));
         assert!(!without.contains_key(&libc::SYS_setsockopt));
+    }
+
+    /// The main process listens and accepts, for every role.
+    #[test]
+    fn nothing_lets_a_worker_listen_or_accept() {
+        let groups = SyscallGroup::ALL.into_iter().collect();
+        let everything = allow_list(&spec(groups, false)).unwrap();
+        for call in [libc::SYS_bind, libc::SYS_listen, libc::SYS_accept4] {
+            assert!(!everything.contains_key(&call), "{call}");
+        }
     }
 
     #[test]
@@ -1147,7 +1155,6 @@ mod tests {
             (SYS_fchmod, "fchmod"),
             (SYS_utimensat, "utimensat"),
             (SYS_flock, "flock"),
-            (SYS_accept4, "accept4"),
             (SYS_socket, "socket"),
             (SYS_socketpair, "socketpair"),
             (SYS_connect, "connect"),

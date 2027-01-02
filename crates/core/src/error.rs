@@ -10,7 +10,7 @@ use asya_connect_sandbox::Why;
 use crate::exit::WorkerExit;
 use crate::isolation::Isolation;
 
-/// Why the worker executable was not found.
+/// Why one of our programs was not found.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LocateError {
@@ -21,9 +21,10 @@ pub enum LocateError {
     #[error("the path of Asya Connect itself is not absolute")]
     NotAbsolute,
     /// No candidate is an executable file: the installation is incomplete.
-    #[error("{} is not installed next to Asya Connect (looked at {})",
-            asya_connect_worker::EXECUTABLE_NAME, display_paths(.tried))]
+    #[error("{program} is not installed next to Asya Connect (looked at {})", display_paths(.tried))]
     NotFound {
+        /// The name of the program's file.
+        program: &'static str,
         /// The places looked at, in order.
         tried: Vec<PathBuf>,
     },

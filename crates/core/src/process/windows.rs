@@ -29,34 +29,43 @@ unsafe impl Sync for Wait {}
 #[derive(Debug)]
 pub(super) struct Ended {
     wait: Wait,
-    /// True from the end on. The system's wait has a pointer to it.
-    over: Arc<watch::Sender<bool>>,
-    /// Must stay open for as long as the system waits for it, so it goes last.
-    _process: EndSignal,
+    watched: Arc<Watched>,
+}
+
+/// What the system's wait uses: it must stay for as long as that is registered.
+#[derive(Debug)]
+struct Watched {
+    /// True from the end on. The system's wait has a pointer to this.
+    over: watch::Sender<bool>,
+    /// What it waits for.
+    process: EndSignal,
 }
 
 /// Called by a thread of the system's, once.
 unsafe extern "system" fn has_ended(context: *mut c_void, _timed_out: bool) {
-    // SAFETY: `context` is the sender of the `Ended` this was registered for, which is not freed
+    // SAFETY: `context` is the `Watched` of the `Ended` this was registered for, which is not freed
     // before `UnregisterWaitEx` said that this has returned, or never.
-    let over = unsafe { &*context.cast::<watch::Sender<bool>>() };
-    over.send_replace(true);
+    let watched = unsafe { &*context.cast::<Watched>() };
+    watched.over.send_replace(true);
 }
 
 impl Ended {
     /// `signal` is the process, with the right to wait for it.
     pub(super) fn watch(signal: EndSignal) -> io::Result<Self> {
-        let over = Arc::new(watch::Sender::new(false));
+        let watched = Arc::new(Watched {
+            over: watch::Sender::new(false),
+            process: signal,
+        });
         let mut wait: HANDLE = null_mut();
         // SAFETY: the place for the answer and the process handle are valid for the call; the handle
-        // stays open and `over` stays where it is until the wait was unregistered (`drop`), and
+        // stays open and `watched` stays where it is until the wait was unregistered (`drop`), and
         // `has_ended` has the signature that is asked for.
         let registered = unsafe {
             RegisterWaitForSingleObject(
                 &raw mut wait,
-                signal.as_raw_handle(),
+                watched.process.as_raw_handle(),
                 Some(has_ended),
-                Arc::as_ptr(&over).cast(),
+                Arc::as_ptr(&watched).cast(),
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
@@ -66,14 +75,14 @@ impl Ended {
         }
         Ok(Self {
             wait: Wait(wait),
-            over,
-            _process: signal,
+            watched,
         })
     }
 
     /// Returns once the process has ended, and at once every time after that.
     pub(super) async fn wait(&self) -> io::Result<()> {
-        self.over
+        self.watched
+            .over
             .subscribe()
             .wait_for(|over| *over)
             .await
@@ -88,8 +97,9 @@ impl Drop for Ended {
         // `INVALID_HANDLE_VALUE` this returns when `has_ended` has returned or can no longer be
         // called; that only sets a flag, so it is a moment.
         if unsafe { UnregisterWaitEx(self.wait.0, INVALID_HANDLE_VALUE) } == 0 {
-            // The system may still call it: what it would look at must then stay.
-            std::mem::forget(Arc::clone(&self.over));
+            // The system may still wait for the process and call it: what it waits for and what it
+            // would look at must then stay. The handle's number must not become another object's.
+            std::mem::forget(Arc::clone(&self.watched));
         }
     }
 }
@@ -101,4 +111,54 @@ pub(super) fn granted(_: &[SharedFolder]) -> Result<Vec<GrantedFolder>, (PathBuf
 
 pub(super) fn raise_open_files_limit() -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A thread that ends when it is told to: it can be waited for as a process can.
+    fn thread() -> (std::sync::mpsc::Sender<()>, EndSignal) {
+        let (end, told) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = told.recv();
+        });
+        (end, thread.into())
+    }
+
+    #[tokio::test]
+    async fn an_end_is_noticed_and_then_nothing_stays() {
+        let (end, signal) = thread();
+        let ended = Ended::watch(signal).unwrap();
+        let watched = Arc::downgrade(&ended.watched);
+        assert!(!*ended.watched.over.borrow());
+        drop(end);
+        tokio::time::timeout(Duration::from_secs(20), ended.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(ended);
+        assert!(watched.upgrade().is_none());
+    }
+
+    #[test]
+    fn what_the_system_may_still_use_stays() {
+        let (_end, signal) = thread();
+        let watched = Arc::new(Watched {
+            over: watch::Sender::new(false),
+            process: signal,
+        });
+        let left = Arc::downgrade(&watched);
+        // No wait at all, so taking it back fails.
+        drop(Ended {
+            wait: Wait(null_mut()),
+            watched,
+        });
+        let left = left.upgrade().unwrap();
+        assert_eq!(Arc::strong_count(&left), 2, "what was kept, and this one");
+        // Its handle is still that of a thread which has not ended.
+        assert!(left.process.try_clone().is_ok());
+    }
 }

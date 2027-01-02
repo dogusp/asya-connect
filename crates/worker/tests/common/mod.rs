@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use asya_connect_core::{
-    Session, SessionConfig, SessionEnded, SessionEvent, SessionManager, Timeouts,
+    Session, SessionConfig, SessionEnded, SessionEvent, SessionEvents, SessionManager, Timeouts,
 };
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
@@ -60,8 +60,8 @@ pub fn misbehaving(behaviour: &str, timeouts: Timeouts) -> (tempfile::TempDir, S
     (folder, manager_for(program, timeouts))
 }
 
-/// Starts a session without folders.
-pub async fn start(manager: &SessionManager) -> Session {
+/// Starts a session without folders. Keep both: the session ends with either.
+pub async fn start(manager: &SessionManager) -> (Session, SessionEvents) {
     manager.start(Vec::new()).await.expect("the worker starts")
 }
 
@@ -108,8 +108,8 @@ pub fn manager(timeouts: Timeouts) -> SessionManager {
 }
 
 /// Waits for the session's end, at most `limit`.
-pub async fn ended(session: &mut Session, limit: Duration) -> SessionEnded {
-    match tokio::time::timeout(limit, session.next_event()).await {
+pub async fn ended(events: &mut SessionEvents, limit: Duration) -> SessionEnded {
+    match tokio::time::timeout(limit, events.next()).await {
         Ok(Some(SessionEvent::Ended(ended))) => ended,
         Ok(Some(other)) => panic!("unexpected event {other:?}"),
         Ok(None) => panic!("the session's events ended without an end"),

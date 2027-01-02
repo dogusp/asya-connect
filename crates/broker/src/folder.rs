@@ -41,6 +41,8 @@ pub(crate) mod check;
 mod clerk;
 #[cfg(any(windows, test, all(feature = "fuzzing", target_os = "linux")))]
 pub(crate) mod listing;
+#[cfg(any(windows, test))]
+mod mark;
 #[cfg_attr(unix, path = "folder/unix.rs")]
 #[cfg_attr(windows, path = "folder/windows.rs")]
 mod system;

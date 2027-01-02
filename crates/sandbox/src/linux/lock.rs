@@ -10,13 +10,13 @@ use rustix::fs::OFlags;
 
 use super::confine::confine;
 use super::error::Error;
-use super::policy::{Policy, SyscallGroup};
+use super::policy::Policy;
 use super::report::{NamespaceReport, SandboxReport};
 use super::spawn::{Worker, WorkerCommand};
 use super::{hygiene as steps, probe};
 use crate::{
-    CHANNEL_NUMBER, FIRST_FOLDER_NUMBER, KernelSupport, LinuxFacts, LockFacts, LockPart, LockRole,
-    Lockdown, NamespaceFacts, ProcessError, SpawnError, Support, Why,
+    CHANNEL_NUMBER, FIRST_FOLDER_NUMBER, KernelSupport, LinuxFacts, LockFacts, LockPart, Lockdown,
+    NamespaceFacts, ProcessError, SpawnError, Support, Why,
 };
 
 /// No link as the last part of a path. Links further up do no harm here: what a worker may use is
@@ -61,9 +61,6 @@ fn policy<'a>(what: &'a Lockdown<'_>) -> Policy<'a> {
         .memory(what.role.memory());
     for folder in what.folders {
         policy = policy.allow_dir(folder.handle.as_fd(), folder.access);
-    }
-    if what.role == LockRole::VaultClient {
-        policy = policy.allow_syscalls(SyscallGroup::AcceptConnections);
     }
     if what.allow_reduced {
         policy = policy.allow_reduced_isolation();
@@ -133,7 +130,10 @@ pub(crate) fn start(command: crate::WorkerCommand) -> Result<Worker, SpawnError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DirAccess, GrantedFolder, NamespaceFailure, UserNamespaceSupport, walls};
+    use crate::linux::SyscallGroup;
+    use crate::{
+        DirAccess, GrantedFolder, LockRole, NamespaceFailure, UserNamespaceSupport, walls,
+    };
 
     fn lockdown<'a>(
         role: LockRole,
@@ -153,7 +153,7 @@ mod tests {
         let channel = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
         let folder = GrantedFolder::open(&std::env::temp_dir(), DirAccess::ReadOnly).unwrap();
         let folders = [folder];
-        for role in [LockRole::Session, LockRole::Import] {
+        for role in [LockRole::Session, LockRole::Import, LockRole::VaultClient] {
             let what = lockdown(role, &channel, &[]);
             let policy = policy(&what);
             assert!(policy.syscall_groups().is_empty(), "{role:?}");
@@ -167,14 +167,6 @@ mod tests {
             assert!(policy.landlock && policy.seccomp && policy.namespaces && !policy.dumpable);
             assert_eq!(policy.reduced, crate::ReducedIsolation::Refuse);
         }
-        let what = lockdown(LockRole::VaultClient, &channel, &[]);
-        assert_eq!(
-            policy(&what)
-                .syscall_groups()
-                .into_iter()
-                .collect::<Vec<_>>(),
-            [SyscallGroup::AcceptConnections]
-        );
         let what = lockdown(LockRole::Session, &channel, &folders);
         assert_eq!(
             policy(&what)

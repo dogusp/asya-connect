@@ -1,4 +1,5 @@
-//! Finding the worker's program, `asya-connect-worker` (`asya-connect-worker.exe` on Windows).
+//! Finding the worker's program, `asya-connect-worker` (`asya-connect-worker.exe` on Windows), and on
+//! Windows the dialogs program, `asya-connect-dialogs.exe`, by the same rules.
 //!
 //! The worker is looked for **only** where the package put it, never through `PATH` or the
 //! working folder, so no other program of the same name can be started in its place. In order:
@@ -22,45 +23,58 @@
 
 use std::path::{Path, PathBuf};
 
+use asya_connect_worker::EXECUTABLE_NAME;
+
 use crate::error::LocateError;
 
 #[cfg_attr(unix, path = "locate/unix.rs")]
 #[cfg_attr(windows, path = "locate/windows.rs")]
 mod sys;
 
-/// The folder a package put the worker in, set when compiling; ignored unless absolute.
+#[cfg(windows)]
+pub use sys::locate_dialogs;
+
+/// The folder a package put our other programs in, set when compiling; ignored unless absolute.
 const PACKAGED_LIBEXECDIR: Option<&str> = option_env!("ASYA_CONNECT_LIBEXECDIR");
 
 /// The places the worker is looked for, in order, for a running program at `program` (an
 /// absolute path).
 pub fn worker_candidates(program: &Path) -> Vec<PathBuf> {
-    sys::candidates(PACKAGED_LIBEXECDIR, program)
+    sys::candidates(PACKAGED_LIBEXECDIR, program, EXECUTABLE_NAME)
 }
 
 /// Finds the worker executable for the running program. It asks for that program's path and looks at
 /// up to three files: call it once at start, or from a blocking context.
 pub fn locate_worker() -> Result<PathBuf, LocateError> {
-    let program = std::env::current_exe().map_err(LocateError::OwnPath)?;
-    locate_with(PACKAGED_LIBEXECDIR, &program)
+    locate(EXECUTABLE_NAME)
 }
 
-fn locate_with(packaged: Option<&str>, program: &Path) -> Result<PathBuf, LocateError> {
+/// Finds our program of this file name for the running one.
+fn locate(name: &'static str) -> Result<PathBuf, LocateError> {
+    let program = std::env::current_exe().map_err(LocateError::OwnPath)?;
+    locate_with(PACKAGED_LIBEXECDIR, &program, name)
+}
+
+fn locate_with(
+    packaged: Option<&str>,
+    program: &Path,
+    name: &'static str,
+) -> Result<PathBuf, LocateError> {
     if !program.is_absolute() {
         return Err(LocateError::NotAbsolute);
     }
-    let candidates = sys::candidates(packaged, program);
-    for candidate in &candidates {
-        if sys::is_program(candidate) {
-            return Ok(candidate.clone());
-        }
+    let tried = sys::candidates(packaged, program, name);
+    match tried.iter().find(|candidate| sys::is_program(candidate)) {
+        Some(found) => Ok(found.clone()),
+        None => Err(LocateError::NotFound {
+            program: name,
+            tried,
+        }),
     }
-    Err(LocateError::NotFound { tried: candidates })
 }
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_worker::EXECUTABLE_NAME;
-
     use super::*;
 
     #[test]
@@ -68,16 +82,29 @@ mod tests {
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join(EXECUTABLE_NAME))?;
         assert!(matches!(
-            locate_with(None, &root.path().join("asya-connect")),
+            locate_with(None, &root.path().join("asya-connect"), EXECUTABLE_NAME),
             Err(LocateError::NotFound { .. })
         ));
         Ok(())
     }
 
     #[test]
+    fn the_error_names_the_program_that_is_missing() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let program = root.path().join("asya-connect");
+        let missing = locate_with(None, &program, "asya-connect-something");
+        let text = missing.map_or_else(|error| error.to_string(), |_| String::new());
+        assert!(
+            text.starts_with("asya-connect-something is not installed"),
+            "{text:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_relative_program_path_is_refused() {
         assert!(matches!(
-            locate_with(None, Path::new("bin/asya-connect")),
+            locate_with(None, Path::new("bin/asya-connect"), EXECUTABLE_NAME),
             Err(LocateError::NotAbsolute)
         ));
     }

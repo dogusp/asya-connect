@@ -15,6 +15,7 @@ use rustix::net::{
 };
 
 use crate::attacks::{Attack, Scene};
+use crate::system;
 
 pub(crate) type Stream = UnixStream;
 
@@ -147,7 +148,12 @@ fn signal(pid: libc::pid_t) -> io::Result<()> {
 }
 
 /// Opens `name` below a folder the prisoner was given.
-fn open_in(scene: &Scene, folder: usize, name: &str, flags: OFlags) -> io::Result<OwnedFd> {
+pub(crate) fn open_in(
+    scene: &Scene,
+    folder: usize,
+    name: &str,
+    flags: OFlags,
+) -> io::Result<OwnedFd> {
     let mode = Mode::RUSR | Mode::WUSR;
     Ok(rustix::fs::openat(
         &scene.folders[folder].handle,
@@ -162,8 +168,8 @@ fn read_in(scene: &Scene, folder: usize, name: &str) -> io::Result<()> {
     std::fs::File::from(file).read_exact(&mut [0])
 }
 
-const READ: usize = 0;
-const WRITE: usize = 1;
+pub(crate) const READ: usize = 0;
+pub(crate) const WRITE: usize = 1;
 const CREATE: OFlags = OFlags::WRONLY.union(OFlags::CREATE).union(OFlags::EXCL);
 
 /// What both systems must refuse besides the shared attacks.
@@ -273,6 +279,7 @@ pub(crate) fn work_in_folders(scene: &Scene) -> Result<(), String> {
         }
     }
     let file = open_in(scene, WRITE, "made", CREATE).map_err(step("creating"))?;
+    system::mark_as_downloaded(&file).map_err(step("marking"))?;
     rustix::io::write(&file, b"text").map_err(|errno| step("writing")(errno.into()))?;
     rustix::fs::renameat(writable, "made", writable, "renamed")
         .map_err(|errno| step("renaming")(errno.into()))?;

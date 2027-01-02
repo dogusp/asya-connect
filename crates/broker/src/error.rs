@@ -74,8 +74,8 @@ pub enum ResolveFailure {
     /// The resolver helper process (Linux) could not be started.
     #[error("the name resolver process could not be started")]
     HelperUnavailable,
-    /// The resolver helper process ended without an answer (it crashed, or its sandbox stopped
-    /// it).
+    /// The resolver helper process ended without an answer (it crashed, its sandbox stopped it,
+    /// or it was ended because the system did not say that it is locked in).
     #[error("the name resolver process stopped without an answer")]
     HelperFailed,
     /// The resolver helper process answered with something that is not a valid answer.

@@ -14,7 +14,8 @@
 //!    session's [`Isolation`]; a reduced one (Linux only) is accepted only if the user allowed it;
 //! 5. asks the system whether the worker is locked in, which must agree with the report, or the
 //!    start ends with [`ProcessError::NotConfined`](crate::ProcessError::NotConfined);
-//! 6. hands the session to a supervisor task and returns its [`Session`].
+//! 6. hands the session to a supervisor task and returns its [`Session`], to ask things of it, and its
+//!    [`SessionEvents`], to hear from it. They are two, so that neither waits for the other.
 //!
 //! Any failure ends and collects the worker before the error is returned; a start future that
 //! is dropped half-way ends it too. Every timeout is at most [`Timeouts::MAX`], an hour, so no
@@ -33,8 +34,10 @@
 //!   ended.
 //! - A worker that breaks the protocol is ended at once: it may be under a server's control.
 //! - Why a connection ended is told to the worker before its pipe is closed (Windows).
-//! - An interface that does not take its events ([`Session::next_event`]) stops the session from
-//!   being served, and nothing piles up; the worker is not blamed for that time.
+//! - While the interface does not take its events ([`SessionEvents::next`]), nothing more is read from
+//!   the worker, so nothing piles up, and the worker is not blamed for that time. What is asked of the
+//!   session is done all the same: whoever gives a connection or ends the session never waits for
+//!   whoever takes the events, which a worker could otherwise use to hold the interface up.
 //!
 //! However it ends, the worker is collected and the end is reported once, as
 //! [`SessionEvent::Ended`].
@@ -47,7 +50,8 @@ use asya_connect_broker::{
     BrokeredSocket, FolderError, MAX_RELAYS, Relays, SessionFolders, SharedFolder, hand_over,
 };
 use asya_connect_ipc::{
-    AsyncMainEndpoint, Error, FatalKind, FatalReport, HeldFrame, SocketId, StreamEnd, WorkerEvent,
+    AsyncMainEndpoint, Error, FatalKind, FatalReport, HeldFrame, MAX_UNTAKEN_STREAMS, SocketId,
+    StreamEnd, WorkerEvent,
 };
 use asya_connect_sandbox::{MAX_FOLDERS, ReducedIsolation, WorkerProgram};
 use asya_connect_worker::{Invocation, Role};
@@ -71,7 +75,7 @@ use screen::Screen;
 /// where this process sends it. Long enough for an orderly goodbye, short enough for nobody to wait.
 const LAST_BYTES: Duration = Duration::from_secs(2);
 
-/// How many events wait for the interface before the session is not served any further.
+/// How many events wait for the interface before nothing more is read from the worker.
 const EVENTS: usize = 4;
 
 /// The timeouts of a session's lifecycle.
@@ -173,7 +177,12 @@ impl SessionManager {
 
     /// Starts a session worker that may use `folders`, and returns once it is locked in and ready. Must
     /// run inside a Tokio runtime with I/O and time enabled.
-    pub async fn start(&self, folders: Vec<SharedFolder>) -> Result<Session, StartError> {
+    ///
+    /// The session ends when its last [`Session`] or its [`SessionEvents`] is dropped.
+    pub async fn start(
+        &self,
+        folders: Vec<SharedFolder>,
+    ) -> Result<(Session, SessionEvents), StartError> {
         let id = SessionId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let timeouts = self.config.timeouts;
         let reduced = self.config.reduced_isolation;
@@ -273,24 +282,24 @@ impl SessionManager {
             process,
             timeouts,
             closing,
-            commands: command_rx,
             events: event_tx,
             next_stream: 0,
+            untaken: 0,
             relays: Relays::default(),
             ends,
             ended_streams,
             folders: shared,
             screen: Screen::default(),
         };
-        tokio::spawn(supervisor.run());
-        Ok(Session {
+        tokio::spawn(supervisor.run(command_rx));
+        let session = Session {
             id,
             pid,
             isolation,
             close,
             commands,
-            events,
-        })
+        };
+        Ok((session, SessionEvents { events }))
     }
 }
 
@@ -321,7 +330,7 @@ pub enum SessionEvent {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EndCause {
-    /// Asya Connect ended it: [`Session::close`], or the [`Session`] was dropped.
+    /// Asya Connect ended it: [`Session::close`], or the last [`Session`] was dropped.
     Closed,
     /// The worker closed its channel on its own (it exited or was killed; [`SessionEnded::exit`]
     /// says how).
@@ -363,8 +372,9 @@ pub enum ConnectionRefused {
     /// The session is over, or about to end.
     #[error("the session has ended")]
     Ended,
-    /// It has as many as it may have at once.
-    #[error("the session has {} connections open already", MAX_RELAYS)]
+    /// It has as many as it may have at once, or as many are on their way to its worker, which has
+    /// not taken them yet. The session goes on, and a later one may be taken.
+    #[error("the session cannot take another connection now")]
     TooMany,
     /// The system could not prepare it for the worker. The session goes on.
     #[error("the connection could not be handed to the session")]
@@ -381,15 +391,34 @@ enum Command {
     Release(HeldFrame),
 }
 
-/// A running session. Dropping it ends the session as [`close`](Self::close) does.
-#[derive(Debug)]
+/// A running session, to ask things of it. Clone it for everyone who does; dropping the last one ends
+/// the session as [`close`](Self::close) does.
+#[derive(Debug, Clone)]
 pub struct Session {
     id: SessionId,
     pid: u32,
     isolation: Isolation,
     close: mpsc::Sender<()>,
     commands: mpsc::UnboundedSender<Command>,
+}
+
+/// What a running session says. Dropping it ends the session too, as nobody would hear of it any more.
+#[derive(Debug)]
+pub struct SessionEvents {
     events: mpsc::Receiver<SessionEvent>,
+}
+
+impl SessionEvents {
+    /// The next event. [`SessionEvent::Ended`] is the last one.
+    ///
+    /// `None` is an end too, and comes without [`SessionEvent::Ended`] if the task that runs the
+    /// session is gone, because the runtime is going down or because it failed: treat it as an end
+    /// whose cause is not known. The worker does not outlive that task.
+    ///
+    /// Cancel safe: no event is lost if this is dropped while it waits.
+    pub async fn next(&mut self) -> Option<SessionEvent> {
+        self.events.recv().await
+    }
 }
 
 impl Session {
@@ -410,6 +439,9 @@ impl Session {
 
     /// Gives the session a connection the broker made, and says under which number the worker has it.
     /// The session owns it from here on: it ends with the session at the latest.
+    ///
+    /// Answered whether or not anybody takes the session's events. If this is dropped while it waits,
+    /// the session may have the connection all the same.
     ///
     /// # Errors
     ///
@@ -433,15 +465,11 @@ impl Session {
     }
 
     /// Asks the session to end: the worker is asked to shut down and ended if it has not exited
-    /// within the grace period. [`SessionEvent::Ended`] follows. Asking again changes nothing.
+    /// within the grace period. [`SessionEvent::Ended`] follows. Asking again changes nothing. From
+    /// then on the session is given no connection any more.
     pub fn close(&self) {
         // Full: a close is already queued. Closed: the session already ended.
         let _ = self.close.try_send(());
-    }
-
-    /// The next event; `None` after [`SessionEvent::Ended`] was received.
-    pub async fn next_event(&mut self) -> Option<SessionEvent> {
-        self.events.recv().await
     }
 }
 
@@ -461,10 +489,11 @@ struct Supervisor {
     process: Process,
     timeouts: Timeouts,
     closing: mpsc::Receiver<()>,
-    commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::Sender<SessionEvent>,
     /// The number of the next connection. None is used twice.
     next_stream: u32,
+    /// How many connections are on their way to the worker, which has not said yet that it has them.
+    untaken: usize,
     relays: Relays,
     /// For each relay, a way to say how its connection ended.
     ends: mpsc::Sender<EndedStream>,
@@ -494,9 +523,27 @@ fn sent(result: Result<(), Error>) -> Served {
     }
 }
 
+/// Why a session is over, before its worker was collected.
+enum Ending {
+    /// It is asked to end.
+    Close,
+    /// The worker ended it: a fatal report, or its channel closed.
+    ByWorker(EndCause, Option<FatalReport>),
+    /// The worker must not go on.
+    Kill(EndCause),
+}
+
 impl Supervisor {
-    async fn run(mut self) {
-        let ended = self.supervise().await;
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        let ending = self.supervise(&mut commands).await;
+        // Whoever waits for an answer, or asks now, hears at once that the session has ended, and not
+        // only when the worker is collected and somebody takes the last event.
+        drop(commands);
+        let ended = match ending {
+            Ending::Close => self.close().await,
+            Ending::ByWorker(cause, fatal) => self.ended_by_worker(cause, fatal).await,
+            Ending::Kill(cause) => self.kill(cause).await,
+        };
         if ended.stopped_by_sandbox() {
             warn!(
                 session = self.id.0,
@@ -522,21 +569,31 @@ impl Supervisor {
         let _ = events.send(SessionEvent::Ended(ended)).await;
     }
 
-    async fn supervise(&mut self) -> SessionEnded {
+    /// Serves the session until it is over.
+    async fn supervise(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> Ending {
         let mut nonce: u64 = 0;
         let mut unanswered_since: Option<Instant> = None;
         let mut next_ping = Instant::now() + self.timeouts.ping_interval;
         loop {
             if self.events.capacity() == 0 {
-                // Nothing that could be an event is read until there is room for it.
+                // Nothing that could be an event is read until there is room for it. What is asked of
+                // the session is still done: whoever asks may be the one who takes the events, and has
+                // to be answered first.
                 let (events, closing) = (&self.events, &mut self.closing);
-                let goes_on = tokio::select! {
+                let served = tokio::select! {
                     biased;
-                    _ = closing.recv() => false,
-                    room = events.reserve() => room.is_ok(),
+                    _ = closing.recv() => return Ending::Close,
+                    Some(command) = commands.recv() => self.obey(command),
+                    // Only whether there is some: what is reserved is given back at once.
+                    room = async { events.reserve().await.is_ok() } => {
+                        if !room {
+                            return Ending::Close;
+                        }
+                        Ok(())
+                    }
                 };
-                if !goes_on {
-                    return self.close().await;
+                if let Err(cause) = served {
+                    return Ending::Kill(cause);
                 }
                 // The worker's answer may have been waiting all the while.
                 unanswered_since = unanswered_since.map(|_| Instant::now());
@@ -548,8 +605,9 @@ impl Supervisor {
             };
             let served = tokio::select! {
                 biased;
-                // A close, or the session handle dropped.
-                _ = self.closing.recv() => return self.close().await,
+                // A close, or the last handle dropped; or nobody listens any more.
+                _ = self.closing.recv() => return Ending::Close,
+                () = self.events.closed() => return Ending::Close,
                 event = self.endpoint.recv() => match event {
                     Ok(WorkerEvent::Pong { .. }) => {
                         unanswered_since = None;
@@ -557,16 +615,16 @@ impl Supervisor {
                         Ok(())
                     }
                     Ok(WorkerEvent::Fatal(report)) => {
-                        return self.ended_by_worker(EndCause::WorkerFatal, Some(report)).await;
+                        return Ending::ByWorker(EndCause::WorkerFatal, Some(report));
                     }
                     Ok(event) => self.serve(event),
                     Err(Error::Closed) => {
-                        return self.ended_by_worker(EndCause::WorkerEnded, None).await;
+                        return Ending::ByWorker(EndCause::WorkerEnded, None);
                     }
                     Err(error) => Err(EndCause::ProtocolViolation(error)),
                 },
                 Some(ended) = self.ended_streams.recv() => self.stream_ended(ended),
-                Some(command) = self.commands.recv() => self.obey(command),
+                Some(command) = commands.recv() => self.obey(command),
                 reply = self.folders.next() => {
                     sent(self.endpoint.answer_folder(reply.answer, reply.file))
                 }
@@ -586,7 +644,7 @@ impl Supervisor {
                 }
             };
             if let Err(cause) = served {
-                return self.kill(cause).await;
+                return Ending::Kill(cause);
             }
         }
     }
@@ -609,8 +667,11 @@ impl Supervisor {
                     actual: "FolderRequest",
                 })
             }),
-            // The endpoint keeps the books.
-            WorkerEvent::Took { .. } => Ok(()),
+            // The endpoint lets through only what was on its way.
+            WorkerEvent::Took { .. } => {
+                self.untaken = self.untaken.saturating_sub(1);
+                Ok(())
+            }
             // Looked at before, and `Ready` comes only once.
             other @ (WorkerEvent::Ready(_) | WorkerEvent::Pong { .. } | WorkerEvent::Fatal(_)) => {
                 Err(EndCause::ProtocolViolation(Error::Unexpected {
@@ -640,8 +701,10 @@ impl Supervisor {
     /// Hands a connection to the worker, and starts its relay where there is one.
     fn connect(&mut self, socket: BrokeredSocket) -> Result<SocketId, NotGiven> {
         // Asked before the worker hears of it. Without relays there are none to count, and the
-        // system's limit for the worker holds.
-        if self.relays.living() >= MAX_RELAYS {
+        // system's limit for the worker holds. That many can be on their way without any fault of the
+        // worker's, as when a program opens them all at once through a tunnel; one that never takes
+        // them does not answer its liveness check either.
+        if self.untaken >= MAX_UNTAKEN_STREAMS || self.relays.living() >= MAX_RELAYS {
             return Err(NotGiven::Refused(ConnectionRefused::TooMany));
         }
         let handover = hand_over(socket)
@@ -650,10 +713,17 @@ impl Supervisor {
         self.next_stream = self.next_stream.wrapping_add(1);
         self.endpoint
             .send_stream(id, handover.handles)
-            .map_err(|error| match cause_of_send(error) {
-                Some(cause) => NotGiven::Ends(cause),
-                None => NotGiven::Refused(ConnectionRefused::Ended),
+            .map_err(|error| match error {
+                // Too many that the worker took already wait to be closed here.
+                Error::Io(busy) if busy.kind() == std::io::ErrorKind::ResourceBusy => {
+                    NotGiven::Refused(ConnectionRefused::TooMany)
+                }
+                error => match cause_of_send(error) {
+                    Some(cause) => NotGiven::Ends(cause),
+                    None => NotGiven::Refused(ConnectionRefused::Ended),
+                },
             })?;
+        self.untaken += 1;
         if let Some(relay) = handover.relay {
             let ends = self.ends.clone();
             self.relays

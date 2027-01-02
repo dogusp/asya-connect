@@ -276,15 +276,18 @@ files, as Chromium's broker does, and hands over handles; a handle's rights are 
   a copy of each handle and asks Windows how many handles there are (`NtQueryObject`). **[measure: W7]**
 - **Every file is marked before the worker has it** (`Zone.Identifier` = 3): one it makes, and one that was there and is opened to be
   written. So a file that was opened for writing and then left alone has the mark too; it keeps its time. On a disk that can keep the
-  mark, a file that couldn't be marked is refused, and a new one is removed again. A disk without streams (FAT, exFAT, many shares)
+  mark, a file that couldn't be marked is refused, and a new one is removed again, as it is after any other error before the worker has it. A mark
+  that is there and warns as much (zone 3 or 4) stays, with the addresses it names. A disk without streams (FAT, exFAT, many shares)
   can't keep it: the file is used without it, and a debug line says so, without a name.
 - What is kept elsewhere (cloud, deduplication) is opened twice: first as itself, to see what it is, then for use. If the name stands for
   another file the second time, the answer is `InUse`.
 - The limit of 64 counts handles. A worker that maps a file and closes the handle can go on reading it, and writing if it could before.
   No count shows that; the worker's memory limit and its life bound it.
 - The right to write is also the right to make a reparse point of the file. So nothing opens it again by following, and when the worker
-  is done with it: a cloud's tag stays, after a deduplication tag no deduplicated file is opened in this session any more, every other
-  tag is removed.
+  is done with it: a cloud's tag stays, after a deduplication tag no deduplicated file is opened in this session any more, a
+  tag that names another place (the name-surrogate bit, `0x20000000`) is removed, and every other one is left and logged, as the content can
+  hang on it (Azure File Sync, archives, WIM); no session opens such a file. If the look fails, no deduplicated file is opened in this
+  session any more.
 - A listing ends with the session, and fails behind 1,000,000 entries.
 - Each session's requests are answered in order on one thread of its own.
 
@@ -359,7 +362,7 @@ until the worker says it has it.** XNU's collector (`unp_gc`, run after any loca
 socket that only a message in flight still holds, so a connection whose sender closed its copy at once could arrive dead. The
 worker answers each handed-over connection with its number (`Took`), and only then, or at the worker's end, the main process closes its own. Memory,
 pipes and files are not touched by it. The same rule holds on Linux, where it costs nothing. What the main process keeps, its copies of what it sent and its end of the channel are closed on
-threads that belong to this one worker and are started before it, as the last close can wait for a worker's `SO_LINGER`. At most 64 wait there; above that the worker gets nothing more. **[measure: M3]** forces the case.
+threads that belong to this one worker and are started before it, as the last close can wait for a worker's `SO_LINGER`. At most 64 wait there; while they do, the next connection is refused and the session goes on. **[measure: M3]** forces the case.
 
 **Windows details.** The worker's end is opened for overlapped I/O. Before the runtime exists (handshake, `Ready`, the panic
 hook's `Fatal`) it is used with an event and `GetOverlappedResultEx` with a deadline. `mio` copies a write and reports it done before it is, so the
@@ -550,9 +553,12 @@ It is not widened for libraries that look up the processor: `warm_up()` asks bef
 ; only when the folder may be written:
 (allow file-write-data file-write-unlink file-write-times (subpath (param "FOLDER_n")))
 (allow file-write-create (require-all (subpath (param "FOLDER_n")) (vnode-type REGULAR-FILE DIRECTORY)))
+(allow file-write-xattr (require-all (subpath (param "FOLDER_n")) (xattr "com.apple.quarantine")))
 ```
 
-- No links, devices, pipes, modes, extended attributes, no execution.
+- The one attribute a worker may set: the mark of a download, before the file has content. Any other is refused. Setting and removing are one
+  operation, so the lock cannot keep a worker from taking the mark off.
+- No links, devices, pipes, modes, other extended attributes, no execution.
 - The path comes as a parameter, through `sandbox_init_with_parameters`, and is never pasted into the profile: a
   folder's name may hold quotes. This function is not in Apple's header; Chromium declares it itself [cr-seatbelt]. It is used only for
   sessions with a folder, so that all others rest on the public one.
@@ -647,12 +653,12 @@ silicon runs nothing.
 **[measure: N1]** that the two timeouts end a connection whose other side went silent. They are set once the connection stands, so that
 they do not shorten the connect's own retries.
 
-**Names (D9).** The resolver helper protects the main process from a fault in code that reads DNS replies. On Linux that code is glibc's, in the process that asks. On Windows the
+**Names (D9).** On Linux the helper gets the name only after the kernel was asked whether it is locked in. The resolver helper protects the main process from a fault in code that reads DNS replies. On Linux that code is glibc's, in the process that asks. On Windows the
 DNS Client service reads them, and on macOS `mDNSResponder`; the asking process gets a checked answer from a service of the system. A helper would only guard that last
 step, and on Windows it would need a lock with a door to that service. So: Windows `GetAddrInfoExW` with an `OVERLAPPED` event and `GetAddrInfoExCancel` at the deadline; macOS `getaddrinfo`; both on
 threads of their own (not Tokio's, whose end would wait for a hanging name server), at most 16 at a time that somebody waits for, and no more than 4 threads for a session and 64 in all, whose answer is thrown away when it is late. `DNSServiceGetAddrInfo` was not chosen: it asks past the system's own order of sources. It is the seam that exists (`trait Resolve`). What remains: on Windows a name service provider that other software installed is loaded into our process (section 10).
 
-**Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). For OIDC at most 16 at a time, each until the helper's `StreamDone` and for 10 s at most, and 256 in one sign-in (on Windows the relay gets the same 10 s); and 256 relays for a session, its tunnels included. `listen_loopback(host, port, Limits { at_once, in_all })`; `accept()` gives the socket and its `Place`, which is kept until the connection has ended; a tunnel has `in_all: None`. Linux's worker loses `accept4` (`SyscallGroup::AcceptConnections`), and `ListeningSocket` goes.
+**Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). For OIDC at most 16 at a time, each until the helper's `StreamDone` and for 10 s at most, and 256 in one sign-in (on Windows the relay gets the same 10 s); and 256 relays for a session, its tunnels included. `listen_loopback(host, port, Limits { at_once, in_all })`; `accept()` gives the socket and its `Place`, which is kept until the connection has ended; a tunnel has `in_all: None`. Linux's worker has lost `accept4` (`SyscallGroup::AcceptConnections` is removed), and `ListeningSocket` is gone.
 
 ```rust
 // broker/src/sys/{linux,macos,windows}.rs
@@ -994,8 +1000,11 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - A file it has mapped stays usable for it after it was closed.
 - It may be able to give a file it can write a tag that is no link (a cloud's, deduplication's, an unknown one). Such a file leads to no other place, but it can be unreadable afterwards, and no session opens it unless the tag is a cloud's.
 - It can make this computer fetch the cloud files of a folder that was shared with it.
+- **Files of a session, Windows.** When a worker is done with a file, the main process looks whether it became a name for another place, and takes that off. If the main process dies first, nobody looks again: such a file stays as it is until the user removes it. A session refuses to open it; other programs may follow it.
+- A tag that is no name for another place is left, as the file's only content can hang on it. So a worker that was taken over can leave a file that it could write with a tag it made up. No session opens it, and it may be unreadable.
 
 **macOS**
+- **Files of a session, macOS.** What a session makes or may write gets the mark of a download (`com.apple.quarantine`), so that macOS asks before it is opened. The worker sets it, as the main process does not hear of the files. It protects from a harmful file that comes through an honest worker. A worker that was taken over can leave the mark out, take it off, or write one that says the user has approved the file. A disk that cannot keep the mark gets the file without it. Linux has no such mark.
 - The lock rests on a function that Apple calls deprecated, and two that Apple does not document. If one goes away, no session starts, and nothing starts unlocked.
 - There is no short list of allowed system calls. A forbidden one fails and does not end the worker. On Intel the worker can make new executable memory.
 - The system does not end a worker when the main process dies. The worker does it itself. One that was taken over could stay, still without files and without new connections, but with the connection it had, until the server closes it or the computer restarts.
@@ -1021,7 +1030,7 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 | **W5** `windows-main-list` | A small Qt window with the access list of 6.9; Narrator, NVDA, on-screen keyboard, a Turkish and a Japanese input method; `MiniDumpWriteDump` and `ReadProcessMemory` from outside | Does accessibility live with it, and is the memory closed? | C1 |
 | **W6** `windows-agent` | Written, not run. Opens the pipes of OpenSSH's agent and Pageant (KeePassXC has none of its own: it gives its keys to one of these two), asks for the number of keys, prints the owner. Also: whether Windows leaves `\\.\pipe\` through `..`; pipes with the user as owner when elevated; the messages for lock, disconnect and sign-out, and again after Qt made the window anew; the dialogs helper killed, and hung, with a dialog open; its start by the resolved path and the check of its image; what `WTSQuerySessionInformationW` says while the screen is locked, unlocked, disconnected and over ssh | Pageant's pipe name by our own calculation (taken from the crate `pageant` 0.2.5), and since which version it exists; who owns these pipes | B5 |
 | **W7** `windows-folder` | Written, not run. A locked worker with files from the main process: closes them, is killed, writes through a mapping; on NTFS, FAT, an SMB share and in OneDrive | Is the number of handles right after a close and a kill? Can a stream be opened relative to a file's handle, on SMB too? Does the cloud's driver open its file although `OBJ_DONT_REPARSE` is set? Which tags can a worker set through a handle it was given: a symbolic link's, a cloud's, deduplication's, an unknown one? Can it make a hard link through that handle? Is the mark there before the worker has the file, and does the file keep its time? Does each thread see placeholders after `RtlSetThreadPlaceholderCompatibilityMode`? | A5 |
-| **M1** `macos-lock` (extended) | The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after, also with the four newer operation names, and the name for `process-exec`; whether the rule on socket options is taken and refuses `SO_LINGER` and `TCP_NODELAY`; whether the memory allocator finds room under `RLIMIT_AS`. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
+| **M1** `macos-lock` (extended) | Whether `(xattr "com.apple.quarantine")` is taken and lets in this name only; whether the mark can be set from inside the lock, and whether macOS then asks; whether it can be taken off again; exFAT and an SMB share, where attributes go into `._name`. The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after, also with the four newer operation names, and the name for `process-exec`; whether the rule on socket options is taken and refuses `SO_LINGER` and `TCP_NODELAY`; whether the memory allocator finds room under `RLIMIT_AS`. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
 | **M2** `macos-process` | `kevent` and a tokio runtime with the received socket inside the lock; `aws-lc-rs` after `warm_up`; `AsyncFd` over a `kqueue` outside; 1,000 workers started and killed; the main process killed while a worker computes | 5.3 and 5.4 | A2, B1 |
 | **M3** `macos-channel` | Framed messages with 0 to 4 descriptors, the sender closing its own at once, memory pressure, 1 million frames; 300 descriptors against 4; a look (`MSG_PEEK`) with an 8-byte control room at 0, 1 and 254 descriptors, with and without bytes; closing a socket with `SO_LINGER` and untaken data | No descriptor lost, none leaked; speed. Does a descriptor ever enter the process through the look? | A3 |
 | **M4** `macos-memory` | `task_for_pid` and `lldb` by the same user against the signed bundle, with and without the hardened runtime | What the ad-hoc signature is worth | section 10 |
