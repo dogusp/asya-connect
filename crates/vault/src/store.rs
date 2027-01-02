@@ -376,6 +376,20 @@ pub(crate) fn copies_aside(paths: &Paths, aside: Aside) -> Result<Vec<OldCopy>, 
         .collect())
 }
 
+/// The bytes of one of [`copies_aside`]; `None` when `path` is none of them or cannot be read.
+pub(crate) fn read_aside(paths: &Paths, path: &Path) -> Option<Vec<u8>> {
+    if path.parent() != Some(paths.dir.path()) {
+        return None;
+    }
+    let (name, _) = [Aside::Kept, Aside::Damaged]
+        .into_iter()
+        .filter_map(|aside| names_aside(paths, aside).ok())
+        .flatten()
+        .find(|(name, _)| path.file_name() == Some(name.as_os_str()))?;
+    let (bytes, _) = paths.dir.read(&name, MAX_FILE_BYTES as u64).ok()??;
+    Some(bytes)
+}
+
 /// The backup and every kept copy, as far as they can be read, each with its path if it is a copy.
 pub(crate) fn backups(paths: &Paths) -> impl Iterator<Item = (Option<OldCopy>, Vec<u8>)> {
     let copies = names_aside(paths, Aside::Kept).unwrap_or_default();

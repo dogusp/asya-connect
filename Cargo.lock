@@ -206,16 +206,20 @@ name = "asya-connect-core"
 version = "1.0.0-dev"
 dependencies = [
  "asya-connect-broker",
+ "asya-connect-fido",
  "asya-connect-hashivault",
  "asya-connect-hostkeys",
  "asya-connect-ipc",
  "asya-connect-model",
  "asya-connect-platform",
  "asya-connect-sandbox",
+ "asya-connect-vault",
  "asya-connect-worker",
  "core-foundation",
+ "rcgen",
  "rustix",
  "schannel",
+ "secrecy",
  "security-framework",
  "security-framework-sys",
  "tempfile",
@@ -223,6 +227,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

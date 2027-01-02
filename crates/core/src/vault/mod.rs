@@ -31,9 +31,12 @@
 //!
 //! The account's side (the token in the system's credential store, renewal, sign-out) is
 //! [`VaultAccount`].
+//!
+//! The user's **own** vault is something else, and has nothing to do with these servers: [`own`].
 
 mod account;
 mod exchange;
+pub(crate) mod own;
 mod roots;
 
 use std::collections::BTreeMap;

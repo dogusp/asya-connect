@@ -121,7 +121,8 @@ impl fmt::Debug for SecretKey {
 /// Every secret found under one key ([`SecretStore::load_all`]).
 #[derive(Default)]
 pub struct StoredSecrets {
-    /// Those that could be read.
+    /// Those that could be read. The one that [`SecretStore::load`] gives is the first, if it is among
+    /// them.
     pub secrets: Vec<Zeroizing<Vec<u8>>>,
     /// Why each of those that could not be read could not
     /// ([`is_about_item`](SecretStoreError::is_about_item) holds for each).
@@ -276,8 +277,8 @@ impl SecretStore {
         self.0.load(key, prompting).await
     }
 
-    /// Every secret stored under `key`. One that cannot be read does not keep the others; one that
-    /// stays locked is only counted.
+    /// Every secret stored under `key`, the one that [`load`](Self::load) gives before all others. One
+    /// that cannot be read does not keep the others; one that stays locked is only counted.
     ///
     /// # Errors
     ///

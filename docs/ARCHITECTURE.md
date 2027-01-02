@@ -608,9 +608,16 @@ with test vectors in M2; the decisions:
   canonical form only (every length checked before anything is allocated, secrets copied once
   into wiped memory, the decoded value encoded again and compared byte for byte); `ciborium`
   builds hostile inputs in the tests only.
-- **Lock**: by hand, after an idle time (15 minutes by default), and when the screen locks
-  (`org.freedesktop.ScreenSaver`/logind `Lock` signal); locking drops the vault key and every
-  decrypted secret; open sessions continue.
+- **Lock**: by hand, after an idle time (15 minutes by default, measured also by the wall clock, so that
+  sleep counts), when the session locks or the computer goes to sleep, and when Asya Connect closes.
+  Locking drops the vault key and every decrypted secret, the entry Undo would bring back and a key
+  waiting for the keyring; it ends a conversation with a security key and an opening under way. Unsaved
+  changes are saved first, once; the user is told if that fails. Open sessions continue.
+- **One place** (`core/src/vault/own.rs`, 2027-01-02): the main process opens, changes, saves and locks
+  the vault only through `OwnVault`. Changes come one after the other on a blocking thread. An entry
+  whose save failed stays in memory; a change of the password, keyring or security keys whose save
+  failed is taken back whole. The vault is not held while a security key is touched: if the file was
+  changed meanwhile, nothing is written.
 
 ### 3.3 Imports (`crates/import`, 2026-12-22)
 
@@ -1265,6 +1272,12 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   BSD-3-Clause since its OpenSSL-derived files moved to Apache-2.0 (the `LICENSE` of
   aws-lc-sys 0.48, read 2026-12-22), all compatible with GPL-3.0; `deny.toml` gains ISC for it
   and for `rustls-webpki`. ALPN offers `http/1.1` only.
+- **Older tokens** are removed at a start only if the one taken up is still the one the store gives, read
+  again right before; they are revoked before they are deleted, so a cancelled start leaves none that
+  works.
+- **Only an authority** (`cA: TRUE`) vouches for others; rustls does not check this of a trusted
+  certificate, so we do. A server's own certificate is left out of the system's store; in a CA file it
+  counts only for the server that shows exactly it, and the names in it.
 - **Whom to trust**: the system's CA store, or only the CAs of a file the user chose, as
   `VAULT_CACERT` does. The system store is the bundle the distribution's tools write (on Fedora
   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` from `update-ca-trust`, so a company CA
@@ -1800,7 +1813,7 @@ checked when configured: longer than zero, at most an hour.
 
 ```
 crates/
-  core/         application state, commands and events, session manager (no toolkit)
+  core/         application state, commands and events, session manager, the own vault's life (no toolkit)
   model/        connections, folders, sources: types and validation
   sources/      source folders: file format, atomic writes, watching, conflicts
   vault/        the vault format and crypto
@@ -2221,3 +2234,5 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | Folders carry defaults (user, sign-in, jump host); the nearest folder that says something decides, "none" can be said too, and an unreadable folder stops what depends on it | 3.1 |
 | 2027-01-02 | Handles travel only from the main process to a worker, on every system; all shared memory is made by the main process, and a handed-over connection is kept until the worker's `Took` (protocol 3) | 2.4, `docs/PORT.md` 4 |
 | 2027-01-02 | A FIDO2 security key opens the vault alone, with its PIN; slots in format 1, sealed with HPKE; own CTAP2 client on Linux and macOS, `webauthn.dll` on Windows; in the main process | 2.1, 3.2, `docs/VAULT-FORMAT.md` 3.4 |
+| 2027-01-02 | The own vault lives in `OwnVault` alone; locking ends everything under way; a failed change of a way in is taken back whole | 3.2 |
+| 2027-01-02 | A server's own certificate vouches for nobody else | 4.5, `docs/PORT.md` 6.8 |

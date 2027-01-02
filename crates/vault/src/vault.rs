@@ -75,6 +75,8 @@ pub struct Vault {
     /// removed or replaced, and the previous version still has it.
     retire_backup: bool,
     dirty: bool,
+    /// The last save put the new version in the vault file's place, or may have, also when it failed.
+    reached_disk: bool,
     /// How sure the last save of this vault is ([`Vault::saved`]).
     saved: Saved,
     /// The keyring slot the vault file on disk has.
@@ -90,6 +92,30 @@ pub struct Vault {
 enum KeyringChange {
     Store(KeyringKey),
     Delete,
+}
+
+/// Everything a change of the ways in can change, as it was before one
+/// ([`Vault::change_ways_in`]).
+struct WaysIn {
+    password: PasswordSlot,
+    keyring: Option<KeyringSlot>,
+    security_slots: Vec<SecuritySlot>,
+    security_records: Vec<SecurityKeyRecord>,
+    vault_key: Key32,
+    keyring_key: Option<KeyringKey>,
+    retire_backup: bool,
+    dirty: bool,
+}
+
+/// A change of the ways into the vault that was not finished ([`Vault::change_ways_in`]).
+#[derive(Debug)]
+pub struct NotChanged<E> {
+    /// Why.
+    pub error: E,
+    /// `false`: nothing changed, neither in the vault file nor in this vault. `true`: the vault file has
+    /// the change, or may have it, and what comes after it failed; this vault keeps it, and the next
+    /// [`Vault::save`] finishes it.
+    pub kept: bool,
 }
 
 /// A version that a save wrote, or may have written.
@@ -407,6 +433,7 @@ impl Vault {
             kept_backup: None,
             retire_backup: false,
             dirty: false,
+            reached_disk: true,
             saved,
             disk_keyring: None,
             keyring_key: None,
@@ -646,6 +673,7 @@ impl Vault {
             retire_backup: false,
             // A recovered vault is dirty, so the next save repairs the vault file.
             dirty: recovered.is_some(),
+            reached_disk: false,
             recovered,
             pending: Vec::new(),
             kept_backup: None,
@@ -1427,6 +1455,98 @@ impl Vault {
         self.keyring_written = None;
     }
 
+    /// Makes a change of the ways into the vault (its password, automatic unlock, security keys) and saves
+    /// it, or leaves everything as it was: when `change` or the save fails before the vault file has the
+    /// change, this vault goes back to the ways in it had, so that none is there that nobody was
+    /// told of, and none is gone that still opens the file. Entries are left as they are, those with changes
+    /// not saved yet too; `change` must not touch them.
+    ///
+    /// Call it off the interface thread. After it, whether it failed or not, look at
+    /// [`Vault::keyring_update`] and [`Vault::kept_backup`], as after every save.
+    ///
+    /// # Errors
+    /// What `change` returns, and the errors of [`Vault::save`]; [`NotChanged::kept`] says what became of
+    /// the change.
+    pub fn change_ways_in<T, E: From<VaultError>>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, Saved), NotChanged<E>> {
+        self.change_ways_in_with(change, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn change_ways_in_with<T, E: From<VaultError>>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, E>,
+        hook: Hook<'_>,
+    ) -> Result<(T, Saved), NotChanged<E>> {
+        let failed = |error| NotChanged { error, kept: false };
+        let before = self.ways_in().map_err(|error| failed(error.into()))?;
+        let made = match change(self) {
+            Ok(made) => made,
+            Err(error) => {
+                self.put_ways_in_back(before);
+                return Err(failed(error));
+            }
+        };
+        match self.save_with(hook) {
+            Ok(saved) => Ok((made, saved)),
+            Err(error) if self.reached_disk => Err(NotChanged {
+                error: error.into(),
+                kept: true,
+            }),
+            Err(error) => {
+                self.put_ways_in_back(before);
+                Err(failed(error.into()))
+            }
+        }
+    }
+
+    fn ways_in(&self) -> Result<WaysIn, VaultError> {
+        let mut vault_key = Key32::zeroed();
+        vault_key
+            .expose_mut()
+            .copy_from_slice(self.vault_key.expose());
+        Ok(WaysIn {
+            password: self.header.password.clone(),
+            keyring: self.header.keyring.clone(),
+            security_slots: self.header.security_keys.clone(),
+            security_records: self.contents.security_keys.clone(),
+            vault_key,
+            keyring_key: self
+                .keyring_key
+                .as_ref()
+                .map(|key| KeyringKey::from_bytes(key.expose_secret()))
+                .transpose()?,
+            retire_backup: self.retire_backup,
+            dirty: self.dirty,
+        })
+    }
+
+    /// Only while no version with the change has reached the disk.
+    fn put_ways_in_back(&mut self, before: WaysIn) {
+        self.header.password = before.password;
+        self.header.keyring = before.keyring;
+        self.header.security_keys = before.security_slots;
+        self.contents.security_keys = before.security_records;
+        self.vault_key = before.vault_key;
+        // A save whose outcome was unknown may have turned out to be on disk meanwhile.
+        self.keyring_key = before
+            .keyring_key
+            .filter(|_| self.header.keyring != self.disk_keyring);
+        self.retire_backup = before.retire_backup;
+        self.dirty = before.dirty;
+    }
+
+    /// Whether an old copy of the vault ([`Vault::remove_security_key`] returns them) opens with the
+    /// security key that has or had the slot `id`: `Some(false)` when the copy has no such slot, `None`
+    /// when it cannot be read, as a damaged one. What a copy says of itself is not proved.
+    #[must_use]
+    pub fn copy_has_security_key(&self, copy: &OldCopy, id: SecurityKeyId) -> Option<bool> {
+        let bytes = store::read_aside(&self.paths, &copy.path)?;
+        let info = format::inspect_with(&bytes, self.policy).ok()?;
+        Some(info.security_keys.iter().any(|slot| slot.id == id))
+    }
+
     // ----- Saving and locking -----
 
     /// Writes the changes atomically (docs/VAULT-FORMAT.md, "Saving"): a temporary file in the
@@ -1460,6 +1580,7 @@ impl Vault {
     }
 
     pub(crate) fn save_with(&mut self, hook: Hook<'_>) -> Result<Saved, VaultError> {
+        self.reached_disk = false;
         if !self.dirty {
             return Ok(self.saved);
         }
@@ -1505,7 +1626,8 @@ impl Vault {
             Ok(_) => Outcome::Saved,
             Err(failed) => failed.outcome,
         };
-        if outcome != Outcome::NotSaved {
+        self.reached_disk = outcome != Outcome::NotSaved;
+        if self.reached_disk {
             let written = Written {
                 generation: header.generation,
                 bytes,

@@ -984,6 +984,46 @@ async fn copies_in_other_keyrings_are_read_last_and_go_with_the_next_store() -> 
     Ok(())
 }
 
+/// Two keyrings, whichever the service finds first.
+#[tokio::test]
+async fn all_are_read_in_the_order_in_which_one_is_chosen() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    secrets.store(&key(), "Vault token", b"hvs.now").await?;
+    let old = add_old_copy(&service, &state, b"hvs.old").await?;
+    for _ in 0..2 {
+        let one = secrets.load(&key(), Prompting::Never).await?;
+        assert_eq!(one.as_deref().map(Vec::as_slice), Some(&b"hvs.now"[..]));
+        let all = secrets.load_all(&key(), Prompting::Never).await?;
+        let all: Vec<&[u8]> = all.secrets.iter().map(|one| one.as_slice()).collect();
+        assert_eq!(all, [b"hvs.now".as_slice(), b"hvs.old"]);
+        lock(&state).items.reverse();
+    }
+    // The one that had to be unlocked first is still the one that counts.
+    for _ in 0..2 {
+        {
+            let mut state = lock(&state);
+            let now = state.items.iter().find(|item| item.path != old);
+            let now = now.map(|item| item.path.clone());
+            state.locked_items = now.into_iter().collect();
+            state.items.reverse();
+        }
+        let all = secrets.load_all(&key(), Prompting::Allowed).await?;
+        let all: Vec<&[u8]> = all.secrets.iter().map(|one| one.as_slice()).collect();
+        assert_eq!(all, [b"hvs.now".as_slice(), b"hvs.old"]);
+    }
+    // Without a default keyring none of them counts more, and all are still found.
+    lock(&state).default_alias = false;
+    assert!(matches!(
+        secrets.load(&key(), Prompting::Never).await,
+        Err(SecretServiceError::NoDefaultCollection)
+    ));
+    let all = secrets.load_all(&key(), Prompting::Never).await?;
+    assert_eq!(all.secrets.len(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_locked_copy_keeps_neither_the_others_from_being_read_nor_from_being_deleted()
 -> TestResult {

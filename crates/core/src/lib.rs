@@ -29,6 +29,10 @@
 //!   the token in one-shot memory; it checks again what the helper returns. [`VaultAccount`] keeps
 //!   a server's token in the system's credential store ([`SystemTokenStore`]), renews it while in
 //!   use and revokes it at sign-out.
+//! - [`OwnVault`] is the user's own vault (ARCHITECTURE 3.2), the only place where it is open: unlocking
+//!   by password, keyring or security key, every change with its save, and locking by hand, after a time,
+//!   with the session and at the end. Its types are given out here, so that the interface needs
+//!   neither the vault's crate nor the security keys'.
 //!
 //! Everything a worker sends is treated as hostile: the IPC endpoint checks each message, and a
 //! worker that breaks the protocol is killed at once.
@@ -43,6 +47,13 @@ mod process;
 mod session;
 mod vault;
 
+pub use asya_connect_platform::secrets::SecretStoreError;
+/// What the own vault is made of ([`OwnVault`]).
+pub use asya_connect_vault::{
+    BackupOutcome, ByOthers, Damage, Entry, EntryError, EntryId, Exposure, IoStep, KeptBackup,
+    KeptReason, OldCopy, Recovery, Saved, Secret, SecretBytes, SecretKind, SecretString,
+    SecurityKeyId, VaultError as OwnVaultFailure, VaultFile,
+};
 #[cfg(target_os = "linux")]
 pub use desktop::{PortalHelper, PortalHelperConfig, PortalHelperError, PortalHelperEvent};
 pub use error::{ConfigError, LocateError, ProcessError, StartError};
@@ -55,6 +66,11 @@ pub use process::raise_open_files_limit;
 pub use session::{
     ConnectionRefused, EndCause, Session, SessionConfig, SessionEnded, SessionEvent, SessionEvents,
     SessionId, SessionManager, Timeouts,
+};
+pub use vault::own::{
+    Changed, CredentialInfo, KeyConversation, KeyDone, KeyEvent, KeyStep, LockPolicy, LockReason,
+    OldCopies, OwnVault, OwnVaultDetails, OwnVaultError, OwnVaultEvent, OwnVaultOpened,
+    PinQuestion, PinTrouble, SecurityKeyError, SecurityKeyInfo, StillOpens, WaysIn,
 };
 pub use vault::{
     AccountEvent, KeptToken, KeptTokens, OpenLinkFailed, Prompting,

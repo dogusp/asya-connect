@@ -482,13 +482,21 @@ fn tls_server(ca: &TestCa, names: &[&str], expired: bool) -> DuplexStream {
         params.not_after = rcgen::date_time_ymd(2001, 1, 1);
     }
     let certificate = params.signed_by(&key, &ca.issuer).unwrap();
+    serve_tls(certificate.der().clone(), &key)
+}
+
+/// A TLS server that shows `certificate`, answering one lookup.
+fn serve_tls(
+    certificate: rustls_pki_types::CertificateDer<'static>,
+    key: &rcgen::KeyPair,
+) -> DuplexStream {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![certificate.der().clone()],
+            vec![certificate],
             rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
         )
         .unwrap();
@@ -596,6 +604,70 @@ async fn tls_is_verified() {
             "{error:?}"
         );
     }
+}
+
+/// A server's own certificate in the CA file counts for that server and its names, and vouches for
+/// nobody else.
+#[tokio::test]
+async fn a_servers_own_certificate_counts_for_that_server_alone() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["vault.test".to_owned()]).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "a server of its own");
+    let own = params.self_signed(&key).unwrap();
+    let config = |host: &str, pem: &str| ClientConfig {
+        trust: Trust::from_pem(pem.as_bytes()).unwrap(),
+        ..config_https(host)
+    };
+    let (_, ca) = test_ca();
+    let (alone, with_ca) = (own.pem(), own.pem() + &ca.pem);
+    for pem in [&alone, &with_ca] {
+        let mut client = Client::connect(
+            config("vault.test", pem),
+            serve_tls(own.der().clone(), &key),
+        )
+        .await
+        .unwrap();
+        client.lookup_self(&token("t")).await.unwrap();
+        // Not for a name that is not in it.
+        let error = Client::connect(
+            config("other.test", pem),
+            serve_tls(own.der().clone(), &key),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Tls(TlsError::WrongName)),
+            "{error:?}"
+        );
+        // Whoever has its key makes a certificate for another server, or for this one.
+        let forger = TestCa {
+            issuer: rcgen::Issuer::new(
+                params.clone(),
+                rcgen::KeyPair::from_pem(&key.serialize_pem()).unwrap(),
+            ),
+            pem: String::new(),
+        };
+        for name in ["other.test", "vault.test"] {
+            let error = Client::connect(config(name, pem), tls_server(&forger, &[name], false))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Tls(TlsError::UnknownIssuer)),
+                "{name}: {error:?}"
+            );
+        }
+    }
+    // An authority beside it counts as before.
+    let mut client = Client::connect(
+        config("vault.test", &with_ca),
+        tls_server(ca, &["vault.test"], false),
+    )
+    .await
+    .unwrap();
+    client.lookup_self(&token("t")).await.unwrap();
 }
 
 /// Set in the child process of [`the_system_store_ignores_ssl_cert_file_and_dir`].

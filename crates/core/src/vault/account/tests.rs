@@ -56,6 +56,12 @@ struct Shelf {
     holds: Mutex<Option<String>>,
     /// Older ones that could not be removed.
     older: Mutex<Vec<String>>,
+    /// How many more it has in a locked keyring.
+    locked: usize,
+    /// How reading ends for something more that it has.
+    unreadable: Option<Failure>,
+    /// What somebody else stores right after everything was read.
+    newer: Mutex<Option<String>>,
     /// At which call it hangs.
     hangs_at: Option<&'static str>,
     /// How deleting ends.
@@ -112,9 +118,14 @@ impl TokenStore for Arc<Shelf> {
         for older in self.older.lock().unwrap().iter() {
             tokens.push(decode(older.as_bytes())?);
         }
+        if let Some(newer) = self.newer.lock().unwrap().take() {
+            let old = self.holds.lock().unwrap().replace(newer);
+            self.older.lock().unwrap().extend(old);
+        }
         Ok(KeptTokens {
             tokens,
-            ..KeptTokens::default()
+            unreadable: self.unreadable.map(|failure| failure().into()),
+            locked: self.locked,
         })
     }
 
@@ -147,6 +158,7 @@ impl TokenStore for Arc<Shelf> {
         _unreadable: bool,
         _prompting: Prompting,
     ) -> Result<(), TokenStoreError> {
+        self.hang("delete").await;
         if let Some(failure) = self.deleting {
             return Err(failure().into());
         }
@@ -365,6 +377,71 @@ async fn a_start_touches_nothing_when_somebody_else_signed_in_since() {
     assert_eq!(account.inner.store.older.lock().unwrap().len(), 1);
     assert!(account.inner.store.holds.lock().unwrap().is_some());
     assert!(!asks_again(&account, before).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_touches_nothing_when_somebody_else_signs_in_before_it_deletes() {
+    let (account, mut events) = account(Shelf {
+        holds: Mutex::new(Some("hvs.new sign-in".to_owned())),
+        older: Mutex::new(vec!["hvs.old sign-in".to_owned()]),
+        newer: Mutex::new(Some("hvs.newest sign-in".to_owned())),
+        ..Shelf::default()
+    });
+    let before = requests(&account);
+    let kept = decode(b"hvs.new sign-in").unwrap();
+    account.inner.clear_older(&kept).await;
+    assert_eq!(account.inner.store.older.lock().unwrap().len(), 2);
+    assert_eq!(
+        account.inner.store.holds.lock().unwrap().as_deref(),
+        Some("hvs.newest sign-in")
+    );
+    assert!(!asks_again(&account, before).await);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_start_cannot_see_is_called_valid() {
+    for (locked, unreadable) in [
+        (1, None),
+        (0, Some((|| SecretStoreError::Damaged) as Failure)),
+    ] {
+        let (account, mut events) = account(Shelf {
+            holds: Mutex::new(Some("hvs.new sign-in".to_owned())),
+            older: Mutex::new(vec!["hvs.old sign-in".to_owned()]),
+            locked,
+            unreadable,
+            deleting: Some(failed),
+            ..Shelf::default()
+        });
+        let kept = decode(b"hvs.new sign-in").unwrap();
+        account.inner.clear_older(&kept).await;
+        assert!(
+            matches!(
+                events.try_recv(),
+                Ok(AccountEvent::OldTokenRemains {
+                    may_be_valid: true,
+                    ..
+                })
+            ),
+            "{locked}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_cancelled_while_it_deletes_leaves_no_token_that_works() {
+    for (older, revokes) in [("hvs.old sign-in", true), ("hvs.old", false)] {
+        let (account, _events) = account(Shelf {
+            holds: Mutex::new(Some("hvs.new sign-in".to_owned())),
+            older: Mutex::new(vec![older.to_owned()]),
+            hangs_at: Some("delete"),
+            ..Shelf::default()
+        });
+        let before = requests(&account);
+        let kept = decode(b"hvs.new sign-in").unwrap();
+        cancelled_at_its_first_wait(account.inner.clear_older(&kept)).await;
+        assert_eq!(asks_again(&account, before).await, revokes, "{older}");
+    }
 }
 
 fn failed() -> SecretStoreError {

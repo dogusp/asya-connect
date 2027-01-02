@@ -114,4 +114,4 @@ pub use security_key::{
     SECURITY_KEY_RP_ID, SECURITY_KEY_SALT_LEN, SecurityKeyId, SecurityKeySecret, SecurityKeySlot,
 };
 pub use store::{ByOthers, Exposure, KeptBackup, KeptReason, OldCopy, Saved, VaultFile};
-pub use vault::{KeyringUpdate, Opened, Recovery, Vault};
+pub use vault::{KeyringUpdate, NotChanged, Opened, Recovery, Vault};

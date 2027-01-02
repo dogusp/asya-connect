@@ -718,3 +718,124 @@ proptest! {
         }
     }
 }
+
+/// Each way a change of the ways in can fail before the vault file has it: this vault is then what the
+/// file is, and an entry that was not saved yet is still there.
+#[test]
+fn a_change_of_the_ways_in_is_made_whole_or_not_at_all() {
+    type Change = fn(&mut Vault, SecurityKeyId) -> Result<(), VaultError>;
+    let changes: [(&str, Change); 5] = [
+        ("add", |vault, _| add(vault, "Red key", 2).map(drop)),
+        ("remove", |vault, id| {
+            vault.remove_security_key(&pw(PASSWORD), id).map(drop)
+        }),
+        ("rename", |vault, id| vault.rename_security_key(id, "Mine")),
+        ("keyring", |vault, _| vault.add_keyring_slot()),
+        ("password", |vault, _| {
+            vault
+                .change_password(&pw(PASSWORD), &pw("another"), PARAMS)
+                .map(drop)
+        }),
+    ];
+    for (name, change) in changes {
+        for fail_at in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, mut vault) = create(dir.path());
+            let blue = add(&mut vault, "Blue key", 1).unwrap();
+            vault.save().unwrap();
+            vault.add("not saved", password(b"yet"), "").unwrap();
+            let (key, file) = (vault.vault_key_for_tests(), fs::read(&path).unwrap());
+            let (mut step_number, mut failed_step) = (0, None);
+            let changed = vault.change_ways_in_with(|vault| change(vault, blue.id), &mut |step| {
+                step_number += 1;
+                if step_number - 1 == fail_at {
+                    failed_step = Some(step);
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            });
+            let Some(step) = failed_step else {
+                changed.unwrap();
+                break;
+            };
+            let why = format!("{name}, {step:?}");
+            let failed = changed.unwrap_err();
+            assert_eq!(failed.kept, fs::read(&path).unwrap() != file, "{why}");
+            assert!(vault.is_dirty(), "{why}");
+            assert!(vault.entry("not saved").is_some(), "{why}");
+            if !failed.kept {
+                assert_eq!(names(&vault), ["Blue key"], "{why}");
+                assert_eq!(vault.vault_key_for_tests(), key, "{why}");
+                assert!(!vault.has_keyring_slot(), "{why}");
+                assert!(vault.keyring_update().is_none(), "{why}");
+                vault.check_password(&pw(PASSWORD)).unwrap();
+            }
+            // What is saved next has the change only if it was kept.
+            vault.save().unwrap();
+            drop(vault);
+            let old = open_with(&path, &blue).map(|opened| names(&opened.vault).join(","));
+            match (name, failed.kept) {
+                (_, false) => assert_eq!(old.unwrap(), "Blue key", "{why}"),
+                ("remove", true) => {
+                    assert!(matches!(old, Err(VaultError::NoSecurityKeySlot)), "{why}")
+                }
+                ("add", true) => assert_eq!(old.unwrap(), "Blue key,Red key", "{why}"),
+                ("rename", true) => assert_eq!(old.unwrap(), "Mine", "{why}"),
+                (_, true) => assert_eq!(old.unwrap(), "Blue key", "{why}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_change_that_gives_up_or_meets_another_file_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = create(dir.path());
+    let gives_up = |vault: &mut Vault| {
+        add(vault, "Blue key", 1)?;
+        Err::<(), _>(VaultError::InUse)
+    };
+    let failed = vault.change_ways_in(gives_up).unwrap_err();
+    assert!(matches!(failed.error, VaultError::InUse) && !failed.kept);
+    assert!(names(&vault).is_empty() && !vault.is_dirty());
+    // Somebody else wrote the file while the key was being touched.
+    let mine = fs::read(&path).unwrap();
+    fs::write(&path, b"replaced by hand").unwrap();
+    let failed = vault
+        .change_ways_in(|vault| add(vault, "Blue key", 1))
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(failed.error, VaultError::ChangedOnDisk) && !failed.kept);
+    assert!(names(&vault).is_empty() && !vault.is_dirty());
+    assert_eq!(fs::read(&path).unwrap(), b"replaced by hand");
+    fs::write(&path, mine).unwrap();
+    vault
+        .change_ways_in(|vault| add(vault, "Blue key", 1))
+        .map(|_| ())
+        .unwrap();
+}
+
+#[test]
+fn an_old_copy_says_which_security_keys_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = create(dir.path());
+    let blue = add(&mut vault, "Blue key", 1).unwrap();
+    vault.save().unwrap();
+    let beside = |name: &str| dir.path().join(format!("vault.asyc.{name}"));
+    fs::copy(&path, beside("kept-1")).unwrap();
+    let red = add(&mut vault, "Red key", 2).unwrap();
+    fs::write(beside("damaged-2"), b"nothing that can be read").unwrap();
+    let copies = vault.remove_security_key(&pw(PASSWORD), blue.id).unwrap();
+    assert_eq!(copies.len(), 2);
+    let says = |id| -> Vec<Option<bool>> {
+        copies
+            .iter()
+            .map(|copy| vault.copy_has_security_key(copy, id))
+            .collect()
+    };
+    assert_eq!(says(blue.id), [Some(true), None]);
+    assert_eq!(says(red.id), [Some(false), None]);
+    // The vault file is no old copy, and is not looked at.
+    let other = OldCopy { path, size: 1 };
+    assert_eq!(vault.copy_has_security_key(&other, red.id), None);
+}

@@ -17,6 +17,14 @@
 //! An authority counts only while its own certificate is valid, in all of these. `rustls` does not look
 //! at those dates, so it is done here, where the certificates are decoded, on every system.
 //!
+//! **Only an authority vouches for others.** `rustls` does not look at that either: for it every trusted
+//! certificate is an authority's, a server's own one (`cA: FALSE`) too, whose key could then make a
+//! certificate for any other server. So such a one is left out of a system's store, on every system. In a
+//! CA file, where the user puts the certificate of a server that signed its own, it counts only when
+//! the server shows exactly this certificate, and only for the names in it. A certificate of version 1
+//! cannot say what it is: a system's is left out, and in a CA file it is the authority that the user
+//! chose it as.
+//!
 //! There is no way to accept any certificate: every handshake is verified by `rustls`'s WebPKI
 //! verifier against one of these, for the host name of the address. TLS 1.3 and 1.2 (rustls's
 //! safe defaults: forward-secret key exchange, AEAD ciphers only), with the aws-lc-rs provider,
@@ -40,11 +48,17 @@ use rustls_pki_types::pem::PemObject;
 
 use crate::error::TlsError;
 
+mod authority;
 mod dates;
 #[cfg_attr(target_os = "linux", path = "tls/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "tls/macos.rs")]
 #[cfg_attr(windows, path = "tls/windows.rs")]
 mod sys;
+mod verify;
+
+pub use authority::is_authority;
+use authority::{Kind, kind};
+use verify::Verifier;
 
 /// The largest CA file accepted, in bytes.
 pub const MAX_CA_FILE: usize = 1 << 20;
@@ -58,16 +72,18 @@ pub const MAX_SYSTEM_CERTIFICATES: usize = 4096;
 /// and macOS, where such a file does not exist or does not say what the user trusts.
 pub const SYSTEM_BUNDLES: &[&str] = sys::BUNDLES;
 
-/// The authorities a server certificate must chain to.
+/// The authorities a server certificate must chain to, and the servers that are known by their own
+/// certificate.
 #[derive(Clone)]
 pub struct Trust {
-    roots: Arc<RootCertStore>,
+    authorities: Arc<RootCertStore>,
+    own: Arc<[CertificateDer<'static>]>,
 }
 
 impl Trust {
     /// The system's CA store: the first of [`SYSTEM_BUNDLES`] that exists, whatever the
-    /// environment says. Certificates in it that cannot be used, or are not valid today, are
-    /// skipped, as the system's own TLS libraries do.
+    /// environment says. Certificates in it that cannot be used, are not valid today, or are not an
+    /// authority's are skipped.
     ///
     /// # Errors
     /// [`TlsError::NoSystemRoots`] always on Windows and macOS (see the module); elsewhere if no
@@ -106,11 +122,12 @@ impl Trust {
         }
         let certificates = CertificateDer::pem_slice_iter(&pem)
             .filter_map(Result::ok)
-            .take(MAX_SYSTEM_CERTIFICATES);
+            .take(MAX_SYSTEM_CERTIFICATES)
+            .filter(|certificate| is_authority(certificate));
         Self::from_certificates(certificates).map_err(|_| TlsError::NoSystemRoots)
     }
 
-    /// Only the authorities in a PEM file (`-----BEGIN CERTIFICATE-----` blocks; other blocks are
+    /// Only the authorities and servers in a PEM file (`-----BEGIN CERTIFICATE-----` blocks; other blocks are
     /// skipped). At most [`MAX_CA_FILE`] bytes and [`MAX_CA_CERTIFICATES`] certificates.
     ///
     /// # Errors
@@ -131,10 +148,11 @@ impl Trust {
         Self::from_certificates(certificates)
     }
 
-    /// Only the given DER certificates, without those that are not valid today.
+    /// Only the given DER certificates, without those that are not valid today. One that is not an
+    /// authority's counts for itself alone (see the module).
     ///
     /// # Errors
-    /// [`TlsError::CaFile`] if none of them can be used as an authority.
+    /// [`TlsError::CaFile`] if none of them can be used.
     pub fn from_certificates(
         certificates: impl IntoIterator<Item = CertificateDer<'static>>,
     ) -> Result<Self, TlsError> {
@@ -142,36 +160,60 @@ impl Trust {
         let valid = certificates
             .into_iter()
             .filter(|certificate| dates::is_valid_at(certificate, now));
-        let mut roots = RootCertStore::empty();
-        let (added, _ignored) = roots.add_parsable_certificates(valid);
-        if added == 0 {
+        let mut authorities = RootCertStore::empty();
+        let mut own = Vec::new();
+        for certificate in valid {
+            // One that the verifier cannot use is left out.
+            match kind(&certificate) {
+                Some(Kind::Authority | Kind::Unsaid) => {
+                    let _ = authorities.add(certificate);
+                }
+                Some(Kind::Own)
+                    if RootCertStore::empty().add(certificate.clone()).is_ok()
+                        && !own.contains(&certificate) =>
+                {
+                    own.push(certificate);
+                }
+                Some(Kind::Own) | None => {}
+            }
+        }
+        if authorities.is_empty() && own.is_empty() {
             return Err(TlsError::CaFile);
         }
         Ok(Self {
-            roots: Arc::new(roots),
+            authorities: Arc::new(authorities),
+            own: own.into(),
         })
     }
 
-    /// How many authorities are trusted.
+    /// How many certificates are trusted.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.roots.len()
+        self.authorities.len() + self.own.len()
     }
 
-    /// Whether no authority is trusted (never true for a value built by this type).
+    /// Whether none is trusted (never true for a value built by this type).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.roots.is_empty()
+        self.len() == 0
     }
 
     /// The client settings for one connection.
     pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>, TlsError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut config = ClientConfig::builder_with_provider(provider)
+        let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
-            .map_err(|_| TlsError::Handshake)?
-            .with_root_certificates(Arc::clone(&self.roots))
-            .with_no_client_auth();
+            .map_err(|_| TlsError::Handshake)?;
+        let config = if self.own.is_empty() {
+            config.with_root_certificates(Arc::clone(&self.authorities))
+        } else {
+            let verifier = Verifier::new(&self.authorities, &self.own, &provider)?;
+            // "Dangerous" is what a verifier could do. This one asks rustls's own in every case.
+            config
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+        };
+        let mut config = config.with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }
@@ -179,7 +221,8 @@ impl Trust {
 
 impl fmt::Debug for Trust {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Trust({} authorities)", self.roots.len())
+        let (authorities, own) = (self.authorities.len(), self.own.len());
+        write!(f, "Trust({authorities} authorities, {own} servers)")
     }
 }
 
@@ -318,6 +361,33 @@ mod tests {
         let trust = Trust::from_pem(ca.pem().as_bytes()).unwrap();
         assert_eq!(trust.len(), 1);
         assert!(trust.client_config().is_ok());
-        assert_eq!(format!("{trust:?}"), "Trust(1 authorities)");
+        assert_eq!(format!("{trust:?}"), "Trust(1 authorities, 0 servers)");
+    }
+
+    #[test]
+    fn a_servers_own_certificate_is_no_authority() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["vault.test".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        let own = params.self_signed(&key).unwrap().pem();
+        // In a CA file it counts, once and for itself.
+        let trust = Trust::from_pem(format!("{own}{own}{}", generated_ca()).as_bytes()).unwrap();
+        assert_eq!(format!("{trust:?}"), "Trust(1 authorities, 1 servers)");
+        assert_eq!(trust.len(), 2);
+        assert!(trust.client_config().is_ok());
+        let alone = Trust::from_pem(own.as_bytes()).unwrap();
+        assert!(!alone.is_empty());
+        assert!(alone.client_config().is_ok());
+        // In a system's store it does not.
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path().join("bundle.pem");
+        std::fs::write(&bundle, own.clone() + &generated_ca()).unwrap();
+        let system = Trust::from_bundles([bundle.as_path()]).unwrap();
+        assert_eq!(format!("{system:?}"), "Trust(1 authorities, 0 servers)");
+        std::fs::write(&bundle, &own).unwrap();
+        assert_eq!(
+            Trust::from_bundles([bundle.as_path()]).unwrap_err(),
+            TlsError::NoSystemRoots
+        );
     }
 }

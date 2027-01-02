@@ -172,11 +172,11 @@ pub struct KeptToken {
 }
 
 /// Everything kept for one server. More than one token when the user changed the default
-/// keyring and the old one still holds one, and on macOS when an older one could not be removed; the
-/// newest is first there.
+/// keyring and the old one still holds one, and on macOS when an older one could not be removed.
 #[derive(Debug, Default)]
 pub struct KeptTokens {
-    /// The tokens that could be read.
+    /// The tokens that could be read. The one that [`TokenStore::load`] gives is the first, if it is
+    /// among them: it is not when it is locked or cannot be read.
     pub tokens: Vec<KeptToken>,
     /// Why something kept there could not be read as a token, if anything.
     pub unreadable: Option<TokenStoreError>,
@@ -193,8 +193,9 @@ pub trait TokenStore: Send + Sync + 'static {
         server: &VaultServer,
         prompting: Prompting,
     ) -> impl Future<Output = Result<Option<KeptToken>, TokenStoreError>> + Send;
-    /// Everything kept for `server`. What is locked, and stays so, is counted and no error
-    /// unless nothing else is there and the user dismissed its prompt.
+    /// Everything kept for `server`, the token that [`load`](Self::load) gives before all others.
+    /// What is locked, and stays so, is counted and no error unless nothing else is there and the user
+    /// dismissed its prompt.
     fn load_all(
         &self,
         server: &VaultServer,
@@ -403,9 +404,9 @@ pub enum AccountEvent {
     OldTokenRemains {
         /// Whether what remains may still be of use to whoever reads it. False when it is only tokens
         /// of earlier sign-ins that Asya Connect revokes now, as far as the server can be reached. True
-        /// when a token is among them that the user gave, or when nobody can tell, and always after a
-        /// sign-in with a token the user gave: nothing is revoked then, as the new token may have been
-        /// made with the old one.
+        /// when a token is among them that the user gave, or when nobody can tell because something
+        /// there is locked or cannot be read, and always after a sign-in with a token the user gave:
+        /// nothing is revoked then, as the new token may have been made with the old one.
         may_be_valid: bool,
         /// Why.
         error: TokenStoreError,
@@ -685,24 +686,41 @@ impl<S: TokenStore> Inner<S> {
         if older.is_empty() {
             return;
         }
-        let tokens: Vec<&VaultToken> = older.iter().map(|one| &one.token).collect();
+        // Once more, right before: if somebody else signed in meanwhile, `current` is an older one itself.
+        if !matches!(
+            self.stored().await,
+            Ok(Some(stored)) if stored.is_same(&current.token)
+        ) {
+            return;
+        }
+        // As at a sign-in: never while a token of the user's counts, which may have been made with one
+        // of them. They may have been revoked before, which changes nothing.
+        let revokes = current.origin == TokenOrigin::SignIn;
+        // What is locked or cannot be read stays, and nobody knows what it is.
+        let may_be_valid = !revokes
+            || kept.unreadable.is_some()
+            || kept.locked > 0
+            || older.iter().any(|one| one.origin == TokenOrigin::Given);
+        let older: Vec<(Arc<VaultToken>, TokenOrigin)> = older
+            .into_iter()
+            .map(|one| (Arc::new(one.token), one.origin))
+            .collect();
+        // Before they are deleted: a start that is cancelled while the store is at work would otherwise
+        // leave tokens that nobody has any more and that still work.
+        if revokes {
+            self.revoke_later(
+                older
+                    .iter()
+                    .filter(|(_, origin)| *origin == TokenOrigin::SignIn)
+                    .map(|(token, _)| Arc::clone(token))
+                    .collect(),
+            );
+        }
+        let tokens: Vec<&VaultToken> = older.iter().map(|(token, _)| token.as_ref()).collect();
         let deleted = self
             .store
             .delete(&self.server, &tokens, false, Prompting::Never)
             .await;
-        // As at a sign-in: never while a token of the user's counts, which may have been made with one
-        // of them. They may have been revoked before, which changes nothing.
-        let revokes = current.origin == TokenOrigin::SignIn;
-        let may_be_valid = !revokes || older.iter().any(|one| one.origin == TokenOrigin::Given);
-        if revokes {
-            self.revoke_later(
-                older
-                    .into_iter()
-                    .filter(|one| one.origin == TokenOrigin::SignIn)
-                    .map(|one| Arc::new(one.token))
-                    .collect(),
-            );
-        }
         if let Err(error) = deleted {
             self.event(AccountEvent::OldTokenRemains {
                 may_be_valid,

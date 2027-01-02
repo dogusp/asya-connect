@@ -97,6 +97,6 @@ pub use ssh::{CertificateCheckError, DEFAULT_SIGN_TTL, Extensions, SignRequest, 
 pub use text::{MAX_SERVER_MESSAGE_CHARS, MAX_SERVER_MESSAGES, ServerText};
 pub use tls::{
     MAX_CA_CERTIFICATES, MAX_CA_FILE, MAX_SYSTEM_BUNDLE, MAX_SYSTEM_CERTIFICATES, SYSTEM_BUNDLES,
-    Trust, encode_pem,
+    Trust, encode_pem, is_authority,
 };
 pub use transport::{MAX_HEADER_BYTES, MAX_REDIRECTS, MAX_RESPONSE_BYTES, Timeouts};

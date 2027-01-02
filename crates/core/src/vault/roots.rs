@@ -7,9 +7,12 @@
 //! | macOS | this process | the trust settings of the user, then of the computer, then of the system: what is trusted as a root for every TLS server, not for one host or program alone |
 //!
 //! On Windows and macOS only libraries and services that a locked process cannot have know whom the
-//! user trusts. What is read there goes to the helper as a CA file does. It was written by the system
-//! and not by a server, and this process does not look into a certificate: it passes the bytes on, and
-//! the helper decodes them.
+//! user trusts. What is read there goes to the helper as a CA file does, and the helper decodes it. This
+//! process looks at one thing only, as the helper cannot tell a system's certificate from one the user
+//! chose: whether it is an authority's ([`is_authority`]). Those systems also let the user trust a single
+//! server's own certificate, which must not vouch for other servers, so that one is left out; for such a
+//! server its certificate is chosen as the CA file, where it counts for that server alone. The bytes come
+//! from the system's store and not from a server.
 //!
 //! They are read anew for every request, so that an authority the user removed is not trusted for
 //! longer. `SSL_CERT_FILE` and its like are read nowhere.
@@ -21,7 +24,7 @@
 use std::collections::BTreeSet;
 use std::io;
 
-use asya_connect_hashivault::{MAX_CA_CERTIFICATES, MAX_CA_FILE, encode_pem};
+use asya_connect_hashivault::{MAX_CA_CERTIFICATES, MAX_CA_FILE, encode_pem, is_authority};
 
 #[cfg(any(windows, test))]
 mod marks;
@@ -68,9 +71,15 @@ pub(super) enum Roots {
 pub(super) fn system_roots() -> Result<Roots, SystemRootsError> {
     match sys::certificates() {
         Ok(None) => Ok(Roots::ReadByHelper),
-        Ok(Some(certificates)) => to_pem(certificates).map(Roots::Pem),
+        Ok(Some(certificates)) => to_pem(authorities(certificates)).map(Roots::Pem),
         Err(error) => Err(SystemRootsError::Unreadable(error)),
     }
+}
+
+/// Those of them that may vouch for others.
+fn authorities(mut certificates: BTreeSet<Vec<u8>>) -> BTreeSet<Vec<u8>> {
+    certificates.retain(|certificate| is_authority(certificate));
+    certificates
 }
 
 /// The certificates as one file that the helper takes, each once.
@@ -122,6 +131,24 @@ mod tests {
             to_pem(certificates(2, MAX_CA_FILE / 2)),
             Err(SystemRootsError::TooMany { count: 2 })
         ));
+    }
+
+    #[test]
+    fn a_servers_own_certificate_is_left_out() {
+        let made = |is_ca| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["vault.test".to_owned()]).unwrap();
+            params.is_ca = is_ca;
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let authority = made(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained));
+        let all = BTreeSet::from([
+            authority.clone(),
+            made(rcgen::IsCa::ExplicitNoCa),
+            made(rcgen::IsCa::NoCa),
+            b"no certificate".to_vec(),
+        ]);
+        assert_eq!(authorities(all), BTreeSet::from([authority]));
     }
 
     #[test]

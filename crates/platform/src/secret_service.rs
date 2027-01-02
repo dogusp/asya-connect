@@ -406,7 +406,7 @@ impl SecretService {
             .chain(locked.into_iter().map(|item| (item, true)))
             .collect();
         if items.len() > 1 {
-            let inside = format!("{}/", self.default_collection().await?.as_str());
+            let inside = self.inside_default().await?;
             items.sort_by_key(|(item, locked)| (!item.as_str().starts_with(&inside), *locked));
         }
         let Some((item, locked)) = items.into_iter().next() else {
@@ -418,7 +418,14 @@ impl SecretService {
         self.read(&item).await.map(Some)
     }
 
-    /// Every secret stored under `key`, in every collection. A locked one is unlocked when
+    /// How the path of every item in the default collection begins.
+    async fn inside_default(&self) -> Result<String, SecretServiceError> {
+        Ok(format!("{}/", self.default_collection().await?.as_str()))
+    }
+
+    /// Every secret stored under `key`, in every collection, in the order of [`load`](Self::load):
+    /// what it gives comes first, if it could be read here. Without a default collection, where `load`
+    /// cannot choose among several, they come as the service found them. A locked one is unlocked when
     /// prompts are allowed; one that stays locked, because they are not or because the user
     /// dismissed the prompt, is only counted, and so is one that was locked again before it was
     /// read. One that cannot be read does not keep the others.
@@ -442,6 +449,15 @@ impl SecretService {
                         return Err(SecretServiceError::Dismissed);
                     }
                 }
+                Err(error) => return Err(error),
+            }
+        }
+        if items.len() > 1 {
+            match self.inside_default().await {
+                // Stable: what was not locked stays before what had to be unlocked, as `load` has it.
+                Ok(inside) => items.sort_by_key(|item| !item.as_str().starts_with(&inside)),
+                // A sign-out has to find them all the same.
+                Err(SecretServiceError::NoDefaultCollection) => {}
                 Err(error) => return Err(error),
             }
         }

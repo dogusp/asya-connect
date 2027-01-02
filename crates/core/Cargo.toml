@@ -15,6 +15,8 @@ workspace = true
 # Handing a connection to a session, the relays behind it, a session's folders, and what looks names up
 # (`SessionManager::resolver`).
 asya-connect-broker = { path = "../broker" }
+# Asking a FIDO2 security key for the secret that opens the user's own vault.
+asya-connect-fido = { path = "../fido" }
 # Vault and OpenBao: the server's address and its connect target, the checks the main process
 # makes again on what the vault-client helper returns (a sign-in's URL, a signed certificate),
 # and the types its answers become.
@@ -31,9 +33,13 @@ asya-connect-model = { path = "../model" }
 asya-connect-platform = { path = "../platform" }
 # Starting, inspecting and ending a worker; what this computer can lock in; the rule for the walls.
 asya-connect-sandbox = { path = "../sandbox" }
+# The user's own vault: opening, changing, saving and locking it.
+asya-connect-vault = { path = "../vault" }
 # The worker's launch contract only (executable name, command line, exit statuses); none of the
 # worker's own code.
 asya-connect-worker = { path = "../worker" }
+# Reading the PIN out of the type it is typed into.
+secrecy.workspace = true
 thiserror.workspace = true
 # The supervisor task per session, its timers, a worker's end on the reactor, what blocks on the
 # blocking pool, and the channels to the interface.
@@ -41,6 +47,8 @@ tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
 # Session lifecycle lines for the session's log (ARCHITECTURE section 7): ids, process ids and
 # outcomes, never content.
 tracing.workspace = true
+# Keys on their way between the vault and the system's credential store are wiped.
+zeroize = { workspace = true, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 # The soft limit of open files.
@@ -63,5 +71,7 @@ security-framework.workspace = true
 security-framework-sys.workspace = true
 
 [dev-dependencies]
+# Certificates of an authority and of a server, to tell them apart.
+rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "test-util", "io-util"] }

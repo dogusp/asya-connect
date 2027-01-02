@@ -76,6 +76,8 @@ struct FakeVault {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     connections: Arc<AtomicUsize>,
+    /// How many of them are over.
+    closed: Arc<AtomicUsize>,
 }
 
 impl FakeVault {
@@ -89,7 +91,12 @@ async fn fake_vault(handler: Handler, tls: Option<tokio_rustls::TlsAcceptor>) ->
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let connections = Arc::new(AtomicUsize::new(0));
-    let (log, count) = (Arc::clone(&seen), Arc::clone(&connections));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (log, count, over) = (
+        Arc::clone(&seen),
+        Arc::clone(&connections),
+        Arc::clone(&closed),
+    );
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -97,6 +104,7 @@ async fn fake_vault(handler: Handler, tls: Option<tokio_rustls::TlsAcceptor>) ->
             };
             count.fetch_add(1, Ordering::SeqCst);
             let (handler, log, tls) = (Arc::clone(&handler), Arc::clone(&log), tls.clone());
+            let over = Arc::clone(&over);
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<Incoming>| {
                     let handler = Arc::clone(&handler);
@@ -131,6 +139,7 @@ async fn fake_vault(handler: Handler, tls: Option<tokio_rustls::TlsAcceptor>) ->
                             .await;
                     }
                 }
+                over.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
@@ -138,6 +147,7 @@ async fn fake_vault(handler: Handler, tls: Option<tokio_rustls::TlsAcceptor>) ->
         addr,
         seen,
         connections,
+        closed,
     }
 }
 
@@ -885,6 +895,10 @@ struct Keyring {
     hung_at_store: Mutex<Vec<bool>>,
     /// What goes wrong with each token stored.
     fault: Mutex<Option<StoreFault>>,
+    /// A load that may ask waits for the user, who does not answer.
+    asking: AtomicBool,
+    /// One is waiting, or was when it was cancelled.
+    asks_now: AtomicBool,
     /// A store is hanging, or was when it was cancelled.
     store_hangs: AtomicBool,
     /// Tokens in another keyring, whose prompt the user dismisses.
@@ -950,6 +964,10 @@ impl TokenStore for MemoryStore {
         if prompting == Prompting::Never && self.1.hanging.load(Ordering::SeqCst) {
             self.1.hangs_now.store(true, Ordering::SeqCst);
             let _hanging = Hanging(&self.1.hangs_now);
+            std::future::pending::<()>().await;
+        }
+        if prompting == Prompting::Allowed && self.1.asking.load(Ordering::SeqCst) {
+            Keyring::set(&self.1.asks_now, true);
             std::future::pending::<()>().await;
         }
         let items = self.0.lock().unwrap();
@@ -1986,6 +2004,34 @@ async fn a_store_that_says_nothing_is_asked_again_until_it_does() {
     assert!(account.lease().is_some());
     until(|| !revoked(&fake).is_empty()).await;
     assert_eq!(revoked(&fake), ["hvs.old"]);
+}
+
+#[tokio::test]
+async fn a_sign_in_cancelled_before_it_stores_revokes_the_token_it_got() {
+    let fake = login_vault().await;
+    let store = MemoryStore::default();
+    let (account, _events) = account(&fake, &store, settling());
+    // The keyring asks for its password for the start, which has its turn, so the sign-in can only wait
+    // once it has its token.
+    Keyring::set(&store.1.asking, true);
+    let token_is_there = async {
+        until(|| store.1.asks_now.load(Ordering::SeqCst)).await;
+        // The helper hangs up when it has the answer, and passes it on.
+        until(|| fake.closed.load(Ordering::SeqCst) == 1).await;
+        a_while().await;
+    };
+    tokio::select! {
+        resumed = account.resume() => panic!("{resumed:?}"),
+        signed_in = sign_in_alice(&account) => panic!("{signed_in:?}"),
+        () = token_is_there => {}
+    }
+    until(|| !revoked(&fake).is_empty()).await;
+    assert_eq!(revoked(&fake), ["hvs.new"]);
+    assert!(account.lease().is_none());
+    assert_eq!(kept(&store), None);
+    // It never got as far as the keyring.
+    let calls = store.1.calls.lock().unwrap().clone();
+    assert_eq!(calls, [("load", Prompting::Allowed)]);
 }
 
 #[tokio::test]
