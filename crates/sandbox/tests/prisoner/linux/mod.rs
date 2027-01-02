@@ -6,10 +6,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 
-use asya_connect_sandbox::{LockPart, LockRole};
+use asya_connect_sandbox::{LockPart, LockRole, SessionKind};
 
 use crate::attacks::{Attack, Scene};
-use crate::{Aim, Missed, Mode, NO_WALLS, Refusal, assert_seen, start_changed, unix};
+use crate::{Aim, Missed, Mode, NO_WALLS, Refusal, SSH, assert_seen, start_changed, unix};
 
 /// What is asked of the lock on Linux besides the attacks.
 pub(crate) const CASES: &[(&str, fn())] = &[
@@ -20,6 +20,14 @@ pub(crate) const CASES: &[(&str, fn())] = &[
     (
         "a_helper_locked_in_as_a_session_is_refused",
         a_helper_locked_in_as_a_session_is_refused,
+    ),
+    (
+        "a_session_locked_in_as_one_with_more_files_is_refused",
+        a_session_locked_in_as_one_with_more_files_is_refused,
+    ),
+    (
+        "a_worker_can_be_locked_in_inside_flatpak",
+        filter::a_worker_can_be_locked_in_inside_flatpak,
     ),
 ];
 
@@ -37,6 +45,26 @@ fn a_helper_locked_in_as_a_session_is_refused() {
             &format!("{role:?}"),
         );
     }
+}
+
+/// It locked itself in as an SSH session, and was started as one that may have fewer open files.
+fn a_session_locked_in_as_one_with_more_files_is_refused() {
+    let aim = Aim::new(0);
+    let started_as = |kind| {
+        start_changed(Mode::Locked, SSH, &aim.targets, false, |command| {
+            command.session(kind)
+        })
+    };
+    for kind in [SessionKind::SshHop, SessionKind::Remote] {
+        let started = started_as(kind);
+        assert_eq!(started.word, "ready true true");
+        assert_seen(
+            &started,
+            Some("it may open more files than its kind of session may"),
+            &format!("{kind:?}"),
+        );
+    }
+    assert_seen(&started_as(SessionKind::Ssh), None, "as what it is");
 }
 
 /// A busy worker is not ended with the main process: only its channel tells it.
@@ -150,6 +178,10 @@ pub(crate) fn before_main() {
     }
     if first.as_deref() == Some(filter::UNDER_FILTER) {
         filter::main_process_under_a_filter();
+        std::process::exit(0);
+    }
+    if first.as_deref() == Some(filter::LIKE_FLATPAK) {
+        filter::main_process_like_flatpaks();
         std::process::exit(0);
     }
 }

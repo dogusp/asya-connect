@@ -269,7 +269,7 @@ unsafe fn launch_map_writer(
             raw::place(null, 1),
             raw::place(null, 2),
             raw::close_from(5),
-            raw::unblock_signals(),
+            raw::set_signals(0),
         ];
         if placed.iter().any(Result::is_err) {
             raw::exit(127)

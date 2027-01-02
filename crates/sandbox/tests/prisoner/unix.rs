@@ -104,6 +104,25 @@ pub(crate) fn handles() -> String {
         .join(",")
 }
 
+/// How many files this process can have open in all, found by opening until it is refused. They are
+/// closed again.
+pub(crate) fn most_open_files() -> usize {
+    let mut open = Vec::new();
+    // More than any kind may have, so that a missing limit is seen and does no harm.
+    while open.len() < 1000 {
+        match rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 0) {
+            Ok(copy) => open.push(copy),
+            Err(_) => break,
+        }
+    }
+    // Copies take the lowest free number, so the highest one says how many there are with those that
+    // were open before.
+    open.iter()
+        .filter_map(|copy| usize::try_from(copy.as_raw_fd()).ok())
+        .max()
+        .map_or(0, |highest| highest + 1)
+}
+
 /// The prisoner that leaves a file open when it locks itself in.
 pub(crate) const LEFT_OPEN: &str = "left_open";
 

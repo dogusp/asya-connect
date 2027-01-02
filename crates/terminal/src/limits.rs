@@ -18,6 +18,10 @@ pub const MAX_OSC_BYTES: usize = 4096;
 /// query flood cannot grow the worker's memory.
 pub const MAX_PENDING_REPLY_BYTES: usize = 64 * 1024;
 
+/// The most bytes of the line that [`crate::Terminal::restart`] writes between an old shell and the new
+/// one.
+pub const MAX_RESTART_LINE_BYTES: usize = 1024;
+
 /// The most cells of scrollback a terminal keeps, whatever number of lines it is set to: 549 MiB at 24
 /// bytes a cell. That is all of [`MAX_SCROLLBACK_LINES`] up to 240 columns, 50,000 lines at 480 (3,840
 /// pixels at 8 a column) and 11,718 at [`MAX_COLUMNS`]; [`DEFAULT_SCROLLBACK_LINES`] fits at every width.

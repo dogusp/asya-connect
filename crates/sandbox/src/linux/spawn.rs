@@ -4,11 +4,24 @@
 //! The process is created with `clone3` (Linux 5.3; `CLONE_PIDFD` hands back a pidfd, so waiting
 //! and killing can never hit a recycled PID) and executes the worker program at once. Between the
 //! two, the new process is a copy of the main process, so it may make **only raw system calls**
-//! (`syscall(2)`, the `raw` module) on data prepared before `clone3`: no C library function (a
+//! (`syscall(2)`, the `raw` module) on data prepared before the copy: no C library function (a
 //! lock another thread of the main process held at the copy stays held for ever; glibc's
 //! `sigaction` is one such, see `raw`), no `rustix` call (its backend could be the C library), no
 //! allocation, no destructors, nothing a signal handler of the main process could interrupt
-//! (signals stay blocked and handlers are reset by `CLONE_CLEAR_SIGHAND`).
+//! (every signal is blocked from before the copy until every handler is reset).
+//!
+//! # Where there is no `clone3`
+//!
+//! Flatpak's filter answers `clone3` with `ENOSYS`, as its flags lie in memory, where a filter cannot
+//! read them (CVE-2021-41133). On that answer alone `clone` is used, which the filter lets through without
+//! `CLONE_NEWUSER`, and with `CLONE_PIDFD` too. Any other error, `EPERM` above all, ends the start.
+//!
+//! It is as safe as the other. There is no `CLONE_VM`, so what the new process does changes nothing in
+//! the main process. The one difference is `CLONE_CLEAR_SIGHAND`, which `clone` does not have: the copy
+//! has the main process's handlers until `child` has reset them, its first step. None can run before
+//! that, as every signal is blocked, the C library's own two included, and a reset that fails ends the
+//! start ([`SpawnStage::Signals`]). Afterwards nothing differs: everything else of the lock is done by
+//! the worker itself.
 //!
 //! The worker's namespaces are **not** created here but by the worker itself in
 //! [`confine`](crate::linux::confine), with `unshare` after `execve`: a user namespace created before
@@ -27,9 +40,9 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::FdFlags;
 use rustix::process::{Pid, Signal, WaitIdOptions, WaitIdStatus};
 
-use super::inspect::inspect;
+use super::inspect::{Allowed, inspect};
 use super::program::WorkerProgram;
-use super::raw;
+use super::raw::{self, Copying};
 use crate::{
     EndSignal, InspectError, OwnedRaw, ProcessError, SpawnError, SpawnStage, SystemWorker,
     WorkerExit,
@@ -55,7 +68,7 @@ pub struct WorkerCommand {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     fds: BTreeMap<RawFd, OwnedFd>,
-    memory: u64,
+    allowed: Allowed,
     invalid_target: Option<RawFd>,
     cloexec_failure: Option<rustix::io::Errno>,
 }
@@ -74,7 +87,10 @@ impl WorkerCommand {
             args: Vec::new(),
             env: Vec::new(),
             fds: BTreeMap::new(),
-            memory: crate::memory::HELPER,
+            allowed: Allowed {
+                room: crate::memory::HELPER,
+                open_files: crate::open_files::USUAL,
+            },
             invalid_target: None,
             cloexec_failure: None,
         }
@@ -126,7 +142,17 @@ impl WorkerCommand {
     /// ([`Policy::memory`](crate::linux::Policy::memory)), and without it is what a policy has
     /// without that: 1 GiB, a helper's.
     pub fn memory(&mut self, bytes: u64) -> &mut Self {
-        self.memory = bytes;
+        self.allowed.room = bytes;
+        self
+    }
+
+    /// Says how many files the worker may have open after it locked itself in, which
+    /// [`Worker::inspect`] compares its limit with. It must be no less than what the worker's policy says
+    /// ([`Policy::max_open_files`](crate::linux::Policy::max_open_files)), and without it is what a
+    /// policy has without that
+    /// ([`DEFAULT_MAX_OPEN_FILES`](crate::linux::DEFAULT_MAX_OPEN_FILES)).
+    pub fn open_files(&mut self, most: u64) -> &mut Self {
+        self.allowed.open_files = most;
         self
     }
 
@@ -135,19 +161,19 @@ impl WorkerCommand {
     /// It blocks for as long as creating a process and executing a program takes: call it from a
     /// blocking context (`spawn_blocking`), not on an async runtime thread.
     pub fn spawn(self) -> Result<Worker, SpawnError> {
-        let memory = self.memory;
+        let allowed = self.allowed;
         let mut plan = Plan::new(self)?;
         let started = start(&mut plan)?;
         Ok(Worker {
             pid: started.pid,
             pidfd: started.pidfd,
-            memory,
+            allowed,
             exit: None,
         })
     }
 }
 
-/// Everything the new process needs, prepared before `clone3` so it allocates nothing.
+/// Everything the new process needs, prepared before the copy so it allocates nothing.
 struct Plan {
     program: CString,
     /// The pinned program's descriptor (kept open by `_program_fd`), or -1 to execute by path.
@@ -270,6 +296,7 @@ impl SpawnStage {
             Self::CloseOthers => 4,
             Self::NoNewPrivs => 5,
             Self::Exec => 6,
+            Self::Signals => 7,
         }
     }
 
@@ -281,6 +308,7 @@ impl SpawnStage {
             4 => Self::CloseOthers,
             5 => Self::NoNewPrivs,
             6 => Self::Exec,
+            7 => Self::Signals,
             _ => return None,
         })
     }
@@ -291,44 +319,37 @@ struct Started {
     pidfd: OwnedFd,
 }
 
-/// Blocks every signal on the calling thread until dropped, so no signal handler of the main
-/// process runs in the new process before `CLONE_CLEAR_SIGHAND` takes effect.
+/// Blocks every signal on the calling thread until dropped, so that no signal handler of the main
+/// process runs in the new process before its handlers are reset.
 struct SignalsBlocked {
-    previous: libc::sigset_t,
+    previous: u64,
 }
 
 impl SignalsBlocked {
     fn new() -> Result<Self, SpawnError> {
-        // `rustix` offers signal masks only in its unstable `runtime` module, so `libc` is used.
-        // SAFETY: sigset_t is plain data; sigfillset initialises `all`, pthread_sigmask writes
-        // `previous`.
-        unsafe {
-            let mut all: libc::sigset_t = std::mem::zeroed();
-            let mut previous: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut all);
-            let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut previous);
-            if rc != 0 {
-                return Err(SpawnError::Prepare {
-                    what: "blocking signals",
-                    source: std::io::Error::from_raw_os_error(rc),
-                });
-            }
-            Ok(Self { previous })
+        match raw::block_signals() {
+            Ok(previous) => Ok(Self { previous }),
+            Err(errno) => Err(SpawnError::Prepare {
+                what: "blocking signals",
+                source: std::io::Error::from_raw_os_error(errno),
+            }),
         }
     }
 }
 
 impl Drop for SignalsBlocked {
     fn drop(&mut self) {
-        // SAFETY: restores the mask saved in `new`.
-        unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut());
-        }
+        // It can only fail for arguments that are not valid, and these are.
+        let _ = raw::set_signals(self.previous);
     }
 }
 
-/// `CLONE_CLEAR_SIGHAND` (Linux 5.5): the new process starts with default handlers.
-const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+/// How to go on after one way of copying the process failed: with the older call if the newer one does
+/// not exist, or if a filter says so, as Flatpak's does. Whatever else went wrong is no reason to try
+/// another way.
+fn instead(how: Copying, errno: i32) -> Option<Copying> {
+    (how == Copying::Clone3 && errno == libc::ENOSYS).then_some(Copying::Clone)
+}
 
 fn start(plan: &mut Plan) -> Result<Started, SpawnError> {
     let (status_read, status_write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
@@ -338,33 +359,42 @@ fn start(plan: &mut Plan) -> Result<Started, SpawnError> {
         })?;
 
     let mut pidfd: libc::c_int = -1;
-    // SAFETY: clone_args is a plain struct of integers; all-zero is its documented default.
-    let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
-    args.flags = libc::CLONE_PIDFD as u64 | CLONE_CLEAR_SIGHAND;
-    args.pidfd = std::ptr::addr_of_mut!(pidfd) as u64;
-    args.exit_signal = libc::SIGCHLD as u64;
-
     let blocked = SignalsBlocked::new()?;
-    // `rustix` has no clone3 (it cannot be wrapped safely), so it is made through `libc`.
-    // SAFETY: `args` is valid for the size passed. Without CLONE_VM the child gets a copy of the
-    // address space and continues here on a copy of this stack; it runs only `child`, which
-    // makes system calls on the prepared plan and ends in execve or _exit.
-    let pid = unsafe {
-        libc::syscall(
-            libc::SYS_clone3,
-            std::ptr::addr_of_mut!(args),
-            std::mem::size_of::<libc::clone_args>(),
-        )
+    let mut how = Copying::Clone3;
+    let copied = loop {
+        // `rustix` has neither call (they cannot be wrapped safely).
+        // SAFETY: `pidfd` is ours, every signal is blocked, and the new process runs only `child` below,
+        // which makes system calls on the prepared plan and ends in execve or _exit.
+        match unsafe { raw::copy_process(how, std::ptr::addr_of_mut!(pidfd)) } {
+            Err(errno) => match instead(how, errno) {
+                Some(other) => how = other,
+                None => break Err(errno),
+            },
+            copied => break copied,
+        }
     };
-    if pid == 0 {
-        // SAFETY: we are the new process, single-threaded, between clone3 and execve.
+    if copied == Ok(0) {
+        // SAFETY: we are the new process, single-threaded, between the copy and execve.
         unsafe { child(plan, status_write.as_raw_fd()) }
     }
     drop(blocked);
-    if pid < 0 {
-        return Err(SpawnError::Create(std::io::Error::last_os_error()));
+    let pid =
+        copied.map_err(|errno| SpawnError::Create(std::io::Error::from_raw_os_error(errno)))?;
+    if pidfd < 0 {
+        // `clone` of a kernel that does not know CLONE_PIDFD (before 5.2), and so has nothing else that a
+        // worker needs. Its process is ended and collected.
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: our own child, not collected yet, so the number is still its; no status is asked for.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+        }
+        return Err(SpawnError::Create(std::io::Error::from_raw_os_error(
+            libc::ENOSYS,
+        )));
     }
-    // SAFETY: clone3 succeeded with CLONE_PIDFD, so `pidfd` is a new descriptor we own.
+    // SAFETY: with CLONE_PIDFD the kernel made `pidfd` a new descriptor, which is ours.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
     let pid = i32::try_from(pid)
         .ok()
@@ -433,22 +463,27 @@ fn fail(status: RawFd, stage: SpawnStage, errno: i32) -> ! {
     }
 }
 
-/// The new process, between `clone3` and `execve`: only raw system calls ([`raw`]) on data
-/// prepared before `clone3`; no C library function, no allocation, no lock.
+/// The new process, between the copy and `execve`: only raw system calls ([`raw`]) on data
+/// prepared before the copy; no C library function, no allocation, no lock.
 ///
 /// # Safety
 ///
-/// Must be called only in the process `clone3` just created, which is single-threaded and must
+/// Must be called only in the process that [`raw::copy_process`] just created, which is single-threaded and must
 /// not return to the caller's code.
 unsafe fn child(plan: &mut Plan, status: RawFd) -> ! {
     let mut status = status;
 
-    // Signals the main process ignores stay ignored across execve: reset them. (Handled ones
-    // were reset by CLONE_CLEAR_SIGHAND.) SIGKILL and SIGSTOP cannot be changed and need not be;
-    // their errors are expected.
+    // Signals the main process ignores stay ignored across execve, and after `clone` its handlers are
+    // still here, which must be gone before a signal can come: reset them all. Only SIGKILL and SIGSTOP
+    // cannot be changed, and need not be.
     for signal in 1..=raw::LAST_SIGNAL {
+        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+            continue;
+        }
         // SAFETY: this is the new process.
-        let _ = unsafe { raw::reset_signal(signal) };
+        if let Err(errno) = unsafe { raw::reset_signal(signal) } {
+            fail(status, SpawnStage::Signals, errno);
+        }
     }
 
     // SAFETY: the new process, with open descriptors (see above).
@@ -506,8 +541,7 @@ unsafe fn child(plan: &mut Plan, status: RawFd) -> ! {
     // The program starts with no signal blocked. argv and envp are NULL-terminated arrays of
     // pointers to NUL-terminated strings that live in `plan`; the program's descriptor (parked
     // above every target, close-on-exec) is open.
-    // SAFETY: the new process, with open descriptors (see above).
-    if let Err(errno) = unsafe { raw::unblock_signals() } {
+    if let Err(errno) = raw::set_signals(0) {
         fail(status, SpawnStage::Exec, errno);
     }
     // SAFETY: the new process, with open descriptors (see above).
@@ -527,8 +561,8 @@ unsafe fn child(plan: &mut Plan, status: RawFd) -> ! {
 pub struct Worker {
     pid: Pid,
     pidfd: OwnedFd,
-    /// What it may take after the lock, in bytes.
-    memory: u64,
+    /// What it may have once it is locked in.
+    allowed: Allowed,
     exit: Option<WorkerExit>,
 }
 
@@ -632,7 +666,7 @@ impl SystemWorker for Worker {
         if self.exit.is_some() {
             return Err(InspectError::Ended);
         }
-        inspect(self.pid(), self.pidfd(), self.memory)
+        inspect(self.pid(), self.pidfd(), self.allowed)
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<WorkerExit>> {
@@ -793,6 +827,180 @@ mod tests {
         }
     }
 
+    /// Runs `work` on a thread for which the kernel answers `clone3` with this error, as Flatpak's filter
+    /// does for a whole program. Children inherit the filter.
+    fn with_clone3_answering<T: Send>(errno: i32, work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    answer_clone3_with(errno);
+                    work()
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
+    /// The filter, for the calling thread alone.
+    fn answer_clone3_with(errno: i32) {
+        let step = |code: u32, jf: u8, k: u32| libc::sock_filter {
+            code: u16::try_from(code).unwrap(),
+            jt: 0,
+            jf,
+            k,
+        };
+        let give = libc::BPF_RET | libc::BPF_K;
+        let mut program = [
+            // The call's number is the first field of `seccomp_data`.
+            step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            step(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                1,
+                u32::try_from(libc::SYS_clone3).unwrap(),
+            ),
+            step(
+                give,
+                0,
+                libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap(),
+            ),
+            step(give, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: 4,
+            filter: program.as_mut_ptr(),
+        };
+        let (yes, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
+        // SAFETY: plain numbers, and a program of four instructions that lives until the calls are over.
+        unsafe {
+            assert_eq!(
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, yes, none, none, none),
+                0
+            );
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+                    &raw const program,
+                ),
+                0
+            );
+        }
+        // SAFETY: no arguments, which the kernel refuses itself if the filter does not.
+        assert_eq!(unsafe { libc::syscall(libc::SYS_clone3, 0, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(errno),
+            "the filter must answer"
+        );
+    }
+
+    /// What a worker says of itself, read from its own `/proc/self/status`.
+    fn status_of_a_worker() -> String {
+        let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let mut command = WorkerCommand::new("/usr/bin/sed");
+        command.arg("").arg("/proc/self/status").fd(1, write);
+        let mut worker = command.spawn().unwrap();
+        // The command, and with it our copy of the pipe's other end, is gone: this ends.
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text).unwrap();
+        assert_eq!(worker.wait().unwrap(), WorkerExit::Exited(0));
+        assert!(
+            text.contains(&format!("Pid:\t{}\n", worker.pid())),
+            "{text}"
+        );
+        text
+    }
+
+    extern "C" fn ignore_it(_: libc::c_int) {}
+
+    /// With either call a worker starts without a handler, an ignored or a blocked signal, whatever the
+    /// main process has.
+    #[test]
+    fn a_worker_starts_with_plain_signals_with_and_without_clone3() {
+        // SAFETY: a handler that does nothing, for a signal that nothing here sends. SIGPIPE is ignored
+        // by Rust's runtime already, and the C library has handlers of its own.
+        let set =
+            unsafe { libc::signal(libc::SIGUSR2, ignore_it as *const () as libc::sighandler_t) };
+        assert_ne!(set, libc::SIG_ERR);
+        let plain = status_of_a_worker();
+        let fallback = with_clone3_answering(libc::ENOSYS, status_of_a_worker);
+        for status in [plain, fallback] {
+            for field in ["SigBlk", "SigIgn", "SigCgt"] {
+                assert!(
+                    status.contains(&format!("{field}:\t0000000000000000\n")),
+                    "{field}: {status}"
+                );
+            }
+            assert!(status.contains("NoNewPrivs:\t1\n"), "{status}");
+            assert!(status.contains("Threads:\t1\n"), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_worker_without_clone3_is_watched_and_ended_like_any_other() {
+        with_clone3_answering(libc::ENOSYS, || {
+            let mut command = WorkerCommand::new("/usr/bin/sleep");
+            command.arg("60");
+            let mut worker = command.spawn().unwrap();
+            assert_eq!(worker.try_wait().unwrap(), None);
+            worker.kill().unwrap();
+            assert_eq!(
+                worker.wait().unwrap(),
+                WorkerExit::Crashed(i64::from(libc::SIGKILL))
+            );
+            // A step that fails in the new process is named as ever.
+            assert!(matches!(
+                WorkerCommand::new("/nonexistent/asya-connect-worker").spawn(),
+                Err(SpawnError::Child {
+                    stage: SpawnStage::Exec,
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[test]
+    fn only_a_missing_clone3_is_replaced() {
+        assert_eq!(instead(Copying::Clone3, libc::ENOSYS), Some(Copying::Clone));
+        assert_eq!(instead(Copying::Clone, libc::ENOSYS), None);
+        for errno in [libc::EPERM, libc::EACCES, libc::EAGAIN, libc::EINVAL] {
+            assert_eq!(instead(Copying::Clone3, errno), None);
+        }
+        with_clone3_answering(libc::EPERM, || {
+            match WorkerCommand::new("/usr/bin/true").spawn() {
+                Err(SpawnError::Create(source)) => {
+                    assert_eq!(source.raw_os_error(), Some(libc::EPERM));
+                }
+                other => panic!("a refused clone3 must start nothing: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn signals_are_as_before_after_a_start() {
+        let mask = || {
+            std::fs::read_to_string("/proc/thread-self/status")
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with("SigBlk:"))
+                .unwrap()
+                .to_owned()
+        };
+        let before = mask();
+        {
+            let _blocked = SignalsBlocked::new().unwrap();
+            // All but SIGKILL and SIGSTOP, the C library's own two (32 and 33) included.
+            assert_eq!(mask(), "SigBlk:\tfffffffffffbfeff");
+        }
+        assert_eq!(mask(), before);
+        WorkerCommand::new("/usr/bin/true")
+            .spawn()
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(mask(), before);
+    }
+
     #[test]
     fn a_given_descriptor_is_marked_close_on_exec_at_once() {
         let inheritable = rustix::fs::open("/dev/null", OFlags::RDONLY, Mode::empty()).unwrap();
@@ -819,6 +1027,7 @@ mod tests {
             SpawnStage::CloseOthers,
             SpawnStage::NoNewPrivs,
             SpawnStage::Exec,
+            SpawnStage::Signals,
         ] {
             assert_eq!(SpawnStage::from_code(stage.code()), Some(stage));
         }

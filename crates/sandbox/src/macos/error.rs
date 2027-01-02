@@ -33,6 +33,10 @@ pub enum Error {
     #[error("the open descriptors could not be listed")]
     Descriptors(#[source] io::Error),
 
+    /// The open files of this process could not be limited.
+    #[error("the open files could not be limited")]
+    OpenFiles(#[source] io::Error),
+
     /// The memory of this process could not be limited.
     #[error("the memory could not be limited")]
     Memory(#[source] io::Error),

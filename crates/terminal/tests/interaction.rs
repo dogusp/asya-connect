@@ -296,6 +296,29 @@ fn wide_characters_copy_once() {
 }
 
 #[test]
+fn a_line_that_begins_with_half_a_wide_character_is_copied_as_it_is_seen() {
+    // Deleting its first half leaves the second in the first column. `alacritty_terminal` 0.26.0 begins
+    // a column before that, and the line went missing from the copy.
+    let mut t = terminal(10, 3);
+    t.feed_all("first\r\n漢rm\x1b[1G\x1b[P\r\nlast".as_bytes());
+    select(&mut t, SelectionKind::Cell, at(0, 0), at(2, 3));
+    assert_eq!(copy(&mut t).unwrap(), "first\n rm\nlast");
+    select(&mut t, SelectionKind::Block, at(1, 0), at(2, 2));
+    assert_eq!(copy(&mut t).unwrap(), " rm\nlas");
+}
+
+#[test]
+fn a_line_that_ends_before_a_wrapped_wide_character_brings_no_other_with_it() {
+    let mut t = terminal(5, 3);
+    t.feed_all("1234漢".as_bytes());
+    // The topmost line: what 0.26.0 adds is from the one above, which is none.
+    select(&mut t, SelectionKind::Cell, at(0, 0), at(0, 4));
+    assert_eq!(copy(&mut t).unwrap(), "1234");
+    select(&mut t, SelectionKind::Cell, at(0, 0), at(1, 1));
+    assert_eq!(copy(&mut t).unwrap(), "1234漢");
+}
+
+#[test]
 fn select_all_copies_the_history_in_chunks() {
     let mut t = Terminal::new(TerminalConfig {
         size: size(100, 5),

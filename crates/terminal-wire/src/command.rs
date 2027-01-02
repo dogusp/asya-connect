@@ -44,6 +44,9 @@ pub enum TerminalCommand {
     SetPalette(Palette),
     /// The window drew this frame; the worker may send more.
     FrameShown(u64),
+    /// Forget the scrollback, as the user asked (what `CSI 3 J` does when a server sends it). The
+    /// screen stays.
+    ClearScrollback,
 }
 
 /// The keyboard modifiers held.

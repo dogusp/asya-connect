@@ -28,6 +28,7 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         folders,
         // The worker limits itself.
         role: _,
+        session: _,
     } = command;
     let text = |bytes: &[u8], what| CString::new(bytes).map_err(|_| SpawnError::NulByte { what });
     let path = text(program.real().as_os_str().as_bytes(), "the program path")?;

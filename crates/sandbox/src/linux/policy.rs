@@ -32,27 +32,10 @@ impl SyscallGroup {
     pub const ALL: [Self; 2] = [Self::FolderFiles, Self::SocketOptions];
 }
 
-/// The default limit on a confined process's open descriptors (`RLIMIT_NOFILE`, soft and hard).
-///
-/// A worker needs about twenty: standard input, output and error, the IPC socket, its server
-/// connection, epoll and eventfd, two framebuffers, a folder or two. The limit also caps the
-/// descriptors it can keep in flight in `SCM_RIGHTS` messages, which the kernel counts per user
-/// and checks against the sender's limit; a low limit stops a compromised worker from hoarding
-/// them until the main process's own sends fail with `ETOOMANYREFS`. 128 rather than 64 because
-/// the in-flight count is shared by every process of the user (the desktop's other programs
-/// included), so a lower limit would make a healthy worker's sends fail by chance.
-///
-/// It must stay at 128 or below. Every worker holds a Unix stream pair (Tokio's signal driver),
-/// so it can send descriptors to itself and keep them in flight as long as it lives, and build
-/// reference cycles for the kernel's Unix garbage collector (CVE-2021-0920, CVE-2024-26923).
-/// Seccomp cannot refuse that (Chrome's renderer accepts the same exposure); this limit is what
-/// keeps the in-flight count of all workers together below the limits of the user's other
-/// programs (ARCHITECTURE 10.5). A session kind that holds many connections (SSH tunnels)
-/// raises it with [`Policy::max_open_files`].
-pub const DEFAULT_MAX_OPEN_FILES: u64 = 128;
-
-// The bound above, checked when building: descriptors in flight are not filtered (its rustdoc).
-const _: () = assert!(DEFAULT_MAX_OPEN_FILES <= 128);
+/// The limit on open descriptors unless a policy sets another: 128, what a worker may have that has no
+/// reason for more. Why it is low, what it protects and what a higher one costs is in the crate's
+/// `open_files.rs`; an SSH session's is higher ([`SessionKind`](crate::SessionKind)).
+pub const DEFAULT_MAX_OPEN_FILES: u64 = crate::open_files::USUAL;
 
 /// A folder the confined process may use, by its open directory descriptor.
 #[derive(Debug, Clone, Copy)]
@@ -120,7 +103,7 @@ impl<'fd> Policy<'fd> {
 
     /// Sets the limit on open descriptors (soft and hard `RLIMIT_NOFILE`; default
     /// [`DEFAULT_MAX_OPEN_FILES`]). It must be above every kept descriptor's number. A higher
-    /// limit also lets the process keep more descriptors in flight (see the default's rustdoc).
+    /// limit also lets the process keep more descriptors in flight (see `open_files.rs`).
     #[must_use]
     pub fn max_open_files(mut self, limit: u64) -> Self {
         self.max_open_files = limit;

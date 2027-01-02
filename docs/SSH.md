@@ -948,9 +948,9 @@ plus Solarized, Gruvbox, Nord and Tango. Their values were compared with each pr
 - **Title**: shown in the tab's tooltip and the session header's second line, never in place of the connection's name.
 - **Bell**: once a second, the mark on the tab; a sound only if set.
 
-### 8.6 What `crates/terminal` still needs
+### 8.6 What `crates/terminal` got for it
 
-The crate is being changed by another agent; these come after it, as a part of their own (A6):
+Written as part A6 (2027-01-02), not built:
 
 ```rust
 impl Terminal {
@@ -958,7 +958,7 @@ impl Terminal {
     /// keypad, keeps the scrollback, moves below the last line that holds something and writes `line`, made plain.
     pub fn restart(&mut self, line: &str);
     /// Scrollback and screen as UTF-8 text, wrapped lines joined, with an end after each line. Concealed text as in a copy. Called in pieces until it says 0.
-    pub fn text(&self, from: &mut TextPosition, out: &mut Vec<u8>, most: usize) -> usize;
+    pub fn text(&mut self, from: &mut TextPosition, out: &mut Vec<u8>, most: usize) -> Result<usize, TextChanged>;
     /// The most cells of scrollback from now on, when the connection's terminals share `MAX_SCROLLBACK_CELLS` (7.1). The oldest lines beyond it go, in steps of `feed` as for a resize.
     pub fn set_cell_limit(&mut self, cells: usize);
     /// Whether a change of width is under way: the worker starts the next terminal's only after it.
@@ -966,6 +966,11 @@ impl Terminal {
 }
 pub enum TerminalCommand { /* … */ ClearScrollback }     // last variant; what CSI 3 J does, by the user
 ```
+
+- `text` fails with `TextChanged` when output, a resize, trimming, a clear or a restart came between two pieces, which would give a wrong file: the worker feeds
+  nothing meanwhile, and begins again on the error. With the alternate screen open it gives the primary screen and its scrollback.
+- `restart` drops an open paste (its rest gets `PasteNotStarted`), waiting replies and saved titles. `is_resizing` is about the width only; trimming shows in
+  `output_pending`.
 
 "Save the output…" asks for a place with the file dialog; the main process makes the file and gives it with `SaveOutput`.
 
@@ -1150,7 +1155,7 @@ Once the count is above a program's own limit, that program can send none: brows
 
 | `SessionKind` | Open files | Why |
 | --- | --- | --- |
-| `Ssh`, the end of a way | **384** | 256 connections, 32 of X11, and what a worker has anyway. Workers that were taken over can bring the count to 384, and past it by what one more message holds (253); not 384 each, as the count is the same for all. The usual limit of a program is 1,024, so there is room. Nothing can be read by it |
+| `Ssh`, the end of a way | **384** | 256 connections, 32 of X11, and what a worker has anyway. Workers that were taken over can bring the count to 384, and past it by what one more message holds (253); not 384 each, as the count is the same for all. The usual limit of a program is 1,024, so there is room. Nothing can be read by it. `Lockdown.session` and `WorkerCommand::session` carry the kind; `inspect` checks it on Linux |
 | `SshHop` | 128 | 32 ways (6.1) |
 | `Remote` (RDP, VNC) | 128 | as before |
 

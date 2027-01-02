@@ -5,16 +5,20 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Cursor as GridCursor, Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point, Side as GridSide};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::color::COUNT;
 use alacritty_terminal::term::{Config, Osc52, TermMode};
 use asya_connect_ipc::{BoundedString, BoundedVec};
 use thiserror::Error;
-use vte::ansi::{self, CursorShape as VteCursorShape, Processor, Timeout};
+use vte::ansi::{
+    self, CharsetIndex, CursorShape as VteCursorShape, Handler, NamedMode, NamedPrivateMode,
+    PrivateMode, Processor, TabulationClearMode, Timeout,
+};
 
+use crate::extract::{self, TextChanged, TextPosition};
 use crate::guard::{Guard, GuardEvents, OscFilter};
 use crate::input::{
     KeyModes, PasteEncoder, WheelAction, encode_focus, encode_key, encode_mouse, encode_typed_text,
@@ -23,12 +27,12 @@ use crate::input::{
 use crate::limits::{
     DEFAULT_SCROLLBACK_LINES, EVENT_INTERVAL, FEED_STEP_BYTES, MAX_COLUMNS, MAX_COPY_BYTES,
     MAX_FRAMES_IN_FLIGHT, MAX_HYPERLINK_ID_BYTES, MAX_HYPERLINK_URI_BYTES, MAX_OSC_BYTES,
-    MAX_PENDING_REPLY_BYTES, MAX_ROWS, MAX_SCROLL_LINES, MAX_SCROLLBACK_CELLS,
-    MAX_SCROLLBACK_LINES, MAX_SURFACE_PIXELS, MAX_TEXT_CHUNK_BYTES, MAX_TITLE_BYTES,
-    RESIZE_NOW_CELLS,
+    MAX_PENDING_REPLY_BYTES, MAX_RESTART_LINE_BYTES, MAX_ROWS, MAX_SCROLL_LINES,
+    MAX_SCROLLBACK_CELLS, MAX_SCROLLBACK_LINES, MAX_SURFACE_PIXELS, MAX_TEXT_CHUNK_BYTES,
+    MAX_TITLE_BYTES, RESIZE_NOW_CELLS,
 };
 use crate::palette::Palette;
-use crate::scrollback::{Resizing, history_lines};
+use crate::scrollback::{self, Resizing, Scrollback, on_primary};
 use crate::search::{self, ActiveSearch, Step};
 use crate::snapshot::{Chunker, encode_row, hides_text, table_color};
 use crate::text::plain;
@@ -50,6 +54,10 @@ pub const DEFAULT_SEARCH_BUDGET: Duration = Duration::from_millis(100);
 /// after the last frame however often they end and begin again: `vte`'s and Alacritty's
 /// timeout for one update.
 const SYNC_HOLD: Duration = Duration::from_millis(150);
+
+/// The columns from one tab stop to the next in a new terminal (`INITIAL_TABSTOPS` of
+/// `alacritty_terminal`).
+const TAB_STOPS: usize = 8;
 
 /// Bytes `vte`'s processor reserves for synchronised updates whether they are used or not
 /// (`SYNC_BUFFER_SIZE` in `vte` 0.15.0's `ansi.rs`); counted in [`memory_estimate`].
@@ -281,7 +289,7 @@ pub fn memory_estimate(size: GridSize, scrollback_lines: u32) -> MemoryEstimate 
         64 + 16 * 4 + 32 + 64 + MAX_HYPERLINK_URI_BYTES as u64 + MAX_HYPERLINK_ID_BYTES as u64;
     let columns = u64::from(size.columns);
     let rows = u64::from(size.rows);
-    let history = history_lines(scrollback_lines, usize::from(size.columns)) as u64;
+    let history = Scrollback::of(scrollback_lines).lines_at(usize::from(size.columns)) as u64;
     let lines = rows + history;
     // The alternate screen's buffers grow as the others do, and nothing makes them smaller again.
     let alternate = rows * 2 * u64::from(MAX_COLUMNS) * CELL;
@@ -322,8 +330,8 @@ pub struct Terminal {
     cell_width: u16,
     cell_height: u16,
     search_budget: Duration,
-    /// The scrollback it was configured with, in lines.
-    scrollback_lines: u32,
+    /// The scrollback it may keep.
+    scrollback: Scrollback,
     /// The scrollback limit `Term` has at this width.
     max_history: usize,
     scratch: Vec<u8>,
@@ -337,6 +345,11 @@ pub struct Terminal {
     resizes: u64,
     /// A change of size that is not finished.
     resizing: Option<Resizing>,
+    /// The scrollback may still have more lines than [`Terminal::set_cell_limit`] said.
+    is_trimming: bool,
+    /// Raised with everything that may move or change text, which ends a text that is being read in
+    /// pieces ([`Terminal::text`]).
+    version: u64,
     /// A synchronised update (mode 2026) is open: frames wait for its end, at most until
     /// [`SYNC_HOLD`] after `held_since`.
     sync: bool,
@@ -362,8 +375,9 @@ impl Terminal {
     /// A terminal with an empty screen.
     pub fn new(config: TerminalConfig) -> Self {
         let size = GridSize::clamped(config.size.columns, config.size.rows);
+        let scrollback = Scrollback::of(config.scrollback_lines);
         let term_config = Config {
-            scrolling_history: history_lines(config.scrollback_lines, usize::from(size.columns)),
+            scrolling_history: scrollback.lines_at(usize::from(size.columns)),
             // Not announced: this crate does not encode keys for it (`crate::input`).
             kitty_keyboard: false,
             osc52: Osc52::Disabled,
@@ -392,7 +406,7 @@ impl Terminal {
             cell_width,
             cell_height,
             search_budget: config.search_budget,
-            scrollback_lines: config.scrollback_lines,
+            scrollback,
             max_history,
             scratch: Vec::with_capacity(FEED_STEP_BYTES + MAX_OSC_BYTES + 1),
             replies: Vec::new(),
@@ -403,6 +417,8 @@ impl Terminal {
             dirty: true,
             resizes: 0,
             resizing: None,
+            is_trimming: false,
+            version: 0,
             sync: false,
             held_since: None,
         }
@@ -477,13 +493,18 @@ impl Terminal {
     ///
     /// A change of size that is not finished comes before any output, as the output may have been
     /// written for the new size. One step of it goes over the whole scrollback, whatever the
-    /// deadline is ([`crate::limits::MAX_SCROLLBACK_CELLS`]).
+    /// deadline is ([`crate::limits::MAX_SCROLLBACK_CELLS`]). So do the lines that
+    /// [`Terminal::set_cell_limit`] has still to let go of.
     pub fn feed(&mut self, bytes: &[u8], deadline: Instant) -> usize {
         if bytes.is_empty() && !self.output_pending() {
             return 0;
         }
-        while self.resizing.is_some() {
-            self.resize_step();
+        while self.resizing.is_some() || self.is_trimming {
+            if self.resizing.is_some() {
+                self.resize_step();
+            } else {
+                self.trim_step();
+            }
             if Instant::now() >= deadline {
                 return 0;
             }
@@ -492,6 +513,7 @@ impl Terminal {
             return 0;
         }
         let before = self.term.grid().display_offset();
+        self.version += 1;
         let mut taken = 0;
         while taken < bytes.len() || self.output_pending() {
             let step = &bytes[taken..bytes.len().min(taken + FEED_STEP_BYTES)];
@@ -548,10 +570,253 @@ impl Terminal {
     }
 
     /// Whether work is left from before: a repeat (`CSI n b`) too large for one step still has
-    /// characters to print, or a change of size is not finished. The screen is not complete until
+    /// characters to print, a change of size is not finished, or the scrollback has still more lines
+    /// than it may ([`Terminal::set_cell_limit`]). The screen is not complete until
     /// [`Terminal::feed`] ran again, with the next bytes or none.
     pub fn output_pending(&self) -> bool {
-        self.resizing.is_some() || self.filter.repeat_pending()
+        self.resizing.is_some() || self.is_trimming || self.filter.repeat_pending()
+    }
+
+    /// Whether a change of width is under way, which takes three times the memory of the terminal's
+    /// cells for a moment ([`MemoryEstimate::resizing`]). Of the terminals of a connection one at a
+    /// time may: the worker begins with the next one's after this is over.
+    pub fn is_resizing(&self) -> bool {
+        self.resizing.is_some()
+    }
+
+    /// Sets the most cells of scrollback from now on, for terminals that share
+    /// [`MAX_SCROLLBACK_CELLS`], which is also the most there may be. The lines it was configured with
+    /// stay the limit in lines.
+    ///
+    /// Of a smaller limit the oldest lines beyond it go, at most [`RESIZE_NOW_CELLS`] cells of them
+    /// here and the rest in steps of [`Terminal::feed`]; [`Terminal::output_pending`] says whether there
+    /// are some. With a greater one the scrollback grows again with the next output; what is gone stays
+    /// gone.
+    pub fn set_cell_limit(&mut self, cells: usize) {
+        let scrollback = self.scrollback.with_cells(cells);
+        if scrollback == self.scrollback {
+            return;
+        }
+        self.scrollback = scrollback;
+        self.is_trimming = true;
+        // The steps of a change of size look at the new limit themselves.
+        if self.resizing.is_none() {
+            self.trim_step();
+        }
+    }
+
+    /// Lets go of some lines beyond what the scrollback may keep ([`Terminal::set_cell_limit`]).
+    fn trim_step(&mut self) {
+        let is_done = self.change_history(|term, scrollback| {
+            scrollback::trim(term, scrollback, RESIZE_NOW_CELLS)
+        });
+        if is_done {
+            self.is_trimming = false;
+            self.max_history = self.scrollback.lines_at(self.term.columns());
+        }
+    }
+
+    /// Forgets the scrollback, as the user asked. What `CSI 3 J` does, but while the alternate screen
+    /// is open too, when that does nothing: the user means the lines they scrolled through before.
+    fn clear_scrollback(&mut self) {
+        self.change_history(|term, _| scrollback::clear(term));
+    }
+
+    /// Does `work`, which takes lines off the top of the scrollback and nothing else, and lets go of
+    /// a selection and a focused match that were on them.
+    fn change_history<R>(&mut self, work: impl FnOnce(&mut Term<Listener>, Scrollback) -> R) -> R {
+        // Reaching the primary screen ends the selection on the alternate one, which has no
+        // scrollback.
+        let selection = self.term.selection.take();
+        let result = work(&mut self.term, self.scrollback);
+        let top = self.term.topmost_line();
+        self.term.selection = selection.filter(|selection| !selection.intersects_range(..top));
+        if let Some(search) = self.search.as_mut()
+            && search
+                .focused
+                .as_ref()
+                .is_some_and(|m| m.start().line < top)
+        {
+            search.focused = None;
+        }
+        self.version += 1;
+        self.dirty = true;
+        result
+    }
+
+    /// Makes the terminal ready for a new shell after a lost connection, and writes `line` between the
+    /// two.
+    ///
+    /// Of what the old shell set up nothing is left, as in a new terminal: an unfinished sequence, the
+    /// alternate screen, every mode, the margins, the tab stops, the character sets, the colours, the
+    /// look of the cursor, the title with those saved, and the cursors saved. Answers to the old
+    /// server's questions that wait for [`Terminal::take_replies`] are dropped, and so is an open paste:
+    /// its rest is refused ([`TerminalError::PasteNotStarted`]) and never gets to the new shell.
+    ///
+    /// The scrollback and the screen stay, and so do the size, a change of it that is under way, the view
+    /// and the window's colours. `line` comes below the last line that holds something, in plain
+    /// characters ([`crate::text::plain`], [`MAX_RESTART_LINE_BYTES`] at most), and the new shell begins on
+    /// the line after it.
+    pub fn restart(&mut self, line: &str) {
+        let size = self.size();
+        let (columns, rows) = (usize::from(size.columns), usize::from(size.rows));
+        self.processor = Processor::new();
+        self.filter = OscFilter::new(MAX_OSC_BYTES);
+        self.filter.set_screen(columns, rows);
+        self.guard_events = GuardEvents::default();
+        self.sync = false;
+        self.held_since = None;
+        self.paste = PasteEncoder::default();
+
+        // The alternate screen is not cleared when it is left but when it is entered, and keeps the
+        // cursor saved on it. So it is entered first, if it is not open.
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.term.swap_alt();
+        }
+        self.term.grid_mut().saved_cursor = GridCursor::default();
+        self.term.swap_alt();
+
+        self.reset_modes();
+        // Refused if it is not at least two lines, and cut to the screen.
+        self.term.set_scrolling_region(1, Some(rows.max(2)));
+        self.term.set_active_charset(CharsetIndex::G0);
+        self.term.set_cursor_style(None);
+        for index in 0..COUNT {
+            self.term.reset_color(index);
+        }
+        self.term.clear_tabs(TabulationClearMode::All);
+        for column in (0..columns).step_by(TAB_STOPS) {
+            self.term.grid_mut().cursor.point.column = Column(column);
+            self.term.set_horizontal_tabstop();
+        }
+        self.forget_titles();
+
+        self.to_first_empty_line();
+        let mut guard = Guard {
+            term: &mut self.term,
+            events: &mut self.guard_events,
+        };
+        let line = plain(line, MAX_RESTART_LINE_BYTES);
+        if !line.is_empty() {
+            for character in line.chars() {
+                guard.input(character);
+            }
+            guard.carriage_return();
+            guard.linefeed();
+        }
+        self.keep_view_in_history();
+
+        // What the old server asked, and what the steps above said.
+        {
+            let mut pending = self.listener.lock();
+            pending.replies.clear();
+            pending.reply_bytes = 0;
+            pending.dropped_replies = 0;
+            pending.bell = false;
+        }
+        self.replies.clear();
+        self.dropped_replies = 0;
+        self.term.selection = None;
+        if let Some(search) = self.search.as_mut() {
+            search.focused = None;
+        }
+        self.version += 1;
+        self.dirty = true;
+    }
+
+    /// Gives every mode the value it has in a new terminal. `Term` has no way to set them at once but
+    /// its reset, which clears the scrollback too.
+    fn reset_modes(&mut self) {
+        for mode in [
+            NamedPrivateMode::CursorKeys,
+            NamedPrivateMode::Origin,
+            NamedPrivateMode::ReportMouseClicks,
+            NamedPrivateMode::ReportCellMouseMotion,
+            NamedPrivateMode::ReportAllMouseMotion,
+            NamedPrivateMode::ReportFocusInOut,
+            NamedPrivateMode::Utf8Mouse,
+            NamedPrivateMode::SgrMouse,
+            NamedPrivateMode::BracketedPaste,
+        ] {
+            self.term.unset_private_mode(PrivateMode::Named(mode));
+        }
+        for mode in [
+            NamedPrivateMode::ShowCursor,
+            NamedPrivateMode::LineWrap,
+            NamedPrivateMode::AlternateScroll,
+            NamedPrivateMode::UrgencyHints,
+        ] {
+            self.term.set_private_mode(PrivateMode::Named(mode));
+        }
+        for mode in [NamedMode::Insert, NamedMode::LineFeedNewLine] {
+            self.term.unset_mode(ansi::Mode::Named(mode));
+        }
+        self.term.unset_keypad_application_mode();
+    }
+
+    /// Empties the stack of saved titles and takes the title away. `Term` tells of a title it took from
+    /// the stack, so the first time it does not the stack is empty.
+    fn forget_titles(&mut self) {
+        loop {
+            self.listener.lock().title = None;
+            self.term.pop_title();
+            if self.listener.lock().title.is_none() {
+                break;
+            }
+        }
+        self.term.set_title(None);
+    }
+
+    /// Puts the cursor, with nothing set and nothing saved, below the last line of the screen that
+    /// holds something.
+    fn to_first_empty_line(&mut self) {
+        let grid = self.term.grid_mut();
+        let rows = grid.screen_lines() as i32;
+        let last = (0..rows)
+            .rev()
+            .find(|line| grid[Line(*line)].line_length() > Column(0));
+        grid.saved_cursor = GridCursor::default();
+        grid.cursor = GridCursor::default();
+        grid.cursor.point.line = Line(last.unwrap_or(0));
+        if last.is_some() {
+            self.term.linefeed();
+        }
+        // The line above may have gone on in this one.
+        let grid = self.term.grid_mut();
+        let above = grid.cursor.point.line - 1i32;
+        if above >= grid.topmost_line() {
+            let end = grid.last_column();
+            grid[above][end]
+                .flags
+                .remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+        }
+    }
+
+    /// Appends the next piece of the terminal's whole text to `out`, `most` bytes of it at most (and
+    /// never less than a character), and returns how many it was: 0 after the last one.
+    ///
+    /// It is the scrollback and the screen in UTF-8, oldest line first, with an end (`\n`) after each line;
+    /// lines that were wrapped are whole again. Empty lines at the end are left out. Concealed text is in
+    /// it as it is in a copy. While a program has the alternate screen open, it is the primary one with the
+    /// scrollback all the same: the picture of an editor is no output to keep.
+    ///
+    /// The pieces fit together only if nothing moves between them, so the worker feeds no output
+    /// meanwhile. If something did ([`Terminal::feed`], a change of size, a cleared scrollback), the next
+    /// piece is an error, and a new [`TextPosition`] begins again.
+    pub fn text(
+        &mut self,
+        from: &mut TextPosition,
+        out: &mut Vec<u8>,
+        most: usize,
+    ) -> Result<usize, TextChanged> {
+        // Reaching the primary screen ends the selection on the alternate one.
+        let selection = self.term.selection.take();
+        let version = self.version;
+        let result = on_primary(&mut self.term, |term| {
+            extract::piece(term, version, from, out, most)
+        });
+        self.term.selection = selection;
+        result
     }
 
     /// Opens or closes a synchronised update, as the last step asked. The hold is counted from
@@ -747,6 +1012,7 @@ impl Terminal {
             }
             TerminalCommand::SetPalette(palette) => self.set_palette(palette),
             TerminalCommand::FrameShown(frame) => self.frame_shown(frame),
+            TerminalCommand::ClearScrollback => self.clear_scrollback(),
         }
         Ok(())
     }
@@ -792,7 +1058,7 @@ impl Terminal {
         self.resizing = Some(Resizing::to(columns, rows));
         let mut cells = 0;
         while let Some(resizing) = self.resizing {
-            cells += resizing.next_cells(&mut self.term, self.scrollback_lines);
+            cells += resizing.next_cells(&mut self.term, self.scrollback);
             if cells > RESIZE_NOW_CELLS {
                 self.term.selection = None;
                 return;
@@ -808,13 +1074,13 @@ impl Terminal {
         };
         if !resizing.is_done(&self.term) {
             let before = self.size();
-            resizing.step(&mut self.term, self.scrollback_lines);
+            resizing.step(&mut self.term, self.scrollback);
             let size = self.size();
             if size != before {
                 // Only then, as this also ends the scroll region, which `Term` did too.
                 self.filter
                     .set_screen(usize::from(size.columns), usize::from(size.rows));
-                self.max_history = history_lines(self.scrollback_lines, usize::from(size.columns));
+                self.max_history = self.scrollback.lines_at(usize::from(size.columns));
                 // Reflow moves text: the focused match no longer marks the same cells.
                 if let Some(search) = self.search.as_mut() {
                     search.focused = None;
@@ -824,6 +1090,7 @@ impl Terminal {
         if !resizing.is_done(&self.term) {
             self.resizing = Some(resizing);
         }
+        self.version += 1;
         self.dirty = true;
     }
 
@@ -956,7 +1223,8 @@ impl Terminal {
             out.push(TerminalOutput::CopyRefused(CopyRefusal::TooLarge { bytes }));
             return;
         }
-        let text = self.term.selection_to_string().unwrap_or_default();
+        let kind = self.term.selection.as_ref().map(|selection| selection.ty);
+        let text = extract::selection(&self.term, &range, kind.unwrap_or(SelectionType::Simple));
         let mut rest = text.as_str();
         loop {
             let mut cut = rest.len().min(MAX_TEXT_CHUNK_BYTES);
@@ -1325,6 +1593,12 @@ impl Terminal {
         self.sent.frame = frame;
         self.sent.end = Some(end.clone());
         out.push(TerminalOutput::Frame(end));
+    }
+
+    /// How many lines of scrollback the screen in use has now (the alternate one has none), for tests
+    /// and diagnostics. The window hears of it in every frame ([`Viewport::history`]).
+    pub fn history_lines(&self) -> usize {
+        self.term.grid().history_size()
     }
 
     /// The text of a viewport row, wide characters once, for tests and diagnostics.

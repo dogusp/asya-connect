@@ -126,6 +126,8 @@ pub(crate) fn lock_in(
         channel,
         folders,
         allow_reduced: invocation.allow_reduced_isolation,
+        // No session knows its kind yet; SSH brings it in the start line (docs/SSH.md 10.1).
+        session: asya_connect_sandbox::SessionKind::default(),
     })?;
     Ok(report::to_ipc(&facts))
 }

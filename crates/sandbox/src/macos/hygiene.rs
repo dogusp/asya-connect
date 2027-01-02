@@ -9,18 +9,43 @@ use std::io;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use super::raw;
-use crate::ProcessError;
-
-/// The limit on open descriptors, as on Linux.
-const MAX_OPEN_FILES: u64 = 128;
+use crate::{ProcessError, open_files};
 
 /// See [`hygiene`](crate::hygiene).
 pub(crate) fn hygiene() -> Result<(), ProcessError> {
     let step = |step| move |source: io::Error| ProcessError::Hygiene { step, source };
     limit(Resource::Core, 0).map_err(step("turning core files off"))?;
-    limit(Resource::Nofile, MAX_OPEN_FILES).map_err(step("limiting open files"))?;
+    // What this process will be is not known yet, and a hard limit cannot be raised again. So this is
+    // the highest one that any may have, and `lock` lowers it to its own before it reads anything that a
+    // server wrote. Where the user lets programs have fewer, it is theirs.
+    let hard = getrlimit(Resource::Nofile).maximum;
+    limit(Resource::Nofile, before_the_lock(hard)).map_err(step("limiting open files"))?;
     raw::deny_attach().map_err(step("refusing debuggers"))?;
     raw::exit_on_crash().map_err(step("handling crashes"))
+}
+
+/// The limit on open files until the lock.
+fn before_the_lock(hard: Option<u64>) -> u64 {
+    hard.map_or(open_files::MOST, |hard| hard.min(open_files::MOST))
+}
+
+/// Limits this process to `most` open files for good. An error if the user lets programs have fewer.
+pub(super) fn limit_open_files(most: u64) -> io::Result<()> {
+    limit(
+        Resource::Nofile,
+        enough(most, getrlimit(Resource::Nofile).maximum)?,
+    )
+}
+
+/// `most`, if the hard limit that is there lets a program have as many.
+fn enough(most: u64, hard: Option<u64>) -> io::Result<u64> {
+    match hard {
+        Some(hard) if hard < most => Err(io::Error::other(format!(
+            "programs may have {hard} open files here (`ulimit -n`), and this one needs {most}; set a \
+             higher limit, or none"
+        ))),
+        _ => Ok(most),
+    }
 }
 
 /// How closely the size of the address space is found.
@@ -144,6 +169,22 @@ mod tests {
             let found = smallest(TOP, |limit| limit >= size).unwrap();
             prop_assert!(found >= size && found - size <= STEP);
         }
+    }
+
+    #[test]
+    fn open_files_are_limited_to_the_most_first_and_then_to_the_kind() {
+        assert_eq!(before_the_lock(None), 384);
+        assert_eq!(before_the_lock(Some(10_240)), 384);
+        assert_eq!(before_the_lock(Some(256)), 256);
+        assert_eq!(enough(128, Some(384)).unwrap(), 128);
+        assert_eq!(enough(384, Some(384)).unwrap(), 384);
+        assert_eq!(enough(384, None).unwrap(), 384);
+        // An SSH session with fewer would fail in the middle of its work.
+        let error = enough(384, Some(256)).unwrap_err().to_string();
+        assert!(
+            error.contains("have 256") && error.contains("needs 384"),
+            "{error}"
+        );
     }
 
     #[test]

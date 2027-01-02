@@ -7,6 +7,15 @@ use super::hygiene::status_size;
 use super::raw;
 use crate::InspectError;
 
+/// What a worker may have at most once it is locked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Allowed {
+    /// How many bytes of memory it may take after the lock.
+    pub(crate) room: u64,
+    /// How many files it may have open.
+    pub(crate) open_files: u64,
+}
+
 /// What contradicts a confined worker with the number `pid` and the pidfd `pidfd`.
 ///
 /// `/proc/<pid>/status` names a process by number, and a number is reused once its process is
@@ -18,8 +27,12 @@ use crate::InspectError;
 /// collected process refuses with `ESRCH`): it was not collected before the reads, so the number
 /// was still its own. The pidfd's own `Pid:` (`/proc/self/fdinfo`) must name the same number.
 ///
-/// `room` is how many bytes of memory it may take after the lock, as its role says.
-pub(crate) fn inspect(pid: u32, pidfd: BorrowedFd<'_>, room: u64) -> Result<(), InspectError> {
+/// `allowed` is what its role and its kind of session say.
+pub(crate) fn inspect(
+    pid: u32,
+    pidfd: BorrowedFd<'_>,
+    allowed: Allowed,
+) -> Result<(), InspectError> {
     let no_answer = |what| move |source: io::Error| InspectError::NoAnswer { what, source };
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|source| {
         if source.kind() == io::ErrorKind::NotFound {
@@ -51,7 +64,7 @@ pub(crate) fn inspect(pid: u32, pidfd: BorrowedFd<'_>, room: u64) -> Result<(), 
     }
     let own = std::fs::read_to_string("/proc/self/status")
         .map_err(no_answer("reading the main process's status"))?;
-    match mismatch(&status, &limits, &own, room) {
+    match mismatch(&status, &limits, &own, allowed) {
         Some(what) => Err(InspectError::NotLocked { what }),
         None => Ok(()),
     }
@@ -68,8 +81,9 @@ fn proc_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// What in a worker's `/proc/<pid>/status` and `limits` contradicts a confined worker, if anything:
 /// it must be under a seccomp filter of its own (mode 2), unable to gain privileges, not traced,
-/// and limited in its memory to what it had and `room` more. `own` is the main process's status.
-fn mismatch(status: &str, limits: &str, own: &str, room: u64) -> Option<&'static str> {
+/// and limited in its memory to what it had and the room more, and in its open files. `own` is the main
+/// process's status.
+fn mismatch(status: &str, limits: &str, own: &str, allowed: Allowed) -> Option<&'static str> {
     let field = |key: &str| proc_field(status, key);
     if field("Seccomp") != Some("2") {
         Some("no seccomp filter")
@@ -80,12 +94,16 @@ fn mismatch(status: &str, limits: &str, own: &str, room: u64) -> Option<&'static
     } else if field("TracerPid") != Some("0") {
         Some("it is being traced")
     } else {
-        match memory_limit(limits) {
-            None => Some("its memory is not limited"),
-            Some(limit) if !fits_role(limit, status, room) => {
+        match (limit_on(limits, MEMORY), limit_on(limits, OPEN_FILES)) {
+            (None, _) => Some("its memory is not limited"),
+            (Some(limit), _) if !fits_role(limit, status, allowed.room) => {
                 Some("its memory may grow beyond what its role may take")
             }
-            Some(_) => None,
+            (_, None) => Some("its open files are not limited"),
+            (_, Some(limit)) if limit > allowed.open_files => {
+                Some("it may open more files than its kind of session may")
+            }
+            _ => None,
         }
     }
 }
@@ -104,11 +122,13 @@ fn has_own_filter(status: &str, own: &str) -> bool {
     }
 }
 
-/// The higher one of the soft and the hard limit on the address space, if both are numbers.
-fn memory_limit(limits: &str) -> Option<u64> {
-    let line = limits
-        .lines()
-        .find_map(|line| line.strip_prefix("Max address space"))?;
+/// The names of two limits in `/proc/<pid>/limits`.
+const MEMORY: &str = "Max address space";
+const OPEN_FILES: &str = "Max open files";
+
+/// The higher one of the soft and the hard limit of this name, if both are numbers.
+fn limit_on(limits: &str, name: &str) -> Option<u64> {
+    let line = limits.lines().find_map(|line| line.strip_prefix(name))?;
     let mut numbers = line.split_whitespace().map(|limit| limit.parse::<u64>());
     let soft = numbers.next()?.ok()?;
     let hard = numbers.next()?.ok()?;
@@ -125,17 +145,22 @@ fn fits_role(limit: u64, status: &str, room: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LockRole;
+    use crate::{LockRole, SessionKind};
 
     const FREE: &str = "Seccomp:\t0\nSeccomp_filters:\t0\n";
     /// What the worker may take, and a limit as it sets it: 500,000,000 bytes of its own and the room.
     const ROOM: u64 = 4_000_000_000;
+    const ALLOWED: Allowed = Allowed {
+        room: ROOM,
+        open_files: 128,
+    };
     const PEAK: &str = "VmPeak:\t  488282 kB\n";
     const LIMITED: &str = "Limit                     Soft Limit           Hard Limit           Units     \n\
+         Max open files            128                  128                  files     \n\
          Max address space         4499998720           4499998720           bytes     \n";
 
     fn mismatch(status: &str, limits: &str, own: &str) -> Option<&'static str> {
-        super::mismatch(status, limits, own, ROOM)
+        super::mismatch(status, limits, own, ALLOWED)
     }
 
     #[test]
@@ -201,7 +226,9 @@ mod tests {
     }
 
     #[test]
-    fn both_limits_on_memory_must_be_numbers() {
+    fn both_limits_must_be_numbers() {
+        let memory_limit = |limits: &str| limit_on(limits, MEMORY);
+        assert_eq!(limit_on(LIMITED, OPEN_FILES), Some(128));
         assert_eq!(memory_limit(LIMITED), Some(4_499_998_720));
         for limits in ["unlimited unlimited", "5 unlimited", "unlimited 5", "5", ""] {
             let line = format!("Max address space         {limits}");
@@ -212,10 +239,11 @@ mod tests {
         assert_eq!(memory_limit("Max address space 9 5 bytes"), Some(9));
         // As the kernel writes it for this process, whatever its limits are.
         let own = std::fs::read_to_string("/proc/self/limits").unwrap();
-        assert!(
-            own.lines()
-                .any(|line| line.starts_with("Max address space"))
-        );
+        for name in [MEMORY, OPEN_FILES] {
+            assert!(own.lines().any(|line| line.starts_with(name)), "{name}");
+        }
+        let files = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        assert_eq!(limit_on(&own, OPEN_FILES), files.maximum);
     }
 
     #[test]
@@ -224,8 +252,8 @@ mod tests {
             format!("{peak}TracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n")
         };
         let asked = |limit: u64, room: u64| {
-            let limits = format!("Max address space {limit} {limit} bytes");
-            super::mismatch(&confined(PEAK), &limits, FREE, room)
+            let limits = format!("Max open files 128 128\nMax address space {limit} {limit} bytes");
+            super::mismatch(&confined(PEAK), &limits, FREE, Allowed { room, ..ALLOWED })
         };
         let too_high = Some("its memory may grow beyond what its role may take");
         let size = 488_282 * 1024;
@@ -243,13 +271,48 @@ mod tests {
         assert_eq!(asked(size + session, helper), too_high);
         // Without its size nothing can be said for it.
         for peak in ["", "VmPeak:\tmany kB\n", "VmPeak:\t488282\n"] {
-            let found = super::mismatch(&confined(peak), LIMITED, FREE, ROOM);
+            let found = super::mismatch(&confined(peak), LIMITED, FREE, ALLOWED);
             assert_eq!(found, too_high, "{peak:?}");
         }
         // The kernel writes it for this process as it is read here.
         let own = std::fs::read_to_string("/proc/self/status").unwrap();
         assert!(status_size(&own, "VmPeak") >= status_size(&own, "VmSize"));
         assert!(status_size(&own, "VmSize") > Some(0));
+    }
+
+    #[test]
+    fn the_limit_on_open_files_is_the_one_of_the_kind() {
+        let status =
+            format!("{PEAK}TracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n");
+        let asked = |soft: &str, hard: &str, session: SessionKind| {
+            let limits = LIMITED.replace("128                  128", &format!("{soft}    {hard}"));
+            let allowed = Allowed {
+                open_files: session.open_files(),
+                ..ALLOWED
+            };
+            super::mismatch(&status, &limits, FREE, allowed)
+        };
+        let too_many = Some("it may open more files than its kind of session may");
+        for session in [SessionKind::SshHop, SessionKind::Remote] {
+            assert_eq!(asked("128", "128", session), None);
+            // Fewer is no harm.
+            assert_eq!(asked("32", "32", session), None);
+            assert_eq!(asked("129", "129", session), too_many);
+            // Locked in as the kind that may have more.
+            assert_eq!(asked("384", "384", session), too_many);
+            // It could raise the soft one again.
+            assert_eq!(asked("128", "524288", session), too_many);
+        }
+        assert_eq!(asked("384", "384", SessionKind::Ssh), None);
+        assert_eq!(asked("385", "385", SessionKind::Ssh), too_many);
+        let none = Some("its open files are not limited");
+        assert_eq!(asked("128", "unlimited", SessionKind::Ssh), none);
+        let without: String = LIMITED
+            .lines()
+            .filter(|line| !line.starts_with(OPEN_FILES))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(super::mismatch(&status, &without, FREE, ALLOWED), none);
     }
 
     #[test]

@@ -48,8 +48,9 @@ pub enum ProgramError {
         mode: u32,
     },
 
-    /// macOS: the program or one of its folders can be changed by somebody else in a way that its
-    /// owner and its mode do not show, such as an access list.
+    /// The program or one of its folders can be changed by somebody else in a way that its owner and
+    /// its mode do not show: an access list (macOS), or a file system that another user mounted in a
+    /// folder everybody may write (Linux). Or it was exchanged while it was being checked.
     #[error("{} {why}", .path.display())]
     Unsafe {
         /// The file or folder.
@@ -100,6 +101,8 @@ pub enum InspectError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SpawnStage {
+    /// Giving every signal its default meaning again.
+    Signals,
     /// Starting a new session (`setsid`).
     NewSession,
     /// Changing to the root directory.
@@ -117,6 +120,7 @@ pub enum SpawnStage {
 impl std::fmt::Display for SpawnStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Signals => "resetting the signals",
             Self::NewSession => "starting a new session",
             Self::ChangeDirectory => "changing to the root directory",
             Self::FileDescriptors => "placing the file descriptors",
@@ -163,7 +167,7 @@ pub enum SpawnError {
         source: io::Error,
     },
 
-    /// The system did not make the process (`clone3`, `posix_spawn`, `CreateProcessAsUserW`).
+    /// The system did not make the process (`clone3` or `clone`, `posix_spawn`, `CreateProcessAsUserW`).
     #[error("could not create the worker process")]
     Create(#[source] io::Error),
 

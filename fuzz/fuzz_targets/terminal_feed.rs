@@ -17,7 +17,7 @@ use asya_connect_terminal::wire::{
     RowsChunk, ScrollRequest, SearchCommand, SearchQuery, SelectionCommand, SelectionKind, Side,
     TerminalCommand, TerminalOutput, TerminalSession, TerminalSize,
 };
-use asya_connect_terminal::{Outbox, Terminal, TerminalConfig, TerminalError};
+use asya_connect_terminal::{Outbox, Terminal, TerminalConfig, TerminalError, TextPosition};
 use libfuzzer_sys::fuzz_target;
 
 fn size(columns: u8, rows: u8) -> TerminalSize {
@@ -107,11 +107,11 @@ fuzz_target!(|data: &[u8]| {
     let mut session = TerminalSession::new(start);
     while !input.0.is_empty() {
         let op = input.byte();
-        match op % 16 {
+        match op % 20 {
             0..=7 => {
                 let n = usize::from(input.byte()) * 4;
                 let bytes = input.take(n).to_vec();
-                feed(&mut t, &bytes, op % 16 == 7);
+                feed(&mut t, &bytes, op % 20 == 7);
                 assert!(t.take_replies().len() <= MAX_PENDING_REPLY_BYTES);
             }
             8 | 9 => {
@@ -208,6 +208,27 @@ fuzz_target!(|data: &[u8]| {
                         modifiers: Modifiers::default(),
                     }),
                 );
+            }
+            15 => command(&mut session, &mut t, TerminalCommand::ClearScrollback),
+            16 => {
+                let n = usize::from(input.byte() % 32);
+                let line = String::from_utf8_lossy(input.take(n)).into_owned();
+                t.restart(&line);
+                // The modes of a new terminal, whatever was set.
+                let modes = t.modes();
+                assert!(!modes.alt_screen && !modes.bracketed_paste && !modes.focus_reporting);
+            }
+            17 => t.set_cell_limit(usize::from(input.byte()) * 64),
+            18 => {
+                let most = usize::from(input.byte());
+                let (mut from, mut text) = (TextPosition::default(), Vec::new());
+                while t
+                    .text(&mut from, &mut text, most)
+                    .expect("nothing changed between the pieces")
+                    > 0
+                {}
+                assert!(text.is_empty() || text.ends_with(b"\n"));
+                assert!(std::str::from_utf8(&text).is_ok());
             }
             _ => {
                 let n = usize::from(input.byte());

@@ -56,6 +56,12 @@ mod error;
 mod facts;
 mod handle;
 mod memory;
+// On Windows nothing limits it; what may be open is the same rule everywhere.
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "Windows has no limit on open handles")
+)]
+mod open_files;
 mod starting;
 mod support;
 
@@ -169,11 +175,28 @@ pub enum LockRole {
     Import,
 }
 
+/// What kind of session a session is, which decides how many files it may have open
+/// ([`SessionKind::open_files`]; docs/SSH.md 10.1) and nothing else of its lock. Without a word it is the
+/// one that may have fewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SessionKind {
+    /// SSH to the server itself, at the end of a way: terminals, files, and every connection of its
+    /// tunnels.
+    Ssh,
+    /// SSH to a jump host, one on the way. It carries the connections that lead on and has no tunnels.
+    SshHop,
+    /// A remote screen (RDP, VNC).
+    #[default]
+    Remote,
+}
+
 /// What [`lock`] needs to know.
 #[derive(Debug)]
 pub struct Lockdown<'a> {
     /// What this process is.
     pub role: LockRole,
+    /// What kind of session it is. Looked at if it is one.
+    pub session: SessionKind,
     /// The channel to the main process: the one thing that stays open besides standard input,
     /// output and error and the folders.
     pub channel: BorrowedRaw<'a>,
@@ -203,7 +226,8 @@ pub fn hygiene() -> Result<(), ProcessError> {
 ///
 /// What it promises on every system: no file can be opened outside `folders`, no connection made
 /// and none accepted beyond the sockets that are handed over later, no program started, no other
-/// process touched, and no more memory taken than the role allows ([`LockRole::memory`]).
+/// process touched, and no more memory taken than the role allows ([`LockRole::memory`]). On Linux and
+/// macOS no more files are open at a time than the kind of session allows ([`SessionKind::open_files`]).
 /// What is open and not named in `what` is closed on Linux and an error on macOS. What a system does
 /// not promise is in docs/PORT.md section 10.
 ///
@@ -301,6 +325,14 @@ pub struct WorkerCommand {
         )
     )]
     pub(crate) role: LockRole,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "only Linux says how many files a worker may have open"
+        )
+    )]
+    pub(crate) session: SessionKind,
     /// What a test leaves out. Only `without` sets it, which the product does not have.
     #[cfg(windows)]
     pub(crate) without: Option<LockPart>,
@@ -315,6 +347,7 @@ impl WorkerCommand {
             channel: None,
             folders: Vec::new(),
             role: LockRole::Session,
+            session: SessionKind::default(),
             #[cfg(windows)]
             without: None,
         }
@@ -337,6 +370,15 @@ impl WorkerCommand {
     #[must_use]
     pub fn role(mut self, role: LockRole) -> Self {
         self.role = role;
+        self
+    }
+
+    /// What kind of session the worker will be, if it is one. It must be the one that the worker locks
+    /// itself in with ([`Lockdown::session`]): on Linux [`Worker::inspect`] refuses a worker that may have
+    /// more files open. Without this it is the kind that may have fewer.
+    #[must_use]
+    pub fn session(mut self, kind: SessionKind) -> Self {
+        self.session = kind;
         self
     }
 
@@ -407,9 +449,10 @@ impl Worker {
     ///   The kernel tells no other process about Landlock, and which namespaces a worker is in may
     ///   be read only by who may trace it, which a worker refuses. What is seen is the worker's own
     ///   seccomp filter (more filters than the main process has), `no_new_privs`, that nobody
-    ///   traces it, and that its memory is limited to what its role may take. The filter is
+    ///   traces it, and that its memory and its open files are limited to what its role and its kind
+    ///   of session may have. The filter is
     ///   installed last, so a worker of ours that has it has passed the walls;
-    /// - macOS: the limit on memory, and whether a descriptor was left open;
+    /// - macOS: the limits on memory and on open files, and whether a descriptor was left open;
     /// - Windows: whether what must fail was tried, and what other threads act with.
     pub fn inspect(&self) -> Result<(), InspectError> {
         SystemWorker::inspect(&self.0)

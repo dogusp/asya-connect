@@ -16,7 +16,7 @@ use super::spawn::{Worker, WorkerCommand};
 use super::{hygiene as steps, probe};
 use crate::{
     CHANNEL_NUMBER, FIRST_FOLDER_NUMBER, KernelSupport, LinuxFacts, LockFacts, LockPart, Lockdown,
-    NamespaceFacts, ProcessError, SpawnError, Support, Why,
+    NamespaceFacts, ProcessError, SpawnError, Support, Why, open_files,
 };
 
 /// No link as the last part of a path. Links further up do no harm here: what a worker may use is
@@ -58,7 +58,8 @@ pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<Loc
 fn policy<'a>(what: &'a Lockdown<'_>) -> Policy<'a> {
     let mut policy = Policy::new()
         .keep_fd(what.channel.as_fd())
-        .memory(what.role.memory());
+        .memory(what.role.memory())
+        .max_open_files(what.open_files());
     for folder in what.folders {
         policy = policy.allow_dir(folder.handle.as_fd(), folder.access);
     }
@@ -116,7 +117,9 @@ fn forecast(kernel: KernelSupport) -> Support {
 /// See [`WorkerCommand::spawn`](crate::WorkerCommand::spawn), which checked the numbers.
 pub(crate) fn start(command: crate::WorkerCommand) -> Result<Worker, SpawnError> {
     let mut inner = WorkerCommand::with_program(&command.program);
-    inner.memory(command.role.memory());
+    inner
+        .memory(command.role.memory())
+        .open_files(open_files::of(command.role, command.session));
     for arg in command.args {
         inner.arg(arg);
     }
@@ -133,7 +136,8 @@ mod tests {
     use super::*;
     use crate::linux::SyscallGroup;
     use crate::{
-        DirAccess, GrantedFolder, LockRole, NamespaceFailure, UserNamespaceSupport, walls,
+        DirAccess, GrantedFolder, LockRole, NamespaceFailure, SessionKind, UserNamespaceSupport,
+        walls,
     };
 
     fn lockdown<'a>(
@@ -143,6 +147,7 @@ mod tests {
     ) -> Lockdown<'a> {
         Lockdown {
             role,
+            session: SessionKind::default(),
             channel: channel.as_fd(),
             folders,
             allow_reduced: false,
@@ -159,6 +164,7 @@ mod tests {
             let policy = policy(&what);
             assert!(policy.syscall_groups().is_empty(), "{role:?}");
             assert_eq!(policy.memory, role.memory());
+            assert_eq!(policy.max_open_files, 128, "{role:?}");
             assert_eq!(policy.kept_fds(), {
                 let mut kept = vec![0, 1, 2, channel.as_raw_fd()];
                 kept.sort_unstable();
@@ -181,6 +187,33 @@ mod tests {
             ..lockdown(LockRole::Session, &channel, &[])
         };
         assert_eq!(policy(&allowed).reduced, crate::ReducedIsolation::Allow);
+    }
+
+    #[test]
+    fn a_kind_of_session_changes_its_open_files_and_nothing_else() {
+        let channel = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let of = |role, session| Lockdown {
+            session,
+            ..lockdown(role, &channel, &[])
+        };
+        let usual = of(LockRole::Session, SessionKind::Remote);
+        for (role, session, files) in [
+            (LockRole::Session, SessionKind::Ssh, 384),
+            (LockRole::Session, SessionKind::SshHop, 128),
+            (LockRole::Session, SessionKind::Remote, 128),
+            (LockRole::VaultClient, SessionKind::Ssh, 128),
+            (LockRole::Import, SessionKind::Ssh, 128),
+        ] {
+            let what = of(role, session);
+            let policy = policy(&what);
+            assert_eq!(policy.max_open_files, files, "{role:?} {session:?}");
+            assert_eq!(policy.memory, role.memory());
+            assert_eq!(
+                policy.syscall_groups(),
+                super::policy(&usual).syscall_groups()
+            );
+            assert!(policy.landlock && policy.seccomp && policy.namespaces && !policy.dumpable);
+        }
     }
 
     #[test]

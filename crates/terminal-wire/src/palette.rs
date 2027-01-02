@@ -1,21 +1,21 @@
 //! Terminal colours: the default foreground and background from DESIGN's `tfg` and `term` tokens,
-//! the 16 ANSI colours of the two default schemes, and the xterm 256-colour table.
+//! the 16 ANSI colours of the two default schemes, and the xterm 256-colour table. Every scheme
+//! with its name is in [`crate::schemes`].
 //!
-//! # The two default schemes (decided 2026-12-22)
+//! # The two default schemes
 //!
 //! The hues follow the interface tokens (`neg` red, `pos` green, `warn` yellow, `accent` blue) so
 //! a terminal matches the window around it. They were chosen by WCAG 2.2 contrast against the
-//! terminal background, and the tests in this module measure every one:
+//! terminal background, and the tests of [`crate::schemes`] measure every one of our schemes:
 //!
 //! - **Dark** (`term` `#0d0f12`): every colour but black (0) reaches 4.5:1, the AA level for
 //!   text. Black is `#4a5361` (2.47:1): it has to stay darker than everything else to still read
 //!   as black, yet it is visible when a program prints black text on the default background.
-//! - **Light** (`term` `#f8f9fb`): every colour but bright white (15) reaches 4.5:1. White (7) is
-//!   a mid grey (`#6b7381`, 4.54:1) rather than a near-white, as in GitHub's light terminal theme,
-//!   because programs print "white" text on the default background far more often than they
-//!   use it as a background. Bright white (15) is `#7d8592` (3.53:1), above the 3:1 asked of
-//!   marks; it must stay lighter than white to keep the order black < bright black < white <
-//!   bright white that programs assume.
+//! - **Light** (`term` `#f8f9fb`): every colour reaches 4.5:1. White (7) and bright white (15) are
+//!   greys (`#565d6a` and `#6b7381`, 6.29:1 and 4.54:1) rather than near-whites, as in GitHub's light
+//!   terminal theme, because programs print "white" text on the default background far more often
+//!   than they use it as a background. They keep the order black < bright black < white < bright
+//!   white that programs assume.
 //!
 //! The cursor is the foreground colour. Faint text (SGR 2) is the foreground mixed 40 % towards
 //! the background, so it is fainter on both themes (scaling towards black, as Alacritty does,
@@ -40,7 +40,7 @@ pub struct Palette {
     pub ansi: [Rgb; 16],
 }
 
-const fn rgb(hex: u32) -> Rgb {
+pub(crate) const fn rgb(hex: u32) -> Rgb {
     Rgb {
         r: (hex >> 16) as u8,
         g: (hex >> 8) as u8,
@@ -93,15 +93,15 @@ impl Palette {
             rgb(0x005db9),
             rgb(0x8a3aa8),
             rgb(0x0b6c80),
-            rgb(0x6b7381),
             rgb(0x565d6a),
+            rgb(0x3a414c),
             rgb(0xc0262f),
             rgb(0x0e7f4d),
             rgb(0x9a6400),
             rgb(0x1a6fd1),
             rgb(0x9c45bd),
             rgb(0x087e94),
-            rgb(0x7d8592),
+            rgb(0x6b7381),
         ],
     };
 
@@ -189,54 +189,6 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn lightness(c: Rgb) -> f64 {
-        contrast_ratio(c, rgb(0x000000))
-    }
-
-    #[test]
-    fn default_text_passes_aa_on_both_themes() {
-        for p in [Palette::DARK, Palette::LIGHT] {
-            assert!(contrast_ratio(p.foreground, p.background) >= 4.5);
-            assert!(contrast_ratio(p.cursor, p.background) >= 3.0);
-        }
-    }
-
-    #[test]
-    fn dark_ansi_colours_pass_aa_except_black() {
-        let p = Palette::DARK;
-        for (i, c) in p.ansi.iter().enumerate() {
-            let ratio = contrast_ratio(*c, p.background);
-            if i == 0 {
-                assert!((2.0..4.5).contains(&ratio), "black {ratio}");
-            } else {
-                assert!(ratio >= 4.5, "colour {i}: {ratio}");
-            }
-        }
-    }
-
-    #[test]
-    fn light_ansi_colours_pass_aa_except_bright_white() {
-        let p = Palette::LIGHT;
-        for (i, c) in p.ansi.iter().enumerate() {
-            let ratio = contrast_ratio(*c, p.background);
-            if i == 15 {
-                assert!((3.0..4.5).contains(&ratio), "bright white {ratio}");
-            } else {
-                assert!(ratio >= 4.5, "colour {i}: {ratio}");
-            }
-        }
-    }
-
-    #[test]
-    fn greys_keep_their_order_on_both_themes() {
-        for p in [Palette::DARK, Palette::LIGHT] {
-            let order = [p.ansi[0], p.ansi[8], p.ansi[7], p.ansi[15]];
-            for pair in order.windows(2) {
-                assert!(lightness(pair[0]) < lightness(pair[1]), "{pair:?}");
-            }
-        }
-    }
 
     #[test]
     fn the_256_colour_table_follows_xterm() {

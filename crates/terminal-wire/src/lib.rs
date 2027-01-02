@@ -11,10 +11,10 @@
 //!
 //! The types use nothing of the emulator: they are `serde` types whose variable-length fields
 //! are `asya-connect-ipc`'s bounded strings and lists, so a hostile worker cannot make the main
-//! process allocate more than the bounds in [`limits`] allow. They travel inside
-//! `asya-connect-ipc`'s messages as `ToWorker::Terminal(TerminalCommand)` and
-//! `FromWorker::Terminal(TerminalOutput)`; every [`TerminalOutput`] fits one packet with room for
-//! that envelope (tested in `tests/wire.rs`).
+//! process allocate more than the bounds in [`limits`] allow. They travel inside the
+//! messages of the protocol that has terminals (for SSH, those of `asya-connect-ssh-wire`), which
+//! `asya-connect-ipc` carries as the bytes of `ToWorker::Protocol` and `FromWorker::Protocol`; every
+//! [`TerminalOutput`] fits one packet with room for those envelopes (tested in `tests/wire.rs`).
 //!
 //! # Frames
 //!
@@ -34,6 +34,7 @@ mod model;
 mod output;
 pub mod palette;
 pub mod paste;
+pub mod schemes;
 mod session;
 pub mod text;
 
@@ -52,4 +53,5 @@ pub use output::{
     CopyChunk, CopyRefusal, HyperlinkInfo, SearchReport, SearchStatus, TerminalOutput,
 };
 pub use palette::Palette;
+pub use schemes::{FoundScheme, Scheme};
 pub use session::{CopiedText, SessionError, SessionEvent, TerminalSession};

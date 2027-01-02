@@ -27,9 +27,58 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use crate::emulator::Dims;
 use crate::limits::{MAX_SCROLLBACK_CELLS, MAX_SCROLLBACK_LINES};
 
-/// How many lines of scrollback a terminal of this width keeps, if it is set to `lines`.
-pub(crate) fn history_lines(lines: u32, columns: usize) -> usize {
-    (lines.min(MAX_SCROLLBACK_LINES) as usize).min(MAX_SCROLLBACK_CELLS / columns.max(1))
+/// How much scrollback a terminal may keep: so many lines, and no more cells than so many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Scrollback {
+    lines: u32,
+    cells: usize,
+}
+
+impl Scrollback {
+    /// As many lines as the terminal is set to, and the cells of a terminal that shares them with no
+    /// other ([`MAX_SCROLLBACK_CELLS`]).
+    pub(crate) fn of(lines: u32) -> Self {
+        Self {
+            lines: lines.min(MAX_SCROLLBACK_LINES),
+            cells: MAX_SCROLLBACK_CELLS,
+        }
+    }
+
+    /// The same with this many cells, [`MAX_SCROLLBACK_CELLS`] at most.
+    pub(crate) fn with_cells(self, cells: usize) -> Self {
+        Self {
+            cells: cells.min(MAX_SCROLLBACK_CELLS),
+            ..self
+        }
+    }
+
+    /// How many lines a terminal of this width keeps.
+    pub(crate) fn lines_at(self, columns: usize) -> usize {
+        (self.lines as usize).min(self.cells / columns.max(1))
+    }
+}
+
+/// Lets go of the oldest lines beyond what the terminal may keep, about `cells` cells of them at most,
+/// and says whether none is left to let go. A terminal that may keep more than before does so from
+/// then on.
+pub(crate) fn trim<T: EventListener>(term: &mut Term<T>, most: Scrollback, cells: usize) -> bool {
+    let columns = term.columns();
+    let most = most.lines_at(columns);
+    with_primary(term, |grid| {
+        let step = (cells / columns).max(1);
+        let keep = most.max(grid.history_size().saturating_sub(step));
+        grid.update_history(keep);
+        keep == most
+    })
+}
+
+/// Lets go of the whole scrollback. The memory of its lines is given back too, and not kept for
+/// later ones as `Term` does: what the user wants forgotten is gone.
+pub(crate) fn clear<T: EventListener>(term: &mut Term<T>) {
+    with_primary(term, |grid| {
+        grid.clear_history();
+        grid.truncate();
+    });
 }
 
 /// A change of size that is carried out in steps, each at most a few passes over the screen and the
@@ -77,7 +126,11 @@ impl Resizing {
 
     /// About how many cells the next step reads and writes. A change of the rows alone moves lines
     /// and no cells, and counts as none.
-    pub(crate) fn next_cells<T: EventListener>(&self, term: &mut Term<T>, lines: u32) -> usize {
+    pub(crate) fn next_cells<T: EventListener>(
+        &self,
+        term: &mut Term<T>,
+        most: Scrollback,
+    ) -> usize {
         let from = term.columns();
         if !self.is_loose && from == self.columns {
             return 0;
@@ -88,12 +141,12 @@ impl Resizing {
         if self.is_loose {
             return now * from;
         }
-        let then = now.min(history_lines(lines, next) + 2 * screen);
+        let then = now.min(most.lines_at(next) + 2 * screen);
         now * from + then * next
     }
 
-    /// Carries out the next step. `lines` is what the scrollback is set to.
-    pub(crate) fn step<T: EventListener>(&mut self, term: &mut Term<T>, lines: u32) {
+    /// Carries out the next step. `most` is how much scrollback there may be.
+    pub(crate) fn step<T: EventListener>(&mut self, term: &mut Term<T>, most: Scrollback) {
         if std::mem::take(&mut self.is_loose) {
             with_primary(term, shrink_buffers);
             return;
@@ -109,7 +162,7 @@ impl Resizing {
         if next == from {
             return;
         }
-        let most = history_lines(lines, next);
+        let most = most.lines_at(next);
         with_primary(term, |grid| {
             let keep = if next > from {
                 lines_that_fit(grid, next, most)
@@ -168,23 +221,31 @@ fn shrink_buffers(grid: &mut Grid<Cell>) {
     }
 }
 
-/// Does `work` on the primary screen, which is the one with the scrollback.
-///
-/// `Term` gives access to the screen in use only. While that is the alternate one, they are swapped
-/// for a moment, with an empty one in the alternate's place, as going back to it clears it. What the
-/// swap changes beside: the selection ends, which a change of width does anyway, and the primary
-/// screen's saved cursor is its cursor, which it became when the alternate screen was entered.
+/// Does `work` on the primary screen ([`on_primary`]).
 fn with_primary<T: EventListener, R>(
     term: &mut Term<T>,
     work: impl FnOnce(&mut Grid<Cell>) -> R,
 ) -> R {
+    on_primary(term, |term| work(term.grid_mut()))
+}
+
+/// Does `work` while the primary screen, which is the one with the scrollback, is the one in use.
+///
+/// `Term` gives access to the screen in use only. While that is the alternate one, they are swapped
+/// for a moment, with an empty one in the alternate's place, as going back to it clears it. What the
+/// swap changes beside: the selection ends, and the primary screen's saved cursor is its cursor,
+/// which it became when the alternate screen was entered.
+pub(crate) fn on_primary<T: EventListener, R>(
+    term: &mut Term<T>,
+    work: impl FnOnce(&mut Term<T>) -> R,
+) -> R {
     if !term.mode().contains(TermMode::ALT_SCREEN) {
-        return work(term.grid_mut());
+        return work(term);
     }
     let empty = Grid::new(term.screen_lines(), term.columns(), 0);
     let alternate = std::mem::replace(term.grid_mut(), empty);
     term.swap_alt();
-    let result = work(term.grid_mut());
+    let result = work(term);
     term.swap_alt();
     *term.grid_mut() = alternate;
     result
@@ -201,7 +262,7 @@ mod tests {
 
     fn term(columns: usize, rows: usize, lines: u32) -> Term<VoidListener> {
         let config = Config {
-            scrolling_history: history_lines(lines, columns),
+            scrolling_history: Scrollback::of(lines).lines_at(columns),
             ..Config::default()
         };
         Term::new(config, &Dims { columns, rows }, VoidListener)
@@ -212,12 +273,12 @@ mod tests {
         let mut resizing = Resizing::to(columns, rows);
         let mut steps = 0;
         while !resizing.is_done(term) {
-            resizing.step(term, lines);
+            resizing.step(term, Scrollback::of(lines));
             steps += 1;
             assert!(steps < 100, "to {columns} by {rows}");
         }
         assert_eq!((term.columns(), term.screen_lines()), (columns, rows));
-        history_lines(lines, columns)
+        Scrollback::of(lines).lines_at(columns)
     }
 
     fn feed(term: &mut Term<VoidListener>, text: &str) {
@@ -256,11 +317,91 @@ mod tests {
             (1565, 15_335),
             (2048, 11_718),
         ] {
-            assert_eq!(history_lines(u32::MAX, columns), lines, "{columns}");
+            assert_eq!(
+                Scrollback::of(u32::MAX).lines_at(columns),
+                lines,
+                "{columns}"
+            );
         }
         // The default is kept at every width.
-        assert_eq!(history_lines(10_000, 2048), 10_000);
-        assert_eq!(history_lines(0, 80), 0);
+        assert_eq!(Scrollback::of(10_000).lines_at(2048), 10_000);
+        assert_eq!(Scrollback::of(0).lines_at(80), 0);
+    }
+
+    #[test]
+    fn terminals_that_share_the_cells_keep_their_part_of_them() {
+        // Two, three and four of them on one connection, and the default of 10,000 lines.
+        for (terminals, columns, lines) in [(2, 240, 50_000), (3, 240, 33_333), (4, 240, 25_000)] {
+            let most = Scrollback::of(u32::MAX).with_cells(MAX_SCROLLBACK_CELLS / terminals);
+            assert_eq!(most.lines_at(columns), lines, "{terminals}");
+        }
+        let fourth = Scrollback::of(10_000).with_cells(MAX_SCROLLBACK_CELLS / 4);
+        assert_eq!(fourth.lines_at(600), 10_000);
+        assert_eq!(fourth.lines_at(601), 9_983);
+        // Never more than one has alone.
+        let most = Scrollback::of(u32::MAX).with_cells(usize::MAX);
+        assert_eq!(most, Scrollback::of(u32::MAX));
+        assert_eq!(most.with_cells(0).lines_at(80), 0);
+    }
+
+    #[test]
+    fn the_oldest_lines_go_in_steps_and_from_the_primary_screen() {
+        for alternate in [false, true] {
+            let mut term = term(10, 2, 100);
+            for number in 0..50 {
+                feed(&mut term, &format!("{number}\r\n"));
+            }
+            let all = text(term.grid());
+            if alternate {
+                feed(&mut term, "\x1b[?1049h\x1b[Hother");
+            }
+            let most = Scrollback::of(100).with_cells(200);
+            // 49 lines, of which 20 stay: 12 a step.
+            let mut left = Vec::new();
+            loop {
+                let is_done = trim(&mut term, most, 120);
+                left.push(with_primary(&mut term, |grid| grid.history_size()));
+                if is_done {
+                    break;
+                }
+            }
+            assert_eq!(left, [37, 25, 20], "{alternate}");
+            if alternate {
+                assert_eq!(text(term.grid()), "other");
+                feed(&mut term, "\x1b[?1049l");
+            }
+            assert!(all.ends_with(&text(term.grid())));
+            assert!(text(term.grid()).starts_with("29\n"));
+            // No more than that from now on, until there may be more again.
+            feed(&mut term, &"x\r\n".repeat(30));
+            assert_eq!(term.grid().history_size(), 20);
+            assert!(trim(&mut term, Scrollback::of(100), 1));
+            feed(&mut term, &"x\r\n".repeat(30));
+            assert_eq!(term.grid().history_size(), 50);
+        }
+    }
+
+    #[test]
+    fn a_cleared_scrollback_leaves_the_screen_and_fills_again() {
+        for alternate in [false, true] {
+            let mut term = term(10, 3, 100);
+            for number in 0..50 {
+                feed(&mut term, &format!("{number}\r\n"));
+            }
+            if alternate {
+                feed(&mut term, "\x1b[?1049h\x1b[Hother");
+            }
+            clear(&mut term);
+            if alternate {
+                assert_eq!(text(term.grid()), "other");
+                feed(&mut term, "\x1b[?1049l");
+            }
+            assert_eq!(term.grid().history_size(), 0);
+            assert_eq!(text(term.grid()), "48\n49");
+            feed(&mut term, "50\r\n51\r\n");
+            assert_eq!(term.grid().history_size(), 2);
+            assert_eq!(text(term.grid()), "48\n49\n50\n51");
+        }
     }
 
     #[test]
@@ -326,8 +467,11 @@ mod tests {
         let mut widths = Vec::new();
         while !resizing.is_done(&term) {
             let from = term.columns();
-            assert!(resizing.next_cells(&mut term, 1000) >= from * term.grid().total_lines());
-            resizing.step(&mut term, 1000);
+            assert!(
+                resizing.next_cells(&mut term, Scrollback::of(1000))
+                    >= from * term.grid().total_lines()
+            );
+            resizing.step(&mut term, Scrollback::of(1000));
             // Between two steps everything is there, at the width on the way.
             assert_eq!(text(term.grid()), before);
             if resizing.is_loose {
@@ -349,16 +493,16 @@ mod tests {
         feed(&mut term, &"ab漢 ".repeat(300));
         let before = text(term.grid());
         let mut resizing = Resizing::to(20, 4);
-        resizing.step(&mut term, 1000);
+        resizing.step(&mut term, Scrollback::of(1000));
         assert_eq!(term.columns(), 150);
         resizing.change(170, 6);
         // The buffers come first: nothing is ever reflowed twice without it.
-        resizing.step(&mut term, 1000);
+        resizing.step(&mut term, Scrollback::of(1000));
         assert_eq!((term.columns(), term.screen_lines()), (150, 4));
         assert!(!resizing.is_done(&term));
-        resizing.step(&mut term, 1000);
+        resizing.step(&mut term, Scrollback::of(1000));
         assert_eq!((term.columns(), term.screen_lines()), (170, 6));
-        resizing.step(&mut term, 1000);
+        resizing.step(&mut term, Scrollback::of(1000));
         assert!(resizing.is_done(&term));
         assert_eq!(text(term.grid()), before);
         // Back to the size it has, before anything was done: nothing is.
@@ -372,13 +516,13 @@ mod tests {
         let mut term = term(40, 10, 1000);
         feed(&mut term, &"x\r\n".repeat(300));
         let mut resizing = Resizing::to(40, 5);
-        assert_eq!(resizing.next_cells(&mut term, 1000), 0);
-        resizing.step(&mut term, 1000);
+        assert_eq!(resizing.next_cells(&mut term, Scrollback::of(1000)), 0);
+        resizing.step(&mut term, Scrollback::of(1000));
         assert!(resizing.is_done(&term));
         assert_eq!(term.grid().total_lines(), 301);
         // Wider: as many lines, each of them longer.
         let resizing = Resizing::to(400, 5);
-        assert!(resizing.next_cells(&mut term, 1000) >= 301 * 440);
+        assert!(resizing.next_cells(&mut term, Scrollback::of(1000)) >= 301 * 440);
     }
 
     #[test]

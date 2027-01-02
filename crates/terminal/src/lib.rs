@@ -25,17 +25,20 @@
 //!
 //! The worker owns one [`Terminal`] per session: [`Terminal::feed`] with the server's bytes until
 //! a deadline (feeding the rest after it has handled the window's commands, and feeding again,
-//! with no bytes if there are none, while [`Terminal::output_pending`] says that a split repeat or a
-//! change of size is not finished),
+//! with no bytes if there are none, while [`Terminal::output_pending`] says that a split repeat, a
+//! change of size or a smaller scrollback is not finished),
 //! [`Terminal::take_replies`] for what goes back, [`Terminal::handle`] for each
 //! [`wire::TerminalCommand`] from the window, and [`Terminal::take_frame`] at the display's
-//! refresh rate at most. The [`wire`] types (`asya-connect-terminal-wire`) travel through
+//! refresh rate at most. Several terminals of one connection share the cells of their scrollback
+//! ([`Terminal::set_cell_limit`]); after a lost connection [`Terminal::restart`] makes one ready for
+//! the next shell, and [`Terminal::text`] gives all its text for a file. The [`wire`] types (`asya-connect-terminal-wire`) travel through
 //! `asya-connect-ipc`; the main process links only that crate and checks every message with a
 //! [`wire::TerminalSession`].
 
 #[cfg(test)]
 mod differential;
 mod emulator;
+mod extract;
 mod guard;
 pub mod input;
 pub mod limits;
@@ -50,3 +53,4 @@ pub use emulator::{
     DEFAULT_SEARCH_BUDGET, MemoryEstimate, Outbox, Terminal, TerminalConfig, TerminalError,
     memory_estimate,
 };
+pub use extract::{TextChanged, TextPosition};

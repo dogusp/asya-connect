@@ -9,7 +9,7 @@ use rustix::fs::OFlags;
 
 use super::error::Error;
 use super::folder::{open_real, same_file};
-use super::hygiene::m1_limit_memory;
+use super::hygiene::{limit_open_files, m1_limit_memory};
 use super::profile::{Profile, m1_profile};
 use super::tries::Witnesses;
 use super::{parent, raw};
@@ -31,7 +31,8 @@ pub(super) fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
 /// 1. the folders are still where they were opened;
 /// 2. the witnesses: what has to be refused afterwards works now, or the later refusal would prove
 ///    nothing;
-/// 3. the limit on memory, while there is one thread;
+/// 3. the limit on open files, which until now is the highest that any kind has, and the one on memory,
+///    while there is one thread;
 /// 4. the thread that ends this process with the main process;
 /// 5. nothing is open that was not given: the profile closes nothing, and a file that is open stays
 ///    usable. It is refused and not closed, because whoever opened it may use its number later, and
@@ -43,6 +44,7 @@ pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<Loc
         check_folder(folder)?;
     }
     let witnesses = Witnesses::look(what.folders)?;
+    limit_open_files(what.open_files()).map_err(Error::OpenFiles)?;
     m1_limit_memory(what.role.memory()).map_err(Error::Memory)?;
     let queue = parent::watch_parent()?;
     let open = raw::open_descriptors().map_err(Error::Descriptors)?;
@@ -134,6 +136,7 @@ mod tests {
         let folders = [folder];
         let what = Lockdown {
             role: crate::LockRole::Session,
+            session: crate::SessionKind::default(),
             channel: channel.as_fd(),
             folders: &folders,
             allow_reduced: false,

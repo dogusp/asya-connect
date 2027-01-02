@@ -54,8 +54,9 @@ use asya_connect_sandbox::MAX_FOLDERS;
 #[cfg(windows)]
 use asya_connect_sandbox::WindowsFacts;
 use asya_connect_sandbox::{
-    DirAccess, GrantedFolder, InspectError, LockPart, LockRole, Lockdown, SpawnError, Support,
-    Worker, WorkerCommand, WorkerExit, WorkerProgram, hygiene, lock, lock_without, support, walls,
+    DirAccess, GrantedFolder, InspectError, LockPart, LockRole, Lockdown, SessionKind, SpawnError,
+    Support, Worker, WorkerCommand, WorkerExit, WorkerProgram, hygiene, lock, lock_without,
+    support, walls,
 };
 use attacks::{Attack, SHARED, Scene, Targets};
 // The channel and the rest are the same on Linux and macOS.
@@ -238,6 +239,7 @@ mod prisoner {
         let outcome = {
             let lockdown = Lockdown {
                 role: role_of(what),
+                session: session_of(what),
                 channel: channel::raw(stream),
                 folders: &folders,
                 allow_reduced: false,
@@ -304,6 +306,8 @@ mod prisoner {
                 say(stream, &answer)?;
             }
             #[cfg(unix)]
+            SSH | HOP | REMOTE => say(stream, &unix::most_open_files().to_string())?,
+            #[cfg(unix)]
             unix::LEFT_OPEN => say(stream, &unix::handles())?,
             #[cfg(unix)]
             "work_in_folders" => {
@@ -359,11 +363,28 @@ fn role_of(what: &str) -> LockRole {
     find(what).map_or(LockRole::Session, |attack| attack.role)
 }
 
+/// What kind of session a prisoner is that does this: one that may have few open files, if it does not
+/// say that it is another.
+fn session_of(what: &str) -> SessionKind {
+    match what {
+        HEAVY | SSH => SessionKind::Ssh,
+        HOP => SessionKind::SshHop,
+        _ => SessionKind::Remote,
+    }
+}
+
+/// The prisoners that say how many files they can have open: an SSH session at the end of a way, one on
+/// the way, and a remote screen.
+const SSH: &str = "open_files_ssh";
+const HOP: &str = "open_files_hop";
+#[cfg(unix)]
+const REMOTE: &str = "open_files_remote";
+
 /// The prisoner that takes what the heaviest honest session needs.
 const HEAVY: &str = "heaviest_session";
 
-/// The 2,816 MiB of `src/memory.rs`.
-const HEAVIEST_SESSION: u64 = 2816 << 20;
+/// The 3,182 MiB of an SSH session, the heavier one of the two in `src/memory.rs`.
+const HEAVIEST_SESSION: u64 = 3182 << 20;
 
 /// One line on the channel.
 fn say(stream: &mut channel::Stream, line: &str) -> io::Result<()> {
@@ -570,6 +591,7 @@ fn start_changed(
     let (stream, theirs) = channel::channel();
     let mut command = WorkerCommand::new(&program)
         .role(role_of(what))
+        .session(session_of(what))
         .arg(PRISONER)
         .arg(mode.name())
         .arg(if folders { "folders" } else { "none" })
@@ -795,6 +817,16 @@ fn a_session_gets_the_memory_it_needs() {
     assert_eq!(exit, WorkerExit::Exited(0));
 }
 
+/// The kind of session decides how many files may be open, and nobody gets more than its own.
+#[cfg(unix)]
+fn a_session_has_the_open_files_of_its_kind() {
+    for (what, most) in [(SSH, 384), (HOP, 128), (REMOTE, 128)] {
+        let (answer, exit, _) = ask(what, false);
+        assert_eq!(answer, most.to_string(), "{what}");
+        assert_eq!(exit, WorkerExit::Exited(0), "{what}");
+    }
+}
+
 /// A file that was open before the lock must not be usable in it.
 #[cfg(unix)]
 fn a_file_left_open_does_not_get_into_the_lock() {
@@ -961,6 +993,11 @@ fn run_all(filter: Option<String>) {
         (
             "a_session_gets_the_memory_it_needs",
             a_session_gets_the_memory_it_needs,
+        ),
+        #[cfg(unix)]
+        (
+            "a_session_has_the_open_files_of_its_kind",
+            a_session_has_the_open_files_of_its_kind,
         ),
         #[cfg(unix)]
         (

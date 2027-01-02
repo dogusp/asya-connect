@@ -23,8 +23,9 @@ use crate::{LockFacts, LockPart, LockRole, Lockdown, Support, Why, WindowsFacts}
 ///
 /// The role says how much memory the job must allow at most; it is the one that the worker was
 /// started with ([`WorkerCommand::role`](crate::WorkerCommand::role)). Nothing else in [`Lockdown`]
-/// changes anything here: a worker, whatever its role, gets everything as open handles, and the lock
-/// takes away none that are open.
+/// changes anything here, the kind of session neither, as Windows has no limit on open handles
+/// (`open_files.rs`): a worker, whatever its role, gets everything as open handles, and the lock takes
+/// away none that are open.
 pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<LockFacts, Error> {
     if !what.folders.is_empty() {
         return Err(Error::Folders(what.folders.len()));
@@ -186,7 +187,7 @@ pub(crate) fn support() -> Support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DirAccess, GrantedFolder};
+    use crate::{DirAccess, GrantedFolder, SessionKind};
     use std::os::windows::io::{AsHandle, OwnedHandle};
 
     fn some_handle() -> OwnedHandle {
@@ -201,6 +202,7 @@ mod tests {
         let channel = some_handle();
         let what = Lockdown {
             role: LockRole::Session,
+            session: SessionKind::Ssh,
             channel: channel.as_handle(),
             folders,
             // It must make no difference.

@@ -32,6 +32,8 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         channel,
         folders,
         role,
+        // No limit depends on it here (`open_files.rs`).
+        session: _,
         without,
     } = command;
     if !folders.is_empty() {

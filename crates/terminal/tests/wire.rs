@@ -155,6 +155,7 @@ fn every_command_fits_a_packet_and_round_trips() {
         }),
         TerminalCommand::SetPalette(Palette::LIGHT),
         TerminalCommand::FrameShown(u64::MAX),
+        TerminalCommand::ClearScrollback,
     ];
     for command in commands {
         let bytes = postcard::to_allocvec(&command).unwrap();

@@ -594,7 +594,7 @@ user or root, and they could do anything to the main process too.
 
 ### 5.3 What the worker does
 
-1. `setrlimit(RLIMIT_CORE, 0)`; `RLIMIT_NOFILE` as on Linux: 128, and 384 for an SSH session (docs/SSH.md 10.1); `ptrace(PT_DENY_ATTACH, 0, 0, 0)`.
+1. `setrlimit(RLIMIT_CORE, 0)`; `RLIMIT_NOFILE` 384 in `hygiene`, lowered in `lock` to the kind's own value (128, or 384 for an SSH session, docs/SSH.md 10.1); `ptrace(PT_DENY_ATTACH, 0, 0, 0)`.
    **These replace `PR_SET_DUMPABLE`**: no core file, no debugger. What they do not do is in section 10.
 2. Handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP`, `SIGSYS`, on a stack of their own (it is per thread: Rust gives one to its main thread and to those it starts, threads started by C code have none), that only call `_exit(128 + n)`. Otherwise
    macOS writes a report with the registers and stacks into the user's `Library/Logs`, where a part of a password may be. The main
@@ -846,6 +846,8 @@ them** and sends them as the "CA file" the helper already knows (PEM, 1 MiB at m
 | **Asked to end** | `SetConsoleCtrlHandler`; `WM_QUERYENDSESSION` through Qt | `SIGTERM`, `SIGINT`; Quit from the Dock through Qt |
 
 If notifications do not work, Asya Connect says so once in the settings and goes on without.
+
+Sleep: `PBT_APMSUSPEND` on Windows, asked for with `RegisterSuspendResumeNotification`, as modern standby tells only windows that asked; `NSWorkspaceWillSleepNotification` on macOS. Both hold sleep back up to 1 s until the vault is locked.
 
 Use of the vault is heard by one Qt event filter on all three systems (`Use` in `app/cpp/qtglue.cpp`), and input made by other programs counts. macOS lets a program make it only with the user's leave (Accessibility). Windows needs none for `SendInput` and could tell it apart (`GetCurrentInputMessageSource`), but not a helper from anything else, so it is not asked.
 

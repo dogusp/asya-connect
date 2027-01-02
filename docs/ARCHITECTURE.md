@@ -190,13 +190,18 @@ How it is built (`crates/sandbox`, 2026-12-22):
 
 - **Spawning**: the main process starts the worker with `clone3` (`CLONE_PIDFD |
   CLONE_CLEAR_SIGHAND`) and `execveat` on the pinned program; between the two the child makes
-  only raw system calls on prepared data: no allocation and no C library function, because a
+  only raw system calls on prepared data (where `clone3` answers `ENOSYS`, as under Flatpak's filter, and only
+  then, `clone` with `CLONE_PIDFD` is used; every signal is blocked before the copy, and a handler that can't be
+  reset in the child ends the start): no allocation and no C library function, because a
   raw clone of a threaded process can inherit a lock another thread held (glibc 2.44's
   `sigaction` takes the abort lock that `fork` and `posix_spawn` hold, and a worker started then
   hung for ever; a test starts 400 workers while other threads spawn programs). It resets every
   signal handler with `rt_sigaction`, clears the mask, closes every descriptor it is not given,
   sets `no_new_privs` and runs the worker with only the environment it was given. The pidfd
   rules out PID reuse; on macOS a `kqueue` and on Windows the process's handle take its place.
+- **Inside Flatpak** the namespace wall cannot be built. Landlock, seccomp, `no_new_privs`, dropped
+  capabilities and the limits remain. With Landlock below ABI 4 (Linux before 6.7) a session does not start
+  unless the user allowed reduced isolation.
 - **Not dumpable first, namespaces after.** The worker clears `PR_SET_DUMPABLE` before anything
   else and refuses to go on if it is already being traced (`TracerPid`). A user namespace created
   before `execve` would make the namespace the owner of the worker's memory, and one created while
@@ -285,7 +290,9 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
 set by the packager at build time, next to the `asya-connect` binary, then
 `../libexec/asya-connect/`. It opens the file once at start (`O_PATH`), checks that it and every
 folder above it are owned by root or the user and writable by no one else (as OpenSSH's
-`StrictModes`), and starts every worker from that descriptor (`execveat`): a program replaced later
+`StrictModes`; the one exception is a sticky folder of root's, such as `/tmp`, where an AppImage mounts itself:
+the entry right below it must belong to root or the user and be no link, and a FUSE mount there must have been
+made by root or the user, by `user_id` in `mountinfo`), and starts every worker from that descriptor (`execveat`): a program replaced later
 by a new file (as package updates do) is never run by this Asya Connect; the descriptor fixes the
 file, not its contents, so an in-place rewrite by its owner would be. The
 session manager in `core` spawns it with an empty environment and only its IPC channel
@@ -506,7 +513,7 @@ All paths follow the XDG base directories.
 | Default source | `$XDG_DATA_HOME/asya-connect/connections/` | folders and TOML files (3.1) |
 | Other sources | any folder the user adds, local or mounted (NFS, SMB, synced) | same |
 | The vault | `$XDG_DATA_HOME/asya-connect/vault.asyc` and `vault.asyc.bak` | 3.2 |
-| That changes of the vault were lost, until the user has read it | `$XDG_DATA_HOME/asya-connect/vault-loss` | one word (3.2) |
+| That changes of the vault were lost, until the user has read it | `$XDG_DATA_HOME/asya-connect/vault-loss` | one word, then the names of copies that hold the changes (3.2) |
 | Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; the user's `.ssh/known_hosts` and the system's files read, never written |
 | Pinned certificates | `$XDG_DATA_HOME/asya-connect/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
 | Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned (`crates/settings`, `docs/SETTINGS-FORMAT.md`): preferences, the list of sources and where credential names lead; never a secret and never a permission, but for `lock_after` and `lock_with_screen`, which weaken only the lock. A damaged file is left as it is until the user starts afresh |
@@ -514,6 +521,9 @@ All paths follow the XDG base directories.
 | Logs | `$XDG_STATE_HOME/asya-connect/logs/` | rotating, redacted (section 7) |
 
 ### 3.1 Sources
+
+A first start means that there is no settings file; only then the default source is made. An empty or
+unreadable list of sources isn't a first start, and a default folder that vanished is not made anew.
 
 A source is a folder. Every connection is one file `<name>.toml`; every folder is a directory with
 an optional `folder.toml` (name, notes, defaults for its connections). Each file carries
@@ -647,7 +657,8 @@ with test vectors in M2; the decisions:
   The time limit is looked at before every use, not only by a timer, so whoever wakes the computer finds the
   vault locked. If the vault file was changed by another program, a lock writes the open vault beside it as a
   copy; the user can also save it over the other version, which is kept. A closing program waits four seconds
-  for the save.
+  for the save, the application 3.5 s, and 0.4 s more to write down a loss. If a copy took the changes, nothing is
+  lost, and the next start names the copy.
 - **Passwords**: a new one has at least 8 characters (NIST SP 800-63B); how strong it is beyond that is
   advice, by our own estimator, as `zxcvbn` leaves unwiped copies. When the computer can afford higher
   Argon2id costs than the vault has, they are worked out after an unlock with the password and written by the
@@ -1138,7 +1149,8 @@ parser library), `rio-vt`, `vt100` and `avt`, with esctest2 (640 tests each, xte
 expectations), vttest menus 1, 2 and 8, throughput, hostile inputs, property tests and fuzzing.
 
 **`alacritty_terminal`** 0.26, pinned, using only `Term` and its `vte` parser inside the session
-worker (not its pty or event-loop modules):
+worker (not its pty or event-loop modules). Copying and saving text use our own extraction
+(`crates/terminal/src/extract.rs`), because of two mistakes of 0.26.0 with wide characters:
 
 - It answers what an interactive terminal must (device attributes, cursor reports, mode reports,
   kitty keyboard, colour queries through us) and has no screen read-back, no title report and no
@@ -1853,7 +1865,7 @@ checked when configured: longer than zero, at most an hour.
 | Notifications while not in front | Notification portal, through the portal helper | `zbus` in the portal helper |
 | Choosing files to import, download targets, shared folders | File chooser portal (returns paths; the main process opens them by the rules on `PortalPath`) | `zbus` in the portal helper |
 | Light or dark | Settings portal `color-scheme`, through the portal helper, with a manual override | `zbus` in the portal helper |
-| Screen lock | logind (`Lock`, `LockedHint`, `PrepareForSleep`) and `org.freedesktop.ScreenSaver`. Three answers: heard; only if the desktop reports it; not heard. The settings say the last two. No sleep inhibitor is taken | `zbus` |
+| Screen lock | logind (`Lock`, `LockedHint`, `PrepareForSleep`) and `org.freedesktop.ScreenSaver`. Three answers: heard; only if the desktop reports it; not heard. The settings say the last two, for sleep and for the lock apart. No sleep inhibitor is taken, so on Linux the vault may lock only as the computer wakes up | `zbus` |
 | `ssh://`, `rdp://`, `vnc://` links | `.desktop` file with `MimeType=x-scheme-handler/…`; open the connect dialog, never connect by themselves | — |
 | One instance | a D-Bus name; a second start passes its arguments to the first | `zbus` |
 | ssh-agent | `SSH_AUTH_SOCK` | `ssh-agent-lib` or our own client (M3) |
@@ -2200,7 +2212,7 @@ nothing in `crates/` depends on the interface toolkit).
   the kernel compares what the user has in flight, over all programs, with the sender's own limit.
   It is 128 for RDP, VNC, the helpers and a jump host, so these workers stay below what the user's other
   programs may send. **An SSH session has 384** (2027-01-02), as its tunnels may have 256 connections. So
-  workers that were taken over can bring the count to 384, and past it by one more message (253), not 384 each.
+  workers that were taken over can bring the count to 384, and past it by one more message (253), so 637 at most, not 384 each. `inspect` compares a worker's open files with its kind of session.
   Programs usually have 1,024; one with a limit below the count could not send any until those sessions end.
   Measured in the build round (docs/SSH.md, S3).
 - **SSH, signatures during a sign-in.** The main process checks that the accepted host key signed the

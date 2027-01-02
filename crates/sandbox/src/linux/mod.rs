@@ -15,7 +15,7 @@
 //! The crate's own [`lock`](crate::lock) is [`confine`] with the policy of a role (module `lock`).
 //! [`probe`] tells the main process what the running kernel offers, for Settings → Security.
 //!
-//! Requirements on the kernel: Linux 5.11 or newer (`clone3` with `CLONE_PIDFD`, waiting on a
+//! Requirements on the kernel: Linux 5.11 or newer (`clone3` or `clone` with `CLONE_PIDFD`, waiting on a
 //! pidfd, `close_range` with `CLOSE_RANGE_CLOEXEC`); the namespace wall needs Linux 5.12
 //! (`mount_setattr`). Full isolation needs Landlock ABI 4 (Linux 6.7) or unprivileged user
 //! namespaces; with neither, [`confine`] refuses unless the policy explicitly accepts reduced
