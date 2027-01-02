@@ -165,7 +165,7 @@ and ask services, for instance to look up a name, which carries data out.
 **Made for each worker**, in `sandbox/src/windows/spawn.rs`:
 
 1. `CreateJobObjectW`, without a name. `JobObjectExtendedLimitInformation`: `KILL_ON_JOB_CLOSE`,
-   `ACTIVE_PROCESS` = 1, `DIE_ON_UNHANDLED_EXCEPTION`, and no `BREAKAWAY`. `JobObjectBasicUIRestrictions`: all
+   `ACTIVE_PROCESS` = 1, `PROCESS_MEMORY` with what the role may take (4 GiB for a session, 1 GiB for a helper), `DIE_ON_UNHANDLED_EXCEPTION`, and no `BREAKAWAY`. `JobObjectBasicUIRestrictions`: all
    eight (`DESKTOP`, `DISPLAYSETTINGS`, `EXITWINDOWS`, `GLOBALATOMS`, `HANDLES`, `READCLIPBOARD`,
    `SYSTEMPARAMETERS`, `WRITECLIPBOARD`), **but only when the main process is in no job itself** (`IsProcessInJob`): Microsoft says that
    jobs nest only if neither sets these limits, and a terminal or an IDE may have put us into one. Without them nothing opens, because win32k
@@ -232,7 +232,7 @@ token, but one rule is easier to check than two.
 
 **What the main process checks**, `inspect()`, in place of Linux's `/proc/<pid>/status`:
 `OpenProcessToken(worker, TOKEN_QUERY)` → in a container, its SID is ours, no capabilities, restricted;
-`IsProcessInJob(worker, our job)`; `GetProcessMitigationPolicy(worker, …)` for the same five;
+`IsProcessInJob(worker, our job)`; the job's limits, its memory among them; `GetProcessMitigationPolicy(worker, …)` for the same five;
 `OpenThreadToken(first thread)` → `ERROR_NO_TOKEN`. Because the process and thread handles come from `CreateProcessAsUserW`,
 no number can be mistaken for another process. Only the first thread is asked for a leftover start token, since
 it alone was given it.
@@ -498,17 +498,21 @@ impl Folder {
 
 ### 5.1 The lock (D4)
 
-**Without a folder**, exactly as measured (`research/p1/macos-lock/RESULTS.md`), through the public `sandbox_init(profile, 0, &err)`:
+**Without a folder**, as measured (`research/p1/macos-lock/RESULTS.md`) but for the last line **[measure: M1]**, through the public `sandbox_init(profile, 0, &err)`:
 
 ```
 (version 1)
 (deny default)
 (allow sysctl-read (sysctl-name "hw.ncpu" "hw.pagesize"))
+(when (defined? 'socket-option-set) (deny socket-option-set))
 ```
+
+`(deny default)` does not refuse socket options: Chromium's network profile begins with it, allows none and sets them. With `SO_LINGER` a worker could make the
+main process's `close` wait. A worker sets no option; the main process does, before it hands a connection over.
 
 It is not widened for libraries that look up the processor: `warm_up()` asks before the lock.
 
-**With folders**, the same three lines, and for each folder *n* **[measure: M1]**:
+**With folders**, the same four lines, and for each folder *n* **[measure: M1]**:
 
 ```
 (allow file-read* (subpath (param "FOLDER_n")))
@@ -547,7 +551,7 @@ extensions (`sandbox_extension_issue_file`: private). Handing over files one by 
 Source of the numbers: the probe, which starts its worker this way.
 
 **Pinning the program.** macOS has no `fexecve`. The main process opens the file, checks it and every folder above it (owner root or the user, nobody
-else may write, but for the groups `wheel` and `admin`, since `/Applications` is `root:admin 0775`; access control lists are not checked) and remembers device and inode; before and after each start it compares them with what is at the path. Who can swap the file in between is the
+else may write, but for the groups `wheel` and `admin`, since `/Applications` is `root:admin 0775`; access lists are read by `asya_connect_fs::check_program`) and remembers device and inode; before and after each start it compares them with what is at the path. Who can swap the file in between is the
 user or root, and they could do anything to the main process too.
 
 ### 5.3 What the worker does
@@ -558,17 +562,20 @@ user or root, and they could do anything to the main process too.
    macOS writes a report with the registers and stacks into the user's `Library/Logs`, where a part of a password may be. The main
    process reads 129 to 159 as `Crashed(n)`.
 3. The handshake. `warm_up()`. The first answer of `available_parallelism` is kept and passed on, since Rust asks the system again each time.
+   `RLIMIT_AS`: the size it has and what its role may take, while there is one thread. **[measure: M1]**
 4. **The end of the main process.** The channel's end is the first sign, as on Linux. Beside it a thread waits in `kevent` for
    `EVFILT_PROC`/`NOTE_EXIT` of the parent, and calls `_exit`: a worker in the middle of a long computation would not
    read its channel. After registering, `getppid()` is asked again: if it changed, the parent is already gone. This needs to start before the lock.
    **[measure: M2]** that `kevent` goes on working inside it.
+   **Nothing else is open:** the descriptors are listed (`proc_pidinfo`), and one that was not given is an error; the profile closes nothing.
 5. The profile.
 6. **Try what must fail:** open `/etc/passwd` and the user's home (`EPERM`; the home is left out when there is none in `/Users` or it was handed over. `/`, `/private` and `/private/etc` are refused as session folders, because they hold the file that proves the lock); `socket` and `connect` to `127.0.0.1:9` (`EPERM`, not `ECONNREFUSED`);
    `posix_spawn("/usr/bin/true")`. Each with its exact error.
 7. `Ready`.
 
 **What the main process checks**, `inspect()`: `sandbox_check(pid, NULL, 0)` = 1, and with the names `"network-outbound"` and
-`"file-read-data"` that they are refused, the second also for a path outside the session's folder (without a path the answer may be ambiguous when there is one). The function is not in Apple's header; Chromium calls it "the canonical usage to test if sandboxed" [cr-seatbelt]. It is looked up with
+`"file-read-data"` that they are refused, the second also for a path outside the session's folder (without a path the answer may be ambiguous when there is one).
+It also asks for `file-write-data`, `file-write-create`, `process-fork` and `mach-lookup`. An operation that the system does not know gives no answer, and then there is no session. The function is not in Apple's header; Chromium calls it "the canonical usage to test if sandboxed" [cr-seatbelt]. It is looked up with
 `dlsym`; if it is missing or says no, there is no session. **[measure: M1]** The number cannot be another process's: the worker is our child, and keeps its number until we collect it.
 
 ### 5.4 Watching and ending a worker
@@ -577,6 +584,7 @@ user or root, and they could do anything to the main process too.
 `pidfd`.** When it fires: `waitpid(pid, WNOHANG)`, and again, with a bound, while it says that nothing is there yet: the kernel first makes the process
 unfindable, then sends `NOTE_EXIT`, and only then lets it be collected. Killing (`kill(pid, SIGKILL)`) and collecting happen under one lock, and nobody
 else in the program may call `waitpid(-1)`, so the number stays ours. If the worker ended before it was registered, `kevent` says `ESRCH`, and then it is collected the same way.
+`ECHILD` means that somebody else collected it: it counts as ended, as `Crashed(0)`, and its number is never used again.
 **[measure: M2]**
 
 ### 5.5 Helpers on macOS
@@ -901,6 +909,10 @@ Each crate with a system file keeps `unsafe` in one `raw.rs` per system, every b
 | Connect again with a stream it was given | ✓ | ✓ it has only pipes: `NtQueryObject` on every handle finds no `\Device\Afd` | ✓ (`disconnectx`, then `connect`) |
 | Handles it has | only the expected | ✓ types and names of all | ✓ `/dev/fd` is unreadable; counted with `fcntl` |
 | With a folder: `..`, a link out, a junction, a name with `:`, a reserved name, rename out | ✓ | ✓ | ✓ |
+| Take more memory than its role may | ✓ | ✓ | ✓ |
+| Make shared memory | ✓ | – | ✓ |
+| Set `SO_LINGER` on a stream it was given | ✓ | – it has only pipes | ✓ |
+| A file left open before the lock | ✓ closed | – | ✓ refused |
 | Main process killed hard | ends | ✓ within 1 s | ✓ within 1 s, also in a busy loop |
 
 Besides:
@@ -932,6 +944,7 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - Software that hooks into name lookups, network traffic or the desktop (name service providers, input methods, some virus scanners) runs inside the main process.
 - Anything that may use the user's account can read the user's entries in the Credential Manager, as with the Secret Service on Linux.
 - Another program of the user may be able to give a drive letter another meaning. A worker of another program is noticed and never runs; libraries outside `\KnownDlls` may then come from elsewhere, but must be signed by Microsoft.
+- A worker's memory is limited by what it has committed. Whether sections of the page file that it makes itself count is not known (W1).
 - Every worker keeps its port to csrss, a process of the system, unless W1 shows that it can be closed.
 - Other programs of the user can wait for a worker, ask who it is, end it, and perhaps wake a waiting thread. They cannot read it or change what it does.
 
@@ -939,6 +952,7 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - The lock rests on a function that Apple calls deprecated, and two that Apple does not document. If one goes away, no session starts, and nothing starts unlocked.
 - There is no short list of allowed system calls. A forbidden one fails and does not end the worker. On Intel the worker can make new executable memory.
 - The system does not end a worker when the main process dies. The worker does it itself. One that was taken over could stay, still without files and without new connections, but with the connection it had, until the server closes it or the computer restarts.
+- The limit on memory counts what is mapped. A worker that was taken over could hold memory in the kernel without mapping it (Mach memory entries).
 - An administrator can read our memory. Other programs of the user should not be able to (M4); if the measurement says otherwise, it is written here.
 - A hard link that the user made inside a shared folder to a file outside is inside, for the system.
 - Because the packages have no paid signature, the Keychain cannot recognise a new version of Asya Connect and asks after every update. Who answers "Always Allow" trusts the program that asks at that moment.
@@ -954,12 +968,12 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 
 | # | Program | Answers | Before |
 | --- | --- | --- | --- |
-| **W1** `windows-lock` | A starter that does 3.2 to the letter and a worker that gives up the start token, then uses `getrandom`, `aws-lc-rs`, a tokio current-thread runtime with timers, both pipes, a section, a file handle; lists its handles; then runs the attacks of section 9, including DNS, UNC paths, a FAT disk and another worker. Run with each mitigation alone when something does not start. As an ordinary user and as an administrator, on Windows 10 and 11. Also: every right on the process, its first and its later threads; the csrss port open and closed; a direct call into `win32u.dll`; a start from a per-user folder; "no extension points" in every container; and `as-user redirect`, which gives `C:` another meaning in a logon of its own | Does the whole lock hold, and does the worker still work in it? The documented way to the start token? Our unsigned program with "only Microsoft-signed DLLs"? Can `C:` be redirected for our start? Do the two native names agree? What stays open, with which rights? Does a worker live without csrss? | A1, B1 |
+| **W1** `windows-lock` | A starter that does 3.2 to the letter and a worker that gives up the start token, then uses `getrandom`, `aws-lc-rs`, a tokio current-thread runtime with timers, both pipes, a section, a file handle; lists its handles; then runs the attacks of section 9, including DNS, UNC paths, a FAT disk and another worker. Run with each mitigation alone when something does not start. As an ordinary user and as an administrator, on Windows 10 and 11. Also: every right on the process, its first and its later threads; the csrss port open and closed; a direct call into `win32u.dll`; a start from a per-user folder; "no extension points" in every container; and `as-user redirect`, which gives `C:` another meaning in a logon of its own | Does the whole lock hold, and does the worker still work in it? The documented way to the start token? Our unsigned program with "only Microsoft-signed DLLs"? Can `C:` be redirected for our start? Do the two native names agree? What stays open, with which rights? Does a worker live without csrss? Do sections a worker makes count against `ProcessMemoryLimit`, and which error refuses them (1455 or 1816)? | A1, B1 |
 | **W2** `windows-socket` | A socket connected outside, `WSADuplicateSocketW` into a container without capabilities, there `DisconnectEx(TF_REUSE_SOCKET)` and `ConnectEx` to a second listener | Confirms the reason for D1 by experiment. **The decision does not wait for it**: if it fails on today's Windows, it is still nothing that Microsoft promises | – |
 | **W3** `windows-relay` | Server, relay and a locked worker with two pipes through tokio; 10 GB each way, 64 KiB blocks; then half closes | Throughput, processor time, latency of one byte; that a one-way pipe works with `mio`, which begins to read at once | A3 |
 | **W5** `windows-main-list` | A small Qt window with the access list of 6.9; Narrator, NVDA, on-screen keyboard, a Turkish and a Japanese input method; `MiniDumpWriteDump` and `ReadProcessMemory` from outside | Does accessibility live with it, and is the memory closed? | C1 |
 | **W6** `windows-agent` | Opens the pipes of OpenSSH's agent, Pageant and KeePassXC, asks for the keys, prints the owner | Pageant's pipe name by our own calculation (taken from the crate `pageant` 0.2.5), and since which version it exists; who owns these pipes | B5 |
-| **M1** `macos-lock` (extended) | The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
+| **M1** `macos-lock` (extended) | The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after, also with the four newer operation names, and the name for `process-exec`; whether the rule on socket options is taken and refuses `SO_LINGER` and `TCP_NODELAY`; whether the memory allocator finds room under `RLIMIT_AS`. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
 | **M2** `macos-process` | `kevent` and a tokio runtime with the received socket inside the lock; `aws-lc-rs` after `warm_up`; `AsyncFd` over a `kqueue` outside; 1,000 workers started and killed; the main process killed while a worker computes | 5.3 and 5.4 | A2, B1 |
 | **M3** `macos-channel` | Framed messages with 0 to 4 descriptors, the sender closing its own at once, memory pressure, 1 million frames; 300 descriptors against 4 | No descriptor lost, none leaked; speed | A3 |
 | **M4** `macos-memory` | `task_for_pid` and `lldb` by the same user against the signed bundle, with and without the hardened runtime | What the ad-hoc signature is worth | section 10 |

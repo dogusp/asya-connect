@@ -192,6 +192,20 @@ fn any_right(rights: &[u32], open: impl Fn(u32) -> io::Result<OwnedHandle>) -> i
     Err(last)
 }
 
+/// Takes so much memory, in pieces, and keeps it: the system promises all of it, and none is used.
+pub(crate) fn take_memory(bytes: u64) -> io::Result<()> {
+    const PIECE: usize = 64 << 20;
+    for _ in 0..bytes.div_ceil(PIECE as u64) {
+        // SAFETY: new memory at a place of the system's choice, given back at the process's end.
+        let piece =
+            unsafe { VirtualAlloc(null(), PIECE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        if piece.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn memory(made: PAGE_PROTECTION_FLAGS, changed: PAGE_PROTECTION_FLAGS) -> io::Result<()> {
     // SAFETY: new memory at a place of the system's choice, which nobody uses, given back at once.
     unsafe {

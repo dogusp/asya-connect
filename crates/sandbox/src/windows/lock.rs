@@ -8,7 +8,7 @@ use super::inspect::{to_nobody, w1_may_be_less_privileged};
 use super::parts::{DEMANDED, Parts};
 use super::raw::{self, Asked};
 use super::{made, tries};
-use crate::{LockFacts, LockPart, Lockdown, Support, Why, WindowsFacts};
+use crate::{LockFacts, LockPart, LockRole, Lockdown, Support, Why, WindowsFacts};
 
 /// See [`lock`](crate::lock). The order:
 ///
@@ -21,14 +21,16 @@ use crate::{LockFacts, LockPart, Lockdown, Support, Why, WindowsFacts};
 /// `without` names a part that a test left out. It is then not asked of this process, but written
 /// down as missing, and what rests on it is not tried.
 ///
-/// What [`Lockdown`] says besides the folders changes nothing here: a worker, whatever its role,
-/// gets everything as open handles, and the lock takes away none that are open.
+/// The role says how much memory the job must allow at most; it is the one that the worker was
+/// started with ([`WorkerCommand::role`](crate::WorkerCommand::role)). Nothing else in [`Lockdown`]
+/// changes anything here: a worker, whatever its role, gets everything as open handles, and the lock
+/// takes away none that are open.
 pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<LockFacts, Error> {
     if !what.folders.is_empty() {
         return Err(Error::Folders(what.folders.len()));
     }
     let parts = Parts::without(without);
-    let mut facts = look(parts)?;
+    let mut facts = look(parts, what.role.memory())?;
 
     let gives_up = parts.has(LockPart::Token) && parts.has(LockPart::StartToken);
     let tries = parts.has(LockPart::Tries);
@@ -57,7 +59,7 @@ pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<Loc
 }
 
 /// Asks for everything that was set from outside.
-fn look(parts: Parts) -> Result<WindowsFacts, Error> {
+fn look(parts: Parts, memory: u64) -> Result<WindowsFacts, Error> {
     let demand = |part, what, there| demand(parts, part, what, there);
 
     let container = demand(
@@ -92,7 +94,7 @@ fn look(parts: Parts) -> Result<WindowsFacts, Error> {
         LockPart::Job,
         "the limits of its job",
         // Without a job there is nothing to ask for its limits.
-        raw::in_a_job().and_then(|there| Ok(there && raw::own_job_limits()?.hold())),
+        raw::in_a_job().and_then(|there| Ok(there && raw::own_job_limits()?.hold(memory))),
     )?;
     let mut mitigations = 0;
     for one in &DEMANDED {
@@ -165,7 +167,9 @@ pub(crate) fn support() -> Support {
             let user = raw::user(Asked::Own)?.text()?;
             made::w1_process_token(&raw::own_token()?, &user).map(drop)
         }),
-        ("the job", || raw::limit_job(&raw::create_job()?)),
+        ("the job", || {
+            raw::limit_job(&raw::create_job()?, LockRole::Session.memory())
+        }),
     ];
     for (what, make) in parts {
         if let Err(error) = make() {
@@ -182,7 +186,7 @@ pub(crate) fn support() -> Support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DirAccess, GrantedFolder, LockRole};
+    use crate::{DirAccess, GrantedFolder};
     use std::os::windows::io::{AsHandle, OwnedHandle};
 
     fn some_handle() -> OwnedHandle {

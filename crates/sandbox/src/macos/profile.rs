@@ -7,9 +7,19 @@ use std::os::unix::ffi::OsStrExt;
 use crate::{DirAccess, GrantedFolder};
 
 /// Everything is denied but two numbers that the system's memory allocator asks for.
+///
+/// Socket options are denied in words of their own. They need it: Chromium's profile for its network
+/// process begins with the same `(deny default)`, allows no option, and sets them all the same. The
+/// rule is written as in WebKit's profile for web pages; `defined?` is for a macOS that does not know
+/// the operation. An option belongs to the socket, which the main process has too until the worker
+/// took it: with `SO_LINGER` a worker could make the main process's `close` wait (`soclose` in XNU).
+/// A worker sets none, on Linux neither; the main process does, before it hands a connection over.
+/// Clearing the non-blocking flag cannot be refused, as the worker sets it with the same call; without
+/// `SO_LINGER` a `close` waits for nothing.
 const NOTHING: &str = "(version 1)
 (deny default)
 (allow sysctl-read (sysctl-name \"hw.ncpu\" \"hw.pagesize\"))
+(when (defined? 'socket-option-set) (deny socket-option-set))
 ";
 
 /// A profile and the values of its parameters.
@@ -27,7 +37,8 @@ pub(crate) struct Profile {
 /// never links, devices or pipes, and modes and extended attributes stay as they are.
 ///
 /// **Rests on M1**: that the rules for a folder mean what they say, for every name a folder can
-/// have. The part without a folder is measured.
+/// have, and that the system takes the rule about socket options. The rest of the part without a
+/// folder is measured.
 pub(crate) fn m1_profile(folders: &[GrantedFolder]) -> Result<Profile, NulError> {
     let mut text = NOTHING.to_owned();
     let mut parameters = Vec::with_capacity(folders.len());
@@ -72,12 +83,13 @@ mod tests {
     }
 
     #[test]
-    fn without_a_folder_it_is_the_measured_profile() {
+    fn without_a_folder_it_is_the_measured_profile_and_no_socket_options() {
         let profile = m1_profile(&[]).unwrap();
         assert_eq!(
             profile.text.to_str().unwrap(),
             "(version 1)\n(deny default)\n\
-             (allow sysctl-read (sysctl-name \"hw.ncpu\" \"hw.pagesize\"))\n"
+             (allow sysctl-read (sysctl-name \"hw.ncpu\" \"hw.pagesize\"))\n\
+             (when (defined? 'socket-option-set) (deny socket-option-set))\n"
         );
         assert!(profile.parameters.is_empty());
     }

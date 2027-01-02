@@ -128,6 +128,8 @@ pub struct SandboxReport {
     pub bounding_set_cleared: bool,
     /// The limit on open descriptors (`RLIMIT_NOFILE`, soft and hard).
     pub max_open_files: u64,
+    /// The limit on the address space in bytes (`RLIMIT_AS`, soft and hard).
+    pub max_memory: u64,
     /// What a name-resolution policy prepared, `None` for other policies.
     pub name_resolution: Option<NameResolutionReport>,
 }

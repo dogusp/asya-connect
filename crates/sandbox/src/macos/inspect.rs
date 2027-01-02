@@ -13,19 +13,35 @@ use crate::InspectError;
 /// A file outside every folder a session can have: [`lock`](crate::lock) refuses one around it.
 const OUTSIDE: &CStr = c"/private/etc/passwd";
 
-/// Asks whether `pid` is under a profile, and whether that refuses connections and files.
+/// Asks whether `pid` is under a profile, and whether that refuses connections, files, programs and
+/// the system's services.
 ///
-/// **Rests on M1**: what `sandbox_check` answers for a worker with and without the lock. The same
-/// question about a file without a path is asked only of a worker that has no folder: what it
-/// means for one that may read somewhere is not known.
+/// **Rests on M1**: what `sandbox_check` answers for a worker with and without the lock, and that it
+/// knows these operations by these names; it gives no answer about one that it does not know, and
+/// then the worker is ended. The same question about a file without a path is asked only of a
+/// worker that has no folder: what it means for one that may read somewhere is not known.
 pub(crate) fn m1_inspect(pid: Pid, has_folders: bool) -> Result<(), InspectError> {
     let ask = |what, operation, path| judge(what, raw::sandbox_check(pid, operation, path));
     ask("it has no sandbox", None, None)?;
     ask("it may connect", Some(c"network-outbound"), None)?;
     ask("it may read files", Some(c"file-read-data"), Some(OUTSIDE))?;
+    ask(
+        "it may change files",
+        Some(c"file-write-data"),
+        Some(OUTSIDE),
+    )?;
+    ask(
+        "it may make files",
+        Some(c"file-write-create"),
+        Some(OUTSIDE),
+    )?;
     if !has_folders {
         ask("it may read some files", Some(c"file-read-data"), None)?;
+        ask("it may change some files", Some(c"file-write-data"), None)?;
+        ask("it may make some files", Some(c"file-write-create"), None)?;
     }
+    ask("it may start programs", Some(c"process-fork"), None)?;
+    ask("it may ask for services", Some(c"mach-lookup"), None)?;
     Ok(())
 }
 

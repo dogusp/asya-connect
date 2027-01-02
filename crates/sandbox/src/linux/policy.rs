@@ -13,9 +13,9 @@ use crate::{DirAccess, ReducedIsolation};
 ///
 /// The base allow-list (always present) is what a Tokio worker needs to compute and talk over
 /// the descriptors it was given: memory, threads, futexes, epoll, eventfd, timers, reading and
-/// writing, `sendmsg`/`recvmsg` with `SCM_RIGHTS`, sealed `memfd`s and their mappings. A worker
-/// crate adds a group for what one session kind needs beyond that; nothing is added by editing
-/// a list of numbers.
+/// writing, `sendmsg`/`recvmsg` with `SCM_RIGHTS`, and mapping the shared memory it is given. A
+/// worker crate adds a group for what one session kind needs beyond that; nothing is added by
+/// editing a list of numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum SyscallGroup {
@@ -89,6 +89,7 @@ pub struct Policy<'fd> {
     pub(crate) groups: BTreeSet<SyscallGroup>,
     pub(crate) reduced: ReducedIsolation,
     pub(crate) max_open_files: u64,
+    pub(crate) memory: u64,
     pub(crate) namespaces: bool,
     pub(crate) landlock: bool,
     pub(crate) seccomp: bool,
@@ -105,6 +106,7 @@ impl Default for Policy<'_> {
             groups: BTreeSet::new(),
             reduced: ReducedIsolation::Refuse,
             max_open_files: DEFAULT_MAX_OPEN_FILES,
+            memory: crate::memory::HELPER,
             namespaces: true,
             landlock: true,
             seccomp: true,
@@ -128,6 +130,15 @@ impl<'fd> Policy<'fd> {
     #[must_use]
     pub fn max_open_files(mut self, limit: u64) -> Self {
         self.max_open_files = limit;
+        self
+    }
+
+    /// Sets how many bytes the process's address space may still grow by (soft and hard `RLIMIT_AS`,
+    /// at the size it has when it confines itself and this). Without it, 1 GiB: what a helper gets.
+    /// A session needs more ([`LockRole::memory`](crate::LockRole::memory)).
+    #[must_use]
+    pub fn memory(mut self, bytes: u64) -> Self {
+        self.memory = bytes;
         self
     }
 
@@ -329,6 +340,12 @@ mod tests {
     fn the_descriptor_limit_defaults_low_and_can_be_raised() {
         assert_eq!(Policy::new().max_open_files, DEFAULT_MAX_OPEN_FILES);
         assert_eq!(Policy::new().max_open_files(1024).max_open_files, 1024);
+    }
+
+    #[test]
+    fn memory_is_always_limited() {
+        assert_eq!(Policy::new().memory, 1 << 30);
+        assert_eq!(Policy::new().memory(1 << 32).memory, 1 << 32);
     }
 
     #[test]

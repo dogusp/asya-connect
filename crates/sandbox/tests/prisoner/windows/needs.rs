@@ -9,6 +9,7 @@ use std::time::Duration;
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use super::attacks::function;
 
@@ -30,6 +31,17 @@ pub(super) fn administrator() -> bool {
         assert!(made != 0 && asked != 0, "nobody says who this is");
     }
     member != 0
+}
+
+/// How many bytes of memory the system can still promise this process.
+pub(super) fn memory() -> u64 {
+    let mut found = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure this call fills, with its size.
+    assert!(unsafe { GlobalMemoryStatusEx(&mut found) } != 0);
+    found.ullAvailPageFile
 }
 
 /// Whether a pipe of this name is there.

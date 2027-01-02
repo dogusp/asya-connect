@@ -36,8 +36,8 @@ use crate::{Isolation, MIN_LANDLOCK_ABI, NamespaceFacts, ReducedIsolation, Walls
 ///    cgroup and (except a name resolver) network namespaces, hide the host name, bind each
 ///    folder (or each resolver file) into a new empty read-only root and detach the old one; a
 ///    failed step is recorded, not fatal;
-/// 7. `no_new_privs`, and the limit on open descriptors (`RLIMIT_NOFILE`, which also caps those
-///    in flight in `SCM_RIGHTS` messages);
+/// 7. `no_new_privs`, the limit on open descriptors (`RLIMIT_NOFILE`, which also caps those
+///    in flight in `SCM_RIGHTS` messages), and the limit on memory (`RLIMIT_AS`);
 /// 8. decide: the file system must be walled off (Landlock, or the empty root with the folders
 ///    bound) and the network too (Landlock ABI 4, or the empty network namespace), unless the
 ///    policy accepts reduced isolation ([`Error::InsufficientIsolation`] otherwise); a name
@@ -87,6 +87,8 @@ pub fn confine(policy: &Policy<'_>) -> Result<SandboxReport, Error> {
     }
     let kept = policy.kept_fds();
     hygiene::close_other_fds(&kept)?;
+    // While `/proc` is still there.
+    let memory = hygiene::memory_size()?;
 
     let landlock_abi = if policy.landlock {
         ruleset::kernel_abi()
@@ -112,6 +114,7 @@ pub fn confine(policy: &Policy<'_>) -> Result<SandboxReport, Error> {
 
     hygiene::no_new_privs()?;
     hygiene::limit_open_files(policy.max_open_files, &kept)?;
+    let max_memory = hygiene::limit_memory(memory, policy.memory)?;
 
     let isolation = if policy.name_resolution {
         decide_name_resolution(landlock_abi, namespaces.as_ref())?
@@ -177,6 +180,7 @@ pub fn confine(policy: &Policy<'_>) -> Result<SandboxReport, Error> {
         },
         bounding_set_cleared,
         max_open_files: policy.max_open_files,
+        max_memory,
         name_resolution,
     })
 }

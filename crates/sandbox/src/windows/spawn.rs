@@ -31,6 +31,7 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         mut args,
         channel,
         folders,
+        role,
         without,
     } = command;
     if !folders.is_empty() {
@@ -42,7 +43,7 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
     let prepare = |what| move |source| SpawnError::Prepare { what, source };
     let parts = Parts::without(without);
     let made = program.made(parts)?;
-    let job = worker_job(parts).map_err(prepare("the worker's job"))?;
+    let job = worker_job(parts, role.memory()).map_err(prepare("the worker's job"))?;
 
     let mitigations = mitigations(parts).map_err(prepare("the mitigation policies"))?;
     let process_access = made
@@ -95,6 +96,7 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         job,
         id: started.id,
         container: made.container.clone(),
+        memory: role.memory(),
         exit: None,
     };
     // Before it gets anything: the start token, a right over its channel, and its first instruction.
@@ -116,11 +118,11 @@ fn mitigations(parts: Parts) -> io::Result<[u64; 2]> {
     ])
 }
 
-/// A job for one worker.
-fn worker_job(parts: Parts) -> io::Result<OwnedHandle> {
+/// A job for one worker that may take `memory` bytes.
+fn worker_job(parts: Parts, memory: u64) -> io::Result<OwnedHandle> {
     let job = raw::create_job()?;
     if parts.has(LockPart::Job) {
-        raw::limit_job(&job)?;
+        raw::limit_job(&job, memory)?;
         // Jobs are inside one another only if neither has these limits, and a terminal or a
         // development tool may have put us into one. Nothing rests on them: that the window part
         // of the kernel is off closes the same things, and is demanded of every worker.
@@ -160,6 +162,8 @@ pub(crate) struct Worker {
     job: OwnedHandle,
     id: u32,
     container: Sid,
+    /// How much memory it may take.
+    memory: u64,
     exit: Option<WorkerExit>,
 }
 
@@ -177,7 +181,13 @@ impl SystemWorker for Worker {
         if self.exit.is_some() {
             return Err(InspectError::Ended);
         }
-        inspect(&self.process, &self.thread, &self.job, &self.container)
+        inspect(
+            &self.process,
+            &self.thread,
+            &self.job,
+            &self.container,
+            self.memory,
+        )
     }
 
     fn try_wait(&mut self) -> io::Result<Option<WorkerExit>> {

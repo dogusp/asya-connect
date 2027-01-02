@@ -25,6 +25,18 @@ pub enum Error {
     #[error("the main process could not be watched")]
     WatchParent(#[source] io::Error),
 
+    /// Something is open that the worker was not given. The lock would not close it.
+    #[error("descriptor {0} is open, which the worker was not given")]
+    LeftOpen(i32),
+
+    /// The open descriptors could not be counted.
+    #[error("the open descriptors could not be listed")]
+    Descriptors(#[source] io::Error),
+
+    /// The memory of this process could not be limited.
+    #[error("the memory could not be limited")]
+    Memory(#[source] io::Error),
+
     /// A folder of the session is no longer where it was opened. The profile goes by paths.
     #[error("the folder {} was moved or replaced", .0.display())]
     FolderMoved(PathBuf),

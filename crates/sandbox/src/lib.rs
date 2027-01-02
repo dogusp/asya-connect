@@ -55,6 +55,7 @@ mod sys;
 mod error;
 mod facts;
 mod handle;
+mod memory;
 mod starting;
 mod support;
 
@@ -199,7 +200,9 @@ pub fn hygiene() -> Result<(), ProcessError> {
 ///
 /// What it promises on every system: no file can be opened outside `folders`, no connection made
 /// and none accepted beyond the sockets that are handed over later, no program started, no other
-/// process touched. What a system does not promise is in docs/PORT.md section 10.
+/// process touched, and no more memory taken than the role allows ([`LockRole::memory`]).
+/// What is open and not named in `what` is closed on Linux and an error on macOS. What a system does
+/// not promise is in docs/PORT.md section 10.
 ///
 /// On an error the process may be locked partly. It must say so on the channel and end; it must
 /// not read anything.
@@ -287,6 +290,11 @@ pub struct WorkerCommand {
     pub(crate) args: Vec<OsString>,
     pub(crate) channel: Option<OwnedRaw>,
     pub(crate) folders: Vec<GrantedFolder>,
+    #[cfg_attr(
+        unix,
+        allow(dead_code, reason = "a worker limits its memory itself there")
+    )]
+    pub(crate) role: LockRole,
     /// What a test leaves out. Only `without` sets it, which the product does not have.
     #[cfg(windows)]
     pub(crate) without: Option<LockPart>,
@@ -300,6 +308,7 @@ impl WorkerCommand {
             args: Vec::new(),
             channel: None,
             folders: Vec::new(),
+            role: LockRole::Session,
             #[cfg(windows)]
             without: None,
         }
@@ -312,6 +321,15 @@ impl WorkerCommand {
     #[must_use]
     pub fn without(mut self, part: LockPart) -> Self {
         self.without = Some(part);
+        self
+    }
+
+    /// What the worker will be; a session without this. It must be the role that the worker locks
+    /// itself in with ([`Lockdown::role`]): on Windows its memory is limited here
+    /// ([`LockRole::memory`]), and a worker whose limit is too high for its role does not lock.
+    #[must_use]
+    pub fn role(mut self, role: LockRole) -> Self {
+        self.role = role;
         self
     }
 
@@ -376,7 +394,16 @@ impl Worker {
     /// before the worker gets anything. Any error means: end it. Blocks for a few questions.
     ///
     /// Both this and [`walls`] are needed: the facts say more than the system tells about another
-    /// process, and the system cannot be made to lie by a worker.
+    /// process, and the system cannot be made to lie by a worker. What is **not** seen from here:
+    ///
+    /// - Linux: Landlock and the namespaces, which are the walls around the files and the network.
+    ///   The kernel tells no other process about Landlock, and which namespaces a worker is in may
+    ///   be read only by who may trace it, which a worker refuses. What is seen is the worker's own
+    ///   seccomp filter (more filters than the main process has), `no_new_privs`, that nobody
+    ///   traces it, and that its memory is limited. The filter is installed last, so a worker of
+    ///   ours that has it has passed the walls;
+    /// - macOS: the limit on memory, and whether a descriptor was left open;
+    /// - Windows: whether what must fail was tried, and what other threads act with.
     pub fn inspect(&self) -> Result<(), InspectError> {
         SystemWorker::inspect(&self.0)
     }
@@ -404,7 +431,8 @@ pub enum WorkerExit {
     /// It ended by itself with this code.
     Exited(i32),
     /// It crashed or was ended from outside. Linux and macOS: the signal's number (9 is also what
-    /// [`Worker::kill`] leaves). Windows: the exception's code.
+    /// [`Worker::kill`] leaves); on macOS 0 if somebody else collected it, so that nobody knows.
+    /// Windows: the exception's code.
     Crashed(i64),
     /// Linux only: seccomp ended it for a system call that is not allowed. The other systems
     /// refuse a call and let the process go on, so they never say this.

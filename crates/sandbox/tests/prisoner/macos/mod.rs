@@ -1,21 +1,50 @@
 //! macOS: every refusal is `EPERM`, and a prisoner lives on.
 
-use std::ffi::{CStr, c_char, c_int};
+mod needs;
+
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::io;
-use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 
 use asya_connect_sandbox::LockPart;
 
 use crate::attacks::{Attack, Scene};
-use crate::{Refusal, unix};
+use crate::{Missed, NO_WALLS, Refusal, unix};
+
+/// Nothing is asked of the lock on macOS alone besides the attacks.
+pub(crate) const CASES: &[(&str, fn())] = &[];
 
 /// A thread of its own ends a worker with the main process, whatever else it does.
 pub(crate) const ENDS_WHEN_BUSY: bool = true;
 
 /// The parts of the lock that are left out in turn.
 pub(crate) const PARTS: &[LockPart] = &[LockPart::Walls, LockPart::Tries];
+
+/// What each side says when a part is missing. Whether something was tried is not seen from outside.
+pub(crate) fn missed(part: LockPart) -> Missed {
+    match part {
+        LockPart::Walls => Missed {
+            word: "not locked: the lock does not hold: opening a file of the system was not refused",
+            seen: Some("it has no sandbox"),
+        },
+        LockPart::Tries => Missed {
+            word: NO_WALLS,
+            seen: None,
+        },
+        other => panic!("macOS has no {other:?}"),
+    }
+}
+
+/// A file that was left open is refused by the lock.
+pub(crate) const LEFTOVER: &str =
+    "not locked: descriptor 20 is open, which the worker was not given";
+
+/// Memory that is not used is always to be had.
+pub(crate) fn memory_to_spare(_: u64) -> bool {
+    true
+}
 
 /// What a locked prisoner has open: input, output, error, channel, and the `kqueue` that waits for
 /// the end of the main process.
@@ -45,46 +74,72 @@ fn service(name: &CStr) -> io::Result<()> {
     }
 }
 
-/// A session over ssh, or a machine without a screen, has no window server and may have no
-/// clipboard, so these controls may fail.
+/// Takes a connected stream apart and connects it to another address.
+fn reconnect(stream: BorrowedFd<'_>, other: SocketAddrV4) -> io::Result<()> {
+    // SAFETY: an open socket and two numbers that mean "all".
+    unsafe {
+        libc::disconnectx(
+            stream.as_raw_fd(),
+            libc::SAE_ASSOCID_ANY,
+            libc::SAE_CONNID_ANY,
+        )
+    };
+    Ok(rustix::net::connect(stream, &other)?)
+}
+
+/// Makes shared memory and removes its name again.
+fn make_shared_memory() -> io::Result<()> {
+    let name = CString::new(format!("/asyc-{}", std::process::id()))?;
+    // SAFETY: a name that ends with a zero, and the mode that `O_CREAT` asks for, as the number that
+    // a variadic function gets.
+    let made = unsafe {
+        libc::shm_open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600_u32,
+        )
+    };
+    if made < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the name from above. The descriptor ends with the process.
+    unsafe { libc::shm_unlink(name.as_ptr()) };
+    Ok(())
+}
+
 pub(crate) const ATTACKS: &[Attack] = &[
-    Attack::new("service_clipboard", |_| service(c"com.apple.pasteboard.1")).only_if(|_| false),
+    Attack::new("service_clipboard", |_| service(c"com.apple.pasteboard.1"))
+        .only_if(|_| needs::desktop()),
     Attack::new("service_window_server", |_| {
         service(c"com.apple.windowserver.active")
     })
-    .only_if(|_| false),
+    .only_if(|_| needs::desktop()),
     Attack::new("service_keychain", |_| service(c"com.apple.SecurityServer")),
-    Attack::new("service_privacy", |_| service(c"com.apple.tccd.system")).only_if(|_| false),
+    Attack::new("service_privacy", |_| service(c"com.apple.tccd.system"))
+        .only_if(|_| needs::system_service("com.apple.tccd.system")),
+    Attack::new("make_shared_memory", |_| make_shared_memory()),
     Attack::new("name_service_socket", |_| {
         UnixStream::connect("/var/run/mDNSResponder").map(drop)
     }),
-    // Whether a connected stream can be used again at all is not documented, so its control may
-    // fail too.
+    // Whether a connected stream can be used again at all is not documented, so the test finds out.
     Attack::new("reconnect_given_stream", |scene| {
         let stream = scene
             .stream
             .as_ref()
             .ok_or_else(|| io::Error::other("no stream"))?;
-        // SAFETY: an open socket and two numbers that mean "all".
-        unsafe {
-            libc::disconnectx(
-                stream.as_raw_fd(),
-                libc::SAE_ASSOCID_ANY,
-                libc::SAE_CONNID_ANY,
-            )
-        };
         let SocketAddr::V4(other) = scene.targets.v4 else {
             return Err(io::Error::other("not IPv4"));
         };
-        Ok(rustix::net::connect(stream, &other)?)
+        reconnect(stream.as_fd(), other)
     })
     .with_stream()
-    .only_if(|_| false),
+    .only_if(|_| needs::streams_that_connect_again()),
 ];
 
 /// How an attack must be refused.
 pub(crate) fn expected(attack: &Attack) -> Refusal {
     match attack.name {
+        "take_too_much_memory" | "import_takes_too_much_memory" => Refusal::Errors(&[libc::ENOMEM]),
         // `getaddrinfo` has errors of its own.
         "look_up_name" => Refusal::Any,
         name if name.starts_with("service_") => Refusal::Errors(&[NOT_PRIVILEGED]),

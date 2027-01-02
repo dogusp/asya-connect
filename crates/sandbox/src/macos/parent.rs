@@ -2,6 +2,7 @@
 //! a long computation does not read its channel, whose end is the other sign.
 
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 
 use rustix::io::Errno;
 use rustix::process::{Pid, getppid};
@@ -17,8 +18,9 @@ const PARENT_LOST: i32 = 70;
 /// Starts the thread that waits for the end of the main process and then ends this one. Before the
 /// lock, whose profile would not let a process be looked at.
 ///
-/// It ends the process also if waiting fails: a worker that nobody can end must not go on.
-pub(crate) fn watch_parent() -> Result<(), Error> {
+/// It ends the process also if waiting fails: a worker that nobody can end must not go on. Returns
+/// the number of the `kqueue` it waits for, which stays open as long as the process lives.
+pub(crate) fn watch_parent() -> Result<RawFd, Error> {
     let parent = parent()?;
     let queue = watch::m2_watch(parent)
         .map_err(Error::WatchParent)?
@@ -28,6 +30,7 @@ pub(crate) fn watch_parent() -> Result<(), Error> {
     if self::parent()? != parent {
         return Err(Error::ParentGone);
     }
+    let number = queue.as_raw_fd();
     std::thread::Builder::new()
         .name("connect-parent".to_owned())
         .spawn(move || {
@@ -41,7 +44,7 @@ pub(crate) fn watch_parent() -> Result<(), Error> {
             }
         })
         .map_err(Error::WatchParent)?;
-    Ok(())
+    Ok(number)
 }
 
 fn interrupted(error: &io::Error) -> bool {

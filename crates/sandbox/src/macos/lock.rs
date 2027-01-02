@@ -1,7 +1,7 @@
 //! Locking this process in: the profile, and the proof that it holds (docs/PORT.md 5.1 and 5.3).
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
@@ -9,6 +9,7 @@ use rustix::fs::OFlags;
 
 use super::error::Error;
 use super::folder::{open_real, same_file};
+use super::hygiene::m1_limit_memory;
 use super::profile::{Profile, m1_profile};
 use super::tries::Witnesses;
 use super::{parent, raw};
@@ -30,15 +31,24 @@ pub(super) fn real_path(fd: &OwnedFd) -> io::Result<PathBuf> {
 /// 1. the folders are still where they were opened;
 /// 2. the witnesses: what has to be refused afterwards works now, or the later refusal would prove
 ///    nothing;
-/// 3. the thread that ends this process with the main process;
-/// 4. the profile, for every thread and for good;
-/// 5. the witnesses again: each must be refused, with the lock's own error.
+/// 3. the limit on memory, while there is one thread;
+/// 4. the thread that ends this process with the main process;
+/// 5. nothing is open that was not given: the profile closes nothing, and a file that is open stays
+///    usable. It is refused and not closed, because whoever opened it may use its number later, and
+///    because the system ends a process that closes some of its own;
+/// 6. the profile, for every thread and for good;
+/// 7. the witnesses again: each must be refused, with the lock's own error.
 pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<LockFacts, Error> {
     for folder in what.folders {
         check_folder(folder)?;
     }
     let witnesses = Witnesses::look(what.folders)?;
-    parent::watch_parent()?;
+    m1_limit_memory(what.role.memory()).map_err(Error::Memory)?;
+    let queue = parent::watch_parent()?;
+    let open = raw::open_descriptors().map_err(Error::Descriptors)?;
+    if let Some(stray) = stray(&open, &given(what, queue)) {
+        return Err(Error::LeftOpen(stray));
+    }
     let profile = m1_profile(what.folders)
         .map_err(|_| Error::Profile("a folder's path holds a zero".to_owned()))?;
     let locked = without != Some(LockPart::Walls);
@@ -54,6 +64,21 @@ pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<Loc
         profile: locked,
         tried,
     }))
+}
+
+/// What a worker may have open: standard input, output and error, its channel, its folders, and the
+/// queue that waits for the end of the main process.
+fn given(what: &Lockdown<'_>, queue: RawFd) -> Vec<RawFd> {
+    let folders = what.folders.iter().map(|folder| folder.handle.as_raw_fd());
+    [0, 1, 2, what.channel.as_raw_fd(), queue]
+        .into_iter()
+        .chain(folders)
+        .collect()
+}
+
+/// The first open descriptor that was not given.
+fn stray(open: &[RawFd], given: &[RawFd]) -> Option<RawFd> {
+    open.iter().copied().find(|fd| !given.contains(fd))
 }
 
 /// The profile goes by paths, so the path must still lead to the folder that was handed over.
@@ -93,10 +118,43 @@ pub(crate) fn support() -> Support {
 mod tests {
     use super::*;
     use crate::DirAccess;
+    use std::os::fd::AsFd;
 
     #[test]
     fn this_system_has_every_function() {
         assert_eq!(support(), Support::Full);
+    }
+
+    #[test]
+    fn only_what_was_given_may_be_open() {
+        assert_eq!(stray(&[0, 1, 2, 3, 9], &[0, 1, 2, 3, 9, 4]), None);
+        assert_eq!(stray(&[0, 1, 2, 3, 5, 9], &[0, 1, 2, 3, 9]), Some(5));
+        let channel = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let folder = GrantedFolder::open(&std::env::temp_dir(), DirAccess::ReadOnly).unwrap();
+        let folders = [folder];
+        let what = Lockdown {
+            role: crate::LockRole::Session,
+            channel: channel.as_fd(),
+            folders: &folders,
+            allow_reduced: false,
+        };
+        let given = given(&what, 99);
+        let folder = folders[0].handle.as_raw_fd();
+        assert_eq!(given, [0, 1, 2, channel.as_raw_fd(), 99, folder]);
+        // The system lists what is open.
+        let open = raw::open_descriptors().unwrap();
+        assert!(open.contains(&folder) && open.contains(&channel.as_raw_fd()));
+        assert!(!open.contains(&99_999));
+    }
+
+    /// More than the first list has room for.
+    #[test]
+    fn a_long_list_is_not_cut() {
+        let files: Vec<_> = (0..100)
+            .map(|_| OwnedFd::from(std::fs::File::open("/dev/null").unwrap()))
+            .collect();
+        let open = raw::open_descriptors().unwrap();
+        assert!(files.iter().all(|file| open.contains(&file.as_raw_fd())));
     }
 
     #[test]

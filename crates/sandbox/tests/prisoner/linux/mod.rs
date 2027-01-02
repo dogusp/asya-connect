@@ -1,5 +1,7 @@
 //! Linux: seccomp ends a prisoner for most attacks, and files it refuses with an error.
 
+mod filter;
+
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
@@ -7,13 +9,46 @@ use std::os::fd::AsFd;
 use asya_connect_sandbox::LockPart;
 
 use crate::attacks::{Attack, Scene};
-use crate::{Refusal, unix};
+use crate::{Missed, NO_WALLS, Refusal, unix};
+
+/// What is asked of the lock on Linux besides the attacks.
+pub(crate) const CASES: &[(&str, fn())] = &[(
+    "a_filter_of_somebody_else_is_not_the_workers",
+    filter::a_filter_of_somebody_else_is_not_the_workers,
+)];
 
 /// A busy worker is not ended with the main process: only its channel tells it.
 pub(crate) const ENDS_WHEN_BUSY: bool = false;
 
 /// The parts of the lock that are left out in turn.
 pub(crate) const PARTS: &[LockPart] = &[LockPart::Walls, LockPart::Filter];
+
+/// What each side says when a part is missing. Without the walls the worker gives up before its
+/// filter.
+pub(crate) fn missed(part: LockPart) -> Missed {
+    let word = match part {
+        LockPart::Walls => {
+            "not locked: the file system and the network cannot both be walled off: Landlock not in \
+             use (ABI 4 walls both, ABI 1 the file system), namespaces not in use; reduced \
+             isolation was not allowed"
+        }
+        LockPart::Filter => NO_WALLS,
+        other => panic!("Linux has no {other:?}"),
+    };
+    Missed {
+        word,
+        seen: Some(filter::missing()),
+    }
+}
+
+/// A file that was left open is closed by the lock.
+pub(crate) const LEFTOVER: &str = "0,1,2,3";
+
+/// Whether memory that is not used can be had: not where the kernel counts what is promised.
+pub(crate) fn memory_to_spare(_: u64) -> bool {
+    std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
+        .is_ok_and(|strict| strict.trim() != "2")
+}
 
 /// What a locked prisoner has open: input, output, error, channel.
 pub(crate) const HANDLES: &str = "0,1,2,3";
@@ -32,6 +67,10 @@ pub(crate) const ATTACKS: &[Attack] = &[
     })
     .with_stream(),
     Attack::new("executable_memory", |_| unix_memory()),
+    // It takes memory that no limit counts.
+    Attack::new("memory_file", |_| {
+        Ok(rustix::fs::memfd_create("test", rustix::fs::MemfdFlags::CLOEXEC).map(drop)?)
+    }),
 ];
 
 fn unix_memory() -> io::Result<()> {
@@ -59,6 +98,7 @@ pub(crate) fn expected(attack: &Attack) -> Refusal {
         // The filter answers every opening when there is no folder.
         "read_system_file" | "list_root" | "read_user_file" | "list_home" | "write_new_file"
         | "change_user_file" => Refusal::Errors(&[libc::EACCES]),
+        "take_too_much_memory" | "import_takes_too_much_memory" => Refusal::Errors(&[libc::ENOMEM]),
         // The C library may meet a closed file before the socket that ends the process.
         "look_up_name" => Refusal::Any,
         "folder_make_link" | "folder_make_pipe" => Refusal::Stopped,
@@ -80,6 +120,10 @@ pub(crate) fn before_main() {
     let first = std::env::args().nth(1);
     if first.as_deref() == Some(asya_connect_sandbox::linux::MAP_WRITER_ROLE) {
         std::process::exit(i32::from(asya_connect_sandbox::linux::run_map_writer()));
+    }
+    if first.as_deref() == Some(filter::UNDER_FILTER) {
+        filter::main_process_under_a_filter();
+        std::process::exit(0);
     }
 }
 

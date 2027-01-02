@@ -67,7 +67,6 @@ ioctl { arg_index: 1, arg_len: Dword, operator: Eq, value: 21584 }
 ioctl { arg_index: 1, arg_len: Dword, operator: Eq, value: 21585 }
 lseek
 madvise { arg_index: 2, arg_len: Dword, operator: Ne, value: 9 }
-memfd_create { arg_index: 1, arg_len: Qword, operator: MaskedEq(20), value: 0 }
 mmap { arg_index: 2, arg_len: Qword, operator: MaskedEq(4), value: 0 }
 mprotect { arg_index: 2, arg_len: Qword, operator: MaskedEq(4), value: 0 }
 mremap

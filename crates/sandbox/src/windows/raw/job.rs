@@ -8,8 +8,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
-    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
     JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -20,10 +21,11 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use super::{check, own, size};
 
-/// It ends with its last handle, which the main process has; it has one process; and a crash ends
-/// it without asking anybody.
+/// It ends with its last handle, which the main process has; it has one process, whose memory is
+/// limited; and a crash ends it without asking anybody.
 const WANTED: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    | JOB_OBJECT_LIMIT_PROCESS_MEMORY
     | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
 /// With either of these a child process could be outside.
@@ -45,6 +47,8 @@ const ALL_WINDOW_LIMITS: u32 = JOB_OBJECT_UILIMIT_DESKTOP
 pub(crate) struct JobLimits {
     flags: JOB_OBJECT_LIMIT,
     processes: u32,
+    /// How many bytes of memory each process may have committed.
+    memory: u64,
 }
 
 impl JobLimits {
@@ -53,9 +57,12 @@ impl JobLimits {
         limits(job.as_raw_handle())
     }
 
-    /// Whether they are those of a worker.
-    pub(crate) fn hold(self) -> bool {
-        self.flags & WANTED == WANTED && self.flags & UNWANTED == 0 && self.processes == 1
+    /// Whether they are those of a worker that may take `memory` bytes.
+    pub(crate) fn hold(self, memory: u64) -> bool {
+        self.flags & WANTED == WANTED
+            && self.flags & UNWANTED == 0
+            && self.processes == 1
+            && (1..=memory).contains(&self.memory)
     }
 }
 
@@ -64,19 +71,27 @@ impl JobLimits {
 pub(crate) fn create_job() -> io::Result<OwnedHandle> {
     // SAFETY: no attributes and no name. The handle is ours.
     let job = unsafe { own(CreateJobObjectW(null(), null())) }?;
-    set_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0)?;
+    set_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0, 0)?;
     Ok(job)
 }
 
-/// Gives a job the limits of a worker.
-pub(crate) fn limit_job(job: &OwnedHandle) -> io::Result<()> {
-    set_limits(job, WANTED, 1)
+/// Gives a job the limits of a worker that may take `memory` bytes: what it has committed is counted,
+/// whether it uses it or not.
+pub(crate) fn limit_job(job: &OwnedHandle, memory: u64) -> io::Result<()> {
+    set_limits(job, WANTED, 1, memory)
 }
 
-fn set_limits(job: &OwnedHandle, flags: JOB_OBJECT_LIMIT, processes: u32) -> io::Result<()> {
+fn set_limits(
+    job: &OwnedHandle,
+    flags: JOB_OBJECT_LIMIT,
+    processes: u32,
+    memory: u64,
+) -> io::Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = flags;
     limits.BasicLimitInformation.ActiveProcessLimit = processes;
+    limits.ProcessMemoryLimit =
+        usize::try_from(memory).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: an open job, and the structure that belongs to this class with its size.
     check(unsafe {
         SetInformationJobObject(
@@ -126,6 +141,7 @@ fn limits(job: HANDLE) -> io::Result<JobLimits> {
     Ok(JobLimits {
         flags: limits.BasicLimitInformation.LimitFlags,
         processes: limits.BasicLimitInformation.ActiveProcessLimit,
+        memory: limits.ProcessMemoryLimit as u64,
     })
 }
 
@@ -162,14 +178,18 @@ mod tests {
     use std::os::windows::process::ExitStatusExt;
     use std::process::{Command, ExitStatus};
 
+    const MEMORY: u64 = 1 << 30;
+
     #[test]
     fn a_workers_job_has_its_limits_and_a_plain_one_does_not() {
         let job = create_job().unwrap();
-        assert!(!JobLimits::of(&job).unwrap().hold());
-        limit_job(&job).unwrap();
-        assert!(JobLimits::of(&job).unwrap().hold());
+        assert!(!JobLimits::of(&job).unwrap().hold(MEMORY));
+        limit_job(&job, MEMORY).unwrap();
+        assert!(JobLimits::of(&job).unwrap().hold(MEMORY));
+        // A helper's limit is not a session's.
+        assert!(!JobLimits::of(&job).unwrap().hold(MEMORY - 1));
         limit_windows(&job).unwrap();
-        assert!(JobLimits::of(&job).unwrap().hold());
+        assert!(JobLimits::of(&job).unwrap().hold(MEMORY));
         end_job(&job, 1).unwrap();
     }
 
@@ -178,30 +198,35 @@ mod tests {
         let whole = JobLimits {
             flags: WANTED,
             processes: 1,
+            memory: MEMORY,
         };
-        assert!(whole.hold());
+        assert!(whole.hold(MEMORY));
         for bit in [
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY,
             JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
         ] {
             let flags = WANTED & !bit;
-            assert!(!JobLimits { flags, ..whole }.hold());
+            assert!(!JobLimits { flags, ..whole }.hold(MEMORY));
         }
         for bit in [
             JOB_OBJECT_LIMIT_BREAKAWAY_OK,
             JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         ] {
             let flags = WANTED | bit;
-            assert!(!JobLimits { flags, ..whole }.hold());
+            assert!(!JobLimits { flags, ..whole }.hold(MEMORY));
         }
         assert!(
             !JobLimits {
                 processes: 2,
                 ..whole
             }
-            .hold()
+            .hold(MEMORY)
         );
+        for memory in [0, MEMORY + 1] {
+            assert!(!JobLimits { memory, ..whole }.hold(MEMORY));
+        }
     }
 
     #[test]

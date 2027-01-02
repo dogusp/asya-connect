@@ -82,6 +82,18 @@ pub(crate) enum Refusal {
     Any,
 }
 
+/// What the two sides say about a worker that lacks a part of its lock.
+#[derive(Debug)]
+pub(crate) struct Missed {
+    /// The worker's word, exactly.
+    pub(crate) word: &'static str,
+    /// What is missing from outside, or `None` where that is not seen from there.
+    pub(crate) seen: Option<&'static str>,
+}
+
+/// What a worker says that locked itself in, and whose facts are missing something.
+pub(crate) const NO_WALLS: &str = "ready false false";
+
 /// How a prisoner was asked to lock itself in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -177,6 +189,8 @@ mod prisoner {
     const NO_HYGIENE: i32 = 92;
     const NO_FOLDER: i32 = 93;
     const CHANNEL_BROKEN: i32 = 94;
+    #[cfg(unix)]
+    const NO_LEFTOVER: i32 = 95;
 
     pub(super) fn run(args: &[String]) -> i32 {
         channel::limit_life();
@@ -202,6 +216,10 @@ mod prisoner {
             }
         }
         let mut stream = channel::take_channel();
+        #[cfg(unix)]
+        if what == unix::LEFT_OPEN && unix::leave_open().is_err() {
+            return NO_LEFTOVER;
+        }
         #[cfg(windows)]
         system::warm_up(what);
         match live(&mut stream, mode, given, what, targets) {
@@ -219,7 +237,7 @@ mod prisoner {
     ) -> io::Result<i32> {
         let outcome = {
             let lockdown = Lockdown {
-                role: LockRole::Session,
+                role: role_of(what),
                 channel: channel::raw(stream),
                 folders: &folders,
                 allow_reduced: false,
@@ -241,6 +259,8 @@ mod prisoner {
             }
             Some(Err(error)) => {
                 say(stream, &format!("not locked: {error}"))?;
+                // Until the test has looked at it from outside.
+                let _ = hear(stream)?;
                 return Ok(0);
             }
         }
@@ -276,6 +296,15 @@ mod prisoner {
             "exit" => return Ok(42),
             "abort" => std::process::abort(),
             "observe" => say(stream, &system::observe(&scene))?,
+            HEAVY => {
+                let answer = match channel::take_memory(HEAVIEST_SESSION) {
+                    Ok(()) => "worked".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                say(stream, &answer)?;
+            }
+            #[cfg(unix)]
+            unix::LEFT_OPEN => say(stream, &unix::handles())?,
             #[cfg(unix)]
             "work_in_folders" => {
                 let answer = unix::work_in_folders(&scene);
@@ -323,6 +352,18 @@ fn all_attacks() -> Vec<Attack> {
 fn find(name: &str) -> Option<Attack> {
     all_attacks().into_iter().find(|attack| attack.name == name)
 }
+
+/// What a prisoner is that does this: a session, if its attack says nothing else. The test starts it
+/// as such, and it locks itself in as such.
+fn role_of(what: &str) -> LockRole {
+    find(what).map_or(LockRole::Session, |attack| attack.role)
+}
+
+/// The prisoner that takes what the heaviest honest session needs.
+const HEAVY: &str = "heaviest_session";
+
+/// The 2,816 MiB of `src/memory.rs`.
+const HEAVIEST_SESSION: u64 = 2816 << 20;
 
 /// One line on the channel.
 fn say(stream: &mut channel::Stream, line: &str) -> io::Result<()> {
@@ -528,6 +569,7 @@ fn start_changed(
         .expect("the test program's folders must be writable for nobody else");
     let (stream, theirs) = channel::channel();
     let mut command = WorkerCommand::new(&program)
+        .role(role_of(what))
         .arg(PRISONER)
         .arg(mode.name())
         .arg(if folders { "folders" } else { "none" })
@@ -721,7 +763,10 @@ fn no_session_starts_without_a_part_of_the_lock() {
     for &part in system::PARTS {
         let aim = Aim::new(0);
         let started = start(Mode::Without(part), "wait", &aim.targets, false);
-        assert!(!would_go_on(&started), "{part:?}: {}", started.word);
+        let missed = system::missed(part);
+        assert_eq!(started.word, missed.word, "{part:?}");
+        assert_seen(&started, missed.seen, &format!("{part:?}"));
+        assert!(!would_go_on(&started), "{part:?}");
     }
     let aim = Aim::new(0);
     let liar = start(Mode::Liar, "wait", &aim.targets, false);
@@ -729,6 +774,50 @@ fn no_session_starts_without_a_part_of_the_lock() {
     assert!(!would_go_on(&liar));
     let whole = start(Mode::Locked, "wait", &aim.targets, false);
     assert!(would_go_on(&whole), "{}", whole.word);
+}
+
+/// What [`Worker::inspect`] must say: exactly this is missing, or nothing.
+fn assert_seen(started: &Started, missing: Option<&str>, which: &str) {
+    match (started.worker.inspect(), missing) {
+        (Ok(()), None) => {}
+        (Err(InspectError::NotLocked { what }), Some(missing)) if what == missing => {}
+        (found, missing) => panic!("{which}: {found:?} instead of {missing:?}"),
+    }
+}
+
+/// The limit on memory is above what an honest session needs; the attacks show that it is there.
+fn a_session_gets_the_memory_it_needs() {
+    if !system::memory_to_spare(HEAVIEST_SESSION) {
+        return unproven(HEAVY, "there is not enough memory");
+    }
+    let (answer, exit, _) = ask(HEAVY, false);
+    assert_eq!(answer, "worked");
+    assert_eq!(exit, WorkerExit::Exited(0));
+}
+
+/// A file that was open before the lock must not be usable in it.
+#[cfg(unix)]
+fn a_file_left_open_does_not_get_into_the_lock() {
+    let aim = Aim::new(0);
+    let asked = |mode| {
+        let mut started = start(mode, unix::LEFT_OPEN, &aim.targets, false);
+        if started.word.starts_with("not locked") {
+            return (started.word.clone(), started);
+        }
+        assert_eq!(started.word, "ready true true");
+        say(&mut started.stream, "go").unwrap();
+        (hear(&mut started.stream).unwrap(), started)
+    };
+    let (control, _) = asked(Mode::Liar);
+    assert_eq!(
+        control, "0,1,2,3,20",
+        "the file must be open without the lock"
+    );
+    let (answer, started) = asked(Mode::Locked);
+    assert_eq!(answer, system::LEFTOVER);
+    if answer.starts_with("not locked") {
+        assert!(!would_go_on(&started));
+    }
 }
 
 fn only_what_was_given_is_open() {
@@ -869,6 +958,15 @@ fn run_all(filter: Option<String>) {
             no_session_starts_without_a_part_of_the_lock,
         ),
         ("only_what_was_given_is_open", only_what_was_given_is_open),
+        (
+            "a_session_gets_the_memory_it_needs",
+            a_session_gets_the_memory_it_needs,
+        ),
+        #[cfg(unix)]
+        (
+            "a_file_left_open_does_not_get_into_the_lock",
+            a_file_left_open_does_not_get_into_the_lock,
+        ),
         #[cfg(unix)]
         (
             "a_session_can_work_in_its_folders",
@@ -898,7 +996,6 @@ fn run_all(filter: Option<String>) {
     for &(name, case) in plain {
         cases.push((name.to_owned(), Box::new(case)));
     }
-    #[cfg(windows)]
     for &(name, case) in system::CASES {
         cases.push((name.to_owned(), Box::new(case)));
     }

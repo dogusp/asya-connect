@@ -47,6 +47,16 @@ pub enum ProgramError {
         mode: u32,
     },
 
+    /// macOS: the program or one of its folders can be changed by somebody else in a way that its
+    /// owner and its mode do not show, such as an access list.
+    #[error("{} {why}", .path.display())]
+    Unsafe {
+        /// The file or folder.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: String,
+    },
+
     /// Windows: the program or one of its folders belongs to, or can be changed by, somebody who
     /// is neither the user nor the system or its administrators.
     #[error("{} can be changed by {who}", .path.display())]

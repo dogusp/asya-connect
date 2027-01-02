@@ -7,14 +7,16 @@
 //! The file, and every folder from the root down to it, must belong to root or the user, and
 //! nobody else may write there. One group may, besides Linux's rule: `wheel` and `admin`, because
 //! `/Applications` belongs to root and the group `admin` may write to it. Administrators can
-//! become root anyway. Access control lists are not looked at: an extra right that the user or an
-//! administrator gave somebody there is not noticed.
+//! become root anyway. Access lists are read by `asya_connect_fs::check_program`, the one rule for
+//! every program that Asya Connect starts; what is checked here besides says which owner and which
+//! mode it was.
 
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use asya_connect_fs::FsError;
 use rustix::fs::{FileType, Mode, OFlags, Stat};
 
 use super::lock::real_path;
@@ -60,6 +62,7 @@ impl WorkerProgram {
                 .map_err(|errno| examine("examining a folder")(errno.into()))?;
             check(folder, &Rights::of(&stat), user)?;
         }
+        check_lists(&real)?;
         Ok(Self {
             path: path.to_path_buf(),
             real,
@@ -125,6 +128,19 @@ fn check(path: &Path, rights: &Rights, user: u32) -> Result<(), ProgramError> {
     Ok(())
 }
 
+/// The rule of `crates/fs`, which reads the access lists as well. Whether the path still leads to the
+/// file that was opened is asked before and after every start ([`WorkerProgram::unchanged`]).
+fn check_lists(real: &Path) -> Result<(), ProgramError> {
+    match asya_connect_fs::check_program(real) {
+        Ok(_) => Ok(()),
+        Err(FsError::Unsafe(found)) => Err(ProgramError::Unsafe {
+            path: found.path,
+            why: found.why.to_string(),
+        }),
+        Err(error) => Err(examine("examining the worker program")(error.into())),
+    }
+}
+
 fn examine(what: &'static str) -> impl Fn(io::Error) -> ProgramError {
     move |source| ProgramError::Examine { what, source }
 }
@@ -158,6 +174,26 @@ mod tests {
         assert!(matches!(
             rule(502, STAFF, 0o755),
             Err(ProgramError::Owner { owner: 502, .. })
+        ));
+    }
+
+    /// The modes look right; only the list lets everybody in.
+    #[test]
+    fn an_access_list_that_lets_others_in_is_refused() {
+        let home = std::env::var_os("HOME").unwrap();
+        let dir = tempfile::tempdir_in(home).unwrap();
+        let program = dir.path().join("worker");
+        std::fs::copy("/usr/bin/true", &program).unwrap();
+        WorkerProgram::open(&program).unwrap();
+        let given = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow write"])
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(given.success());
+        assert!(matches!(
+            WorkerProgram::open(&program),
+            Err(ProgramError::Unsafe { path, .. }) if path == program.canonicalize().unwrap()
         ));
     }
 

@@ -206,13 +206,19 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
 - **Order inside the worker**: one thread only, not dumpable and no core dumps, not traced,
   folders are directories (any other kept directory descriptor is refused), close every other
   descriptor, namespaces, `no_new_privs`, `RLIMIT_NOFILE` 128 (it also caps descriptors in flight
-  through `SCM_RIGHTS`), the isolation decision, capability drop, Landlock (best effort up to ABI
+  through `SCM_RIGHTS`), `RLIMIT_AS` at the size it has and what its role may take (4 GiB for a session,
+  1 GiB for a helper; the arithmetic is in `crates/sandbox/src/memory.rs`), the isolation decision, capability drop, Landlock (best effort up to ABI
   10), seccomp last. A failed namespace step is recorded, not fatal. **Full** isolation needs a
   file-system wall (Landlock, or the empty root with every folder bound) and a network wall
   (Landlock ABI 4, or the empty network namespace); otherwise the session is Reduced and starts
   only if the user allowed that. The rule is one pure function (`Walls::from_facts`); the worker
   reports facts (Landlock ABI, which namespace steps succeeded), never a verdict, and the main
   process applies the same function to them, so the two sides cannot disagree.
+- **What the main process checks from outside** (2027-01-02): the worker has more seccomp filters than
+  the main process (`Seccomp_filters`; inside Flatpak every process inherits one, with
+  `no_new_privs`), `no_new_privs`, no tracer, and a limit on its memory. A kernel before 5.9 does not
+  count filters; there a worker is refused if the main process is filtered itself. Landlock and the
+  namespaces cannot be seen from outside; the filter is installed after them.
 - **Folders are allowed by directory descriptor**, not by path, so they stay reachable after
   `pivot_root`. Read-only is read file and read folder; read-write adds writing, creating,
   removing and renaming files; never executing, symlinks, device nodes, fifos or sockets.
@@ -220,10 +226,12 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   `ENOSYS` so the C library falls back to calls whose arguments can be checked; `openat` answers
   `EACCES` when no folder is allowed) and the allow-list, default `KILL_PROCESS`, with argument
   filters: `clone` only with thread flags, **no `PROT_EXEC` at all** (all code is mapped before
-  confinement), `memfd_create` without `MFD_EXEC` or `MFD_HUGETLB`, `fallocate` only with mode 0,
+  confinement), no `memfd_create` (such memory is not counted by `RLIMIT_AS`; the main process
+  makes everything that is shared), `fallocate` only with mode 0,
   `madvise` except `MADV_REMOVE`, no file created with an execute, setuid or setgid bit
   (`openat` with `O_CREAT`/`O_TMPFILE`, `fchmod`), `futex` only wait and wake (no PI or requeue),
-  `getsockopt`/`setsockopt` only for listed (level, option) pairs, short allow-lists for `fcntl`,
+  `getsockopt`/`setsockopt` only for listed (level, option) pairs (`SO_LINGER` is left out on purpose:
+  with it a worker could make the main process's `close` of a shared socket wait), short allow-lists for `fcntl`,
   `ioctl` and `prctl`, signals only to the worker itself, `prlimit` read-only, `sendto` without
   an address, `socketpair` only as a Unix stream pair (Tokio's signal driver makes one per
   process when its runtime starts; tokio's `signal` or `process` feature compiles it in, and
@@ -683,14 +691,14 @@ they open no file, reach no network, log nothing and run nothing.
   - **Its memory is limited by the system as well**, so that a mistake in a bound above ends the
     helper and not the user's session: 1 GiB more than it has at its start, over the roughly
     700 MiB that the bounds add up to at their worst (the files 64, one of them decoded 16, its tree
-    up to twice 128 while it grows, what is kept 256, secrets 32, the answer being written). Set
-    before the first byte is read, and no import where it cannot be set. Linux: `RLIMIT_AS`, hard
-    and soft, at the size the process has (`/proc/self/statm`) and 1 GiB. Windows:
-    `JOB_OBJECT_LIMIT_PROCESS_MEMORY` with `ProcessMemoryLimit` 1 GiB in the worker's job, set by
-    the main process before the helper runs; it counts committed memory. macOS: `RLIMIT_AS` too,
-    which the kernel enforces for every new mapping (`vm_map_enter` in xnu); as its count includes
-    the system's shared libraries, which are gigabytes, the limit is the size `task_info` gives
-    and 1 GiB, and setting it lower than that size fails. A helper that reaches the limit ends, and the import
+    up to twice 128 while it grows, what is kept 256, secrets 32, the answer being written). Set by
+    the sandbox for the role `Import`, before the first byte is read, and no import where it cannot be
+    set. Linux: `RLIMIT_AS`, hard and soft, at the size the process has (`VmSize`) and 1 GiB. Windows:
+    `ProcessMemoryLimit` 1 GiB in the worker's job, set by the main process before the helper runs; it
+    counts committed memory. macOS: `RLIMIT_AS` too, which the kernel enforces for every new mapping
+    (`vm_map_enter` in xnu). Its count includes the system's shared libraries, and the kernel takes no
+    limit below it, so the smallest limit it takes is looked for, and 1 GiB is added; what `task_info`
+    tells can be less. A helper that reaches the limit ends, and the import
     fails with "The file could not be read".
 
 ### 3.4 Local state (`crates/state`, 2026-12-22)
@@ -990,7 +998,7 @@ Rules, from the measurements:
 - OSC strings and titles are capped by us (an endless OSC string grew to 1 GiB) and combining
   marks per cell are capped (10 million on one cell took 44 s); both sent upstream.
 - OSC 52 clipboard writes off by default, never reads; colour and size queries answered from our
-  own theme and window; the worker caps its own memory (`RLIMIT_AS`).
+  own theme and window; the sandbox limits the worker's memory (2.2).
 
 Built in `crates/terminal` (2026-12-22), in the worker, behind a filter that sees every byte
 before `vte` does:
@@ -1303,7 +1311,8 @@ parses nothing the server sent:
   no IPv6 loopback); a port another program holds stops the sign-in before any helper starts.
 - **The main process** (`asya_connect_core::VaultClient`): the isolation probe, the connection and
   listeners, the helper started with no environment and the channel on descriptor 3, its report
-  read into an `Isolation` and the kernel's view checked (seccomp, `no_new_privs`, no tracer) as
+  read into an `Isolation` and the kernel's view checked (a seccomp filter of its own, `no_new_privs`, no
+  tracer, limited memory) as
   for a session worker; then the request, after which its copies of the descriptors are closed.
   During an OIDC sign-in, and only then, the helper may ask once to open a page: the URL must
   pass `check_auth_url` for **this** sign-in's redirect URI and be a `WebLink` (`https`, or

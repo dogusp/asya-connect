@@ -56,7 +56,9 @@ pub(crate) fn lock(what: &Lockdown<'_>, without: Option<LockPart>) -> Result<Loc
 }
 
 fn policy<'a>(what: &'a Lockdown<'_>) -> Policy<'a> {
-    let mut policy = Policy::new().keep_fd(what.channel.as_fd());
+    let mut policy = Policy::new()
+        .keep_fd(what.channel.as_fd())
+        .memory(what.role.memory());
     for folder in what.folders {
         policy = policy.allow_dir(folder.handle.as_fd(), folder.access);
     }
@@ -155,6 +157,7 @@ mod tests {
             let what = lockdown(role, &channel, &[]);
             let policy = policy(&what);
             assert!(policy.syscall_groups().is_empty(), "{role:?}");
+            assert_eq!(policy.memory, role.memory());
             assert_eq!(policy.kept_fds(), {
                 let mut kept = vec![0, 1, 2, channel.as_raw_fd()];
                 kept.sort_unstable();
@@ -223,6 +226,7 @@ mod tests {
             },
             bounding_set_cleared: true,
             max_open_files: 128,
+            max_memory: 1 << 32,
             name_resolution: None,
         };
         let facts = facts(&report);

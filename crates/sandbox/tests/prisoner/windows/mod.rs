@@ -14,16 +14,17 @@ use std::time::Duration;
 
 use asya_connect_sandbox::{BorrowedRaw, EndSignal, LockPart, OwnedRaw, WindowsFacts};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED,
-    ERROR_MOD_NOT_FOUND, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED, ERROR_COMMITMENT_LIMIT,
+    ERROR_DYNAMIC_CODE_BLOCKED, ERROR_MOD_NOT_FOUND, ERROR_NOT_ENOUGH_QUOTA, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
-use crate::Refusal;
 use crate::attacks::{Attack, Scene};
+use crate::{Missed, NO_WALLS, Refusal};
 
-pub(crate) use attacks::ATTACKS;
+pub(crate) use attacks::{ATTACKS, take_memory};
 pub(crate) use cases::CASES;
 pub(crate) use pipe::{Stream, channel};
 pub(crate) use resolver::Resolver;
@@ -49,6 +50,49 @@ pub(crate) const PARTS: &[LockPart] = &[
     LockPart::Mitigation(WindowsFacts::MITIGATION_SIGNED_LIBRARIES),
     LockPart::Mitigation(WindowsFacts::MITIGATION_NO_EXTENSION_POINTS),
 ];
+
+/// What each side says when a part is missing. The worker was told what is left out, so it locks the
+/// rest and reports; a worker that was not told is in `cases`.
+pub(crate) fn missed(part: LockPart) -> Missed {
+    let seen = match part {
+        LockPart::Walls | LockPart::Container => "it is in no container",
+        // Nobody sees from outside what was tried.
+        LockPart::Tries => {
+            return Missed {
+                word: NO_WALLS,
+                seen: None,
+            };
+        }
+        LockPart::Token => "its token is not restricted",
+        LockPart::StartToken => "its first thread still has the token it started with",
+        LockPart::Job => "its job has not the limits it must have",
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_WIN32K) => {
+            "the policy against calls into the window system"
+        }
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_DYNAMIC_CODE) => {
+            "the policy against new executable memory"
+        }
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_CHILD_PROCESS) => {
+            "the policy against child processes"
+        }
+        LockPart::Mitigation(WindowsFacts::MITIGATION_SIGNED_LIBRARIES) => {
+            "the policy that libraries are signed by Microsoft"
+        }
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_EXTENSION_POINTS) => {
+            "the policy against extension points"
+        }
+        other => panic!("Windows has no {other:?}"),
+    };
+    Missed {
+        word: NO_WALLS,
+        seen: Some(seen),
+    }
+}
+
+/// Whether the system can promise so much memory, and some for everybody else.
+pub(crate) fn memory_to_spare(bytes: u64) -> bool {
+    needs::memory() > bytes + (1 << 30)
+}
 
 /// What [`observe`] says when a prisoner has nothing that it should not have.
 pub(crate) const HANDLES: &str = "as expected";
@@ -134,6 +178,11 @@ pub(crate) fn expected(attack: &Attack) -> Refusal {
         | "read_screen"
         | "listen_to_keys"
         | "write_registry" => Refusal::Any,
+        // The documentation does not say which of the two a job's limit is.
+        "take_too_much_memory" | "import_takes_too_much_memory" => Refusal::Errors(&[
+            ERROR_COMMITMENT_LIMIT.cast_signed(),
+            ERROR_NOT_ENOUGH_QUOTA.cast_signed(),
+        ]),
         "start_program" => Refusal::Errors(&[DENIED, ERROR_CHILD_PROCESS_BLOCKED.cast_signed()]),
         "load_library" => Refusal::Errors(&[DENIED, ERROR_MOD_NOT_FOUND.cast_signed()]),
         "executable_memory" | "make_memory_executable" => {

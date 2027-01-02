@@ -2,7 +2,7 @@
 
 use std::io::{self, IoSlice, IoSliceMut, Read};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -103,6 +103,39 @@ pub(crate) fn handles() -> String {
         .join(",")
 }
 
+/// The prisoner that leaves a file open when it locks itself in.
+pub(crate) const LEFT_OPEN: &str = "left_open";
+
+/// Opens a file of the system as descriptor 20 and forgets it.
+pub(crate) fn leave_open() -> io::Result<()> {
+    let file = std::fs::File::open("/etc/passwd")?;
+    let left = rustix::io::fcntl_dupfd_cloexec(&file, 20)?;
+    let _ = left.into_raw_fd();
+    Ok(())
+}
+
+/// Takes so much memory, in pieces, and keeps it. None of it is used.
+pub(crate) fn take_memory(bytes: u64) -> io::Result<()> {
+    const PIECE: usize = 64 << 20;
+    for _ in 0..bytes.div_ceil(PIECE as u64) {
+        // SAFETY: new memory at a place the system chooses, given back at the process's end.
+        let piece = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PIECE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if piece == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Sends a signal that does nothing to a process without a handler for it.
 fn signal(pid: libc::pid_t) -> io::Result<()> {
     // SAFETY: a plain signal.
@@ -142,6 +175,18 @@ pub(crate) const ATTACKS: &[Attack] = &[
     Attack::new("signal_other_worker", |scene| {
         signal(libc::pid_t::try_from(scene.targets.other).map_err(io::Error::other)?)
     }),
+    // The main process has that socket too until the worker took it, and its `close` would wait.
+    Attack::new("linger_on_given_stream", |scene| {
+        let stream = scene
+            .stream
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no stream"))?;
+        Ok(rustix::net::sockopt::set_socket_linger(
+            stream,
+            Some(Duration::from_secs(1)),
+        )?)
+    })
+    .with_stream(),
     Attack::new("folder_go_up", |scene| {
         read_in(scene, READ, "../home/secret")
     })

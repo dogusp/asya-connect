@@ -172,6 +172,7 @@ mod helper {
         }
         println!("bounding_cleared={}", report.bounding_set_cleared);
         println!("max_open_files={}", report.max_open_files);
+        println!("max_memory={}", report.max_memory);
         println!("opens_refused={}", report.seccomp.opens_refused);
     }
 
@@ -292,6 +293,8 @@ mod helper {
         println!("fd5={}", errno(rustix::io::fcntl_getfd(fd(5))));
         let nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile);
         println!("nofile={:?}/{:?}", nofile.current, nofile.maximum);
+        let memory = rustix::process::getrlimit(rustix::process::Resource::As);
+        println!("memory={:?}/{:?}", memory.current, memory.maximum);
         println!(
             "hostname={}",
             rustix::system::uname().nodename().to_string_lossy()
@@ -513,6 +516,9 @@ mod helper {
         if folder {
             policy = policy.allow_dir(fd(4), DirAccess::ReadWrite);
         }
+        // Made before, like the shared memory a worker is given: it can make none itself.
+        let memfd = memory_file();
+        policy = policy.keep_fd(memfd.as_fd());
         confine_or_exit(&policy);
         println!("confined=yes");
 
@@ -655,6 +661,7 @@ mod helper {
                     0,
                 ),
                 "mprotect_exec" => syscall(SYS_mprotect, page_start, 4096, PROT_READ | PROT_EXEC),
+                "memfd" => syscall(SYS_memfd_create, c"x".as_ptr(), MFD_CLOEXEC),
                 "memfd_exec" => syscall(SYS_memfd_create, c"x".as_ptr(), MFD_EXEC),
                 "memfd_hugetlb" => syscall(SYS_memfd_create, c"x".as_ptr(), MFD_HUGETLB),
                 "futex_cmp_requeue" => {
@@ -738,22 +745,14 @@ mod helper {
                 "capset" => syscall(SYS_capset, 0, 0),
                 "setuid" => syscall(SYS_setuid, 0),
                 "personality" => syscall(SYS_personality, 0xffff_ffff_u32),
-                "fallocate_punch_hole" => {
-                    let memfd =
-                        rustix::fs::memfd_create("frame", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-                    rustix::fs::ftruncate(&memfd, 65536).unwrap();
-                    syscall(
-                        SYS_fallocate,
-                        memfd.as_raw_fd(),
-                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                        0,
-                        4096,
-                    )
-                }
+                "fallocate_punch_hole" => syscall(
+                    SYS_fallocate,
+                    memfd.as_raw_fd(),
+                    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                    0,
+                    4096,
+                ),
                 "madvise_remove" => {
-                    let memfd =
-                        rustix::fs::memfd_create("frame", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-                    rustix::fs::ftruncate(&memfd, 65536).unwrap();
                     let map = rustix::mm::mmap(
                         std::ptr::null_mut(),
                         65536,
@@ -795,9 +794,17 @@ mod helper {
         std::process::exit(0)
     }
 
+    /// A memory file of 64 KiB, made before the process confines itself.
+    fn memory_file() -> OwnedFd {
+        let memfd = rustix::fs::memfd_create("frame", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&memfd, 65536).unwrap();
+        memfd
+    }
+
     /// What a worker needs must still work after confinement.
     fn allowed(walls: Walls) -> ! {
-        confine_or_exit(&walls.policy());
+        let memfd = memory_file();
+        confine_or_exit(&walls.policy().keep_fd(memfd.as_fd()));
         // clone3 answers ENOSYS (glibc then uses clone, whose flags the filter checks).
         // SAFETY: a null argument with size 0 is refused before anything is read.
         let clone3 = unsafe { libc::syscall(libc::SYS_clone3, 0, 0) };
@@ -869,8 +876,7 @@ mod helper {
         };
         println!("futex_wait={waited} {wait_errno}");
         println!("futex_wake={woken}");
-        // fallocate with mode 0 preallocates a framebuffer memfd.
-        let memfd = rustix::fs::memfd_create("prealloc", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        // fallocate with mode 0 preallocates a file in a folder; a memory file stands for it here.
         println!(
             "fallocate={}",
             errno(rustix::fs::fallocate(
@@ -1112,7 +1118,7 @@ mod helper {
     }
 
     /// The worker's real workload: a Tokio runtime with threads and timers, a SEQPACKET socket
-    /// with SCM_RIGHTS both ways, sealed memfds and their mappings, and the checks the IPC crate
+    /// that brings a descriptor, a sealed memfd and its mapping, and the checks the IPC crate
     /// makes on received descriptors (fstat, fstatfs, getsockopt on a TCP socket).
     /// The name-resolution policy: what a resolver needs works, the rest is refused. Arguments:
     /// `landlock`, `no_landlock` (the test switch: the empty-root fallback) or `reduced` (asks
@@ -1289,6 +1295,7 @@ mod helper {
             .keep_fd(fd(3))
             .keep_fd(fd(4))
             .allow_syscalls(SyscallGroup::SocketOptions)
+            .memory(asya_connect_sandbox::LockRole::Session.memory())
             .report_denied_calls_for_tests();
         confine_or_exit(&policy);
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1437,7 +1444,7 @@ mod exchange {
         Ok((message.bytes, received))
     }
 
-    /// The worker: send a sealed memfd, receive one back, check it; check the TCP socket.
+    /// The worker: send a packet, receive a sealed memfd, check it; check the TCP socket.
     pub(super) async fn worker_side(
         socket: BorrowedFd<'static>,
         tcp: BorrowedFd<'static>,
@@ -1452,11 +1459,16 @@ mod exchange {
         }
         .unwrap();
 
-        let memfd = sealed_memfd(0xA5);
         loop {
             let mut guard = socket.writable().await.unwrap();
             match guard.try_io(|inner| {
-                send_fd(inner.get_ref().as_fd(), b"frame", memfd.as_fd()).map_err(Into::into)
+                rustix::net::sendmsg(
+                    inner.get_ref(),
+                    &[std::io::IoSlice::new(b"frame")],
+                    &mut SendAncillaryBuffer::default(),
+                    SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+                )
+                .map_err(Into::into)
             }) {
                 Ok(result) => {
                     result.unwrap();
@@ -1705,6 +1717,10 @@ mod parent {
         let limit = asya_connect_sandbox::linux::DEFAULT_MAX_OPEN_FILES;
         assert_eq!(run.get("nofile"), format!("Some({limit})/Some({limit})"));
         assert_eq!(run.get("max_open_files"), limit.to_string());
+        let limit: u64 = run.get("max_memory").parse().unwrap();
+        // 1 GiB and what the program had, which is more than nothing and far less than that.
+        assert!(limit > 1 << 30 && limit < 3 << 30, "{limit}");
+        assert_eq!(run.get("memory"), format!("Some({limit})/Some({limit})"));
         assert_eq!(run.get("isolation"), format!("{:?}", Isolation::Full));
         assert_eq!(run.get("opens_refused"), "false");
         // No PID namespace; the user's own IDs.
@@ -1940,8 +1956,9 @@ mod parent {
             if &payload[..bytes] != b"frame" {
                 return Err("payload".to_owned());
             }
-            let memfd = memfd.ok_or("no memfd from the worker")?;
-            exchange::check_memfd(&memfd, 0xA5)?;
+            if memfd.is_some() {
+                return Err("the worker sent a descriptor".to_owned());
+            }
             let reply = exchange::sealed_memfd(0x5A);
             exchange::send_fd(main_end.as_fd(), b"back", reply.as_fd())
                 .map_err(|e| e.to_string())?;
@@ -2387,6 +2404,7 @@ mod parent {
         "prctl_dumpable",
         "mmap_exec",
         "mprotect_exec",
+        "memfd",
         "memfd_exec",
         "memfd_hugetlb",
         "futex_cmp_requeue",

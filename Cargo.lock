@@ -182,6 +182,7 @@ dependencies = [
 name = "asya-connect-broker"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-fs",
  "asya-connect-ipc",
  "asya-connect-sandbox",
  "futures-util",
@@ -189,6 +190,7 @@ dependencies = [
  "libc",
  "proptest",
  "rustix",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -349,6 +351,7 @@ dependencies = [
 name = "asya-connect-sandbox"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-fs",
  "asya-connect-sandbox",
  "landlock",
  "libc",

@@ -15,14 +15,15 @@ use crate::InspectError;
 /// over could have let another thread act with it before it was locked in, but then it could have
 /// kept it in other ways too; that the worker gives it up before it reads anything a server wrote is
 /// what counts, and [`lock`](crate::lock) is where that happens. The handles are those the worker was
-/// started with, so they cannot stand for another process.
+/// started with, so they cannot stand for another process. `memory` is what its role may take.
 pub(crate) fn inspect(
     process: &OwnedHandle,
     thread: &OwnedHandle,
     job: &OwnedHandle,
     container: &Sid,
+    memory: u64,
 ) -> Result<(), InspectError> {
-    let found = ask(process, thread, job, container);
+    let found = ask(process, thread, job, container, memory);
     // Whatever the answers were: about a process that has ended they mean nothing.
     match raw::has_ended(process) {
         Ok(false) => found,
@@ -39,6 +40,7 @@ fn ask(
     thread: &OwnedHandle,
     job: &OwnedHandle,
     container: &Sid,
+    memory: u64,
 ) -> Result<(), InspectError> {
     let token = raw::process_token(process).map_err(|source| InspectError::NoAnswer {
         what: "its token",
@@ -62,7 +64,7 @@ fn ask(
     judge("it is not in its job", raw::in_job(process, job))?;
     judge(
         "its job has not the limits it must have",
-        JobLimits::of(job).map(JobLimits::hold),
+        JobLimits::of(job).map(|limits| limits.hold(memory)),
     )?;
     for one in &DEMANDED {
         judge(

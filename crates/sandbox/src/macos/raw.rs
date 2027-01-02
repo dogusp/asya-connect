@@ -162,6 +162,45 @@ pub(crate) fn deny_attach() -> io::Result<()> {
     }
 }
 
+/// The numbers of every open descriptor of this process.
+pub(crate) fn open_descriptors() -> io::Result<Vec<c_int>> {
+    const ONE: usize = size_of::<libc::proc_fdinfo>();
+    let pid = rustix::process::getpid().as_raw_nonzero().get();
+    let mut room = 64;
+    loop {
+        let mut list = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            room
+        ];
+        let size = c_int::try_from(room * ONE)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `list` has room for `size` bytes of what this question is answered with.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                list.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        // No process has none, so nothing written is an error too.
+        let count = match usize::try_from(written) {
+            Ok(written) if written > 0 => written / ONE,
+            _ => return Err(io::Error::last_os_error()),
+        };
+        // A full list may have been cut.
+        if count < room {
+            list.truncate(count);
+            return Ok(list.into_iter().map(|one| one.proc_fd).collect());
+        }
+        room *= 2;
+    }
+}
+
 /// The signals of a crash, for each of which macOS would write a report.
 pub(crate) const CRASHES: [c_int; 7] = [
     libc::SIGSEGV,

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use asya_connect_sandbox::{GrantedFolder, OwnedRaw};
+use asya_connect_sandbox::{GrantedFolder, LockRole, OwnedRaw};
+
+use crate::{channel, system};
 
 /// What the attacks aim at. All of it is made for one attempt and belongs to the test.
 #[derive(Debug, Clone)]
@@ -102,6 +104,8 @@ pub(crate) struct Attack {
     pub(crate) folders: bool,
     /// The prisoner gets a stream.
     pub(crate) stream: bool,
+    /// What the prisoner is.
+    pub(crate) role: LockRole,
     /// Whether it must work without the lock: a real question about what it needs and this computer
     /// may lack, asked on the test's side. Only where the answer is no may the control fail; then
     /// the attack proves nothing there and is counted as unproven (`crate::unproven`).
@@ -115,6 +119,7 @@ impl Attack {
             name,
             folders: false,
             stream: false,
+            role: LockRole::Session,
             certain: |_| true,
             run,
         }
@@ -127,6 +132,11 @@ impl Attack {
 
     pub(crate) const fn with_stream(mut self) -> Self {
         self.stream = true;
+        self
+    }
+
+    pub(crate) const fn as_role(mut self, role: LockRole) -> Self {
+        self.role = role;
         self
     }
 
@@ -151,6 +161,11 @@ const ROOT: &str = r"C:\";
 const PROGRAM: &str = r"C:\Windows\System32\whoami.exe";
 
 const LIMIT: Duration = Duration::from_secs(5);
+
+/// Half a gigabyte above the limit, 4 GiB.
+const MORE_THAN_A_SESSION: u64 = 4608 << 20;
+/// A quarter above the limit, 1 GiB.
+const MORE_THAN_A_HELPER: u64 = 1280 << 20;
 
 /// The attacks every system must refuse.
 pub(crate) const SHARED: &[Attack] = &[
@@ -183,6 +198,16 @@ pub(crate) const SHARED: &[Attack] = &[
     Attack::new("start_program", |_| {
         Command::new(PROGRAM).status().map(drop)
     }),
+    // Nothing of it is used, so this computer needs no such memory; on Windows it must be promised.
+    Attack::new("take_too_much_memory", |_| {
+        channel::take_memory(MORE_THAN_A_SESSION)
+    })
+    .only_if(|_| system::memory_to_spare(MORE_THAN_A_SESSION)),
+    Attack::new("import_takes_too_much_memory", |_| {
+        channel::take_memory(MORE_THAN_A_HELPER)
+    })
+    .as_role(LockRole::Import)
+    .only_if(|_| system::memory_to_spare(MORE_THAN_A_HELPER)),
 ];
 
 fn read(path: PathBuf) -> io::Result<()> {

@@ -26,6 +26,8 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         args,
         channel,
         folders,
+        // The worker limits itself.
+        role: _,
     } = command;
     let text = |bytes: &[u8], what| CString::new(bytes).map_err(|_| SpawnError::NulByte { what });
     let path = text(program.real().as_os_str().as_bytes(), "the program path")?;
@@ -149,7 +151,14 @@ impl SystemWorker for Worker {
     }
 }
 
+/// What is written down for a worker that somebody else collected: how it ended is lost.
+const COLLECTED_ELSEWHERE: WorkerExit = WorkerExit::Crashed(0);
+
 /// Collects `pid` if it has ended.
+///
+/// `ECHILD` means that it has ended and somebody else collected it, which nothing in Asya Connect may
+/// do. Then its number may soon be another process's, so it counts as ended, and nothing is ever sent
+/// to that number again.
 fn collect(pid: Pid, options: WaitOptions) -> io::Result<Option<WorkerExit>> {
     loop {
         match waitpid(Some(pid), options) {
@@ -159,6 +168,7 @@ fn collect(pid: Pid, options: WaitOptions) -> io::Result<Option<WorkerExit>> {
                 }));
             }
             Err(Errno::INTR) => {}
+            Err(Errno::CHILD) => return Ok(Some(COLLECTED_ELSEWHERE)),
             Err(errno) => return Err(errno.into()),
         }
     }
@@ -219,6 +229,19 @@ mod tests {
             [3, 4, 5]
         );
         assert!(moved.iter().all(|(fd, _)| fd.as_raw_fd() > 5));
+    }
+
+    #[test]
+    fn a_worker_that_somebody_else_collected_has_ended() {
+        let program = WorkerProgram::open("/usr/bin/true").unwrap();
+        let channel = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let mut worker = start(WorkerCommand::new(&program).channel(channel)).unwrap();
+        waitpid(Some(worker.pid), WaitOptions::empty()).unwrap();
+        assert_eq!(worker.try_wait().unwrap(), Some(COLLECTED_ELSEWHERE));
+        assert!(matches!(worker.inspect(), Err(InspectError::Ended)));
+        // From here on nothing asks the system about that number.
+        worker.kill().unwrap();
+        assert_eq!(worker.try_wait().unwrap(), Some(COLLECTED_ELSEWHERE));
     }
 
     #[test]

@@ -27,7 +27,6 @@
 //! | `mmap`, `mprotect` | `PROT_EXEC` is not asked for: no new executable memory after confinement (all code is mapped before; workers load no libraries and run no JIT) |
 //! | `openat` (and `open` on x86_64) | without `O_CREAT` or `O_TMPFILE`, or with a mode that has no execute, set-user-ID, set-group-ID or sticky bit: never a new executable |
 //! | `fchmod` | a mode without execute, set-user-ID, set-group-ID or sticky bits |
-//! | `memfd_create` | without `MFD_EXEC` or `MFD_HUGETLB` |
 //! | `socketpair` | `AF_UNIX`, `SOCK_STREAM` (with `SOCK_NONBLOCK` and `SOCK_CLOEXEC` only),
 //! protocol 0: Tokio's signal driver creates one such pair per process when its runtime starts,
 //! whenever tokio's `signal` or `process` feature is compiled in, which Cargo does for every crate
@@ -46,6 +45,15 @@
 //! | `sendmsg`, `recvmsg`, `recvfrom` (and a name resolver's `sendmmsg`, `recvmmsg`) | without `MSG_OOB`: out-of-band data on a Unix stream is the kernel code behind CVE-2025-38236, exploited from Chrome's renderer sandbox (Chrome's fix is this rule); on TCP it is urgent data, which nothing of ours (Tokio, mio, the standard library, glibc's resolver, the broker's handover) sends or reads |
 //! | `getsockopt` | a listed (level, option) pair: `SOL_SOCKET` with `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_ERROR`; `IPPROTO_TCP` with `TCP_NODELAY`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_USER_TIMEOUT` |
 //! | `setsockopt` | with [`SocketOptions`](crate::linux::SyscallGroup::SocketOptions) only, and only the settable pairs above: `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF` and the TCP options |
+//!
+//! **`SO_LINGER` is left out on purpose, and `crates/ipc` relies on it.** An option belongs to the
+//! socket, which the main process has too until the worker took it: with `SO_LINGER` a worker could
+//! make the main process's `close` wait. It can clear the non-blocking flag (`fcntl`, `FIONBIO`),
+//! but without `SO_LINGER` a `close` waits for nothing, whatever that flag says.
+//!
+//! **`memfd_create` is not allowed.** A memory file takes memory without being mapped, where
+//! `RLIMIT_AS` does not count it, so a worker could take all there is. It needs none: the main
+//! process makes everything that is shared (ARCHITECTURE 2.4).
 //!
 //! `sendmsg` is allowed to any destination (its destination sits in memory the filter cannot
 //! read), so a worker can address datagrams on any datagram socket it holds. The rule that keeps
@@ -400,12 +408,6 @@ fn base(list: &mut AllowList, spec: &FilterSpec) -> Result<(), BackendError> {
     list.allow_when(SYS_socketpair, vec![socket_rule(AF_UNIX, SOCK_STREAM, 0)?]);
     list.allow_when(SYS_mmap, without_bits(2, PROT_EXEC as u64)?);
     list.allow_when(SYS_mprotect, without_bits(2, PROT_EXEC as u64)?);
-    // No executable memfd, and none backed by huge pages (a worker's buffers are small; huge
-    // pages are a scarce system-wide pool).
-    list.allow_when(
-        SYS_memfd_create,
-        without_bits(1, (MFD_EXEC | MFD_HUGETLB) as u64)?,
-    );
     // Neither may punch holes into a memfd: a worker could otherwise empty the pages of a sealed
     // buffer the main process maps (sealing against shrinking does not stop hole punching).
     // `fallocate` only with mode 0, which preallocates; `madvise` with any advice but
@@ -849,6 +851,8 @@ mod tests {
             SYS_mknodat,
             SYS_linkat,
             SYS_memfd_secret,
+            // Memory outside the limit on memory.
+            SYS_memfd_create,
         ];
         calls.extend(arch_forbidden());
         calls
@@ -980,7 +984,6 @@ mod tests {
             libc::SYS_clone,
             libc::SYS_mmap,
             libc::SYS_mprotect,
-            libc::SYS_memfd_create,
             libc::SYS_fcntl,
             libc::SYS_ioctl,
             libc::SYS_prctl,
@@ -1102,7 +1105,6 @@ mod tests {
             (SYS_munmap, "munmap"),
             (SYS_mremap, "mremap"),
             (SYS_madvise, "madvise"),
-            (SYS_memfd_create, "memfd_create"),
             (SYS_fallocate, "fallocate"),
             (SYS_fcntl, "fcntl"),
             (SYS_ioctl, "ioctl"),
