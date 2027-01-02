@@ -20,51 +20,10 @@ use std::sync::Arc;
 
 use rustix::fs::{FileType, Mode, OFlags};
 
-/// What [`WorkerProgram::open`] refuses.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ProgramError {
-    /// The program path is not absolute; workers are never looked up in `PATH`.
-    #[error("the worker program must be given by an absolute path")]
-    RelativePath,
-
-    /// The program, or the folder the walk reached, could not be opened or examined.
-    #[error("{what} failed")]
-    Examine {
-        /// What was being done.
-        what: &'static str,
-        /// The error the system returned.
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// The program is not a regular file.
-    #[error("the worker program is not a regular file")]
-    NotARegularFile,
-
-    /// The program or one of its folders belongs to a user who is neither root nor the current
-    /// user, who could replace the program.
-    #[error("{} belongs to user {owner}, neither root nor the current user", .path.display())]
-    Owner {
-        /// The file or folder.
-        path: PathBuf,
-        /// Its owner's user ID.
-        owner: u32,
-    },
-
-    /// The program or one of its folders can be written by its group or by others, who could
-    /// replace the program.
-    #[error("{} can be written by its group or by others (mode {mode:o})", .path.display())]
-    Writable {
-        /// The file or folder.
-        path: PathBuf,
-        /// Its permission bits.
-        mode: u32,
-    },
-}
+use crate::ProgramError;
 
 /// The worker executable, opened once (`O_PATH`) and checked; workers started from it with
-/// [`WorkerCommand::with_program`](crate::WorkerCommand::with_program) run exactly the file that
+/// [`WorkerCommand::with_program`](crate::linux::WorkerCommand::with_program) run exactly the file that
 /// was opened, whatever is at its path later. Cloning shares the descriptor.
 #[derive(Debug, Clone)]
 pub struct WorkerProgram {
@@ -311,7 +270,7 @@ mod tests {
         copy_program("/usr/bin/false", &other);
         std::fs::rename(&other, &path).unwrap();
 
-        let by_descriptor = crate::WorkerCommand::with_program(&program)
+        let by_descriptor = crate::linux::WorkerCommand::with_program(&program)
             .spawn()
             .unwrap()
             .wait()
@@ -321,7 +280,7 @@ mod tests {
             crate::WorkerExit::Exited(0),
             "the original ran"
         );
-        let by_path = crate::WorkerCommand::new(&path)
+        let by_path = crate::linux::WorkerCommand::new(&path)
             .spawn()
             .unwrap()
             .wait()

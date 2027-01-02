@@ -7,7 +7,7 @@ use std::os::fd::RawFd;
 use rustix::process::{DumpableBehavior, Resource, Rlimit};
 use rustix::thread::CapabilitySet;
 
-use crate::error::{Error, step};
+use super::error::{Error, step};
 
 /// The number of threads of this process, from `/proc/self/status`.
 pub(crate) fn thread_count() -> Result<u64, Error> {
@@ -61,7 +61,7 @@ pub(crate) fn no_dumps() -> Result<(), Error> {
 }
 
 /// No core dumps, by the core limit alone (a hard `RLIMIT_CORE` of 0): for a process that must
-/// stay dumpable ([`crate::Policy::stay_dumpable`]).
+/// stay dumpable ([`crate::linux::Policy::stay_dumpable`]).
 pub(crate) fn no_core_dumps() -> Result<(), Error> {
     rustix::process::setrlimit(
         Resource::Core,

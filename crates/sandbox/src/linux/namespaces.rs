@@ -1,4 +1,4 @@
-//! The namespace wall, built by the worker itself inside [`confine`](crate::confine).
+//! The namespace wall, built by the worker itself inside [`confine`](crate::linux::confine).
 //!
 //! The worker enters new user, mount, IPC, network (no interface up: no route anywhere and
 //! abstract Unix sockets of its own), UTS and cgroup namespaces after `execve`, never before: the
@@ -58,9 +58,10 @@ use rustix::mount::{
 };
 use rustix::thread::UnshareFlags;
 
-use crate::policy::{AllowedDir, DirAccess};
-use crate::raw;
-use crate::report::{NamespaceFailure, NamespaceReport};
+use super::policy::AllowedDir;
+use super::raw;
+use super::report::NamespaceReport;
+use crate::{DirAccess, NamespaceFailure};
 
 /// The namespaces a worker enters once it is in its user namespace.
 pub(crate) const WORKER_NAMESPACES: UnshareFlags = UnshareFlags::NEWNS
@@ -89,45 +90,6 @@ fn failure(step: &'static str) -> impl FnOnce(rustix::io::Errno) -> NamespaceFai
         errno: errno.raw_os_error(),
     }
 }
-
-/// Every step a [`NamespaceFailure`] can name, in a fixed order: a worker reports a failed step
-/// to the main process by its index here (the worker crate's `namespace_step`; both are one
-/// build). The test below fails when a step's name is not in this list or an entry is unused.
-pub const NAMESPACE_STEPS: [&str; 33] = [
-    "finding the worker program",
-    "creating the map writer's socket",
-    "starting the map writer",
-    "the map writer did not answer",
-    WRITER_STEPS[0],
-    WRITER_STEPS[1],
-    WRITER_STEPS[2],
-    WRITER_STEPS[3],
-    WRITER_STEPS[4],
-    "collecting the map writer",
-    "checking the new user namespace",
-    "joining the new user namespace",
-    "checking the ID maps",
-    "entering the other namespaces",
-    "sethostname",
-    "making mounts private",
-    "finding a folder's path",
-    "cloning a folder's mount",
-    "checking a folder's identity",
-    "restricting a folder's mount",
-    "mounting the new root",
-    "making a folder's mount point",
-    "binding a folder",
-    "entering the new root",
-    "pivot_root",
-    "detaching the old root",
-    "making the new root read-only",
-    "opening a bound folder",
-    "replacing a folder's descriptor",
-    "cloning a resolver file's mount",
-    "making a resolver file's mount point",
-    "binding a resolver file",
-    "restricting a resolver file's mount",
-];
 
 /// `NSFS_MAGIC` (`linux/magic.h`): the file system of `/proc/<pid>/ns/*` files.
 const NSFS_MAGIC: std::ffi::c_long = 0x6e73_6673;
@@ -219,7 +181,7 @@ const NS_GET_OWNER_UID: libc::c_ulong = 0xb704;
 /// its `main`, when its first argument is [`MAP_WRITER_ROLE`]; it returns the exit code.
 ///
 /// It is a fresh program image (the worker's own executable, started by
-/// [`confine`](crate::confine)), so it holds no copy of the worker's memory. It enters a new user
+/// [`confine`](crate::linux::confine)), so it holds no copy of the worker's memory. It enters a new user
 /// namespace, maps its own user and group IDs (`setgroups` denied), and sends the namespace's
 /// descriptor to the worker on its socket (descriptor 3); on failure, which step failed and the
 /// `errno`. Standard input, output and error are `/dev/null`.
@@ -927,7 +889,7 @@ mod id_map_tests {
 
 #[cfg(test)]
 mod step_list_tests {
-    use super::NAMESPACE_STEPS;
+    use crate::NAMESPACE_STEPS;
 
     /// The step names this file passes to `failure(…)`, writes as `step: "…"`, or falls back to
     /// with `unwrap_or("…")`: every one must be in [`NAMESPACE_STEPS`], and every entry there

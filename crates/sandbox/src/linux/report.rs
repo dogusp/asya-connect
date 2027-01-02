@@ -1,19 +1,7 @@
-//! What [`confine`](crate::confine) enforced, for the session header and Settings → Security.
+//! What [`confine`](crate::linux::confine) enforced, for the session header and Settings → Security.
 
-use crate::policy::SyscallGroup;
-
-/// How strongly a confined process is isolated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Isolation {
-    /// The file system and the network are both walled off, on top of seccomp and hygiene: the
-    /// file system by Landlock (any ABI) or by an empty root with the folders bound into it, the
-    /// network by Landlock ABI 4 or by an empty network namespace.
-    Full,
-    /// Seccomp and hygiene only: the policy accepted it on a kernel with neither wall. The
-    /// process cannot open sockets or start programs, but the file system is not walled off when
-    /// the policy allows a folder (with no folder, seccomp refuses every `open`).
-    Reduced,
-}
+use super::policy::SyscallGroup;
+use crate::{Isolation, NamespaceFacts, NamespaceFailure};
 
 /// What Landlock enforced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,16 +22,7 @@ pub struct LandlockReport {
     pub scoped: bool,
 }
 
-/// One step of the namespace set-up that failed, by the kernel's error number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NamespaceFailure {
-    /// What was being done.
-    pub step: &'static str,
-    /// The `errno` the kernel returned.
-    pub errno: i32,
-}
-
-/// The namespace wall [`confine`](crate::confine) built: new user, mount, IPC, network, UTS and
+/// The namespace wall [`confine`](crate::linux::confine) built: new user, mount, IPC, network, UTS and
 /// cgroup namespaces, entered by the worker itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -75,7 +54,7 @@ impl NamespaceReport {
         self.created && self.empty_root && self.folders_bound
     }
 
-    /// The facts [`Walls::from_facts`] decides on.
+    /// The facts [`Walls::from_facts`](crate::Walls::from_facts) decides on.
     pub fn facts(&self) -> NamespaceFacts {
         if !self.created {
             NamespaceFacts::NotEntered
@@ -83,60 +62,6 @@ impl NamespaceReport {
             NamespaceFacts::Full
         } else {
             NamespaceFacts::NetworkOnly
-        }
-    }
-}
-
-/// What the namespace wall achieved, as far as the isolation rule is concerned. Which step
-/// failed and why is in [`NamespaceReport::failure`]; the rule does not depend on it, so these
-/// facts are plain values a worker can report to the main process over IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NamespaceFacts {
-    /// The policy uses no namespaces.
-    NotUsed,
-    /// They could not all be entered: no wall.
-    NotEntered,
-    /// Entered (an empty network namespace walls off the network), but the root could not be
-    /// emptied or a folder could not be bound into it: the file system is not walled off.
-    NetworkOnly,
-    /// Entered, with an empty root holding every allowed folder: both walls.
-    Full,
-}
-
-/// The two walls a worker needs, and which of them stand. The one rule of the sandbox: the file
-/// system is walled off by Landlock (any ABI) or by the namespaces' empty root, and the network
-/// by Landlock ABI 4 or by the empty network namespace. [`confine`](crate::confine) applies it to
-/// what it built; the main process can apply it to what a worker reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Walls {
-    /// The file system is walled off.
-    pub file_system: bool,
-    /// The network is walled off.
-    pub network: bool,
-}
-
-impl Walls {
-    /// The walls that stand, given the Landlock ABI enforced (`None` without Landlock) and what
-    /// the namespaces achieved.
-    pub fn from_facts(landlock_abi: Option<u32>, namespaces: NamespaceFacts) -> Self {
-        let landlock = landlock_abi.unwrap_or(0);
-        Self {
-            file_system: landlock >= 1 || namespaces == NamespaceFacts::Full,
-            network: landlock >= crate::MIN_LANDLOCK_ABI
-                || matches!(
-                    namespaces,
-                    NamespaceFacts::NetworkOnly | NamespaceFacts::Full
-                ),
-        }
-    }
-
-    /// [`Isolation::Full`] with both walls, [`Isolation::Reduced`] otherwise (which only a
-    /// policy that accepts reduced isolation runs with).
-    pub fn isolation(self) -> Isolation {
-        if self.file_system && self.network {
-            Isolation::Full
-        } else {
-            Isolation::Reduced
         }
     }
 }
@@ -152,7 +77,7 @@ pub enum ResolverFileWall {
     EmptyRoot,
 }
 
-/// What a [name-resolution policy](crate::Policy::for_name_resolution) prepared and enforced. A
+/// What a [name-resolution policy](crate::linux::Policy::for_name_resolution) prepared and enforced. A
 /// name resolver always has its file wall; its network is limited only as far as Landlock can.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -177,13 +102,15 @@ pub struct NameResolutionReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SeccompReport {
+    /// The filter is in force. Always true but for a worker that the tests start without one.
+    pub installed: bool,
     /// The groups added to the base allow-list.
     pub groups: Vec<SyscallGroup>,
     /// Every `open` of a path fails with `EACCES` (no folder was allowed).
     pub opens_refused: bool,
 }
 
-/// What [`confine`](crate::confine) enforced.
+/// What [`confine`](crate::linux::confine) enforced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SandboxReport {

@@ -499,7 +499,7 @@ It is not widened for libraries that look up the processor: `warm_up()` asks bef
   sessions with a folder, so that all others rest on the public one.
 - The rule is about paths as the kernel sees them. The main process opens the folder (`O_DIRECTORY`),
   asks its real path with `fcntl(F_GETPATH)`, opens that one with `O_NOFOLLOW_ANY` (which refuses a link anywhere in a path, and `/tmp` is one),
-  checks that it is the same folder (device and inode) and passes both. The worker checks that the descriptor still has that path and then works by
+  checks that it is the same folder (device and inode) and passes both. The worker asks the handed descriptor for its path, opens that path again and compares, and then works by
   `openat` with `O_NOFOLLOW`, one name at a time. If the user renames the folder meanwhile, access ends; that is an error message and no hole.
 - How a locked worker fares in the folders macOS guards itself (Documents, Desktop, Downloads, other disks) is open: trying it puts a question
   on the user's screen. It matters for SFTP and for RDP's shared folder, and is tried by hand in the build round.
@@ -516,14 +516,14 @@ extensions (`sandbox_extension_issue_file`: private). Handing over files one by 
 
 - attributes: `POSIX_SPAWN_CLOEXEC_DEFAULT` (**this replaces `close_range`**: everything is closed but what the actions name),
   `POSIX_SPAWN_SETSIGDEF` (all), `POSIX_SPAWN_SETSIGMASK` (none blocked), `POSIX_SPAWN_SETSID`;
-- file actions: `adddup2(channel, 3)`; `addopen(0, "/dev/null")`; `addinherit_np(1)` and `(2)`, for the log;
+- file actions: `adddup2(channel, 3)`; `addopen` of `/dev/null` for 0, 1 and 2, as on Linux: an inherited terminal could be written to, and perhaps read, by a hostile worker;
   each folder's descriptor to 4 and up;
 - environment: empty. Arguments: as on Linux.
 
 Source of the numbers: the probe, which starts its worker this way.
 
 **Pinning the program.** macOS has no `fexecve`. The main process opens the file, checks it and every folder above it (owner root or the user, nobody
-else may write) and remembers device and inode; before and after each start it compares them with what is at the path. Who can swap the file in between is the
+else may write, but for the groups `wheel` and `admin`, since `/Applications` is `root:admin 0775`; access control lists are not checked) and remembers device and inode; before and after each start it compares them with what is at the path. Who can swap the file in between is the
 user or root, and they could do anything to the main process too.
 
 ### 5.3 What the worker does
@@ -539,7 +539,7 @@ user or root, and they could do anything to the main process too.
    read its channel. After registering, `getppid()` is asked again: if it changed, the parent is already gone. This needs to start before the lock.
    **[measure: M2]** that `kevent` goes on working inside it.
 5. The profile.
-6. **Try what must fail:** open `/etc/passwd` and the user's home (`EPERM`); `socket` and `connect` to `127.0.0.1:9` (`EPERM`, not `ECONNREFUSED`);
+6. **Try what must fail:** open `/etc/passwd` and the user's home (`EPERM`; the home is left out when there is none in `/Users` or it was handed over. `/`, `/private` and `/private/etc` are refused as session folders, because they hold the file that proves the lock); `socket` and `connect` to `127.0.0.1:9` (`EPERM`, not `ECONNREFUSED`);
    `posix_spawn("/usr/bin/true")`. Each with its exact error.
 7. `Ready`.
 

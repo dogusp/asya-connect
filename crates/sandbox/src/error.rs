@@ -1,131 +1,88 @@
-//! The typed errors of confining a process, spawning a worker and supervising it.
+//! The typed errors that all systems share: of a program, of starting a worker, of ending one and of
+//! looking at its lock from outside. Why a process could not be *locked* is each system's own
+//! [`Error`](crate::Error).
 
 use std::io;
+use std::path::PathBuf;
 
-/// Why [`confine`](crate::confine) did not confine the process.
-///
-/// Every variant means the process is **not** confined as asked and must not go on to read
-/// anything from the network; the worker reports the error to the main process and exits.
+/// What [`WorkerProgram::open`](crate::WorkerProgram::open) refuses.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum Error {
-    /// The process has more than one thread. Landlock, `unshare` and the capability calls act on
-    /// the calling thread only, so confinement must happen before any thread is started.
-    #[error("the process has {threads} threads; it must confine itself while it has only one")]
-    NotSingleThreaded {
-        /// The number of threads found in `/proc/self/status`.
-        threads: u64,
-    },
+pub enum ProgramError {
+    /// The program path is not absolute; workers are never looked up in `PATH`.
+    #[error("the worker program must be given by an absolute path")]
+    RelativePath,
 
-    /// The thread count could not be read from `/proc/self/status`.
-    #[error("could not read the thread count from /proc/self/status")]
-    ThreadCount(#[source] io::Error),
-
-    /// A folder named by the policy is not an open directory.
-    #[error("file descriptor {fd} named as an allowed folder is not a directory")]
-    NotADirectory {
-        /// The file descriptor the policy named.
-        fd: i32,
-    },
-
-    /// The policy's limit on open descriptors is not above every kept descriptor's number.
-    #[error("the limit of {limit} open descriptors does not cover kept descriptor {fd}")]
-    FileLimitTooLow {
-        /// The limit the policy asked for.
-        limit: u64,
-        /// The highest kept descriptor.
-        fd: i32,
-    },
-
-    /// The file system or the network is not walled off (by Landlock, or by the namespace wall),
-    /// and the policy did not accept reduced isolation.
-    #[error(
-        "the file system and the network cannot both be walled off: Landlock {landlock} (ABI \
-         {min} walls both, ABI 1 the file system), namespaces {namespaces}; reduced isolation was \
-         not allowed",
-        min = crate::MIN_LANDLOCK_ABI,
-        landlock = landlock_abi.map_or_else(|| "not in use".to_owned(), |abi| format!("ABI {abi}")),
-        namespaces = describe_namespaces(*namespaces, namespace_failure.as_ref()),
-    )]
-    InsufficientIsolation {
-        /// The Landlock ABI in use, `None` without Landlock.
-        landlock_abi: Option<u32>,
-        /// Whether the process entered its own namespaces (which wall off the network).
-        namespaces: bool,
-        /// The namespace step that failed, if one did.
-        namespace_failure: Option<crate::report::NamespaceFailure>,
-    },
-
-    /// A name-resolution policy was told to accept reduced isolation; a resolver always walls
-    /// off the file system.
-    #[error(
-        "a name-resolution policy cannot accept reduced isolation: a resolver always walls off \
-         the file system"
-    )]
-    ReducedNameResolution,
-
-    /// A policy that [stays dumpable](crate::Policy::stay_dumpable) must do without namespaces
-    /// ([`Policy::without_namespaces`](crate::Policy::without_namespaces)) and cannot be a name
-    /// resolver's: the namespace wall relies on the process being non-dumpable.
-    #[error("a process that stays dumpable cannot use the namespace wall")]
-    DumpableWithNamespaces,
-
-    /// A name resolver's file system cannot be walled off: no Landlock, and the empty root of
-    /// its namespaces could not be built.
-    #[error(
-        "a name resolver's file system cannot be walled off: Landlock is {landlock}, and the \
-         namespaces {namespaces}",
-        landlock = landlock_abi.map_or_else(|| "not in use".to_owned(), |abi| format!("ABI {abi}")),
-        namespaces = describe_namespaces(false, namespace_failure.as_ref()),
-    )]
-    NoResolverFileWall {
-        /// The Landlock ABI in use, `None` without Landlock.
-        landlock_abi: Option<u32>,
-        /// The namespace step that failed, if one did.
-        namespace_failure: Option<crate::report::NamespaceFailure>,
-    },
-
-    /// Another process was already tracing this one when it made itself non-dumpable: it could
-    /// read and change the worker's memory whatever the sandbox does.
-    #[error("the process is traced by process {tracer}; it will not confine itself under a tracer")]
-    Traced {
-        /// The tracer's process ID, as `/proc/self/status` names it.
-        tracer: u64,
-    },
-
-    /// A kept descriptor is a directory but not an allowed folder: it would lead past every
-    /// file system wall.
-    #[error("kept file descriptor {fd} is a directory; allow it as a folder instead")]
-    KeptDirectory {
-        /// The descriptor.
-        fd: i32,
-    },
-
-    /// A step of process hygiene or capability dropping failed.
-    #[error("sandbox step failed: {step}")]
-    Step {
+    /// The program, or the folder the walk reached, could not be opened or examined.
+    #[error("{what} failed")]
+    Examine {
         /// What was being done.
-        step: &'static str,
-        /// The error the kernel returned.
+        what: &'static str,
+        /// The error the system returned.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The program is not a regular file.
+    #[error("the worker program is not a regular file")]
+    NotARegularFile,
+
+    /// The program or one of its folders belongs to a user who is neither root nor the current
+    /// user, who could replace the program.
+    #[error("{} belongs to user {owner}, neither root nor the current user", .path.display())]
+    Owner {
+        /// The file or folder.
+        path: PathBuf,
+        /// Its owner's user ID.
+        owner: u32,
+    },
+
+    /// The program or one of its folders can be written by its group or by others, who could
+    /// replace the program.
+    #[error("{} can be written by its group or by others (mode {mode:o})", .path.display())]
+    Writable {
+        /// The file or folder.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
+
+    /// Windows: the program or one of its folders belongs to, or can be changed by, somebody who
+    /// is neither the user nor the system or its administrators.
+    #[error("{} can be changed by {who}", .path.display())]
+    Rights {
+        /// The file or folder.
+        path: PathBuf,
+        /// Who, as an account's identifier.
+        who: String,
+    },
+}
+
+/// What speaks against a worker that says it is locked in
+/// ([`Worker::inspect`](crate::Worker::inspect)). Whatever it is, the worker is ended.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum InspectError {
+    /// The system says that a part of the lock is not there.
+    #[error("the worker is not locked in: {what}")]
+    NotLocked {
+        /// Which part.
+        what: &'static str,
+    },
+
+    /// The worker has ended, so nothing can be said about it.
+    #[error("the worker ended before it could be checked")]
+    Ended,
+
+    /// The system gave no answer.
+    #[error("the worker's lock could not be checked: {what}")]
+    NoAnswer {
+        /// What was asked.
+        what: &'static str,
+        /// The error the system returned.
         #[source]
         source: io::Error,
     },
-
-    /// Building or applying the Landlock ruleset failed.
-    #[error("could not apply the Landlock ruleset")]
-    Landlock(#[source] landlock::RulesetError),
-
-    /// The kernel accepted the Landlock ruleset but enforced none of it.
-    #[error("the kernel did not enforce the Landlock ruleset")]
-    LandlockNotEnforced,
-
-    /// The seccomp filter could not be built (a bug in the allow-list, caught by the tests).
-    #[error("could not build the seccomp filter")]
-    SeccompBuild(#[source] seccompiler::BackendError),
-
-    /// The kernel refused the seccomp filter.
-    #[error("could not install the seccomp filter")]
-    SeccompApply(#[source] seccompiler::Error),
 }
 
 /// Where in starting a worker something failed.
@@ -144,31 +101,6 @@ pub enum SpawnStage {
     NoNewPrivs,
     /// Executing the program.
     Exec,
-}
-
-impl SpawnStage {
-    pub(crate) fn code(self) -> u32 {
-        match self {
-            Self::NewSession => 1,
-            Self::ChangeDirectory => 2,
-            Self::FileDescriptors => 3,
-            Self::CloseOthers => 4,
-            Self::NoNewPrivs => 5,
-            Self::Exec => 6,
-        }
-    }
-
-    pub(crate) fn from_code(code: u32) -> Option<Self> {
-        Some(match code {
-            1 => Self::NewSession,
-            2 => Self::ChangeDirectory,
-            3 => Self::FileDescriptors,
-            4 => Self::CloseOthers,
-            5 => Self::NoNewPrivs,
-            6 => Self::Exec,
-            _ => return None,
-        })
-    }
 }
 
 impl std::fmt::Display for SpawnStage {
@@ -220,9 +152,27 @@ pub enum SpawnError {
         source: io::Error,
     },
 
-    /// `clone3` failed.
+    /// The system did not make the process (`clone3`, `posix_spawn`, `CreateProcessAsUserW`).
     #[error("could not create the worker process")]
-    Clone(#[source] io::Error),
+    Create(#[source] io::Error),
+
+    /// The command has no channel: a worker without one could neither report its lock nor be told
+    /// anything.
+    #[error("the worker was given no channel")]
+    NoChannel,
+
+    /// Folders are handed over to at most [`MAX_FOLDERS`](crate::MAX_FOLDERS) at once, and on
+    /// Windows not at all: there the main process opens the files (docs/PORT.md 3.3).
+    #[error("a worker cannot be given {count} folders here")]
+    Folders {
+        /// How many were asked for.
+        count: usize,
+    },
+
+    /// What is at the program's path is not the file that was opened and checked (macOS, where a
+    /// program can only be started by its path). If a process was made, it was ended.
+    #[error("the worker program was replaced since Asya Connect started; start it again")]
+    ProgramChanged,
 
     /// The new process failed before it executed the program.
     #[error("the worker failed while {stage}")]
@@ -243,39 +193,25 @@ pub enum SpawnError {
     Reap(#[source] io::Error),
 }
 
-/// Why waiting for or signalling a worker failed.
+/// Why a process could not protect itself, or a worker not be waited for or ended.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProcessError {
-    /// `waitid` on the worker's pidfd failed.
+    /// Something the worker does for itself before it has read anything failed.
+    #[error("the process could not protect itself: {step}")]
+    Hygiene {
+        /// What was being done.
+        step: &'static str,
+        /// The error the system returned.
+        #[source]
+        source: io::Error,
+    },
+
+    /// Waiting for the worker failed.
     #[error("could not wait for the worker")]
     Wait(#[source] io::Error),
 
-    /// `pidfd_send_signal` failed.
+    /// Ending the worker failed.
     #[error("could not signal the worker")]
     Signal(#[source] io::Error),
-}
-
-pub(crate) fn step(step: &'static str) -> impl FnOnce(rustix::io::Errno) -> Error {
-    move |errno| Error::Step {
-        step,
-        source: errno.into(),
-    }
-}
-
-fn describe_namespaces(created: bool, failure: Option<&crate::report::NamespaceFailure>) -> String {
-    match (created, failure) {
-        (false, None) => "not in use".to_owned(),
-        (false, Some(failed)) => format!(
-            "unavailable ({} failed: {})",
-            failed.step,
-            std::io::Error::from_raw_os_error(failed.errno)
-        ),
-        (true, Some(failed)) => format!(
-            "entered without an empty root ({} failed: {})",
-            failed.step,
-            std::io::Error::from_raw_os_error(failed.errno)
-        ),
-        (true, None) => "entered".to_owned(),
-    }
 }

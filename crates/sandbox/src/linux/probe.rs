@@ -2,50 +2,15 @@
 //!
 //! It is a **forecast**, read from the documented switches before any worker runs, for showing
 //! what to expect; it never decides anything. The authoritative answer is what
-//! [`confine`](crate::confine) got in a worker (the [`SandboxReport`](crate::SandboxReport):
-//! the Landlock ABI enforced and the [`NamespaceReport`](crate::NamespaceReport), which tries and
+//! [`confine`](crate::linux::confine) got in a worker (the [`SandboxReport`](crate::linux::SandboxReport):
+//! the Landlock ABI enforced and the [`NamespaceReport`](crate::linux::NamespaceReport), which tries and
 //! records what failed), and the main process applies the isolation rule to those facts with
 //! [`Walls::from_facts`](crate::Walls::from_facts).
 
 use std::path::Path;
 
-use crate::ruleset;
-
-/// Whether unprivileged user namespaces look available.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum UserNamespaceSupport {
-    /// No switch forbids them; [`confine`](crate::confine) will try.
-    Available,
-    /// Asya Connect runs inside Flatpak, whose own sandbox forbids creating user namespaces.
-    InsideFlatpak,
-    /// `user.max_user_namespaces` is 0.
-    DisabledBySysctl,
-    /// `kernel.unprivileged_userns_clone` is 0 (Debian's and older Ubuntu's switch).
-    DisabledForUsers,
-    /// `kernel.apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 23.10 and later): a namespace
-    /// can be created but nothing can be mounted in it, so a worker's root cannot be emptied.
-    RestrictedByAppArmor,
-}
-
-/// What the running kernel offers the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct KernelSupport {
-    /// The Landlock ABI, or `None` without Landlock.
-    pub landlock_abi: Option<u32>,
-    /// Unprivileged user namespaces.
-    pub user_namespaces: UserNamespaceSupport,
-}
-
-impl KernelSupport {
-    /// Whether a worker can be fully isolated: Landlock ABI 4 or user namespaces.
-    pub fn full_isolation_possible(&self) -> bool {
-        self.landlock_abi
-            .is_some_and(|abi| abi >= crate::MIN_LANDLOCK_ABI)
-            || self.user_namespaces == UserNamespaceSupport::Available
-    }
-}
+use super::ruleset;
+use crate::{KernelSupport, UserNamespaceSupport};
 
 fn read_number(path: &str) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()

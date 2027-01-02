@@ -37,7 +37,7 @@
 //! | `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET` (private or shared, either clock): never the priority-inheritance or requeue operations, the kernel's most error-prone futex code |
 //! | `fallocate` | with mode 0 (preallocation): never `FALLOC_FL_PUNCH_HOLE` or other modes that free or move data |
 //! | `madvise` | any advice but `MADV_REMOVE`, which frees a shared file's pages |
-//! | `fcntl` | descriptor flags, status flags, `F_DUPFD_CLOEXEC`, seals; file locks with [`FolderFiles`](crate::SyscallGroup::FolderFiles) |
+//! | `fcntl` | descriptor flags, status flags, `F_DUPFD_CLOEXEC`, seals; file locks with [`FolderFiles`](crate::linux::SyscallGroup::FolderFiles) |
 //! | `ioctl` | `FIONBIO`, `FIOCLEX`, `FIONCLEX`, `FIONREAD`, `TCGETS`, `TIOCGWINSZ` (never `TIOCSTI` and friends) |
 //! | `prctl` | `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`, `PR_SET_VMA` (naming anonymous memory) |
 //! | `tgkill` | to the process itself (`abort`, `pthread_kill`) |
@@ -45,7 +45,7 @@
 //! | `sendto` | without a destination address, and without `MSG_OOB` |
 //! | `sendmsg`, `recvmsg`, `recvfrom` (and a name resolver's `sendmmsg`, `recvmmsg`) | without `MSG_OOB`: out-of-band data on a Unix stream is the kernel code behind CVE-2025-38236, exploited from Chrome's renderer sandbox (Chrome's fix is this rule); on TCP it is urgent data, which nothing of ours (Tokio, mio, the standard library, glibc's resolver, the broker's handover) sends or reads |
 //! | `getsockopt` | a listed (level, option) pair: `SOL_SOCKET` with `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_ERROR`; `IPPROTO_TCP` with `TCP_NODELAY`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_USER_TIMEOUT` |
-//! | `setsockopt` | with [`SocketOptions`](crate::SyscallGroup::SocketOptions) only, and only the settable pairs above: `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF` and the TCP options |
+//! | `setsockopt` | with [`SocketOptions`](crate::linux::SyscallGroup::SocketOptions) only, and only the settable pairs above: `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF` and the TCP options |
 //!
 //! `sendmsg` is allowed to any destination (its destination sits in memory the filter cannot
 //! read), so a worker can address datagrams on any datagram socket it holds. The rule that keeps
@@ -68,8 +68,8 @@ use seccompiler::{
     SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
 };
 
-use crate::error::Error;
-use crate::policy::SyscallGroup;
+use super::error::Error;
+use super::policy::SyscallGroup;
 
 #[cfg(target_arch = "x86_64")]
 const ARCH: TargetArch = TargetArch::x86_64;
@@ -150,7 +150,7 @@ pub(crate) struct FilterSpec {
     /// The calls of a name-resolution policy, `None` for other policies.
     pub(crate) resolver: Option<ResolverSpec>,
     /// A denied call traps (`SIGSYS` to the process's handler) instead of killing: the tests'
-    /// diagnostic ([`Policy::report_denied_calls_for_tests`](crate::Policy)).
+    /// diagnostic ([`Policy::report_denied_calls_for_tests`](crate::linux::Policy)).
     pub(crate) trap_denied: bool,
 }
 
@@ -554,7 +554,7 @@ fn socket_rule(family: i32, kind: i32, protocol: i32) -> Result<SeccompRule, Bac
 }
 
 /// The calls of a name-resolution policy (`Policy::for_name_resolution`), traced from glibc's,
-/// systemd's and `nss-mdns`'s `getaddrinfo` paths (`crate::resolver`).
+/// systemd's and `nss-mdns`'s `getaddrinfo` paths (`super::resolver`).
 fn resolver(list: &mut AllowList) -> Result<(), BackendError> {
     let mut sockets = Vec::new();
     for (family, kind, protocols) in RESOLVER_SOCKETS {
@@ -687,7 +687,7 @@ pub(crate) fn report_denied_calls() -> Result<(), Error> {
         libc::sigaction(libc::SIGSYS, &action, std::ptr::null_mut())
     };
     if installed != 0 {
-        return Err(crate::error::step("sigaction SIGSYS")(
+        return Err(super::error::step("sigaction SIGSYS")(
             rustix::io::Errno::from_raw_os_error(
                 std::io::Error::last_os_error()
                     .raw_os_error()
@@ -1278,7 +1278,7 @@ mod tests {
 
     /// The golden file as this architecture reads it.
     fn expected_golden() -> String {
-        include_str!("../golden/seccomp.txt")
+        include_str!("../../golden/seccomp.txt")
             .lines()
             .filter_map(|line| match line.strip_prefix("x86_64: ") {
                 Some(rest) if cfg!(target_arch = "x86_64") => Some(rest.to_owned()),

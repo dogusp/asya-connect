@@ -11,9 +11,10 @@ use landlock::{
     Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
-use crate::error::Error;
-use crate::policy::{AllowedDir, DirAccess};
-use crate::report::LandlockReport;
+use super::error::Error;
+use super::policy::AllowedDir;
+use super::report::LandlockReport;
+use crate::DirAccess;
 
 /// The newest Landlock ABI this build was written and tested against.
 const TARGET_ABI: ABI = ABI::V10;
@@ -35,7 +36,7 @@ fn name_resolution_rules(
     mut ruleset: RulesetCreated,
     kernel_abi: u32,
 ) -> Result<RulesetCreated, Error> {
-    for path in crate::resolver::READABLE_FILES {
+    for path in super::resolver::READABLE_FILES {
         if let Ok(file) = PathFd::new(path) {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(file, AccessFs::ReadFile))
@@ -43,7 +44,7 @@ fn name_resolution_rules(
         }
     }
     if kernel_abi >= RESOLVE_UNIX_ABI {
-        for path in crate::resolver::RESOLVER_SOCKETS {
+        for path in super::resolver::RESOLVER_SOCKETS {
             if let Ok(socket) = PathFd::new(path) {
                 ruleset = ruleset
                     .add_rule(PathBeneath::new(socket, AccessFs::ResolveUnix))

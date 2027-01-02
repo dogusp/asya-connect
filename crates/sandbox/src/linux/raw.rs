@@ -1,6 +1,6 @@
 //! Raw system calls for a process copied from a multithreaded one, between the copy and
-//! `execve`: the new worker in [`spawn`](crate::spawn) and the map writer's launch in
-//! [`namespaces`](crate::namespaces).
+//! `execve`: the new worker in [`spawn`](super::spawn) and the map writer's launch in
+//! [`namespaces`](super::namespaces).
 //!
 //! Between `clone3` and `execve` the new process is a copy of a main process that may have many
 //! threads, and any lock one of them held at the moment of the copy stays held in the copy for
@@ -10,6 +10,10 @@
 //! `QProcess`, a browser) blocked for ever. So the new process calls no C library function but
 //! `syscall` itself (a stub that only traps into the kernel and stores `errno` in thread-local
 //! memory) and makes no call through `rustix` either, whose backend could be the C library.
+//!
+//! The last function, [`reaches`], is for the main process itself.
+
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 use libc::{c_long, c_void};
 
@@ -214,5 +218,27 @@ pub(crate) unsafe fn exit(code: i32) -> ! {
     loop {
         // SAFETY: integers only; the call does not return.
         unsafe { libc::syscall(libc::SYS_exit_group, code) };
+    }
+}
+
+/// Whether the process of a pidfd has not been collected yet (signal 0, which `rustix` cannot
+/// send: it takes real signals only).
+pub(crate) fn reaches(pidfd: BorrowedFd<'_>) -> std::io::Result<bool> {
+    // SAFETY: pidfd_send_signal with signal 0 only checks that the process the pidfd refers to
+    // exists and may be signalled; it sends nothing. The pidfd is open for the whole call, and
+    // the null `siginfo` and zero flags are what the call documents for "no information".
+    let sent = result(unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    });
+    match sent {
+        Ok(_) => Ok(true),
+        Err(libc::ESRCH) => Ok(false),
+        Err(errno) => Err(std::io::Error::from_raw_os_error(errno)),
     }
 }

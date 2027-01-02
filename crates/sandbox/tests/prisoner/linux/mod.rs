@@ -1,0 +1,98 @@
+//! Linux: seccomp ends a prisoner for most attacks, and files it refuses with an error.
+
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::AsFd;
+
+use asya_connect_sandbox::LockPart;
+
+use crate::attacks::{Attack, Scene};
+use crate::{Refusal, unix};
+
+/// A busy worker is not ended with the main process: only its channel tells it.
+pub(crate) const ENDS_WHEN_BUSY: bool = false;
+
+/// The parts of the lock that are left out in turn.
+pub(crate) const PARTS: &[LockPart] = &[LockPart::Walls, LockPart::Filter];
+
+/// What a locked prisoner has open: input, output, error, channel.
+pub(crate) const HANDLES: &str = "0,1,2,3";
+
+pub(crate) const ATTACKS: &[Attack] = &[
+    Attack::new("reconnect_given_stream", |scene| {
+        let stream = scene
+            .stream
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no stream"))?;
+        rustix::net::connect_unspec(stream.as_fd())?;
+        let SocketAddr::V4(other) = scene.targets.v4 else {
+            return Err(io::Error::other("not IPv4"));
+        };
+        Ok(rustix::net::connect(stream, &other)?)
+    })
+    .with_stream(),
+    Attack::new("executable_memory", |_| unix_memory()),
+];
+
+fn unix_memory() -> io::Result<()> {
+    // SAFETY: new memory that nobody uses, given back at the process's end.
+    let memory = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if memory == libc::MAP_FAILED {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// How an attack must be refused.
+pub(crate) fn expected(attack: &Attack) -> Refusal {
+    match attack.name {
+        // The filter answers every opening when there is no folder.
+        "read_system_file" | "list_root" | "read_user_file" | "list_home" | "write_new_file"
+        | "change_user_file" => Refusal::Errors(&[libc::EACCES]),
+        // The C library may meet a closed file before the socket that ends the process.
+        "look_up_name" => Refusal::Any,
+        "folder_make_link" | "folder_make_pipe" => Refusal::Stopped,
+        // Landlock refuses, or the path is not there (an empty root), or the folder is mounted
+        // read-only or apart from the rest: which one depends on the kernel.
+        _ if attack.folders => Refusal::Errors(&[
+            libc::EACCES,
+            libc::ENOENT,
+            libc::EROFS,
+            libc::EXDEV,
+            libc::EPERM,
+        ]),
+        _ => Refusal::Stopped,
+    }
+}
+
+/// The map writer is this same program (as it is the worker in the product), before anything else.
+pub(crate) fn before_main() {
+    let first = std::env::args().nth(1);
+    if first.as_deref() == Some(asya_connect_sandbox::linux::MAP_WRITER_ROLE) {
+        std::process::exit(i32::from(asya_connect_sandbox::linux::run_map_writer()));
+    }
+}
+
+/// Whether a process still runs. One that waits to be collected does not.
+pub(crate) fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        // The state follows the name, which is in brackets and may hold anything.
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
+    })
+}
+
+/// Nothing is only written down here.
+pub(crate) fn observe(_: &Scene) -> String {
+    format!("handles {}", unix::handles())
+}

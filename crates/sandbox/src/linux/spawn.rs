@@ -11,7 +11,7 @@
 //! (signals stay blocked and handlers are reset by `CLONE_CLEAR_SIGHAND`).
 //!
 //! The worker's namespaces are **not** created here but by the worker itself in
-//! [`confine`](crate::confine), with `unshare` after `execve`: a user namespace created before
+//! [`confine`](crate::linux::confine), with `unshare` after `execve`: a user namespace created before
 //! `execve` becomes the owner of the new program's memory (`mm->user_ns`), and since the user
 //! owns that namespace, every other process of the user would hold `CAP_SYS_PTRACE` over the
 //! worker whatever its dumpable flag says.
@@ -27,34 +27,20 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::FdFlags;
 use rustix::process::{Pid, Signal, WaitIdOptions, WaitIdStatus};
 
-use crate::error::{ProcessError, SpawnError, SpawnStage};
-use crate::program::WorkerProgram;
-use crate::raw;
-
-/// How a worker ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerExit {
-    /// It exited with this status.
-    Exited(i32),
-    /// It was killed by this signal.
-    Signaled(i32),
-}
-
-impl WorkerExit {
-    /// Whether the worker's sandbox stopped it: seccomp kills a process that makes a forbidden
-    /// system call with `SIGSYS`. The main process then reports "the session was stopped by its
-    /// sandbox".
-    pub fn stopped_by_sandbox(&self) -> bool {
-        *self == Self::Signaled(libc::SIGSYS)
-    }
-}
+use super::inspect::inspect;
+use super::program::WorkerProgram;
+use super::raw;
+use crate::{
+    EndSignal, InspectError, OwnedRaw, ProcessError, SpawnError, SpawnStage, SystemWorker,
+    WorkerExit,
+};
 
 /// How to start a worker; [`spawn`](Self::spawn) starts it.
 ///
 /// ```no_run
 /// # use std::os::fd::OwnedFd;
 /// # fn ipc_end() -> OwnedFd { unimplemented!() }
-/// use asya_connect_sandbox::WorkerCommand;
+/// use asya_connect_sandbox::linux::WorkerCommand;
 ///
 /// let mut command = WorkerCommand::new("/usr/libexec/asya-connect/asya-connect-worker");
 /// command.arg("--ssh").fd(3, ipc_end());
@@ -261,6 +247,32 @@ impl Plan {
     }
 }
 
+/// The stages as the new process writes them into the status pipe.
+impl SpawnStage {
+    fn code(self) -> u32 {
+        match self {
+            Self::NewSession => 1,
+            Self::ChangeDirectory => 2,
+            Self::FileDescriptors => 3,
+            Self::CloseOthers => 4,
+            Self::NoNewPrivs => 5,
+            Self::Exec => 6,
+        }
+    }
+
+    fn from_code(code: u32) -> Option<Self> {
+        Some(match code {
+            1 => Self::NewSession,
+            2 => Self::ChangeDirectory,
+            3 => Self::FileDescriptors,
+            4 => Self::CloseOthers,
+            5 => Self::NoNewPrivs,
+            6 => Self::Exec,
+            _ => return None,
+        })
+    }
+}
+
 struct Started {
     pid: Pid,
     pidfd: OwnedFd,
@@ -337,7 +349,7 @@ fn start(plan: &mut Plan) -> Result<Started, SpawnError> {
     }
     drop(blocked);
     if pid < 0 {
-        return Err(SpawnError::Clone(std::io::Error::last_os_error()));
+        return Err(SpawnError::Create(std::io::Error::last_os_error()));
     }
     // SAFETY: clone3 succeeded with CLONE_PIDFD, so `pidfd` is a new descriptor we own.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
@@ -505,11 +517,22 @@ pub struct Worker {
     exit: Option<WorkerExit>,
 }
 
+/// What a signal that ended the worker means: seccomp kills a process that makes a forbidden
+/// system call with `SIGSYS`; any other one is a crash, or a `SIGKILL` of ours or of the
+/// out-of-memory killer, which only the caller can tell apart.
+fn ended_by(signal: i32) -> WorkerExit {
+    if signal == libc::SIGSYS {
+        WorkerExit::StoppedBySandbox
+    } else {
+        WorkerExit::Crashed(i64::from(signal))
+    }
+}
+
 fn to_exit(status: WaitIdStatus) -> Option<WorkerExit> {
     if let Some(code) = status.exit_status() {
         Some(WorkerExit::Exited(code))
     } else {
-        status.terminating_signal().map(WorkerExit::Signaled)
+        status.terminating_signal().map(ended_by)
     }
 }
 
@@ -571,6 +594,46 @@ impl Worker {
                 Err(errno) => return Err(ProcessError::Wait(errno.into())),
             }
         }
+    }
+}
+
+/// The crate's shared interface: the same worker, with plain system errors.
+impl SystemWorker for Worker {
+    fn id(&self) -> u32 {
+        self.pid()
+    }
+
+    fn peer(&self) -> std::io::Result<Option<OwnedRaw>> {
+        Ok(None)
+    }
+
+    fn inspect(&self) -> Result<(), InspectError> {
+        if self.exit.is_some() {
+            return Err(InspectError::Ended);
+        }
+        inspect(self.pid(), self.pidfd())
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<WorkerExit>> {
+        Worker::try_wait(self).map_err(plain)
+    }
+
+    fn kill(&self) -> std::io::Result<()> {
+        Worker::kill(self).map_err(plain)
+    }
+
+    /// A copy of the pidfd, which is ready to read from the worker's end on.
+    fn end_signal(&self) -> std::io::Result<EndSignal> {
+        self.pidfd.try_clone()
+    }
+}
+
+/// The system's error inside one of ours.
+fn plain(error: ProcessError) -> std::io::Error {
+    match error {
+        ProcessError::Wait(source)
+        | ProcessError::Signal(source)
+        | ProcessError::Hygiene { source, .. } => source,
     }
 }
 

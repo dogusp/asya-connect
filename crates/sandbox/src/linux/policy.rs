@@ -7,15 +7,7 @@
 use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
-/// How a confined process may use an allowed folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirAccess {
-    /// List the folder and read files in it, below it too.
-    ReadOnly,
-    /// Also create, write, truncate, rename and remove regular files and folders. Never
-    /// executables, symbolic links, device nodes, named pipes or sockets.
-    ReadWrite,
-}
+use crate::{DirAccess, ReducedIsolation};
 
 /// Groups of system calls a session kind can add to the base allow-list.
 ///
@@ -44,19 +36,6 @@ impl SyscallGroup {
         Self::AcceptConnections,
         Self::SocketOptions,
     ];
-}
-
-/// Whether a process may run with seccomp and hygiene alone when the kernel offers neither
-/// Landlock ABI 4 nor user namespaces (ARCHITECTURE 2.2: the user allows it explicitly, and every
-/// session then says so in its header).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReducedIsolation {
-    /// Refuse to run: [`confine`](crate::confine) returns
-    /// [`Error::InsufficientIsolation`](crate::Error::InsufficientIsolation).
-    #[default]
-    Refuse,
-    /// Run with what is available and say so in the report.
-    Allow,
 }
 
 /// The default limit on a confined process's open descriptors (`RLIMIT_NOFILE`, soft and hard).
@@ -89,13 +68,14 @@ pub(crate) struct AllowedDir<'fd> {
 }
 
 /// What a confined process may still do. Built by the worker from what the main process told it,
-/// then given to [`confine`](crate::confine).
+/// then given to [`confine`](crate::linux::confine).
 ///
 /// ```
 /// # use std::os::fd::AsFd;
 /// # let dir = std::fs::File::open(std::env::temp_dir()).unwrap();
 /// # let ipc = std::fs::File::open("/dev/null").unwrap();
-/// use asya_connect_sandbox::{DirAccess, Policy, SyscallGroup};
+/// use asya_connect_sandbox::DirAccess;
+/// use asya_connect_sandbox::linux::{Policy, SyscallGroup};
 ///
 /// let policy = Policy::new()
 ///     .keep_fd(ipc.as_fd())
@@ -111,6 +91,7 @@ pub struct Policy<'fd> {
     pub(crate) max_open_files: u64,
     pub(crate) namespaces: bool,
     pub(crate) landlock: bool,
+    pub(crate) seccomp: bool,
     pub(crate) name_resolution: bool,
     pub(crate) report_denied_calls: bool,
     pub(crate) dumpable: bool,
@@ -126,6 +107,7 @@ impl Default for Policy<'_> {
             max_open_files: DEFAULT_MAX_OPEN_FILES,
             namespaces: true,
             landlock: true,
+            seccomp: true,
             name_resolution: false,
             report_denied_calls: false,
             dumpable: false,
@@ -150,7 +132,7 @@ impl<'fd> Policy<'fd> {
     }
 
     /// Keeps a descriptor open (the IPC socket, a one-shot credential `memfd`). Every descriptor
-    /// not kept is closed by [`confine`](crate::confine); standard input, output and error are
+    /// not kept is closed by [`confine`](crate::linux::confine); standard input, output and error are
     /// always kept, so a later `open` can never land on them.
     #[must_use]
     pub fn keep_fd(mut self, fd: BorrowedFd<'fd>) -> Self {
@@ -183,7 +165,7 @@ impl<'fd> Policy<'fd> {
 
     /// Leaves the process in the namespaces it runs in, without the namespace wall (no private
     /// network, no empty root). Landlock ABI 4 or newer is then the only wall, and without it
-    /// [`confine`](crate::confine) refuses (or reports reduced isolation, if accepted).
+    /// [`confine`](crate::linux::confine) refuses (or reports reduced isolation, if accepted).
     #[must_use]
     pub fn without_namespaces(mut self) -> Self {
         self.namespaces = false;
@@ -203,8 +185,8 @@ impl<'fd> Policy<'fd> {
     /// The seccomp filter still refuses `ptrace` and `PR_SET_DUMPABLE` to the process itself.
     ///
     /// Only with [`without_namespaces`](Self::without_namespaces), and never for a name
-    /// resolver ([`confine`](crate::confine) refuses with
-    /// [`Error::DumpableWithNamespaces`](crate::Error::DumpableWithNamespaces)).
+    /// resolver ([`confine`](crate::linux::confine) refuses with
+    /// [`Error::DumpableWithNamespaces`](crate::linux::Error::DumpableWithNamespaces)).
     #[must_use]
     pub fn stay_dumpable(mut self) -> Self {
         self.dumpable = true;
@@ -215,7 +197,7 @@ impl<'fd> Policy<'fd> {
     /// calls `getaddrinfo(3)` and so must reach the system's resolvers. On top of the base
     /// allow-list:
     ///
-    /// - before confining, [`confine`](crate::confine) loads the NSS modules the `hosts:` line of
+    /// - before confining, [`confine`](crate::linux::confine) loads the NSS modules the `hosts:` line of
     ///   `/etc/nsswitch.conf` names, since no new code can be mapped afterwards (`dlopen` searches
     ///   the program's `RUNPATH`, so the program that confines itself must have none; Asya
     ///   Connect's worker is tested for that, and its environment is empty, so no
@@ -225,7 +207,7 @@ impl<'fd> Policy<'fd> {
     ///   `/etc/mdns.allow` and `/proc/sys/net/ipv6/conf/all/disable_ipv6`, nothing else; or,
     ///   without Landlock, an empty read-only root holding only those files, in user and mount
     ///   namespaces of its own (no network namespace: it needs the host's network). Reduced
-    ///   isolation is never accepted ([`Error::ReducedNameResolution`](crate::Error));
+    ///   isolation is never accepted ([`Error::ReducedNameResolution`](crate::linux::Error));
     /// - Landlock, as far as the kernel can: connecting to the Unix sockets of systemd-resolved,
     ///   nscd and Avahi only (ABI 9); TCP to port 53 only (ABI 4); UDP to port 53, and port 0 for
     ///   the source-address probes of RFC 6724 sorting (ABI 10);
@@ -258,6 +240,17 @@ impl<'fd> Policy<'fd> {
     #[must_use]
     pub fn without_landlock_for_tests(mut self) -> Self {
         self.landlock = false;
+        self
+    }
+
+    /// Leaves the seccomp filter out, so the tests can prove that neither the walls nor the main
+    /// process's look from outside ([`Worker::inspect`](crate::Worker::inspect)) accept such a
+    /// worker. Exists only with the `test-switches` feature.
+    #[cfg(feature = "test-switches")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_seccomp_for_tests(mut self) -> Self {
+        self.seccomp = false;
         self
     }
 

@@ -3,12 +3,12 @@
 //!
 //! glibc loads the NSS modules `/etc/nsswitch.conf` names (`dlopen`) the first time a lookup
 //! reaches them; a confined process may map no new code (no `PROT_EXEC`), so
-//! [`confine`](crate::confine) loads them beforehand for a [name-resolution
-//! policy](crate::Policy::for_name_resolution). A later `dlopen` of the same module by glibc
+//! [`confine`](crate::linux::confine) loads them beforehand for a [name-resolution
+//! policy](crate::linux::Policy::for_name_resolution). A later `dlopen` of the same module by glibc
 //! finds it loaded and maps nothing.
 //!
 //! What a confined resolver can still do if a DNS answer or a module exploits it is written on
-//! [`Policy::for_name_resolution`](crate::Policy::for_name_resolution): read these files, list
+//! [`Policy::for_name_resolution`](crate::linux::Policy::for_name_resolution): read these files, list
 //! interface addresses, routes and neighbours through `NETLINK_ROUTE`, send to port 53 (TCP and
 //! UDP) and UDP port 0 of any host (any port below Landlock ABI 4 for TCP and 10 for UDP), bind
 //! abstract Unix socket names, and test whether a path exists; nothing else. Modules are found

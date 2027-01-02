@@ -4,21 +4,21 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 use rustix::fs::FileType;
 
-use crate::error::Error;
-use crate::policy::{Policy, ReducedIsolation};
-use crate::report::{
-    Isolation, NameResolutionReport, NamespaceFacts, NamespaceReport, ResolverFileWall,
-    SandboxReport, SeccompReport, Walls,
+use super::error::Error;
+use super::policy::Policy;
+use super::report::{
+    NameResolutionReport, NamespaceReport, ResolverFileWall, SandboxReport, SeccompReport,
 };
-use crate::syscalls::{FilterSpec, ResolverSpec};
-use crate::{MIN_LANDLOCK_ABI, hygiene, namespaces, resolver, ruleset, syscalls};
+use super::syscalls::{FilterSpec, ResolverSpec};
+use super::{hygiene, namespaces, resolver, ruleset, syscalls};
+use crate::{Isolation, MIN_LANDLOCK_ABI, NamespaceFacts, ReducedIsolation, Walls};
 
 /// Confines the calling process for good, as `policy` says, and reports what was enforced.
 ///
 /// Call it first thing in a worker's `main`, before any thread is started (the Tokio runtime
 /// included) and before anything is read from a socket. A program that confines itself with
-/// namespaces must also run [`run_map_writer`](crate::run_map_writer) when its first argument is
-/// [`MAP_WRITER_ROLE`](crate::MAP_WRITER_ROLE), before anything else. The order:
+/// namespaces must also run [`run_map_writer`](crate::linux::run_map_writer) when its first argument is
+/// [`MAP_WRITER_ROLE`](crate::linux::MAP_WRITER_ROLE), before anything else. The order:
 ///
 /// 1. no core dumps and not dumpable (`PR_SET_DUMPABLE` 0, `RLIMIT_CORE` 0; a policy that
 ///    [stays dumpable](Policy::stay_dumpable) only the core limit), first of all: from
@@ -141,7 +141,9 @@ pub fn confine(policy: &Policy<'_>) -> Result<SandboxReport, Error> {
     if spec.trap_denied {
         syscalls::report_denied_calls()?;
     }
-    syscalls::install(&spec)?;
+    if policy.seccomp {
+        syscalls::install(&spec)?;
+    }
 
     let enforced_abi = landlock
         .as_ref()
@@ -169,6 +171,7 @@ pub fn confine(policy: &Policy<'_>) -> Result<SandboxReport, Error> {
         landlock,
         namespaces,
         seccomp: SeccompReport {
+            installed: policy.seccomp,
             groups: groups.into_iter().collect(),
             opens_refused: spec.refuse_opens,
         },
@@ -211,7 +214,7 @@ fn decide_name_resolution(
 }
 
 fn is_directory(fd: BorrowedFd<'_>) -> Result<bool, Error> {
-    let stat = rustix::fs::fstat(fd).map_err(crate::error::step("fstat"))?;
+    let stat = rustix::fs::fstat(fd).map_err(super::error::step("fstat"))?;
     Ok(FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "asya-connect-sandbox"
-description = "Confinement of Asya Connect's session workers and helpers: process hygiene, Landlock, seccomp-bpf and namespaces"
+description = "Confinement of Asya Connect's session workers and helpers, on each system with what it has for it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,22 +12,31 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Test-only switches (`Policy::without_landlock_for_tests`). Turned on only by this crate's own
-# dev-dependency on itself below; no other crate may enable it.
+# Test-only switches (`lock_without`, `Policy::without_landlock_for_tests`). Turned on only by this
+# crate's own dev-dependency on itself below; no other crate may enable it.
 test-switches = []
 
 [dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "mm", "mount", "process", "system", "thread", "pipe", "net"] }
 seccompiler.workspace = true
-thiserror.workspace = true
+
+# `event` is `kqueue`. Nothing else is needed: the sandbox itself is in the system's library.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["std", "event", "fs", "net", "process"] }
 
 [dev-dependencies]
 asya-connect-sandbox = { path = ".", features = ["test-switches"] }
 proptest = { workspace = true, features = ["std"] }
-rustix = { workspace = true, features = ["std", "fs", "mm", "net", "process", "pipe", "rand", "system", "thread"] }
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["std", "fs", "mm", "net", "process", "pipe", "rand", "system", "thread"] }
 # `signal`: the Tokio case runs with the signal driver (a Unix stream pair at runtime start),
 # which tokio's `signal` or `process` feature compiles in: Asya Connect's interface asks for
 # `signal`, zbus's `tokio` feature (crates/platform) for `process`. The filter must allow it.
@@ -38,4 +47,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "signa
 # confine itself).
 [[test]]
 name = "confinement"
+harness = false
+
+# The same lock on every system, attacked from inside: each attack by a process without the lock
+# first, then by a locked one. It starts itself as the worker, so it needs its own `main` too.
+[[test]]
+name = "prisoner"
+path = "tests/prisoner/main.rs"
 harness = false
