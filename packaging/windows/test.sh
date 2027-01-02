@@ -5,7 +5,7 @@
 #
 # It uses the user's own folders and registry, so it runs only on a machine that is thrown away or kept for tests, with
 # ASYA_CONNECT_THROWAWAY_MACHINE=yes, and refuses one where Asya Connect is already. Its window is shown on that machine. No process
-# of the worker runs without a connection on Windows: that it loads is shown here, and its lock is not.
+# of the worker runs without a connection on Windows, so its lock is tried with --check-isolation.
 set -euo pipefail
 
 [[ ${ASYA_CONNECT_THROWAWAY_MACHINE:-} == yes ]] || { echo "error: see the top of $0" >&2; exit 2; }
@@ -125,6 +125,17 @@ done
 reg.exe query 'HKCU\Software\RegisteredApplications' /v AsyaConnect
 theirs | diff "$kept/schemes-before.txt" - || wrong "it took links from another program"
 
+say "locks a session in"
+# A program with a window has no console. It writes into the streams it is given, which are a pipe and a file here, and bash waits for
+# it. There is no reduced lock on Windows: it is whole, or nothing starts.
+status=0
+said=$("$place/asya-connect.exe" --check-isolation 2> "$kept/isolation.log" | tr -d '\r') || status=$?
+printf '%s\n' "$said" | tee "$kept/isolation.txt"
+[[ $status == 0 ]] || { cat "$kept/isolation.log" >&2; wrong "the check of the isolation ended with $status"; }
+for line in 'isolation: full' 'container: yes' 'capabilities: 0' 'restricted token: yes' 'job: yes'; do
+  grep -qxF "$line" "$kept/isolation.txt" || wrong "it should say: $line"
+done
+
 say "starts and ends"
 start started
 taskkill.exe /im asya-connect.exe
@@ -143,14 +154,7 @@ has_container() {
 }
 # Both have to be there first, or that they are gone says nothing.
 no_reports || wrong "Asya Connect did not ask Windows for no crash reports of its programs"
-# The first session makes the workers' container (crates/sandbox, made.rs). None was opened, so it is made here by the same call.
-make_container="\$ErrorActionPreference = 'Stop'
-Add-Type -Namespace AsyaConnect -Name Container -MemberDefinition '[DllImport(\"userenv.dll\", CharSet = CharSet.Unicode)]
-public static extern int CreateAppContainerProfile(string name, string shown, string says, IntPtr rights, uint count, out IntPtr sid);'
-\$sid = [IntPtr]::Zero
-\$said = [AsyaConnect.Container]::CreateAppContainerProfile('$id.worker', 'Asya Connect', 'Asya Connect', [IntPtr]::Zero, 0, [ref]\$sid)
-if (\$said -ne 0) { Write-Error ('0x{0:x8}' -f \$said); exit 1 }"
-powershell.exe -NoProfile -NonInteractive -EncodedCommand "$(printf '%s' "$make_container" | iconv -t UTF-16LE | base64 -w 0)"
+# The first session's process makes the workers' container (crates/sandbox, made.rs): the check above did.
 has_container || wrong "the workers' container is not where this looks for it"
 remove remove
 [[ ! -e $place ]] || { find "$place" >&2; wrong "this was left behind"; }

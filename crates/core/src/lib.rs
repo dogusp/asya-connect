@@ -20,6 +20,8 @@
 //!   its sandbox, crashed, killed): all of it is the supervisor's, and what the interface has to know
 //!   comes as a typed [`SessionEvent`].
 //!
+//! - [`check_isolation`] starts such a session without a connection, and says how this computer locks it in
+//!   ([`Isolation`]): for `asya-connect --check-isolation` and the settings.
 //! - `PortalHelper` (Linux only) keeps the portal helper running (ARCHITECTURE 6): the `portal` role
 //!   of the same executable, which makes the portal calls the main process cannot make itself (the
 //!   portal refuses a caller that is not dumpable), started again with a growing pause when it
@@ -37,6 +39,7 @@
 //! Everything a worker sends is treated as hostile: the IPC endpoint checks each message, and a
 //! worker that breaks the protocol is killed at once.
 
+mod check;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod error;
@@ -55,6 +58,7 @@ pub use asya_connect_vault::{
     PasswordAdvice, PasswordHint, PasswordStrength, Recovery, Saved, Secret, SecretBytes,
     SecretKind, SecretString, SecurityKeyId, Take, Taken, VaultError as OwnVaultFailure, VaultFile,
 };
+pub use check::{CheckError, check_isolation, check_isolation_of};
 #[cfg(target_os = "linux")]
 pub use desktop::{PortalHelper, PortalHelperConfig, PortalHelperError, PortalHelperEvent};
 pub use error::{ConfigError, LocateError, ProcessError, StartError};

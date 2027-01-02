@@ -2,8 +2,11 @@
 //!
 //! ```text
 //! asya-connect [--color-scheme light|dark] [--] [LINK...]
-//! asya-connect --help | --version
+//! asya-connect --check-isolation | --help | --version
 //! ```
+//!
+//! `--check-isolation` starts a session's process as for a connection, says how it is locked in, and stops
+//! (`view::isolation`). It opens no window, source or vault, and asks nothing of the desktop.
 //!
 //! A link (`ssh://…`) comes from a browser or another program, through the desktop: it is untrusted. It
 //! opens the connect dialog filled in and never connects by itself. What the desktop starts us with has
@@ -24,6 +27,8 @@ use crate::view::appearance::Theme;
 pub enum Command {
     /// Open the window.
     Run(Options),
+    /// Say how sessions are locked in on this computer and stop.
+    CheckIsolation,
     /// Print the usage and stop.
     Help,
     /// Print the version and stop.
@@ -79,17 +84,20 @@ pub enum CliError {
 /// The usage text for `--help` and after an error.
 pub const USAGE: &str = "\
 Usage: asya-connect [--color-scheme light|dark] [--] [LINK...]
-       asya-connect --help | --version
+       asya-connect --check-isolation | --help | --version
 
 A link (ssh://, rdp://, vnc://) fills in the connect dialog. Nothing connects by itself.
 
 Options:
   --color-scheme light|dark  Draw light or dark instead of following the desktop
+  --check-isolation          Start a session's process without a connection and say how it
+                             is locked in. Exit status: 0 fully, 3 partly, 1 not at all
   --help                     Print this text
   --version                  Print the version
 ";
 
 const COLOR_SCHEME: &str = "--color-scheme";
+const CHECK_ISOLATION: &str = "--check-isolation";
 
 /// How much of an unknown option is said again.
 const MAX_OPTION_NAME: usize = 32;
@@ -126,6 +134,7 @@ where
             _ => (arg.clone(), None),
         };
         match name.as_str() {
+            CHECK_ISOLATION if inline.is_none() => return Ok(Command::CheckIsolation),
             "--help" | "-h" if inline.is_none() => return Ok(Command::Help),
             "--version" if inline.is_none() => return Ok(Command::Version),
             COLOR_SCHEME => {
@@ -205,7 +214,12 @@ mod tests {
     }
 
     #[test]
-    fn help_and_version() {
+    fn questions_that_open_no_window() {
+        assert_eq!(parse(["--check-isolation"]), Ok(Command::CheckIsolation));
+        assert_eq!(
+            parse(["--check-isolation=full"]),
+            Err(CliError::UnknownOption("--check-isolation".to_owned()))
+        );
         assert_eq!(parse(["--help"]), Ok(Command::Help));
         assert_eq!(parse(["-h"]), Ok(Command::Help));
         assert_eq!(parse(["--version"]), Ok(Command::Version));
@@ -278,7 +292,13 @@ mod tests {
     /// What a page puts into a link must not become an option of ours.
     #[test]
     fn nothing_after_the_mark_is_an_option() {
-        for arg in ["--version", "--color-scheme=dark", "-platform", "--"] {
+        for arg in [
+            "--version",
+            "--check-isolation",
+            "--color-scheme=dark",
+            "-platform",
+            "--",
+        ] {
             assert_eq!(parse(["--", arg]), Err(CliError::NotALink), "{arg}");
         }
     }

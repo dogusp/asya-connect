@@ -257,6 +257,11 @@ pub mod qobject {
             key_file: &QString,
         ) -> i32;
 
+        /// Another user name for a credential, whose secret stays as it is; empty for none ("setUser"). Kind:
+        /// "credentialField".
+        #[qinvokable]
+        fn change_user(self: &Vault, name: &QString, user: &QString) -> i32;
+
         /// Other notes for a credential ("setNotes").
         #[qinvokable]
         fn change_notes(self: &Vault, name: &QString, notes: &QString) -> i32;
@@ -1007,6 +1012,12 @@ impl qobject::Vault {
     fn remove_older(&self, paths: &QStringList) -> Request {
         let paths: Vec<String> = paths.iter().map(String::from).collect();
         self.request(Action::RemoveCopies, |keeper| keeper.remove_older(&paths))
+    }
+
+    fn change_user(&self, name: &QString, user: &QString) -> Request {
+        self.request(Action::SetUser, |keeper| {
+            keeper.set_user(String::from(name), &String::from(user))
+        })
     }
 
     fn change_notes(&self, name: &QString, notes: &QString) -> Request {

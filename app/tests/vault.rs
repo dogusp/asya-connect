@@ -442,6 +442,26 @@ async fn credentials_are_added_changed_and_removed() -> TestResult {
     let asked = keeper.show_credential("web".to_owned());
     assert_eq!(program.kind((asked, Action::ShowCredential)).await?, "");
     assert_eq!(keeper.view().facts.ok_or("no facts")?.notes, "Made up.");
+    // Only its user name, without the secret; the list and the rest of what is shown follow.
+    for (typed, user) in [
+        (" deploy ", Some("deploy")),
+        ("  ", None),
+        ("root", Some("root")),
+    ] {
+        let asked = keeper.set_user("web".to_owned(), typed);
+        assert_eq!(program.kind((asked, Action::SetUser)).await?, "");
+        let credentials = keeper.view().credentials;
+        let web = credentials.iter().find(|info| info.name == "web");
+        assert_eq!(web.ok_or("not there")?.user.as_deref(), user);
+        assert_eq!(keeper.view().facts.ok_or("no facts")?.notes, "Made up.");
+    }
+    let asked = keeper.set_user("web".to_owned(), "de\nploy");
+    let kind = program.kind((asked, Action::SetUser)).await?;
+    assert_eq!(kind, "credentialField");
+    let asked = keeper.set_user("gone".to_owned(), "deploy");
+    let kind = program.kind((asked, Action::SetUser)).await?;
+    assert_eq!(kind, "noCredential");
+
     let asked = keeper.set_notes("web".to_owned(), "Other.".to_owned());
     assert_eq!(program.kind((asked, Action::SetNotes)).await?, "");
     let asked = keeper.rename_credential("web".to_owned(), "www".to_owned());

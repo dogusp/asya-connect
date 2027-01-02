@@ -69,6 +69,12 @@ export QT=... QMAKE=...        # get.sh says where: the folder, and bin/qmake in
 packaging/windows/build.sh /path/of/a/new/folder      # or packaging/macos/build.sh
 ```
 
+Every trial runs `asya-connect --check-isolation`, which starts a session's process without a connection and prints how it is locked in,
+one fact in each line. It ends with 0 (fully), 3 (a wall is missing, each with its reason as `gap:`) or 1 (no session can start), and the
+trials want 0. In the Flatpak the namespaces are missing, as Flatpak's own filter refuses them: Landlock is both walls there, and the
+trial wants exactly that reason. In the `.rpm`, the `.deb` and the AppImage they have to be there, so the computer that runs the
+containers must allow user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu).
+
 `test.sh` beside each installs, updates and removes Asya Connect **for the user who runs it**. It starts only with
 `ASYA_CONNECT_THROWAWAY_MACHINE=yes`, and refuses where Asya Connect is already. It is for machines that are thrown away and for the
 project's Windows virtual machine with a snapshot, never for somebody's own Mac.
@@ -194,7 +200,9 @@ On every system, for every package:
 
 1. Install it as a user does, by double click, with the version before already there (from the second release on).
 2. Start it from the menu: icon and name are right, in the menu, the task bar or the Dock, and in the window list.
-3. Make a vault and a folder with one connection each for SSH, RDP and VNC. Connect to a test server by each.
+3. `asya-connect --check-isolation` in a terminal says `isolation: full` (Flatpak: `flatpak run io.github.dogusp.AsyaConnect
+   --check-isolation`; Windows: by the program's whole path, in Git's bash, or in PowerShell with `| Out-Host`, which waits for it).
+   Make a vault and a folder with one connection each for SSH, RDP and VNC. Connect to a test server by each.
 4. Look at every screen in light and dark, with the mouse and with the keyboard alone.
 5. Lock the screen: the vault locks. A notification comes while another program is in front, with our name and icon.
 6. Click an `ssh://`, an `rdp://` and a `vnc://` link in a browser. Before Asya Connect was chosen, the program from before
@@ -208,7 +216,7 @@ And on each system alone:
 | --- | --- |
 | **Flatpak** | On GNOME and on Plasma, Wayland and X11. A source folder chosen in the file dialog is still there after a restart. The ssh-agent signs. A security key works after `flatpak override --user --device=all io.github.dogusp.AsyaConnect`, and before it the app says what to do |
 | **AppImage** | On a system without `fusermount3` it says so and does not start; unpacked as below, it does. AppImageUpdate finds the next version, and `gh attestation verify` knows the file it made |
-| **.rpm**, **.deb** | By the desktop's software program too, where it asks for an administrator. On Ubuntu 24.04 and later the worker's lock is complete (the AppArmor profile is loaded) |
+| **.rpm**, **.deb** | By the desktop's software program too, where it asks for an administrator. On Ubuntu 24.04 and later, with its restriction of user namespaces on, `asya-connect --check-isolation` says `namespaces: yes`: the .deb's AppArmor profile is loaded, which no container shows |
 | **Windows** | On 11, and once per release on 10. With the file from a browser: what SmartScreen says, and that "More info", "Run anyway" goes on. As a user who is no administrator. Narrator reads the window |
 | **macOS** | On both kinds of Mac. With the file from a browser: what Gatekeeper says, and that "Open Anyway" in the settings works. The question about the local network has our words. The keychain asks again after an update, or not. VoiceOver reads the window |
 

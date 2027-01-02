@@ -17,6 +17,10 @@ as_tester Applications/Asya-Connect.AppImage --appimage-extract > /dev/null
 needs_are_here "$home/squashfs-root/usr/lib" "$home/squashfs-root/usr/"{bin,lib,plugins,qml}
 worker_loads "$home/squashfs-root/usr/bin/asya-connect-worker"
 
+say "locks a session in, unpacked and as it is"
+lock_is_whole yes squashfs-root/AppRun
+lock_is_whole yes Applications/Asya-Connect.AppImage
+
 say "starts unpacked"
 as_tester dbus-run-session -- "$tests/start.sh" /tmp/unpacked.log squashfs-root/AppRun
 

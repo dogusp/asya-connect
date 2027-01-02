@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use proptest::prelude::*;
 
 use super::*;
+use crate::contents::MAX_USER_BYTES;
 use crate::contents::tests::assert_same_secret;
 use crate::error::IoStep;
 use crate::format::MAGIC;
@@ -315,6 +316,81 @@ fn entry_operations() {
     assert_eq!(c.id(), id);
 }
 
+/// Every kind has a user name of its own accord, and nothing else of it changes.
+#[test]
+fn a_user_name_changes_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = create(dir.path());
+    let fill = |vault: &mut Vault| {
+        for entry in crate::contents::tests::sample().entries {
+            vault.add(&entry.name, entry.secret, &entry.notes).unwrap();
+        }
+    };
+    fill(&mut vault);
+    vault.save().unwrap();
+    let ids: Vec<EntryId> = vault.entries().map(Entry::id).collect();
+
+    for user in [Some("operator"), Some("o"), None, Some("j\u{f6}rg")] {
+        let mut wanted = crate::contents::tests::sample().entries;
+        for entry in &mut wanted {
+            let before = vault.entry(&entry.name).unwrap().modified();
+            vault
+                .set_user(&entry.name, user.map(str::to_owned))
+                .unwrap();
+            assert!(vault.entry(&entry.name).unwrap().modified() >= before);
+            entry.secret.replace_user(user.map(str::to_owned));
+        }
+        assert!(vault.is_dirty());
+        vault.save().unwrap();
+        drop(vault);
+        vault = reopen(&path);
+        assert_eq!(vault.entries().map(Entry::id).collect::<Vec<_>>(), ids);
+        for (got, want) in vault.entries().zip(&wanted) {
+            assert_eq!(got.secret().user(), user);
+            assert_eq!(got.notes(), want.notes());
+            assert_same_secret(got.secret(), want.secret());
+        }
+        let real = contents::encode(&vault.contents).unwrap().as_slice().len();
+        assert_eq!(contents_len(vault.entries_len, vault.entries().len()), real);
+    }
+}
+
+#[test]
+fn a_user_name_that_cannot_be_written_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, mut vault) = create(dir.path());
+    vault.add("a", password(b"pa"), "").unwrap();
+    vault.set_user("a", Some("deploy".to_owned())).unwrap();
+    vault.save().unwrap();
+    let refused = |vault: &mut Vault, name: &str, user: &str| match vault
+        .set_user(name, Some(user.to_owned()))
+        .unwrap_err()
+    {
+        VaultError::Entry(error) => error,
+        other => panic!("{other:?}"),
+    };
+    let field = "user name";
+    let long = "x".repeat(MAX_USER_BYTES + 1);
+    for (user, error) in [
+        ("", EntryError::Empty { field }),
+        ("de\nploy", EntryError::ControlCharacter { field }),
+        ("de\u{202e}ploy", EntryError::InvisibleCharacter { field }),
+        (
+            long.as_str(),
+            EntryError::FieldTooLong {
+                field,
+                max: MAX_USER_BYTES,
+            },
+        ),
+    ] {
+        assert_eq!(refused(&mut vault, "a", user), error);
+    }
+    assert_eq!(refused(&mut vault, "b", "deploy"), EntryError::NotFound);
+    assert!(!vault.is_dirty());
+    assert_eq!(vault.entry("a").unwrap().secret().user(), Some("deploy"));
+    vault.set_user("a", Some(long[1..].to_owned())).unwrap();
+}
+
 #[test]
 fn saving_without_changes_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -360,6 +436,12 @@ fn a_change_that_does_not_fit_leaves_the_vault_as_it_was() {
         vault.set_notes("a", "a longer note than fits"),
         Err(VaultError::TooLarge)
     ));
+    let user = vault.entry("a").unwrap().secret().user().map(str::to_owned);
+    assert!(matches!(
+        vault.set_user("a", Some("a longer user name than fits".to_owned())),
+        Err(VaultError::TooLarge)
+    ));
+    assert_eq!(vault.entry("a").unwrap().secret().user(), user.as_deref());
     assert!(matches!(
         vault.add("b", password(b"p"), ""),
         Err(VaultError::TooLarge)
@@ -2263,6 +2345,7 @@ fn debug_output_and_errors_hold_no_secret() {
 enum Op {
     Add(u8, Vec<u8>),
     Replace(u8, Vec<u8>),
+    SetUser(u8, Option<String>),
     Remove(u8),
     Save,
     /// A save that fails at its n-th step, then the vault is locked and opened again.
@@ -2275,6 +2358,7 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => (0u8..6, secret.clone()).prop_map(|(n, s)| Op::Add(n, s)),
         2 => (0u8..6, secret).prop_map(|(n, s)| Op::Replace(n, s)),
+        2 => (0u8..6, proptest::option::of("[a-z]{1,12}")).prop_map(|(n, u)| Op::SetUser(n, u)),
         2 => (0u8..6).prop_map(Op::Remove),
         2 => Just(Op::Save),
         1 => (0u8..16).prop_map(Op::FailSaveAndReopen),
@@ -2283,7 +2367,7 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
-    /// Random sequences of add, replace, remove, save, failed saves, lock and unlock keep the
+    /// Random sequences of add, replace, another user name, remove, save, failed saves, lock and unlock keep the
     /// vault readable, holding every committed change and nothing uncommitted.
     #[test]
     fn any_sequence_keeps_every_committed_change(ops in proptest::collection::vec(op(), 1..24)) {
@@ -2312,6 +2396,17 @@ proptest! {
                     if let Some(slot) = current.get_mut(&name) {
                         result.unwrap();
                         *slot = secret;
+                    } else {
+                        prop_assert!(matches!(result, Err(VaultError::Entry(EntryError::NotFound))));
+                    }
+                }
+                // The passwords are compared below: none of them changes.
+                Op::SetUser(n, user) => {
+                    let name = format!("n{n}");
+                    let result = vault.set_user(&name, user.clone());
+                    if current.contains_key(&name) {
+                        result.unwrap();
+                        prop_assert_eq!(vault.entry(&name).unwrap().secret().user(), user.as_deref());
                     } else {
                         prop_assert!(matches!(result, Err(VaultError::Entry(EntryError::NotFound))));
                     }

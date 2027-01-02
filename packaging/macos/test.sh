@@ -6,7 +6,7 @@
 # It uses the user's own folders and /Applications, so it runs only on a Mac that is thrown away afterwards, with
 # ASYA_CONNECT_THROWAWAY_MACHINE=yes, and refuses one where Asya Connect is already. Its window is shown there. A browser marks what it
 # downloads, and macOS then asks about it; nothing marks it here, so that question is tried by hand (packaging/README.md). No process
-# of the worker runs without a connection on a Mac: that it loads is shown here, and its lock is not.
+# of the worker runs without a connection on a Mac, so its lock is tried with --check-isolation.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -69,6 +69,14 @@ unset QT QMAKE
 status=0
 "$programs/asya-connect-worker" < /dev/null || status=$?
 [[ $status == 64 ]] || wrong "the worker ended with $status, not 64: it can't run here"
+# There is no reduced lock on a Mac: it is whole, or nothing starts.
+status=0
+"$programs/asya-connect" --check-isolation > "$kept/isolation.txt" 2> "$kept/isolation.log" || status=$?
+cat "$kept/isolation.txt"
+[[ $status == 0 ]] || { cat "$kept/isolation.log" >&2; wrong "the check of the isolation ended with $status"; }
+for line in 'isolation: full' 'profile: yes'; do
+  grep -qxF "$line" "$kept/isolation.txt" || wrong "it should say: $line"
+done
 start_and_end first
 [[ -d $data ]] || wrong "it made no folder for its data"
 echo "the user's own" > "$data/theirs.txt"

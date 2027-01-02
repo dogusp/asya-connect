@@ -86,6 +86,7 @@ pub fn run() -> ExitCode {
 
     let options = match cli::parse(std::env::args_os().skip(1)) {
         Ok(cli::Command::Run(options)) => options,
+        Ok(cli::Command::CheckIsolation) => return check_isolation(unprotected),
         Ok(cli::Command::Help) => return console::answer(cli::USAGE),
         Ok(cli::Command::Version) => {
             return console::answer(concat!("Asya Connect ", env!("CARGO_PKG_VERSION"), "\n"));
@@ -105,15 +106,7 @@ pub fn run() -> ExitCode {
     }
     qtglue::ffi::prepare_platform();
 
-    // The only subscriber of the process; if one were set already, that one keeps logging.
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .try_init();
-
-    for missing in unprotected {
-        tracing::warn!("{missing}");
-    }
+    start_log(unprotected);
     // Every watched source may hold files open, and every session does.
     if let Err(error) = asya_connect_core::raise_open_files_limit() {
         tracing::warn!("Asya Connect could not raise its open files limit: {error}");
@@ -223,6 +216,46 @@ pub fn run() -> ExitCode {
     }
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     code
+}
+
+/// Starts the log, and says in it what of the process's own protection is missing.
+fn start_log(unprotected: impl IntoIterator<Item = impl std::fmt::Display>) {
+    // The only subscriber of the process; if one were set already, that one keeps logging.
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+    for missing in unprotected {
+        tracing::warn!("{missing}");
+    }
+}
+
+/// `--check-isolation`: what it found goes to the standard output, and the log beside it to the error
+/// stream. No Qt, no window, source, vault or name on the bus.
+fn check_isolation(unprotected: impl IntoIterator<Item = impl std::fmt::Display>) -> ExitCode {
+    start_log(unprotected);
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            console::fail(&format!("Asya Connect cannot start its core: {error}"));
+            return ExitCode::from(view::isolation::EXIT_NONE);
+        }
+    };
+    let checked = runtime.block_on(asya_connect_core::check_isolation());
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    match checked {
+        Ok(isolation) => console::answer_with(
+            &view::isolation::report(&isolation),
+            view::isolation::exit_status(isolation.level()),
+        ),
+        Err(error) => {
+            console::fail(&view::isolation::failure(&error));
+            ExitCode::from(view::isolation::EXIT_NONE)
+        }
+    }
 }
 
 /// Makes Qt's application object: once, on the main thread.

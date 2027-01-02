@@ -346,6 +346,11 @@ start and Settings →
 Security says why; the user can allow reduced isolation (seccomp alone) explicitly, and every
 session window then says so in its header.
 
+`asya-connect --check-isolation`, and Check in Settings → Security, start a session's process the same way,
+without a connection, folder or credential, and say what it achieved (`crates/core/src/check.rs`). If it is
+refused, a second one that may run with reduced isolation is started only to name the missing walls. Exit
+status: 0 full, 3 reduced, 1 no session can start. The packages' trials require 0.
+
 ### 2.3 Helpers
 
 Short-lived confined processes with the same sandbox, for the other untrusted parsing:
@@ -638,6 +643,7 @@ with test vectors in M2; the decisions:
   the header or the contents is detected and the file is refused, never half-read.
 - **Contents**: CBOR (RFC 8949, deterministic encoding), versioned, with each credential's kind
   (password, SSH key with passphrase, certificate, API token), its name, notes and timestamps.
+  The user name of any kind can be changed alone (`set_user`), without its secret being typed again.
 - **Writes**: whole file, atomic (temporary file, `fsync`, `rename`), previous version kept as
   `.bak`. The vault file is compared with the version that was opened at the start and again right
   before the rename. An error from the rename is not believed: the file is read, and only when that

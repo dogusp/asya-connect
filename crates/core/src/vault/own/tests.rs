@@ -606,6 +606,43 @@ async fn what_could_not_be_saved_is_kept_and_saved_by_the_lock() {
     }
 }
 
+/// Who changes only the user name types no secret again.
+#[tokio::test]
+async fn a_user_name_is_changed_and_saved_without_the_secret() {
+    let room = Room::open().await;
+    let seen = async || {
+        let seen = room.vault.with_credential("web", |entry| {
+            let Secret::Password { user, password } = entry.secret() else {
+                panic!("no password");
+            };
+            (user.clone(), password.expose_secret().to_vec())
+        });
+        seen.await.unwrap()
+    };
+    for user in [Some("operator".to_owned()), None] {
+        let changed = room.vault.set_user("web".to_owned(), user.clone()).await;
+        assert!(changed.unwrap().unfinished.is_none());
+        assert!(!room.vault.details().await.unwrap().unsaved);
+        room.vault.lock();
+        room.reopen().await;
+        assert_eq!(seen().await, (user, b"s3cret".to_vec()));
+    }
+
+    // As with every change, what the file did not take stays in the open vault.
+    let file = fs::read(room.path()).unwrap();
+    fs::write(room.path(), b"somebody else's").unwrap();
+    let user = Some("typed".to_owned());
+    let changed = room.vault.set_user("web".to_owned(), user.clone()).await;
+    assert!(matches!(changed, Err(OwnVaultError::NotSaved(_))));
+    assert_eq!(seen().await.0, user);
+    fs::write(room.path(), file).unwrap();
+    room.vault.save().await.unwrap();
+
+    room.vault.lock();
+    let changed = room.vault.set_user("web".to_owned(), None).await;
+    assert!(matches!(changed, Err(OwnVaultError::Locked)));
+}
+
 #[tokio::test]
 async fn a_change_goes_on_when_nobody_waits_for_it() {
     let room = Room::open().await;

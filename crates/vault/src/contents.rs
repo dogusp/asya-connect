@@ -169,6 +169,17 @@ impl Secret {
         }
     }
 
+    /// Puts `user` in the place of the user name, which it gives back. The secret itself stays where it is.
+    pub(crate) fn replace_user(&mut self, user: Option<String>) -> Option<String> {
+        let own = match self {
+            Self::Password { user, .. }
+            | Self::SshKey { user, .. }
+            | Self::KeyPassphrase { user, .. }
+            | Self::Token { user, .. } => user,
+        };
+        std::mem::replace(own, user)
+    }
+
     /// Checks the secret for writing.
     pub(crate) fn validate(&self) -> Result<(), EntryError> {
         self.check(Rule::Write)
@@ -221,8 +232,17 @@ impl Secret {
                 user
             }
         };
-        optional_text(user, "user name", MAX_USER_BYTES, rule)
+        check_user(user, rule)
     }
+}
+
+fn check_user(user: &Option<String>, rule: Rule) -> Result<(), EntryError> {
+    optional_text(user, "user name", MAX_USER_BYTES, rule)
+}
+
+/// Checks a user name for writing; `None` is none.
+pub(crate) fn validate_user(user: &Option<String>) -> Result<(), EntryError> {
+    check_user(user, Rule::Write)
 }
 
 /// Checks an optional one-line text field: when present, not empty (absent means none), not

@@ -70,6 +70,12 @@ status=0
 as_tester dbus-run-session -- flatpak run --command=asya-connect-worker "$id" < /dev/null > /dev/null 2>&1 || status=$?
 [[ $status == 64 ]] || wrong "the worker ended with $status, not 64"
 
+say "locks a session in"
+# Flatpak's own filter of system calls refuses new user namespaces (EPERM, 1), which are the first thing the namespaces need. So both
+# walls have to be Landlock's, and exactly this has to be missing.
+refused='no (the map writer entering a new user namespace: error 1)'
+lock_is_whole "$refused" dbus-run-session -- flatpak run "$id"
+
 say "is removed"
 as_tester dbus-run-session -- flatpak uninstall --user --noninteractive "$id"
 [[ ! -e $exported/applications/$id.desktop ]] || wrong "its entry was left behind"
@@ -89,6 +95,7 @@ for program in asya-connect asya-connect-worker; do
 done
 owner=$(as_tester dbus-run-session -- flatpak run --command=stat "$id" --format=%u /app/bin/asya-connect-worker)
 [[ $owner == "$(< /proc/sys/kernel/overflowuid)" ]] || wrong "the worker belongs to $owner inside, so this trial shows nothing"
+lock_is_whole "$refused" dbus-run-session -- flatpak run "$id"
 as_tester dbus-run-session -- "$tests/start.sh" /tmp/for-everybody.log flatpak run "$id"
 data_is_there "$data"
 flatpak uninstall --system --noninteractive "$id"

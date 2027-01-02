@@ -848,6 +848,13 @@ async fn what_an_import_replaced_comes_back_once() {
     assert_eq!(secret_in(vault, "web").await, b"s3cret");
     vault.undo_remove().await.unwrap();
 
+    // So is one that has another user name since.
+    replace().await;
+    let user = Some("operator".to_owned());
+    vault.set_user("db".to_owned(), user).await.unwrap();
+    assert_eq!(vault.undo_replace().await.unwrap().value, 2);
+    assert_eq!(secret_in(vault, "db").await, b"theirs");
+
     // It is in the file, and forgotten when the screen or the vault goes.
     replace().await;
     vault.forget_replaced();

@@ -13,7 +13,7 @@ pub(crate) mod export;
 
 use crate::contents::{
     self, Contents, Entry, EntryId, MAX_ENTRIES, Secret, SecurityKeyRecord, validate_name,
-    validate_notes,
+    validate_notes, validate_user,
 };
 use crate::crypto::{self, NONCE_LEN};
 use crate::error::{BackupOutcome, Damage, EntryError, VaultError};
@@ -910,6 +910,22 @@ impl Vault {
             name,
             |entry| Ok(std::mem::replace(&mut entry.secret, secret)),
             |entry, old| entry.secret = old,
+        )
+    }
+
+    /// Changes the user name of the entry called `name`, whatever kind it is of; `None` takes it away. The
+    /// secret stays as it is, and so do a key's public key and certificate.
+    ///
+    /// # Errors
+    /// [`EntryError::NotFound`], the user name's checks, [`VaultError::TooLarge`].
+    pub fn set_user(&mut self, name: &str, user: Option<String>) -> Result<(), VaultError> {
+        validate_user(&user)?;
+        self.change(
+            name,
+            |entry| Ok(entry.secret.replace_user(user)),
+            |entry, old| {
+                entry.secret.replace_user(old);
+            },
         )
     }
 

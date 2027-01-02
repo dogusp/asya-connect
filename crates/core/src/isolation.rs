@@ -187,6 +187,11 @@ impl Isolation {
         &self.report
     }
 
+    /// What the worker reported, as the sandbox's own facts: for who words them, without the protocol.
+    pub fn facts(&self) -> LockFacts {
+        facts(&self.report)
+    }
+
     /// The walls that are missing, each with its reason; empty when isolation is full.
     pub fn gaps(&self) -> Vec<IsolationGap> {
         let SandboxReport::Linux {
@@ -304,6 +309,23 @@ mod tests {
                  namespace failed with error 1)"
                     .to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn the_facts_name_the_step_that_failed() {
+        let isolation = isolation(Some(7), true, no_userns()).expect("it is locked in");
+        assert_eq!(
+            isolation.facts(),
+            LockFacts::Linux(LinuxFacts {
+                landlock_abi: Some(7),
+                seccomp: true,
+                namespaces: NamespaceFacts::NotEntered,
+                namespace_failure: Some(NamespaceFailure {
+                    step: "the map writer entering a new user namespace",
+                    errno: 1,
+                }),
+            })
         );
     }
 

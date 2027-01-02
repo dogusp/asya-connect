@@ -5,7 +5,7 @@
 #   dbus-run-session -- start.sh <log> <program> [<argument>...]
 #
 # The process is the portal helper, which needs nothing but the bus. It is the same program as a session's worker, found and checked
-# in the same way, but with a smaller lock of its own: that a session's lock is whole is not shown here.
+# in the same way, but with a smaller lock of its own: a session's is tried by lock_is_whole (common.sh).
 #
 # With ASYA_CONNECT_ON_SCREEN=1 the window is shown on the Wayland display that run.sh handed in; else it stays hidden
 # (CLAUDE.md, "On the computer's own screen").

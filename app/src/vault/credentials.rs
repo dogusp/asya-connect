@@ -133,6 +133,20 @@ impl Keeper {
         secret_of(kind, user, secret, key_file, shown.key.as_ref())
     }
 
+    /// Another user name for the credential `name`, or none, which an empty `user` stands for. Its secret is
+    /// not asked for and stays.
+    pub fn set_user(&self, name: String, user: &str) -> Request {
+        let user = some(user);
+        self.ask(Action::SetUser, |keeper, vault| async move {
+            let changed = vault.set_user(name.clone(), user).await;
+            if was_done(&changed) {
+                keeper.show_again(&vault, &name, &name).await;
+            }
+            keeper.tell_change(&changed?, About::Contents);
+            Ok(())
+        })
+    }
+
     /// Other notes for the credential `name`.
     pub fn set_notes(&self, name: String, notes: String) -> Request {
         self.ask(Action::SetNotes, |keeper, vault| async move {

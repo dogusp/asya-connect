@@ -1850,6 +1850,23 @@ impl OwnVault {
         .await
     }
 
+    /// Replaces a credential's user name, or takes it away with `None`. Its secret stays as it is.
+    ///
+    /// # Errors
+    /// As [`Vault::set_user`], and [`OwnVaultError::NotSaved`].
+    pub async fn set_user(
+        &self,
+        name: String,
+        user: Option<String>,
+    ) -> Result<Changed<()>, OwnVaultError> {
+        self.edit(move |vault, inner| {
+            vault.set_user(&name, user)?;
+            inner.changed_by_hand(vault, &name);
+            Ok(())
+        })
+        .await
+    }
+
     /// Replaces a credential's notes.
     ///
     /// # Errors

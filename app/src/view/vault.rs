@@ -92,6 +92,8 @@ pub enum Action {
     AddCredential,
     /// Another secret for one.
     ReplaceSecret,
+    /// Another user name for one.
+    SetUser,
     /// Other notes for one.
     SetNotes,
     /// Another name for one.
@@ -140,6 +142,7 @@ impl Action {
             Self::AnswerPin => "answerPin",
             Self::AddCredential => "addCredential",
             Self::ReplaceSecret => "replaceSecret",
+            Self::SetUser => "setUser",
             Self::SetNotes => "setNotes",
             Self::RenameCredential => "renameCredential",
             Self::RemoveCredential => "removeCredential",

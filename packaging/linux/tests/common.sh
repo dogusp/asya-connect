@@ -27,11 +27,26 @@ make_data() {
 data_is_there() { [[ $(cat "$1/theirs") == "the user's own" ]] || wrong "what the user made is gone"; }
 
 # The worker ends with 64 when it is started by hand. Any other answer, such as the loader's, means it can't run here. That it loads
-# is all this says: its lock is not tried here.
+# is all this says: lock_is_whole tries its lock.
 worker_loads() {
   local status=0
   as_tester "$1" < /dev/null > /dev/null 2>&1 || status=$?
   [[ $status == 64 ]] || wrong "$1 ended with $status, not 64"
+}
+
+# `lock_is_whole <what it says of the namespaces> <how the program is started>...`: starts a session's process as a connection does,
+# which has to be locked in completely. The namespaces come on top of Landlock, which alone is a whole lock from Linux 6.7 on, so what
+# is expected of them is named: where they are missing, for that reason and no other.
+lock_is_whole() {
+  local said status=0 namespaces=$1
+  shift
+  said=$(as_tester "$@" --check-isolation) || status=$?
+  printf '%s\n' "$said"
+  [[ $status == 0 ]] || wrong "the check of the isolation ended with $status"
+  grep -qxF 'isolation: full' <<< "$said" || wrong "a session is not locked in completely"
+  if grep -q '^gap: ' <<< "$said"; then wrong "a wall is missing"; fi
+  grep -qxF 'seccomp: yes' <<< "$said" || wrong "there is no filter of system calls"
+  grep -qxF "namespaces: $namespaces" <<< "$said" || wrong "it says something else of the namespaces than '$namespaces'"
 }
 
 # `needs_are_here <folder of our libraries or nothing> <place>...`: every program and library there finds what it needs on this

@@ -123,6 +123,7 @@ Item {
                 [() => Vault.removeOlder(["made-up"]), "removeCopies"],
                 [() => Vault.addCredential("password", "web", "", "", field, ""), "addCredential"],
                 [() => Vault.replaceCredential("web", "token", "", field, ""), "replaceSecret"],
+                [() => Vault.changeUser("web", "operator"), "setUser"],
                 [() => Vault.changeNotes("web", "notes"), "setNotes"],
                 [() => Vault.renameCredential("web", "www"), "renameCredential"],
                 [() => Vault.removeCredential("web"), "removeCredential"],

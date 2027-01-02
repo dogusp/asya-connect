@@ -202,6 +202,35 @@ class Advice(unittest.TestCase):
                             self.assertIn("**Never**", line)
 
 
+class Isolation(unittest.TestCase):
+    TRIALS = ("linux/tests/common.sh", "windows/test.sh", "macos/test.sh")
+
+    def test_the_trials_look_for_lines_that_the_program_writes(self) -> None:
+        words = (ROOT / "app/src/view/isolation.rs").read_text(encoding="utf-8")
+        names = set(re.findall(r'\bline\(\s*"([a-z ]+)"', words))
+        self.assertTrue({"isolation", "gap", "seccomp", "namespaces", "container", "profile"} <= names, names)
+        for trial in self.TRIALS:
+            text = (PACKAGING / trial).read_text(encoding="utf-8")
+            wanted = set(re.findall(r"""['"]\^?([a-z ]+): (?:full|yes|0|\$namespaces|)['"]""", text))
+            with self.subTest(trial):
+                self.assertIn("isolation", wanted)
+                self.assertEqual(wanted - names, set())
+                self.assertIn(" --check-isolation", text)
+        self.assertIn('"--check-isolation"', (ROOT / "app/src/cli.rs").read_text(encoding="utf-8"))
+
+    def test_every_package_for_linux_is_tried(self) -> None:
+        for trial, times in (("tests/try-installed.sh", 1), ("tests/try-appimage.sh", 2), ("build-flatpak.sh", 2)):
+            with self.subTest(trial):
+                text = (PACKAGING / "linux" / trial).read_text(encoding="utf-8")
+                self.assertEqual(len(re.findall(r"^lock_is_whole ", text, re.MULTILINE)), times)
+
+    def test_the_step_that_flatpak_refuses_has_the_sandbox_s_name(self) -> None:
+        text = (PACKAGING / "linux/build-flatpak.sh").read_text(encoding="utf-8")
+        refused = re.search(r"^refused='no \((.+): error 1\)'$", text, re.MULTILINE)
+        assert refused is not None
+        self.assertIn(f'"{refused[1]}",', (ROOT / "crates/sandbox/src/facts.rs").read_text(encoding="utf-8"))
+
+
 class Worker(unittest.TestCase):
     def test_the_builds_look_for_the_mark_that_the_worker_of_the_tests_has(self) -> None:
         mark = "misbehaves on purpose; never ship"

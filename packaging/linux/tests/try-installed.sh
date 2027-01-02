@@ -40,6 +40,9 @@ say "starts"
 [[ $(as_tester asya-connect --version) == "Asya Connect $version" ]] || wrong "--version says something else"
 worker_loads "$worker"
 needs_are_here "$libraries" "${ours[@]}"
+# The container has the kernel of the computer it runs on, which has to let users make namespaces. AppArmor is off in it, so
+# that the .deb's profile gives them on an Ubuntu that restricts them is tried by hand (packaging/README.md).
+lock_is_whole yes asya-connect
 as_tester dbus-run-session -- "$tests/start.sh" /tmp/asya-connect.log asya-connect
 
 say "is offered for links, and takes none"
