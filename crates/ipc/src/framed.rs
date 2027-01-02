@@ -21,6 +21,8 @@
 use std::collections::VecDeque;
 use std::io;
 
+use zeroize::Zeroizing;
+
 use crate::MAX_PACKET_BYTES;
 use crate::channel::MAX_HANDLES_PER_PACKET;
 
@@ -134,7 +136,8 @@ pub struct Reader<H> {
     stage: Stage,
     header: [u8; HEADER_BYTES],
     numbers: [u8; MAX_HANDLES_PER_PACKET * NUMBER_BYTES],
-    payload: Vec<u8>,
+    /// Wiped when it is given up: it can hold what the user typed.
+    payload: Zeroizing<Vec<u8>>,
     /// How much of the stage's bytes came.
     got: usize,
     /// The handles the header states.
@@ -151,7 +154,7 @@ impl<H> Reader<H> {
             stage: Stage::Header,
             header: [0; HEADER_BYTES],
             numbers: [0; MAX_HANDLES_PER_PACKET * NUMBER_BYTES],
-            payload: Vec::new(),
+            payload: Zeroizing::default(),
             got: 0,
             stated: 0,
             beside: Vec::new(),
@@ -199,7 +202,7 @@ impl<H> Reader<H> {
     pub fn give_up(&mut self) {
         self.broken = true;
         self.beside = Vec::new();
-        self.payload = Vec::new();
+        self.payload = Zeroizing::default();
     }
 
     fn advance(&mut self, count: usize, came: Vec<H>) -> Result<Progress<H>, FramingError> {
@@ -245,7 +248,7 @@ impl<H> Reader<H> {
                 };
                 self.stage = Stage::Header;
                 Ok(Progress::Frame(Frame {
-                    payload: std::mem::take(&mut self.payload),
+                    payload: std::mem::take(&mut *self.payload),
                     beside: std::mem::take(&mut self.beside),
                     numbers,
                 }))
@@ -278,7 +281,7 @@ impl<H> Reader<H> {
             .filter(|bytes| (1..=MAX_PACKET_BYTES).contains(bytes))
             .ok_or(FramingError::PayloadSize(stated))?;
         self.stated = handles;
-        self.payload = vec![0; bytes];
+        self.payload = Zeroizing::new(vec![0; bytes]);
         self.stage = if self.handles == HandlesIn::Numbers && handles > 0 {
             Stage::Numbers
         } else {
@@ -311,7 +314,8 @@ pub trait Carried {
 
 #[derive(Debug)]
 struct Waiting<H> {
-    bytes: Vec<u8>,
+    /// Wiped once it was written, or given up.
+    bytes: Zeroizing<Vec<u8>>,
     sent: usize,
     handles: Vec<H>,
 }
@@ -388,8 +392,9 @@ impl<H: Carried> Writer<H> {
         if !self.has_room(payload.len(), numbers.len()) {
             return Ok(false);
         }
-        let mut bytes =
-            Vec::with_capacity(HEADER_BYTES + numbers.len() * NUMBER_BYTES + payload.len());
+        // Room for all of it at once: memory that grows leaves copies behind.
+        let size_of_frame = HEADER_BYTES + numbers.len() * NUMBER_BYTES + payload.len();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(size_of_frame));
         bytes.extend_from_slice(&header(stated, size));
         for number in numbers {
             bytes.extend_from_slice(&number.to_le_bytes());

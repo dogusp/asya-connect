@@ -177,6 +177,9 @@ pub enum ReceivedExtra { Nothing, Secret(ReceivedSecret), File(File) }
 
 - `BoundedBytes` wipes itself when dropped, and the endpoint wipes its packet buffer after sending a `Protocol`: what the user types into a
   terminal can be a password. Passwords that Asya Connect itself sends go as `Secret`, never in a message (ARCHITECTURE 2.5).
+- A secret beside a `Protocol` message is kept by the main process until the worker answers `TookSecret`, which it does as soon as it has
+  copied it; at most 8 are unanswered, each at most 512 KiB. What is empty is sent as `Carries::Nothing`. `send_stream` takes the
+  `StreamKind`: on Linux and macOS a `Server` must be a TCP socket and a `Relayed` one a Unix socket, on Windows both are two pipes.
 - A file handle is checked where it arrives (Linux and macOS: a regular file; Windows: `GetFileType` is a disk).
 - **Back-pressure.** To the worker: the main process never waits, and a worker that does not read is ended (`PeerBacklogged`), so the main process
   itself bounds what it sends: bytes of a paste wait for `Pasted`, files go through handles, at most 64 connections are on their way.
@@ -186,7 +189,10 @@ pub enum ReceivedExtra { Nothing, Secret(ReceivedSecret), File(File) }
 ### 3.2 `crates/ssh-wire`: every message
 
 New crate, plain data, used by both sides; depends on `ipc` (bounded types) and `terminal-wire`. Text of a server is always
-`Plain<N>`, a `BoundedString` made by `terminal_wire::text::plain` in the worker and made again by the main process.
+`Plain<N>`, a type of its own over `BoundedString`, made by `terminal_wire::text::plain` in the worker; decoding makes it plain again, and a
+line break is shown as `␤`. `Agreed.mac` is empty where the cipher guards the packet itself. `Limits` holds no 0: the worker puts its own
+value where the server states none. What a type can't say (numbers over their limit, names of algorithms, names with a slash) is refused
+when encoding and when decoding.
 
 ```rust
 pub type Attempt = u32;       // one connection of this session; rises with each reconnect. An answer to an older one is dropped

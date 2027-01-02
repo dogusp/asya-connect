@@ -9,8 +9,10 @@
 //! - **Handles go to the worker only.** The main process makes everything that is shared and hands
 //!   it over; a packet with a handle from a worker is refused, whatever it says.
 //! - [`ToWorker`] and [`FromWorker`]: one `enum` per direction, encoded with `postcard`; every
-//!   variable-length field is a [`BoundedString`] or [`BoundedVec`] whose maximum is enforced while
-//!   decoding, so a hostile peer cannot make the decoder allocate more than the bounds allow.
+//!   variable-length field is a [`BoundedString`], [`BoundedBytes`] or [`BoundedVec`] whose maximum
+//!   is enforced while decoding, so a hostile peer cannot make the decoder allocate more than the
+//!   bounds allow. What a session's own protocol says travels in one pair of variants that this
+//!   crate does not look into ([`ProtocolBytes`]), with at most one secret or file ([`Extra`]).
 //! - [`AsyncMainEndpoint`], [`WorkerEndpoint`] and [`AsyncWorkerEndpoint`]: the typed ends. They
 //!   exist only after the version handshake succeeded, send only their own direction, check every
 //!   handle on arrival, and on the main side keep the session's message order. The main process
@@ -62,13 +64,14 @@ mod system;
 pub mod vault;
 mod wiped;
 
-pub use bounded::{BoundedString, BoundedVec};
+pub use bounded::{BoundedBytes, BoundedString, BoundedVec};
 pub use channel::{
     Channel, ChannelStart, ChildEnd, LastWords, MAX_HANDLES_PER_PACKET, MAX_LAST_WORDS_BYTES,
     PeerProcess,
 };
 pub use endpoint::{
-    AsyncMainEndpoint, AsyncWorkerEndpoint, MainCommand, WorkerEndpoint, WorkerEvent,
+    AsyncMainEndpoint, AsyncWorkerEndpoint, Extra, MAX_UNREAD_SECRETS, MainCommand, ReceivedExtra,
+    WorkerEndpoint, WorkerEvent,
 };
 pub use error::{CodecError, Error, FrameError, GeometryError, HandleRejection, LengthError};
 pub use folder::{
@@ -82,9 +85,10 @@ pub use frames::{
 pub use handle::{BorrowedRaw, OwnedRaw};
 pub use helper::{AsyncHelperClient, AsyncHelperEndpoint, HelperEndpoint, HelperMessage};
 pub use message::{
-    BufferId, DamageRect, FatalKind, FatalReport, FromWorker, LandlockStatus, MAX_BUFFERS,
-    MAX_DAMAGE_RECTS, MAX_FATAL_DETAIL_BYTES, NamespaceStatus, SandboxReport, SocketId, StreamEnd,
-    ToWorker, report_bits,
+    BufferId, Carries, DamageRect, FatalKind, FatalReport, FromWorker, LandlockStatus, MAX_BUFFERS,
+    MAX_DAMAGE_RECTS, MAX_FATAL_DETAIL_BYTES, MAX_PROTOCOL_BYTES, MAX_PROTOCOL_SECRET_BYTES,
+    NamespaceStatus, ProtocolBytes, SandboxReport, SocketId, StreamEnd, StreamKind, ToWorker,
+    report_bits,
 };
 pub use secret::{
     AnswerRoom, ExpectedSecret, MAX_SECRET_BYTES, OutgoingSecret, ReceivedSecret, SecretMemory,
@@ -102,7 +106,10 @@ pub use wiped::WipedText;
 ///   one flag.
 /// - 3 (2027-01-02): the three systems: the main process makes the framebuffers, connections are
 ///   acknowledged, folders can be asked for, and each system has its own sandbox report.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// - 4 (2027-01-02): the messages of a session's own protocol ([`ToWorker::Protocol`],
+///   [`FromWorker::Protocol`]) with a secret or a file beside them, [`FromWorker::TookSecret`], and
+///   what a connection is ([`StreamKind`]).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The largest packet either side sends or accepts, in bytes. Bulk data never travels in
 /// messages: framebuffers go through shared memory.

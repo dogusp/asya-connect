@@ -484,6 +484,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect-ssh-wire"
+version = "1.0.0-dev"
+dependencies = [
+ "asya-connect-ipc",
+ "asya-connect-terminal-wire",
+ "postcard",
+ "proptest",
+ "serde",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "asya-connect-state"
 version = "1.0.0-dev"
 dependencies = [

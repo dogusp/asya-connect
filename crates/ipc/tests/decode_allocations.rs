@@ -14,9 +14,10 @@ use asya_connect_ipc::vault::{
     MAX_VERSION_ENTRIES, MAX_VERSIONS, VaultAnswer, VersionInfo,
 };
 use asya_connect_ipc::{
-    BoundedVec, BufferId, DamageRect, EntryInfo, EntryKind, FatalKind, FatalReport, FolderAnswer,
-    FolderEntry, FolderName, FolderOp, FolderPath, FolderRequest, FolderResult, FromWorker,
-    MAX_DAMAGE_RECTS, MAX_FATAL_DETAIL_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES, ToWorker,
+    BoundedVec, BufferId, Carries, DamageRect, EntryInfo, EntryKind, FatalKind, FatalReport,
+    FolderAnswer, FolderEntry, FolderName, FolderOp, FolderPath, FolderRequest, FolderResult,
+    FromWorker, MAX_DAMAGE_RECTS, MAX_FATAL_DETAIL_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES,
+    MAX_PROTOCOL_BYTES, ProtocolBytes, ToWorker,
 };
 use proptest::prelude::*;
 
@@ -172,7 +173,21 @@ fn seeds() -> Vec<Vec<u8>> {
     seeds.extend(FromWorker::Fatal { report: fatal }.encode().ok());
     seeds.extend(ToWorker::Ping { nonce: u64::MAX }.encode().ok());
     seeds.extend(folder_seeds());
+    seeds.extend(protocol_seeds());
     seeds
+}
+
+/// A protocol's message, the largest and a small one.
+fn protocol_seeds() -> Vec<Vec<u8>> {
+    let message = |len| ProtocolBytes::new(vec![0x80; len]).unwrap_or_default();
+    let event = FromWorker::Protocol {
+        message: message(MAX_PROTOCOL_BYTES),
+    };
+    let command = ToWorker::Protocol {
+        carries: Carries::Secret { len: u32::MAX },
+        message: message(300),
+    };
+    event.encode().into_iter().chain(command.encode()).collect()
 }
 
 /// The messages with the longest lists of texts.
@@ -226,7 +241,11 @@ fn claimed_lengths_far_beyond_the_bounds_allocate_nothing_for_them() {
     let mut huge_path = vec![6, 0, 0];
     huge_path.extend([0xff; 9]);
     huge_path.push(0x01);
-    for bytes in [huge_vec, huge_string, one_too_many, huge_path] {
+    // A protocol's message (variant 8) that claims u64::MAX bytes.
+    let mut huge_message = vec![8];
+    huge_message.extend([0xff; 9]);
+    huge_message.push(0x01);
+    for bytes in [huge_vec, huge_string, one_too_many, huge_path, huge_message] {
         assert!(FromWorker::decode(&bytes).is_err());
         let used = decode_both(&bytes);
         let limit = limit(bytes.len());

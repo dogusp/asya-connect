@@ -12,6 +12,7 @@ use tokio::net::windows::named_pipe::NamedPipeClient;
 
 use super::StreamHandles;
 use crate::error::{Error, HandleRejection};
+use crate::message::StreamKind;
 use crate::raw;
 
 pub(super) const COUNT: usize = 2;
@@ -46,7 +47,7 @@ impl StreamHandles {
     }
 }
 
-/// A connection to a server.
+/// A connection: to a server, or to what the main process relays.
 #[derive(Debug)]
 pub struct ServerStream {
     down: NamedPipeClient,
@@ -55,7 +56,11 @@ pub struct ServerStream {
 }
 
 impl ServerStream {
-    pub(super) fn from_handles(handles: Vec<OwnedHandle>) -> Result<Self, Error> {
+    /// Two pipes, whatever is at the other end of them.
+    pub(super) fn from_handles(
+        handles: Vec<OwnedHandle>,
+        _kind: StreamKind,
+    ) -> Result<Self, Error> {
         let actual = handles.len();
         let [down, up] = <[OwnedHandle; COUNT]>::try_from(handles).map_err(|_| {
             Error::from(HandleRejection::WrongCount {
@@ -181,6 +186,15 @@ mod tests {
             StreamHandles::from_pipes(pipe, memory).into_stream(),
             Err(Error::HandleRejected(HandleRejection::NotAPipe))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relayed_connection_is_two_pipes_too() -> Result<(), Error> {
+        let (handles, mut server) = connected_for_test()?;
+        let mut stream = handles.into_stream_of(StreamKind::Relayed)?;
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"x").await?;
+        assert_eq!(server.read(1)?, b"x");
         Ok(())
     }
 }

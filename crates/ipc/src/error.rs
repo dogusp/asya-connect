@@ -220,6 +220,10 @@ pub enum HandleRejection {
     /// is listening.
     #[error("socket is not connected")]
     NotConnected,
+    /// A file with its data on a disk was expected and this is something else: a folder, a pipe, a
+    /// socket, a device.
+    #[error("not a file")]
+    NotAFile,
     /// Shared memory was expected and this is another kind of file.
     #[error("not shared memory")]
     NotMemory,

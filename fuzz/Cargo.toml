@@ -24,6 +24,7 @@ asya-connect-ipc = { path = "../crates/ipc" }
 asya-connect-platform = { path = "../crates/platform", features = ["fuzzing"] }
 asya-connect-sources = { path = "../crates/sources" }
 asya-connect-ssh-config = { path = "../crates/ssh-config", features = ["fuzzing"] }
+asya-connect-ssh-wire = { path = "../crates/ssh-wire" }
 asya-connect-terminal = { path = "../crates/terminal" }
 asya-connect-terminal-wire = { path = "../crates/terminal-wire" }
 asya-connect-vault = { path = "../crates/vault", features = ["fuzzing"] }
@@ -236,6 +237,20 @@ bench = false
 [[bin]]
 name = "vault_header"
 path = "fuzz_targets/vault_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_commands"
+path = "fuzz_targets/ssh_commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_events"
+path = "fuzz_targets/ssh_events.rs"
 test = false
 doc = false
 bench = false

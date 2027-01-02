@@ -22,6 +22,7 @@ use rustix::net::{
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
 };
 use tokio::io::unix::AsyncFd;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{MAX_HANDLES_PER_PACKET, Packet};
 use crate::MAX_PACKET_BYTES;
@@ -103,7 +104,7 @@ fn send_once(fd: BorrowedFd<'_>, bytes: &[u8], handles: &[OwnedFd]) -> Result<()
 /// Receives one packet without waiting. The outer `Err` is the system call's own failure
 /// (`EAGAIN` among them); the inner result is the packet or why it was refused.
 fn recv_once(fd: BorrowedFd<'_>, role: Role) -> Result<Result<Packet, Error>, Errno> {
-    let mut bytes = vec![0u8; MAX_PACKET_BYTES];
+    let mut room_for_bytes = vec![0u8; MAX_PACKET_BYTES];
     let mut space = RecvControl([MaybeUninit::uninit(); RECV_CONTROL_LEN]);
     // The main process takes no descriptor, so it gives no room for one: the kernel then drops
     // what a worker sent without ever putting it into this process, and says so.
@@ -118,7 +119,7 @@ fn recv_once(fd: BorrowedFd<'_>, role: Role) -> Result<Result<Packet, Error>, Er
     let received = loop {
         let received = rustix::net::recvmsg(
             fd,
-            &mut [IoSliceMut::new(&mut bytes)],
+            &mut [IoSliceMut::new(&mut room_for_bytes)],
             &mut control,
             RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
         );
@@ -131,6 +132,11 @@ fn recv_once(fd: BorrowedFd<'_>, role: Role) -> Result<Result<Packet, Error>, Er
             Ok(received) => break received,
         }
     };
+    // Keep only what arrived: a packet may wait in a queue, and most are a few bytes. It can be what
+    // the user typed, so nothing of it stays in the large buffer.
+    let arrived = room_for_bytes.get_mut(..received.bytes).unwrap_or_default();
+    let mut bytes = Zeroizing::new(arrived.to_vec());
+    arrived.zeroize();
     // Own every descriptor first, so that each return below closes them. Anything left in the
     // control buffer (another kind of control message) is dropped with it; rustix closes
     // descriptors it did not hand out.
@@ -164,10 +170,10 @@ fn recv_once(fd: BorrowedFd<'_>, role: Role) -> Result<Result<Packet, Error>, Er
             Error::EmptyPacket
         }));
     }
-    bytes.truncate(received.bytes);
-    // Keep only what arrived: a packet may wait in a queue, and most are a few bytes.
-    bytes.shrink_to_fit();
-    Ok(Ok(Packet { bytes, handles }))
+    Ok(Ok(Packet {
+        bytes: std::mem::take(&mut *bytes),
+        handles,
+    }))
 }
 
 /// Whether the other end has shut down, asked without waiting.

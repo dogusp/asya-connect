@@ -139,8 +139,17 @@ impl Drop for ExpectedSecret {
 /// A secret that came to a worker. Overwritten when it was read, or dropped unread.
 #[derive(Debug)]
 pub struct ReceivedSecret {
-    pages: SecretPages,
+    place: Place,
     len: usize,
+}
+
+/// Where a received secret is.
+#[derive(Debug)]
+enum Place {
+    /// Still in what it came in.
+    Pages(SecretPages),
+    /// In wiped memory of this process; what it came in is overwritten and closed.
+    Copied(Zeroizing<Vec<u8>>),
 }
 
 impl ReceivedSecret {
@@ -153,9 +162,14 @@ impl ReceivedSecret {
     pub fn receive(handle: OwnedRaw, len: usize) -> Result<Self, Error> {
         check_size(len, MAX_SECRET_BYTES)?;
         Ok(Self {
-            pages: SecretPages::receive(handle, len)?,
+            place: Place::Pages(SecretPages::receive(handle, len)?),
             len,
         })
+    }
+
+    /// The secret's length.
+    pub fn size(&self) -> usize {
+        self.len
     }
 
     /// Copies the secret once into wiped memory, and overwrites and closes what it came in.
@@ -163,17 +177,40 @@ impl ReceivedSecret {
     /// # Errors
     ///
     /// [`Error::Io`].
-    pub fn read_and_wipe(self) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let mut copy = Zeroizing::new(vec![0; self.len]);
-        self.pages.read(&mut copy)?;
-        // The drop overwrites it.
-        Ok(copy)
+    pub fn read_and_wipe(mut self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        match &mut self.place {
+            Place::Pages(pages) => {
+                let mut copy = Zeroizing::new(vec![0; self.len]);
+                pages.read(&mut copy)?;
+                // The drop overwrites it.
+                Ok(copy)
+            }
+            Place::Copied(copy) => Ok(std::mem::take(copy)),
+        }
+    }
+
+    /// Reads the secret now, so that whoever sent it may let go of it, and keeps it here until it is
+    /// asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`].
+    pub(crate) fn copied(self) -> Result<Self, Error> {
+        let len = self.len;
+        Ok(Self {
+            place: Place::Copied(self.read_and_wipe()?),
+            len,
+        })
     }
 }
 
 impl Drop for ReceivedSecret {
     fn drop(&mut self) {
-        self.pages.wipe(self.len);
+        match &self.place {
+            Place::Pages(pages) => pages.wipe(self.len),
+            // Wipes itself.
+            Place::Copied(_) => {}
+        }
     }
 }
 
@@ -244,6 +281,20 @@ mod tests {
         assert_eq!(seen(&look, TOKEN.len())?, TOKEN);
         assert_eq!(received.read_and_wipe()?.as_slice(), TOKEN);
         assert_eq!(seen(&look, TOKEN.len())?, [0; 11]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_that_was_copied_on_arrival_outlives_its_sender() -> Result<(), Error> {
+        let sent = SecretMemory::holding(TOKEN)?;
+        let look = observer(&sent.pages, TOKEN.len())?;
+        let received = ReceivedSecret::receive(sent.handle()?, TOKEN.len())?.copied()?;
+        // Overwritten by the one who read it, before the sender lets go.
+        assert_eq!(seen(&look, TOKEN.len())?, [0; 11]);
+        drop(sent);
+        assert_eq!(received.size(), TOKEN.len());
+        assert!(!format!("{received:?}").contains("104"));
+        assert_eq!(received.copied()?.read_and_wipe()?.as_slice(), TOKEN);
         Ok(())
     }
 

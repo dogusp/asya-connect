@@ -371,8 +371,11 @@ Short-lived confined processes with the same sandbox, for the other untrusted pa
 ### 2.4 Inter-process messages
 
 `crates/ipc`, the same on the three systems but for one file per system behind each of its parts.
-Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reasons. **Version 4** comes with SSH
-(docs/SSH.md 3.1; its code is not written yet).
+Written 2027-01-02; docs/PORT.md section 4 has the reasons. **Protocol version 4** (docs/SSH.md 3.1):
+`Protocol` in both directions carries the bytes of a session's own protocol (at most 60 KiB,
+`crates/ssh-wire` for SSH), to the worker with at most one secret or file beside it; `TookSecret`
+acknowledges a secret, which the main process keeps until then; `Stream` says its kind. A file beside a
+message is checked on arrival: a regular file on Linux and macOS, a disk file on Windows.
 
 - **One channel per worker, one message per packet, at most 64 KiB.** Bulk data never goes through
   messages.
@@ -2032,6 +2035,8 @@ nothing in `crates/` depends on the interface toolkit).
 
 ### 10.5 Residual risks, said plainly
 
+- Messages between the processes can hold what the user types, so they are encoded into memory of their
+  exact size and wiped. Not wiped: the write buffers of Tokio's named pipes on Windows.
 - A typed password or PIN leaves traces in Qt. QML hands over the field, never its text, so the script
   engine gets no copy. The text is read once into memory of exact size that is wiped, the field is emptied
   and its buffer overwritten if nobody else holds it. Not wiped: buffers Qt outgrew while typing, key

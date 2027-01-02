@@ -6,7 +6,7 @@
 
 use asya_connect_ipc::{
     FromWorker, MAX_BUFFER_BYTES, MAX_DAMAGE_RECTS, MAX_DIMENSION, MAX_FATAL_DETAIL_BYTES,
-    MAX_FOLDER_DEPTH, MAX_FOLDER_NAME_BYTES, MAX_PACKET_BYTES,
+    MAX_FOLDER_DEPTH, MAX_FOLDER_NAME_BYTES, MAX_PACKET_BYTES, MAX_PROTOCOL_BYTES,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -39,6 +39,7 @@ fuzz_target!(|bytes: &[u8]| {
                         .all(|name| name.len() <= MAX_FOLDER_NAME_BYTES)
                 );
             }
+            FromWorker::Protocol { message } => assert!(message.len() <= MAX_PROTOCOL_BYTES),
             _ => {}
         }
         // Re-encoding gives the same message. Not necessarily the same bytes: postcard also

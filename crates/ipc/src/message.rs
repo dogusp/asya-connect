@@ -23,10 +23,11 @@
 //! number is refused and its handles are closed. No message of a worker carries one: the channel
 //! itself refuses it.
 
+use postcard::ser_flavors::Size;
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_PACKET_BYTES;
-use crate::bounded::{BoundedString, BoundedVec};
+use crate::bounded::{BoundedBytes, BoundedString, BoundedVec};
 use crate::error::{CodecError, Error};
 use crate::folder::{FolderAnswer, FolderRequest, FolderResult};
 use crate::shm::{BufferGeometry, MAX_DIMENSION};
@@ -42,6 +43,53 @@ pub const MAX_DAMAGE_RECTS: usize = 256;
 
 /// The longest detail text of a [`FatalReport`], in bytes.
 pub const MAX_FATAL_DETAIL_BYTES: usize = 1024;
+
+/// The largest message of a session's own protocol: a packet with room for what is around it.
+pub const MAX_PROTOCOL_BYTES: usize = 60 * 1024;
+
+/// The largest secret beside such a message. The largest there is are the answers to a server's
+/// questions: eight of at most 65,535 bytes (docs/SSH.md 3.2).
+pub const MAX_PROTOCOL_SECRET_BYTES: usize = 512 * 1024;
+
+/// A message of a session's own protocol, in the encoding of that protocol's crate. It can hold what
+/// the user types, a password at a prompt of the server among it: so it is wiped when dropped.
+pub type ProtocolBytes = BoundedBytes<MAX_PROTOCOL_BYTES>;
+
+/// What travels beside a [`ToWorker::Protocol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Carries {
+    /// Nothing. An empty secret, too: memory of no bytes does not exist.
+    Nothing,
+    /// One secret, in memory of its own.
+    Secret {
+        /// Its length, 1 to [`MAX_PROTOCOL_SECRET_BYTES`].
+        len: u32,
+    },
+    /// One open file.
+    File,
+}
+
+impl Carries {
+    /// How many handles that is.
+    pub fn handle_count(self) -> usize {
+        match self {
+            Carries::Nothing => 0,
+            Carries::Secret { .. } | Carries::File => 1,
+        }
+    }
+}
+
+/// What is at the other end of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamKind {
+    /// A server, or a program that came to a listener of ours: a TCP socket on Linux and macOS.
+    Server,
+    /// Something the main process copies to and from: another worker, a program it started, the X
+    /// display. One end of a pair of Unix sockets on Linux and macOS.
+    ///
+    /// On Windows both kinds are two pipes.
+    Relayed,
+}
 
 /// Messages from the main process to a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +113,8 @@ pub enum ToWorker {
     Stream {
         /// Names the connection.
         id: SocketId,
+        /// What is at its other end, and so which kind of socket it must be.
+        kind: StreamKind,
     },
     /// The main process is done with a framebuffer; the worker may write into it again.
     BufferReleased {
@@ -91,6 +141,14 @@ pub enum ToWorker {
     /// The answer to a [`FromWorker::FolderRequest`]. Carries one handle when it is
     /// [`FolderResult::Opened`].
     FolderAnswer(FolderAnswer),
+    /// A message of the session's own protocol. Carries what `carries` says. The worker answers a
+    /// secret with [`FromWorker::TookSecret`] as soon as it has it.
+    Protocol {
+        /// What travels beside it.
+        carries: Carries,
+        /// The message.
+        message: ProtocolBytes,
+    },
 }
 
 /// Why a connection ended, as the process that holds its socket saw it.
@@ -155,6 +213,14 @@ pub enum FromWorker {
         /// The connection.
         id: SocketId,
     },
+    /// A message of the session's own protocol. It never carries anything.
+    Protocol {
+        /// The message.
+        message: ProtocolBytes,
+    },
+    /// The worker has copied the oldest secret of a [`ToWorker::Protocol`] that it has not answered
+    /// yet, and overwritten it: the main process lets go of its memory.
+    TookSecret,
 }
 
 impl ToWorker {
@@ -164,6 +230,7 @@ impl ToWorker {
             ToWorker::Stream { .. } => StreamHandles::COUNT,
             ToWorker::Buffer { .. } => 1,
             ToWorker::FolderAnswer(answer) => usize::from(answer.result == FolderResult::Opened),
+            ToWorker::Protocol { carries, .. } => carries.handle_count(),
             ToWorker::Hello { .. }
             | ToWorker::Ping { .. }
             | ToWorker::Shutdown
@@ -183,6 +250,7 @@ impl ToWorker {
             ToWorker::StreamEnded { .. } => "StreamEnded",
             ToWorker::Buffer { .. } => "Buffer",
             ToWorker::FolderAnswer(_) => "FolderAnswer",
+            ToWorker::Protocol { .. } => "Protocol",
         }
     }
 
@@ -209,6 +277,8 @@ impl FromWorker {
             FromWorker::Damage { .. } => "Damage",
             FromWorker::FolderRequest(_) => "FolderRequest",
             FromWorker::Took { .. } => "Took",
+            FromWorker::Protocol { .. } => "Protocol",
+            FromWorker::TookSecret => "TookSecret",
         }
     }
 
@@ -224,13 +294,18 @@ impl FromWorker {
 }
 
 pub(crate) fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, Error> {
-    let bytes = postcard::to_allocvec(message).map_err(|e| Error::Encode(CodecError(e)))?;
-    if bytes.len() > MAX_PACKET_BYTES {
+    let failed = |e| Error::Encode(CodecError(e));
+    // Counted first and then written into memory of exactly that size: a buffer that grows leaves
+    // copies of what it held behind, and a message can hold what the user types.
+    let len = postcard::serialize_with_flavor(message, Size::default()).map_err(failed)?;
+    if len > MAX_PACKET_BYTES {
         return Err(Error::PacketSize {
-            len: bytes.len(),
+            len,
             max: MAX_PACKET_BYTES,
         });
     }
+    let mut bytes = vec![0; len];
+    postcard::to_slice(message, &mut bytes).map_err(failed)?;
     Ok(bytes)
 }
 
@@ -639,12 +714,32 @@ mod tests {
             })
     }
 
+    fn arb_stream_kind() -> impl Strategy<Value = StreamKind> {
+        prop_oneof![Just(StreamKind::Server), Just(StreamKind::Relayed)]
+    }
+
+    fn arb_carries() -> impl Strategy<Value = Carries> {
+        prop_oneof![
+            Just(Carries::Nothing),
+            any::<u32>().prop_map(|len| Carries::Secret { len }),
+            Just(Carries::File),
+        ]
+    }
+
+    fn arb_protocol_bytes() -> impl Strategy<Value = ProtocolBytes> {
+        proptest::collection::vec(any::<u8>(), 0..2048)
+            .prop_filter_map("bounded", |bytes| ProtocolBytes::new(bytes).ok())
+    }
+
     fn arb_to_worker() -> impl Strategy<Value = ToWorker> {
         prop_oneof![
             any::<u32>().prop_map(|version| ToWorker::Hello { version }),
             any::<u64>().prop_map(|nonce| ToWorker::Ping { nonce }),
             Just(ToWorker::Shutdown),
-            any::<u32>().prop_map(|id| ToWorker::Stream { id: SocketId(id) }),
+            (any::<u32>(), arb_stream_kind()).prop_map(|(id, kind)| ToWorker::Stream {
+                id: SocketId(id),
+                kind
+            }),
             arb_buffer_id().prop_map(|buffer| ToWorker::BufferReleased { buffer }),
             (
                 any::<u32>(),
@@ -662,6 +757,8 @@ mod tests {
             (arb_buffer_id(), arb_geometry())
                 .prop_map(|(id, geometry)| ToWorker::Buffer { id, geometry }),
             arb_answer().prop_map(ToWorker::FolderAnswer),
+            (arb_carries(), arb_protocol_bytes())
+                .prop_map(|(carries, message)| ToWorker::Protocol { carries, message }),
         ]
     }
 
@@ -683,6 +780,8 @@ mod tests {
                 }),
             arb_request().prop_map(FromWorker::FolderRequest),
             any::<u32>().prop_map(|id| FromWorker::Took { id: SocketId(id) }),
+            arb_protocol_bytes().prop_map(|message| FromWorker::Protocol { message }),
+            Just(FromWorker::TookSecret),
         ]
     }
 
@@ -763,7 +862,15 @@ mod tests {
                 detail: BoundedString::new("\u{10ffff}".repeat(MAX_FATAL_DETAIL_BYTES / 4))?,
             },
         };
-        for message in [damage, fatal] {
+        let protocol = FromWorker::Protocol {
+            message: ProtocolBytes::new(vec![0xff; MAX_PROTOCOL_BYTES])?,
+        };
+        let command = ToWorker::Protocol {
+            carries: Carries::Secret { len: u32::MAX },
+            message: ProtocolBytes::new(vec![0xff; MAX_PROTOCOL_BYTES])?,
+        };
+        assert!(command.encode()?.len() <= MAX_PACKET_BYTES);
+        for message in [damage, fatal, protocol] {
             let bytes = message.encode()?;
             assert!(
                 bytes.len() <= MAX_PACKET_BYTES,
@@ -827,8 +934,53 @@ mod tests {
         assert!(FromWorker::decode(&[5, 0, 1, 0x80, 0x80, 0x01, 0, 1, 1]).is_err());
         assert!(FromWorker::decode(&[5, 0, 1, 0, 0, 1, 1]).is_ok());
         // An unknown variant.
-        assert!(ToWorker::decode(&[8]).is_err());
-        assert!(FromWorker::decode(&[8]).is_err());
+        assert!(ToWorker::decode(&[9]).is_err());
+        assert!(FromWorker::decode(&[10]).is_err());
+        // A connection (variant 3) of a kind there is not, and one that does not say its kind.
+        assert!(ToWorker::decode(&[3, 5, 1]).is_ok());
+        assert!(ToWorker::decode(&[3, 5, 2]).is_err());
+        assert!(ToWorker::decode(&[3, 5]).is_err());
+        // A protocol's message (variant 8) that carries something there is not.
+        assert!(ToWorker::decode(&[8, 2, 0]).is_ok());
+        assert!(ToWorker::decode(&[8, 3, 0]).is_err());
+    }
+
+    #[test]
+    fn a_protocol_message_is_bounded_while_decoding() {
+        // 60 KiB and one more, both with all their bytes, after the variant's number.
+        for (len, fits) in [(MAX_PROTOCOL_BYTES, true), (MAX_PROTOCOL_BYTES + 1, false)] {
+            let mut bytes = postcard::to_allocvec(&(8_u8, len)).unwrap_or_default();
+            bytes.resize(bytes.len() + len, 7);
+            assert_eq!(FromWorker::decode(&bytes).is_ok(), fits, "{len} bytes");
+            // Here with "carries nothing" between the two.
+            bytes.insert(1, 0);
+            assert_eq!(ToWorker::decode(&bytes).is_ok(), fits, "{len} bytes");
+        }
+        assert!(ProtocolBytes::new(vec![0; MAX_PROTOCOL_BYTES + 1]).is_err());
+        // Cut short, and one byte too many.
+        assert!(FromWorker::decode(&[8, 3, 1, 2]).is_err());
+        assert!(matches!(
+            FromWorker::decode(&[8, 1, 1, 2]),
+            Err(Error::TrailingBytes { extra: 1 })
+        ));
+    }
+
+    #[test]
+    fn debug_shows_nothing_of_a_protocol_message() -> Result<(), Error> {
+        let message = ProtocolBytes::copy_from(b"hunter2")?;
+        let command = ToWorker::Protocol {
+            carries: Carries::Nothing,
+            message: message.clone(),
+        };
+        let event = FromWorker::Protocol { message };
+        for shown in [format!("{command:?}"), format!("{event:?}")] {
+            assert!(shown.contains("[7 bytes]"), "{shown}");
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("104"),
+                "{shown}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -847,7 +999,19 @@ mod tests {
     #[test]
     fn handle_counts() -> Result<(), Error> {
         let id = SocketId(0);
-        assert_eq!(ToWorker::Stream { id }.handle_count(), StreamHandles::COUNT);
+        for kind in [StreamKind::Server, StreamKind::Relayed] {
+            let stream = ToWorker::Stream { id, kind };
+            assert_eq!(stream.handle_count(), StreamHandles::COUNT);
+        }
+        for (carries, count) in [
+            (Carries::Nothing, 0),
+            (Carries::Secret { len: 1 }, 1),
+            (Carries::File, 1),
+        ] {
+            let message = ProtocolBytes::default();
+            let protocol = ToWorker::Protocol { carries, message };
+            assert_eq!(protocol.handle_count(), count);
+        }
         assert_eq!(ToWorker::Shutdown.handle_count(), 0);
         let why = StreamEnd::Reset;
         assert_eq!(ToWorker::StreamEnded { id, why }.handle_count(), 0);

@@ -3,7 +3,7 @@
 
 #![no_main]
 
-use asya_connect_ipc::{MAX_HANDLES_PER_PACKET, MAX_PACKET_BYTES, ToWorker};
+use asya_connect_ipc::{MAX_HANDLES_PER_PACKET, MAX_PACKET_BYTES, MAX_PROTOCOL_BYTES, ToWorker};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {
@@ -15,5 +15,8 @@ fuzz_target!(|bytes: &[u8]| {
         let decoded = encoded.ok().map(|e| ToWorker::decode(&e).ok());
         assert_eq!(decoded, Some(Some(message.clone())));
         assert!(message.handle_count() <= MAX_HANDLES_PER_PACKET);
+        if let ToWorker::Protocol { carries, message } = &message {
+            assert!(message.len() <= MAX_PROTOCOL_BYTES && carries.handle_count() <= 1);
+        }
     }
 });

@@ -20,22 +20,31 @@
 //! says only that the worker is gone: after a *send* gave [`Error::Closed`], go on receiving until
 //! a receive says so too, as the worker's last message may say why.
 //!
+//! **A secret beside a protocol's message** ([`Extra::Secret`]) is kept by the main process's endpoint
+//! until the worker's has copied it, which the two arrange between themselves: the worker copies and
+//! overwrites it on arrival, before anybody asks for it, and says [`FromWorker::TookSecret`].
+//!
 //! **Keep a receive waiting.** On macOS and Windows it also writes what a send could not write at
 //! once.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
 use std::time::{Duration, Instant};
+
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::PROTOCOL_VERSION;
 use crate::channel::{AsyncChannel, Channel, LastWords, Packet};
-use crate::error::Error;
+use crate::error::{Error, HandleRejection};
 use crate::folder::{FolderAnswer, FolderRequest, MAX_FOLDER_REQUESTS};
 use crate::frames::{BufferOrder, FrameReceiver, FrameSender, FrameTarget, HeldFrame, NewBuffers};
 use crate::handle::{BorrowedRaw, OwnedRaw};
 use crate::message::{
-    BufferId, DamageRect, FatalReport, FromWorker, SandboxReport, SocketId, StreamEnd, ToWorker,
-    hello_version,
+    BufferId, Carries, DamageRect, FatalReport, FromWorker, MAX_PROTOCOL_SECRET_BYTES,
+    ProtocolBytes, SandboxReport, SocketId, StreamEnd, StreamKind, ToWorker, hello_version,
 };
+use crate::raw;
+use crate::secret::{OutgoingSecret, ReceivedSecret};
 use crate::shm::BufferGeometry;
 use crate::stream::{ServerStream, StreamHandles, UntakenStreams};
 use crate::system;
@@ -43,6 +52,79 @@ use crate::system;
 /// How long a worker's waiting send gives the main process to read. It reads all the time, so this
 /// only ends a worker whose main process hangs.
 pub(crate) const SEND_LIMIT: Duration = Duration::from_secs(30);
+
+/// The most secrets on their way to one worker. A worker copies each as soon as it reads the message,
+/// so one that leaves this many is not reading.
+pub const MAX_UNREAD_SECRETS: usize = 8;
+
+/// What the main process sends beside a message of the session's protocol.
+#[derive(Debug)]
+pub enum Extra {
+    /// Nothing. Also in place of a secret that is empty.
+    Nothing,
+    /// One secret of at most [`MAX_PROTOCOL_SECRET_BYTES`]. It is overwritten once the worker has it, or
+    /// ended.
+    Secret(OutgoingSecret),
+    /// One open file, a regular one. The handle's rights must be exactly those the worker may have.
+    File(OwnedRaw),
+}
+
+/// What came beside a message of the session's protocol, checked to be what it is said to be.
+#[derive(Debug)]
+pub enum ReceivedExtra {
+    /// Nothing.
+    Nothing,
+    /// A secret, already out of the memory it came in.
+    Secret(ReceivedSecret),
+    /// An open file.
+    File(File),
+}
+
+impl ReceivedExtra {
+    /// What it is, for the check that the message goes with it.
+    pub fn carries(&self) -> Carries {
+        match self {
+            ReceivedExtra::Nothing => Carries::Nothing,
+            ReceivedExtra::Secret(secret) => Carries::Secret {
+                // At most MAX_PROTOCOL_SECRET_BYTES.
+                len: u32::try_from(secret.size()).unwrap_or(u32::MAX),
+            },
+            ReceivedExtra::File(_) => Carries::File,
+        }
+    }
+
+    /// Takes the handles that came with a message that says it carries `carries`.
+    fn receive(carries: Carries, mut handles: Vec<OwnedRaw>) -> Result<Self, Error> {
+        check_count("Protocol", carries.handle_count(), &handles)?;
+        Ok(match (carries, handles.pop()) {
+            (Carries::Secret { len }, Some(handle)) => {
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                check_secret(len)?;
+                Self::Secret(ReceivedSecret::receive(handle, len)?.copied()?)
+            }
+            (Carries::File, Some(handle)) => {
+                if !raw::is_file(raw::borrow(&handle))? {
+                    return Err(HandleRejection::NotAFile.into());
+                }
+                Self::File(File::from(handle))
+            }
+            // The count was right, so this is the message that carries nothing.
+            (Carries::Nothing | Carries::Secret { .. } | Carries::File, _) => Self::Nothing,
+        })
+    }
+}
+
+/// Refuses a secret that no message of a session's protocol may have beside it.
+fn check_secret(len: usize) -> Result<(), Error> {
+    if (1..=MAX_PROTOCOL_SECRET_BYTES).contains(&len) {
+        Ok(())
+    } else {
+        Err(Error::SecretSize {
+            len,
+            max: MAX_PROTOCOL_SECRET_BYTES,
+        })
+    }
+}
 
 /// What the main process receives from a worker, checked: in protocol order, frames checked
 /// against their buffers.
@@ -72,6 +154,12 @@ pub enum WorkerEvent {
         /// The connection.
         id: SocketId,
     },
+    /// A message of the session's own protocol, for that protocol's crate to decode. Nothing but its
+    /// size was checked.
+    Protocol {
+        /// The message.
+        message: ProtocolBytes,
+    },
 }
 
 /// What a worker receives from the main process, checked.
@@ -88,6 +176,8 @@ pub enum MainCommand {
     Stream {
         /// Names the connection.
         id: SocketId,
+        /// What is at its other end.
+        kind: StreamKind,
         /// The connection.
         stream: ServerStream,
     },
@@ -117,6 +207,13 @@ pub enum MainCommand {
         answer: FolderAnswer,
         /// The open file, when that is the answer.
         file: Option<OwnedRaw>,
+    },
+    /// A message of the session's own protocol, for that protocol's crate to decode.
+    Protocol {
+        /// The message.
+        message: ProtocolBytes,
+        /// What came beside it.
+        extra: ReceivedExtra,
     },
 }
 
@@ -230,6 +327,9 @@ pub struct AsyncMainEndpoint {
     streams: UntakenStreams,
     outstanding_ping: Option<u64>,
     folder_requests: BTreeSet<u32>,
+    /// What was sent and not taken yet, the oldest first: dropped earlier, the worker would read
+    /// zeros. At most [`MAX_UNREAD_SECRETS`]; those left when this ends are overwritten then.
+    secrets: VecDeque<OutgoingSecret>,
     /// [`system::ANSWERS_FOLDERS`], apart from tests.
     answers_folders: bool,
 }
@@ -266,13 +366,16 @@ impl AsyncMainEndpoint {
             streams: UntakenStreams::default(),
             outstanding_ping: None,
             folder_requests: BTreeSet::new(),
+            secrets: VecDeque::new(),
             answers_folders: system::ANSWERS_FOLDERS,
         })
     }
 
     fn send(&self, message: &ToWorker, handles: Vec<OwnedRaw>) -> Result<(), Error> {
         check_count(message.name(), message.handle_count(), &handles)?;
-        self.channel.try_send(&message.encode()?, handles)
+        // Wiped: a protocol's message can hold what the user types.
+        let bytes = Zeroizing::new(message.encode()?);
+        self.channel.try_send(&bytes, handles)
     }
 
     /// Asks the worker whether it is alive; it answers [`WorkerEvent::Pong`] with `nonce`. A new
@@ -296,10 +399,15 @@ impl AsyncMainEndpoint {
     /// # Errors
     ///
     /// Also those of [`UntakenStreams::hand_over`]. The connection is closed then.
-    pub fn send_stream(&mut self, id: SocketId, stream: StreamHandles) -> Result<(), Error> {
+    pub fn send_stream(
+        &mut self,
+        id: SocketId,
+        kind: StreamKind,
+        stream: StreamHandles,
+    ) -> Result<(), Error> {
         self.require_running("Stream")?;
         let handles = self.streams.hand_over(id, stream)?;
-        self.send(&ToWorker::Stream { id }, handles)
+        self.send(&ToWorker::Stream { id, kind }, handles)
             .inspect_err(|_| {
                 self.streams.forget(id);
             })
@@ -362,6 +470,40 @@ impl AsyncMainEndpoint {
         Ok(())
     }
 
+    /// Sends a message of the session's own protocol, with what goes beside it. Whether the two belong
+    /// together is for the protocol's crate to know; this looks only at sizes.
+    ///
+    /// # Errors
+    ///
+    /// Nothing was sent then, and a secret is overwritten.
+    ///
+    /// - [`Error::NotRunning`];
+    /// - [`Error::SecretSize`] for a secret over [`MAX_PROTOCOL_SECRET_BYTES`];
+    /// - [`Error::PeerBacklogged`] when the worker is not reading, or has [`MAX_UNREAD_SECRETS`]
+    ///   secrets that it did not take;
+    /// - [`Error::Io`]; [`Error::Closed`].
+    pub fn send_protocol(&mut self, message: ProtocolBytes, extra: Extra) -> Result<(), Error> {
+        self.require_running("Protocol")?;
+        let (carries, handles, secret) = match extra {
+            Extra::Nothing => (Carries::Nothing, Vec::new(), None),
+            Extra::File(file) => (Carries::File, vec![file], None),
+            Extra::Secret(secret) => {
+                check_secret(secret.size())?;
+                if self.secrets.len() >= MAX_UNREAD_SECRETS {
+                    return Err(Error::PeerBacklogged);
+                }
+                let carries = Carries::Secret {
+                    // At most MAX_PROTOCOL_SECRET_BYTES.
+                    len: u32::try_from(secret.size()).unwrap_or(u32::MAX),
+                };
+                (carries, vec![secret.handle()?], Some(secret))
+            }
+        };
+        self.send(&ToWorker::Protocol { carries, message }, handles)?;
+        self.secrets.extend(secret);
+        Ok(())
+    }
+
     fn require_running(&self, message: &'static str) -> Result<(), Error> {
         if self.phase == Phase::Running {
             Ok(())
@@ -373,13 +515,21 @@ impl AsyncMainEndpoint {
     /// Receives the next event from the worker, checked. Cancel safe: a dropped call has taken
     /// nothing from the channel.
     pub async fn recv(&mut self) -> Result<WorkerEvent, Error> {
-        let packet = self.channel.recv().await?;
-        self.accept(&packet)
+        loop {
+            let mut packet = self.channel.recv().await?;
+            let accepted = self.accept(&packet);
+            packet.bytes.zeroize();
+            // Without an event it was one for this endpoint alone. The worker can send no more of
+            // those than it got secrets.
+            if let Some(event) = accepted? {
+                return Ok(event);
+            }
+        }
     }
 
     /// Checks a packet against the message types and the session's order. A refused packet
     /// changes no state.
-    fn accept(&mut self, packet: &Packet) -> Result<WorkerEvent, Error> {
+    fn accept(&mut self, packet: &Packet) -> Result<Option<WorkerEvent>, Error> {
         // The channel lets no handle in; said once more where the message is looked at.
         if !packet.handles.is_empty() {
             return Err(Error::HandleFromWorker);
@@ -397,7 +547,7 @@ impl AsyncMainEndpoint {
             (Phase::Stopped, other) => Err(unexpected(Phase::Stopped, other.name())),
             (_, FromWorker::Fatal { report }) => {
                 self.phase = Phase::Stopped;
-                Ok(WorkerEvent::Fatal(report))
+                Ok(Some(WorkerEvent::Fatal(report)))
             }
             (Phase::AwaitingReady, FromWorker::Ready { sandbox }) => {
                 if !system::is_own_report(&sandbox) {
@@ -407,7 +557,7 @@ impl AsyncMainEndpoint {
                     });
                 }
                 self.phase = Phase::Running;
-                Ok(WorkerEvent::Ready(sandbox))
+                Ok(Some(WorkerEvent::Ready(sandbox)))
             }
             (Phase::AwaitingReady, other) => Err(unexpected(Phase::AwaitingReady, other.name())),
             (Phase::Running, FromWorker::Ready { .. }) => {
@@ -421,13 +571,15 @@ impl AsyncMainEndpoint {
                     });
                 }
                 self.outstanding_ping = None;
-                Ok(WorkerEvent::Pong { nonce })
+                Ok(Some(WorkerEvent::Pong { nonce }))
             }
             (Phase::Running, FromWorker::NeedBuffers { geometry }) => {
-                Ok(WorkerEvent::NeedBuffers(self.frames.asked(geometry)?))
+                let order = self.frames.asked(geometry)?;
+                Ok(Some(WorkerEvent::NeedBuffers(order)))
             }
             (Phase::Running, FromWorker::Damage { buffer, rects }) => {
-                Ok(WorkerEvent::Frame(self.frames.damage(buffer, rects)?))
+                let frame = self.frames.damage(buffer, rects)?;
+                Ok(Some(WorkerEvent::Frame(frame)))
             }
             (Phase::Running, FromWorker::FolderRequest(request)) => {
                 if !self.answers_folders {
@@ -445,11 +597,22 @@ impl AsyncMainEndpoint {
                         actual: "FolderRequest",
                     });
                 }
-                Ok(WorkerEvent::FolderRequest(request))
+                Ok(Some(WorkerEvent::FolderRequest(request)))
             }
             (Phase::Running, FromWorker::Took { id }) => {
                 self.streams.took(id)?;
-                Ok(WorkerEvent::Took { id })
+                Ok(Some(WorkerEvent::Took { id }))
+            }
+            (Phase::Running, FromWorker::Protocol { message }) => {
+                Ok(Some(WorkerEvent::Protocol { message }))
+            }
+            (Phase::Running, FromWorker::TookSecret) => {
+                // Dropped here, which overwrites it once more.
+                self.secrets.pop_front().ok_or(Error::Unexpected {
+                    expected: "TookSecret for a secret that was sent",
+                    actual: "another TookSecret",
+                })?;
+                Ok(None)
             }
         }
     }
@@ -528,7 +691,7 @@ pub struct AsyncWorkerEndpoint {
     frames: FrameSender,
     /// Encoded messages that must still be sent, in this order. At most a few: each is the answer
     /// to one received message, or one call whose future was dropped.
-    owed: VecDeque<Vec<u8>>,
+    owed: VecDeque<Zeroizing<Vec<u8>>>,
 }
 
 impl AsyncWorkerEndpoint {
@@ -547,7 +710,7 @@ impl AsyncWorkerEndpoint {
     }
 
     fn owe(&mut self, message: &FromWorker) -> Result<(), Error> {
-        self.owed.push_back(message.encode()?);
+        self.owed.push_back(Zeroizing::new(message.encode()?));
         Ok(())
     }
 
@@ -603,6 +766,15 @@ impl AsyncWorkerEndpoint {
         self.send(&FromWorker::FolderRequest(request)).await
     }
 
+    /// Sends a message of the session's own protocol.
+    ///
+    /// # Errors
+    ///
+    /// The channel's.
+    pub async fn protocol(&mut self, message: ProtocolBytes) -> Result<(), Error> {
+        self.send(&FromWorker::Protocol { message }).await
+    }
+
     /// Reports a fatal error, the last message: when this returns, it reaches the main process
     /// although the worker exits. On Windows this holds the thread, for a few seconds at most.
     pub async fn fatal(&mut self, report: FatalReport) -> Result<(), Error> {
@@ -628,9 +800,11 @@ impl AsyncWorkerEndpoint {
     /// Takes a packet apart. No wait from here to the end of `recv`, so nothing is lost when that
     /// is dropped.
     fn accept(&mut self, packet: Packet) -> Result<MainCommand, Error> {
-        let message = ToWorker::decode(&packet.bytes)?;
-        check_count(message.name(), message.handle_count(), &packet.handles)?;
-        let mut handles = packet.handles;
+        let Packet { bytes, mut handles } = packet;
+        // Wiped: a protocol's message can hold what the user types.
+        let bytes = Zeroizing::new(bytes);
+        let message = ToWorker::decode(&bytes)?;
+        check_count(message.name(), message.handle_count(), &handles)?;
         match message {
             ToWorker::Hello { .. } => Err(Error::Unexpected {
                 expected: AFTER_HANDSHAKE,
@@ -638,11 +812,11 @@ impl AsyncWorkerEndpoint {
             }),
             ToWorker::Ping { nonce } => Ok(MainCommand::Ping { nonce }),
             ToWorker::Shutdown => Ok(MainCommand::Shutdown),
-            ToWorker::Stream { id } => {
+            ToWorker::Stream { id, kind } => {
                 // It is here, whatever it turns out to be: the other side may let go of it.
                 self.owe(&FromWorker::Took { id })?;
-                match StreamHandles::from_received(handles)?.into_stream() {
-                    Ok(stream) => Ok(MainCommand::Stream { id, stream }),
+                match StreamHandles::from_received(handles)?.into_stream_of(kind) {
+                    Ok(stream) => Ok(MainCommand::Stream { id, kind, stream }),
                     Err(Error::ConnectionLost(reason)) => Ok(MainCommand::StreamEnded {
                         id,
                         why: StreamEnd::of(&reason),
@@ -670,6 +844,14 @@ impl AsyncWorkerEndpoint {
                 answer,
                 file: handles.pop(),
             }),
+            ToWorker::Protocol { carries, message } => {
+                let extra = ReceivedExtra::receive(carries, handles)?;
+                if matches!(extra, ReceivedExtra::Secret(_)) {
+                    // Copied and overwritten: the other side may let go of it.
+                    self.owe(&FromWorker::TookSecret)?;
+                }
+                Ok(MainCommand::Protocol { message, extra })
+            }
         }
     }
 
@@ -732,10 +914,11 @@ mod tests {
     use crate::BoundedString;
     use crate::bounded::BoundedVec;
     use crate::channel::{joined, soon};
-    use crate::error::{FrameError, HandleRejection};
+    use crate::error::FrameError;
     use crate::folder::{FolderOp, FolderPath, FolderResult};
     use crate::memory::SecretPages;
     use crate::message::FatalKind;
+    use crate::secret::SecretMemory;
     use crate::shm::PixelFormat;
     use crate::stream::connected_for_test;
     use crate::system::{FOREIGN_REPORT, REPORT};
@@ -902,17 +1085,18 @@ mod tests {
     async fn a_connection_reaches_the_worker_and_is_let_go_of() -> Result<(), Error> {
         let (mut main, mut worker) = running().await?;
         let (handles, mut server) = connected_for_test()?;
-        main.send_stream(SocketId(3), handles)?;
+        main.send_stream(SocketId(3), StreamKind::Server, handles)?;
         // The number is in use until the worker has it.
         let (again, _server) = connected_for_test()?;
         assert!(matches!(
-            main.send_stream(SocketId(3), again),
+            main.send_stream(SocketId(3), StreamKind::Server, again),
             Err(Error::StreamInUse { id: 3 })
         ));
         let (mut stream, event) = {
             let (command, event) = tokio::join!(worker.recv(), main.recv());
             let MainCommand::Stream {
                 id: SocketId(3),
+                kind: StreamKind::Server,
                 stream,
             } = command?
             else {
@@ -928,7 +1112,7 @@ mod tests {
         assert_eq!(read, "banner");
         // The number is free again, and why a connection ended can be said.
         let (next, _server) = connected_for_test()?;
-        main.send_stream(SocketId(3), next)?;
+        main.send_stream(SocketId(3), StreamKind::Server, next)?;
         main.stream_ended(SocketId(3), StreamEnd::TimedOut)?;
         let (next, _) = tokio::join!(worker.recv(), main.recv());
         assert!(matches!(next?, MainCommand::Stream { .. }));
@@ -949,7 +1133,7 @@ mod tests {
         let (mut main, mut worker) = running().await?;
         let (handles, server) = connected_for_test()?;
         server.reset()?;
-        main.send_stream(SocketId(1), handles)?;
+        main.send_stream(SocketId(1), StreamKind::Server, handles)?;
         let (command, event) = tokio::join!(worker.recv(), main.recv());
         assert!(matches!(
             command?,
@@ -1149,7 +1333,11 @@ mod tests {
                 actual: 1
             })
         ));
-        let stream = ToWorker::Stream { id: SocketId(1) }.encode()?;
+        let stream = ToWorker::Stream {
+            id: SocketId(1),
+            kind: StreamKind::Server,
+        }
+        .encode()?;
         main.send(&stream, Vec::new(), soon())?;
         assert!(matches!(
             worker.recv().await,
@@ -1175,7 +1363,11 @@ mod tests {
     #[tokio::test]
     async fn the_worker_refuses_what_is_no_connection() -> Result<(), Error> {
         let (main, mut worker) = worker_with_raw_main().await?;
-        let stream = ToWorker::Stream { id: SocketId(1) }.encode()?;
+        let stream = ToWorker::Stream {
+            id: SocketId(1),
+            kind: StreamKind::Server,
+        }
+        .encode()?;
         main.send(&stream, no_connection()?.into_handles(), soon())?;
         assert!(matches!(
             worker.recv().await,
@@ -1190,7 +1382,7 @@ mod tests {
     async fn nothing_of_a_session_reaches_a_worker_that_is_not_running() -> Result<(), Error> {
         let (mut main, mut worker) = both().await?;
         assert!(matches!(
-            main.send_stream(SocketId(1), no_connection()?),
+            main.send_stream(SocketId(1), StreamKind::Server, no_connection()?),
             Err(Error::NotRunning { message: "Stream" })
         ));
         assert!(matches!(
@@ -1207,9 +1399,313 @@ mod tests {
         worker.fatal(fatal("stop")).await?;
         assert!(matches!(main.recv().await?, WorkerEvent::Fatal(_)));
         assert!(matches!(
-            main.send_stream(SocketId(1), no_connection()?),
+            main.send_stream(SocketId(1), StreamKind::Server, no_connection()?),
             Err(Error::NotRunning { .. })
         ));
+        Ok(())
+    }
+
+    fn protocol_bytes(bytes: &[u8]) -> Result<ProtocolBytes, Error> {
+        Ok(ProtocolBytes::copy_from(bytes)?)
+    }
+
+    /// A file there always is: this test program.
+    fn a_file() -> Result<OwnedRaw, Error> {
+        Ok(File::open(std::env::current_exe()?)?.into())
+    }
+
+    /// One handle of a connection: a socket or a pipe.
+    fn end_of_a_connection() -> Result<OwnedRaw, Error> {
+        let (handles, _server) = connected_for_test()?;
+        handles.into_handles().pop().ok_or(Error::Closed)
+    }
+
+    #[tokio::test]
+    async fn a_protocol_message_goes_both_ways_with_nothing_beside_it() -> Result<(), Error> {
+        let (mut main, mut worker) = running().await?;
+        let most = vec![0xa5; crate::MAX_PROTOCOL_BYTES];
+        for bytes in [&b""[..], b"down", most.as_slice()] {
+            main.send_protocol(protocol_bytes(bytes)?, Extra::Nothing)?;
+            let MainCommand::Protocol { message, extra } = command(&mut main, &mut worker).await?
+            else {
+                return Err(Error::Closed);
+            };
+            assert!(message.as_slice() == bytes);
+            assert_eq!(extra.carries(), Carries::Nothing);
+            let (sent, event) = tokio::join!(worker.protocol(message), main.recv());
+            sent?;
+            assert!(matches!(
+                event?,
+                WorkerEvent::Protocol { message } if message.as_slice() == bytes
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_secret_beside_a_message_is_kept_until_the_worker_has_it() -> Result<(), Error> {
+        let (mut main, mut worker) = running().await?;
+        for secret in [&b"correct horse"[..], b"battery staple"] {
+            let secret = Extra::Secret(SecretMemory::holding(secret)?);
+            main.send_protocol(protocol_bytes(b"sign in")?, secret)?;
+        }
+        assert_eq!(main.secrets.len(), 2);
+        for expected in [&b"correct horse"[..], b"battery staple"] {
+            let MainCommand::Protocol {
+                extra: extra @ ReceivedExtra::Secret(_),
+                ..
+            } = command(&mut main, &mut worker).await?
+            else {
+                return Err(Error::Closed);
+            };
+            let len = u32::try_from(expected.len()).unwrap_or(u32::MAX);
+            assert_eq!(extra.carries(), Carries::Secret { len });
+            assert!(!format!("{extra:?}").contains("horse"));
+            let ReceivedExtra::Secret(secret) = extra else {
+                return Err(Error::Closed);
+            };
+            assert_eq!(secret.read_and_wipe()?.as_slice(), expected);
+        }
+        // What the worker says of them never shows as an event: the next one is its own message.
+        let (sent, event) = tokio::join!(worker.protocol(protocol_bytes(b"up")?), main.recv());
+        sent?;
+        assert!(matches!(event?, WorkerEvent::Protocol { .. }));
+        assert!(main.secrets.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_secret_was_copied_before_the_main_process_lets_go_of_it() -> Result<(), Error> {
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let secret = SecretMemory::holding(b"hunter2")?;
+        let message = ToWorker::Protocol {
+            carries: Carries::Secret { len: 7 },
+            message: ProtocolBytes::default(),
+        };
+        main.send(&message.encode()?, vec![secret.handle()?], soon())?;
+        let received = worker.recv().await?;
+        let answer = main.recv(Some(soon()))?;
+        assert_eq!(FromWorker::decode(&answer.bytes)?, FromWorker::TookSecret);
+        drop(secret);
+        let MainCommand::Protocol {
+            extra: ReceivedExtra::Secret(secret),
+            ..
+        } = received
+        else {
+            return Err(Error::Closed);
+        };
+        assert_eq!(secret.read_and_wipe()?.as_slice(), b"hunter2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_takes_no_secret_gets_no_more() -> Result<(), Error> {
+        let (mut main, worker) = running_with_raw_worker().await?;
+        let secret = || Ok::<_, Error>(Extra::Secret(SecretMemory::holding(b"x")?));
+        for _ in 0..MAX_UNREAD_SECRETS {
+            main.send_protocol(ProtocolBytes::default(), secret()?)?;
+        }
+        assert!(matches!(
+            main.send_protocol(ProtocolBytes::default(), secret()?),
+            Err(Error::PeerBacklogged)
+        ));
+        raw(&worker, &FromWorker::TookSecret)?;
+        raw(
+            &worker,
+            &FromWorker::Protocol {
+                message: ProtocolBytes::default(),
+            },
+        )?;
+        assert!(matches!(main.recv().await?, WorkerEvent::Protocol { .. }));
+        main.send_protocol(ProtocolBytes::default(), secret()?)?;
+        // One more than there were.
+        for _ in 0..=MAX_UNREAD_SECRETS {
+            raw(&worker, &FromWorker::TookSecret)?;
+        }
+        assert!(matches!(
+            main.recv().await,
+            Err(Error::Unexpected {
+                actual: "another TookSecret",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_size_of_a_secret_beside_a_message_is_bounded() -> Result<(), Error> {
+        let (mut main, _worker) = running_with_raw_worker().await?;
+        let most = vec![1; MAX_PROTOCOL_SECRET_BYTES];
+        let secret = SecretMemory::holding(&most)?;
+        main.send_protocol(ProtocolBytes::default(), Extra::Secret(secret))?;
+        let secret = SecretMemory::holding(&vec![1; MAX_PROTOCOL_SECRET_BYTES + 1])?;
+        assert!(matches!(
+            main.send_protocol(ProtocolBytes::default(), Extra::Secret(secret)),
+            Err(Error::SecretSize { .. })
+        ));
+        assert_eq!(main.secrets.len(), 1);
+
+        // What says so without being so is refused on arrival.
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let over = u32::try_from(MAX_PROTOCOL_SECRET_BYTES + 1).unwrap_or(u32::MAX);
+        for len in [0, over, u32::MAX] {
+            let message = ToWorker::Protocol {
+                carries: Carries::Secret { len },
+                message: ProtocolBytes::default(),
+            };
+            let memory = SecretMemory::holding(b"x")?;
+            main.send(&message.encode()?, vec![memory.handle()?], soon())?;
+            assert!(matches!(worker.recv().await, Err(Error::SecretSize { .. })));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_beside_a_message_arrives_open() -> Result<(), Error> {
+        let (mut main, mut worker) = running().await?;
+        main.send_protocol(protocol_bytes(b"put")?, Extra::File(a_file()?))?;
+        let MainCommand::Protocol {
+            extra: ReceivedExtra::File(mut file),
+            ..
+        } = command(&mut main, &mut worker).await?
+        else {
+            return Err(Error::Closed);
+        };
+        assert!(std::io::Read::read(&mut file, &mut [0; 16])? > 0);
+        // Nobody waits for it to be taken.
+        assert!(main.secrets.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn what_comes_beside_a_message_must_be_what_it_says() -> Result<(), Error> {
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let secret = Carries::Secret { len: 1 };
+        // Missing, and too many.
+        for (carries, count) in [
+            (Carries::Nothing, 1),
+            (secret, 0),
+            (secret, 2),
+            (Carries::File, 0),
+            (Carries::File, 2),
+        ] {
+            let message = ToWorker::Protocol {
+                carries,
+                message: ProtocolBytes::default(),
+            };
+            let handles: Result<Vec<OwnedRaw>, Error> = (0..count).map(|_| a_file()).collect();
+            main.send(&message.encode()?, handles?, soon())?;
+            let refused = worker.recv().await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::HandleCount { message: "Protocol", expected, actual })
+                        if expected == carries.handle_count() && actual == count
+                ),
+                "{carries:?} with {count} handles gave {refused:?}"
+            );
+        }
+        // Of the wrong kind.
+        let as_file = ToWorker::Protocol {
+            carries: Carries::File,
+            message: ProtocolBytes::default(),
+        };
+        main.send(&as_file.encode()?, vec![end_of_a_connection()?], soon())?;
+        assert!(matches!(
+            worker.recv().await,
+            Err(Error::HandleRejected(HandleRejection::NotAFile))
+        ));
+        let as_secret = ToWorker::Protocol {
+            carries: secret,
+            message: ProtocolBytes::default(),
+        };
+        for stray in [end_of_a_connection()?, a_file()?] {
+            main.send(&as_secret.encode()?, vec![stray], soon())?;
+            assert!(matches!(
+                worker.recv().await,
+                Err(Error::HandleRejected(_) | Error::Io(_))
+            ));
+        }
+        // Nothing of all that was answered: a pong is the first thing that comes back.
+        worker.pong(1).await?;
+        let first = main.recv(Some(soon()))?;
+        assert_eq!(FromWorker::decode(&first.bytes)?.name(), "Pong");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_protocol_goes_while_no_session_runs() -> Result<(), Error> {
+        let (mut main, worker) = main_with_raw_worker().await?;
+        let empty = ProtocolBytes::default;
+        assert!(matches!(
+            main.send_protocol(empty(), Extra::Nothing),
+            Err(Error::NotRunning {
+                message: "Protocol"
+            })
+        ));
+        for message in [
+            FromWorker::Protocol { message: empty() },
+            FromWorker::TookSecret,
+        ] {
+            raw(&worker, &message)?;
+            assert!(matches!(
+                main.recv().await,
+                Err(Error::Unexpected {
+                    expected: "Ready or Fatal",
+                    ..
+                })
+            ));
+        }
+        raw(&worker, &FromWorker::Ready { sandbox: REPORT })?;
+        assert!(matches!(main.recv().await?, WorkerEvent::Ready(_)));
+        raw(&worker, &FromWorker::Fatal { report: fatal("") })?;
+        assert!(matches!(main.recv().await?, WorkerEvent::Fatal(_)));
+        let secret = SecretMemory::holding(b"x")?;
+        assert!(matches!(
+            main.send_protocol(empty(), Extra::Secret(secret)),
+            Err(Error::NotRunning { .. })
+        ));
+        assert!(main.secrets.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_must_be_of_the_kind_its_message_says() -> Result<(), Error> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut main, mut worker) = running().await?;
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair()?;
+        let relayed = StreamHandles::from_socket(ours.into());
+        main.send_stream(SocketId(1), StreamKind::Relayed, relayed)?;
+        let (command, event) = tokio::join!(worker.recv(), main.recv());
+        assert!(matches!(event?, WorkerEvent::Took { id: SocketId(1) }));
+        let MainCommand::Stream {
+            kind: StreamKind::Relayed,
+            mut stream,
+            ..
+        } = command?
+        else {
+            return Err(Error::Closed);
+        };
+        stream.write_all(b"x").await?;
+        std::io::Read::read_exact(&mut theirs, &mut [0; 1])?;
+
+        // Either one under the other's name.
+        let (main, mut worker) = worker_with_raw_main().await?;
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair()?;
+        for (kind, socket) in [
+            (StreamKind::Server, OwnedRaw::from(ours)),
+            (StreamKind::Relayed, end_of_a_connection()?),
+        ] {
+            let id = SocketId(1);
+            let message = ToWorker::Stream { id, kind };
+            main.send(&message.encode()?, vec![socket], soon())?;
+            assert!(matches!(
+                worker.recv().await,
+                Err(Error::HandleRejected(HandleRejection::WrongSocketFamily))
+            ));
+        }
         Ok(())
     }
 

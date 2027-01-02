@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::fs::FileType;
 use rustix::io::{Errno, FdFlags};
 use rustix::mm::{MapFlags, ProtFlags};
 use rustix::net::sockopt;
@@ -26,6 +27,12 @@ const CHANNEL_DESCRIPTOR: RawFd = 3;
 /// The descriptor, borrowed: one name for both system families.
 pub(crate) fn borrow(handle: &OwnedFd) -> BorrowedFd<'_> {
     handle.as_fd()
+}
+
+/// Whether `handle` is a regular file.
+pub(crate) fn is_file(handle: BorrowedFd<'_>) -> io::Result<bool> {
+    let stat = rustix::fs::fstat(handle)?;
+    Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
 }
 
 /// The stack of a [`Closer`]'s thread, which makes three system calls.

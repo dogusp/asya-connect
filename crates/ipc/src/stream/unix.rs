@@ -1,4 +1,5 @@
-//! Linux and macOS: the connection is the socket.
+//! Linux and macOS: the connection is the socket, of TCP to a server and a Unix socket to what the
+//! main process relays.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -7,12 +8,13 @@ use std::task::{Context, Poll};
 
 use rustix::fs::{FileType, OFlags};
 use rustix::io::Errno;
-use rustix::net::{AddressFamily, Shutdown, SocketType, sockopt};
+use rustix::net::{AddressFamily, RecvFlags, Shutdown, SocketType, sockopt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 
 use super::StreamHandles;
 use crate::error::{Error, HandleRejection};
+use crate::message::StreamKind;
 use crate::raw::{ClosedElsewhere, Closer};
 
 pub(super) const COUNT: usize = 1;
@@ -68,18 +70,25 @@ pub(super) fn end(kept: &Kept) {
 }
 
 impl StreamHandles {
-    /// A connected TCP socket of the main process, to hand over.
+    /// A connected TCP socket of the main process, or one end of a pair of Unix stream sockets, to
+    /// hand over.
     pub fn from_socket(socket: OwnedFd) -> Self {
         Self(vec![socket])
     }
 }
 
-/// A connection to a server.
+/// A connection: to a server, or to what the main process relays.
 #[derive(Debug)]
-pub struct ServerStream(TcpStream);
+pub struct ServerStream(Socket);
+
+#[derive(Debug)]
+enum Socket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
 
 impl ServerStream {
-    pub(super) fn from_handles(handles: Vec<OwnedFd>) -> Result<Self, Error> {
+    pub(super) fn from_handles(handles: Vec<OwnedFd>, kind: StreamKind) -> Result<Self, Error> {
         let actual = handles.len();
         let [socket] = <[OwnedFd; COUNT]>::try_from(handles).map_err(|_| {
             Error::from(HandleRejection::WrongCount {
@@ -87,21 +96,24 @@ impl ServerStream {
                 actual,
             })
         })?;
-        check(&socket)?;
+        check(&socket, kind)?;
         // The main process did it already, as the mode belongs to the socket and not to a
         // descriptor; only a sender that does without [`super::UntakenStreams`] leaves it to us.
         let ready =
             rustix::fs::fcntl_getfl(&socket).is_ok_and(|flags| flags.contains(OFlags::NONBLOCK));
-        let socket = std::net::TcpStream::from(socket);
         if !ready {
-            socket.set_nonblocking(true)?;
+            rustix::io::ioctl_fionbio(&socket, true).map_err(io::Error::from)?;
         }
-        Ok(Self(TcpStream::from_std(socket)?))
+        Ok(Self(match kind {
+            StreamKind::Server => Socket::Tcp(TcpStream::from_std(socket.into())?),
+            StreamKind::Relayed => Socket::Unix(UnixStream::from_std(socket.into())?),
+        }))
     }
 }
 
-/// Checks that `socket` is a stream socket of IPv4 or IPv6 with somebody at the other end.
-fn check(socket: &OwnedFd) -> Result<(), Error> {
+/// Checks that `socket` is a stream socket of the family that `kind` has, IPv4 and IPv6 or Unix,
+/// with somebody at the other end.
+fn check(socket: &OwnedFd, kind: StreamKind) -> Result<(), Error> {
     let stat = rustix::fs::fstat(socket).map_err(io::Error::from)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
         return Err(HandleRejection::NotASocket.into());
@@ -110,18 +122,38 @@ fn check(socket: &OwnedFd) -> Result<(), Error> {
         return Err(HandleRejection::WrongSocketType.into());
     }
     match rustix::net::getsockname(socket) {
-        Ok(name)
-            if name.address_family() == AddressFamily::INET
-                || name.address_family() == AddressFamily::INET6 => {}
+        Ok(name) if is_of(name.address_family(), kind) => {}
         Ok(_) => return Err(HandleRejection::WrongSocketFamily.into()),
         // What macOS says of a connection that was reset.
         Err(Errno::INVAL) => return Err(no_peer(socket)),
         Err(errno) => return Err(Error::Io(errno.into())),
     }
-    match rustix::net::getpeername(socket) {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) | Err(Errno::NOTCONN | Errno::INVAL) => Err(no_peer(socket)),
-        Err(errno) => Err(Error::Io(errno.into())),
+    match (rustix::net::getpeername(socket), kind) {
+        (Ok(Some(_)), _) => Ok(()),
+        // The other end of a pair has no name: that the system answers is what counts.
+        (Ok(None), StreamKind::Relayed) => Ok(()),
+        (Err(Errno::NOTCONN | Errno::INVAL), StreamKind::Relayed) => was_connected(socket),
+        (Ok(None) | Err(Errno::NOTCONN | Errno::INVAL), StreamKind::Server) => Err(no_peer(socket)),
+        (Err(errno), _) => Err(Error::Io(errno.into())),
+    }
+}
+
+fn is_of(family: AddressFamily, kind: StreamKind) -> bool {
+    match kind {
+        StreamKind::Server => family == AddressFamily::INET || family == AddressFamily::INET6,
+        StreamKind::Relayed => family == AddressFamily::UNIX,
+    }
+}
+
+/// Tells a Unix socket whose other end is gone from one that never had any. macOS forgets the other
+/// end as soon as that closed, and what it wrote before can still be read then: the last words of a
+/// program, say. A look that takes nothing finds those, or the end; a socket that was never connected
+/// gives an error.
+fn was_connected(socket: &OwnedFd) -> Result<(), Error> {
+    let look = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+    match rustix::net::recv(socket, &mut [0_u8; 1], look) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(no_peer(socket)),
     }
 }
 
@@ -137,7 +169,10 @@ fn no_peer(socket: &OwnedFd) -> Error {
 
 impl AsFd for ServerStream {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.0.as_fd()
+        match &self.0 {
+            Socket::Tcp(socket) => socket.as_fd(),
+            Socket::Unix(socket) => socket.as_fd(),
+        }
     }
 }
 
@@ -147,7 +182,10 @@ impl AsyncRead for ServerStream {
         cx: &mut Context<'_>,
         room: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, room)
+        match &mut self.0 {
+            Socket::Tcp(socket) => Pin::new(socket).poll_read(cx, room),
+            Socket::Unix(socket) => Pin::new(socket).poll_read(cx, room),
+        }
     }
 }
 
@@ -157,16 +195,25 @@ impl AsyncWrite for ServerStream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, bytes)
+        match &mut self.0 {
+            Socket::Tcp(socket) => Pin::new(socket).poll_write(cx, bytes),
+            Socket::Unix(socket) => Pin::new(socket).poll_write(cx, bytes),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        match &mut self.0 {
+            Socket::Tcp(socket) => Pin::new(socket).poll_flush(cx),
+            Socket::Unix(socket) => Pin::new(socket).poll_flush(cx),
+        }
     }
 
     /// Ends our side only.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        match &mut self.0 {
+            Socket::Tcp(socket) => Pin::new(socket).poll_shutdown(cx),
+            Socket::Unix(socket) => Pin::new(socket).poll_shutdown(cx),
+        }
     }
 }
 
@@ -395,7 +442,11 @@ mod tests {
     }
 
     fn rejected(socket: OwnedFd) -> Option<HandleRejection> {
-        match check(&socket) {
+        rejected_as(StreamKind::Server, &socket)
+    }
+
+    fn rejected_as(kind: StreamKind, socket: &OwnedFd) -> Option<HandleRejection> {
+        match check(socket, kind) {
             Err(Error::HandleRejected(why)) => Some(why),
             _ => None,
         }
@@ -424,13 +475,64 @@ mod tests {
     }
 
     #[test]
+    fn only_a_connected_unix_socket_is_a_relayed_connection() -> Result<(), Error> {
+        let relayed = |socket: &OwnedFd| rejected_as(StreamKind::Relayed, socket);
+        let (ours, theirs) = UnixStream::pair()?;
+        let ours = OwnedFd::from(ours);
+        assert!(check(&ours, StreamKind::Relayed).is_ok());
+        // Its other end may be gone: what that wrote is still to be read.
+        (&theirs).write_all(b"last words")?;
+        drop(theirs);
+        assert!(check(&ours, StreamKind::Relayed).is_ok());
+
+        let (handles, _server) = connected_for_test()?;
+        let tcp = handles.into_handles().pop().ok_or(Error::Closed)?;
+        assert_eq!(relayed(&tcp), Some(HandleRejection::WrongSocketFamily));
+        let idle = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+            .map_err(io::Error::from)?;
+        assert_eq!(relayed(&idle), Some(HandleRejection::NotConnected));
+        let (datagrams, _other) = std::os::unix::net::UnixDatagram::pair()?;
+        assert_eq!(
+            relayed(&datagrams.into()),
+            Some(HandleRejection::WrongSocketType)
+        );
+        let (pipe, _write) = io::pipe()?;
+        assert_eq!(relayed(&pipe.into()), Some(HandleRejection::NotASocket));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relayed_connection_works_as_one_to_a_server() -> Result<(), Error> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (ours, mut theirs) = UnixStream::pair()?;
+        let mut streams = UntakenStreams::default();
+        let id = crate::SocketId(1);
+        let sent = streams.hand_over(id, StreamHandles::from_socket(ours.into()))?;
+        let mut stream = StreamHandles::from_received(sent)?.into_stream_of(StreamKind::Relayed)?;
+        streams.took(id)?;
+        stream.write_all(b"out").await?;
+        // Our side ends, and the other way still works.
+        stream.shutdown().await?;
+        let mut all = Vec::new();
+        io::Read::read_to_end(&mut theirs, &mut all)?;
+        assert_eq!(all, b"out");
+        theirs.write_all(b"in")?;
+        drop(theirs);
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await?;
+        assert_eq!(all, b"in");
+        Ok(())
+    }
+
+    #[test]
     fn a_connection_the_server_reset_is_lost_and_not_refused() -> Result<(), Error> {
         let (handles, server) = connected_for_test()?;
         server.reset()?;
         // On the loopback the reset is there when `close` returns.
         let socket = handles.into_handles().pop().ok_or(Error::Closed)?;
         assert!(matches!(
-            check(&socket),
+            check(&socket, StreamKind::Server),
             Err(Error::ConnectionLost(reason))
                 if reason.kind() == io::ErrorKind::ConnectionReset
         ));
@@ -443,7 +545,7 @@ mod tests {
         server.write(b"banner")?;
         drop(server);
         let socket = handles.into_handles().pop().ok_or(Error::Closed)?;
-        assert!(check(&socket).is_ok());
+        assert!(check(&socket, StreamKind::Server).is_ok());
         Ok(())
     }
 

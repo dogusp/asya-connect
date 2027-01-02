@@ -1,8 +1,9 @@
-//! A connection to a server as a worker has it, and how it is handed over: made and connected by
-//! the main process, never by the worker.
+//! A connection as a worker has it, and how it is handed over: made and connected by the main
+//! process, never by the worker.
 //!
-//! On Linux and macOS the worker gets the socket itself. On Windows it gets two pipes, one for each
-//! direction, and the main process copies between them and the socket it keeps
+//! On Linux and macOS the worker gets the socket itself: of TCP for a server, one end of a pair of
+//! Unix sockets for what the main process relays ([`StreamKind`]). On Windows it gets two pipes for
+//! either, one for each direction, and the main process copies between them and the socket it keeps
 //! (docs/PORT.md 3.1). [`ServerStream`] is the same to use on all three.
 //!
 //! **A handed-over connection is kept by its sender until the receiver says it has it**
@@ -15,7 +16,7 @@ use std::io;
 
 use crate::error::{Error, HandleRejection};
 use crate::handle::OwnedRaw;
-use crate::message::SocketId;
+use crate::message::{SocketId, StreamKind};
 
 #[cfg_attr(unix, path = "stream/unix.rs")]
 #[cfg_attr(windows, path = "stream/windows.rs")]
@@ -58,18 +59,27 @@ impl StreamHandles {
         self.0
     }
 
-    /// Checks that the handles are a connection, and makes it ready for this runtime.
+    /// [`into_stream_of`](Self::into_stream_of) for a connection to a server.
+    ///
+    /// # Errors
+    ///
+    /// The same.
+    pub fn into_stream(self) -> Result<ServerStream, Error> {
+        self.into_stream_of(StreamKind::Server)
+    }
+
+    /// Checks that the handles are a connection of this kind, and makes it ready for this runtime.
     ///
     /// # Errors
     ///
     /// [`Error::HandleRejected`] naming what is wrong; [`Error::ConnectionLost`] when the server
     /// ended the connection since it was made (found here on Linux and macOS; on Windows the main
     /// process says so); [`Error::NoRuntime`] outside a Tokio runtime.
-    pub fn into_stream(self) -> Result<ServerStream, Error> {
+    pub fn into_stream_of(self, kind: StreamKind) -> Result<ServerStream, Error> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::NoRuntime);
         }
-        ServerStream::from_handles(self.0)
+        ServerStream::from_handles(self.0, kind)
     }
 }
 

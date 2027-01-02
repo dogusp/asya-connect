@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use asya_connect_ipc::{
     AsyncMainEndpoint, BorrowedRaw, BoundedVec, BufferGeometry, BufferId, Channel, DamageRect,
-    Error, FromWorker, MainCommand, PROTOCOL_VERSION, PixelFormat, SandboxReport, SocketId,
-    WorkerEndpoint, WorkerEvent,
+    Error, Extra, FromWorker, MainCommand, PROTOCOL_VERSION, PixelFormat, ProtocolBytes,
+    ReceivedExtra, SandboxReport, SecretMemory, SocketId, StreamKind, WorkerEndpoint, WorkerEvent,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -122,6 +122,19 @@ const HOSTILE: &[Hostile] = &[
         name: "a connection that was never handed over",
         send: How::Packet(|| FromWorker::Took { id: SocketId(1) }.encode()),
         refused: |e| matches!(e, Error::Unexpected { .. }),
+    },
+    Hostile {
+        name: "a secret that was never sent",
+        send: How::Packet(|| FromWorker::TookSecret.encode()),
+        refused: |e| matches!(e, Error::Unexpected { .. }),
+    },
+    Hostile {
+        name: "a protocol's message over its bound",
+        send: How::Packet(|| {
+            // Variant 8, then a length of 60 KiB and one, and nothing of it.
+            Ok(vec![8, 0x81, 0xe0, 0x03])
+        }),
+        refused: |e| matches!(e, Error::Decode(_)),
     },
 ];
 
@@ -330,7 +343,7 @@ fn a_worker_process_round_trip() -> TestResult {
 
             // The broker's part: a connection, handed over; the worker writes to it.
             let (stream, server) = sys::connection().await?;
-            main.send_stream(SocketId(1), stream)?;
+            main.send_stream(SocketId(1), StreamKind::Server, stream)?;
             ensure(
                 matches!(main.recv().await?, WorkerEvent::Took { id: SocketId(1) }),
                 "the worker took the connection",
@@ -338,6 +351,17 @@ fn a_worker_process_round_trip() -> TestResult {
             ensure(
                 server.read_all().await? == GREETING,
                 "the connection's data",
+            )?;
+
+            // A message of a session's protocol with a secret beside it, and its answer.
+            let secret = Extra::Secret(SecretMemory::holding(SECRET)?);
+            main.send_protocol(ProtocolBytes::copy_from(QUESTION)?, secret)?;
+            ensure(
+                matches!(
+                    main.recv().await?,
+                    WorkerEvent::Protocol { message } if message.as_slice() == QUESTION
+                ),
+                "the worker read the secret and answered",
             )?;
 
             main.shutdown()?;
@@ -353,6 +377,10 @@ fn a_worker_process_round_trip() -> TestResult {
 
 /// What the worker writes to its connection.
 const GREETING: &[u8] = b"through the broker's connection";
+
+/// A protocol's message, and the secret beside it.
+const QUESTION: &[u8] = b"sign in";
+const SECRET: &[u8] = b"correct horse battery staple";
 
 /// The main process's side of sessions whose workers each break one rule.
 fn hostile_worker_processes_are_refused_without_leaks() -> TestResult {
@@ -447,6 +475,7 @@ fn worker_round_trip(channel: Channel) -> TestResult {
         )?;
         let MainCommand::Stream {
             id: SocketId(1),
+            kind: StreamKind::Server,
             mut stream,
         } = worker.recv().await?
         else {
@@ -454,6 +483,18 @@ fn worker_round_trip(channel: Channel) -> TestResult {
         };
         stream.write_all(GREETING).await?;
         stream.shutdown().await?;
+        let MainCommand::Protocol {
+            message,
+            extra: ReceivedExtra::Secret(secret),
+        } = worker.recv().await?
+        else {
+            return Err("expected a protocol message with a secret".into());
+        };
+        ensure(
+            secret.read_and_wipe()?.as_slice() == SECRET,
+            "the secret is the one that was sent",
+        )?;
+        worker.protocol(message).await?;
         // The stream stays open until the main process has read everything and says so.
         ensure(
             matches!(worker.recv().await?, MainCommand::Shutdown),

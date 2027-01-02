@@ -1,0 +1,29 @@
+[package]
+name = "asya-connect-ssh-wire"
+description = "The messages of an SSH session between Asya Connect's main process and the worker that runs it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# No SSH here: the main process links this crate, never `russh` (ARCHITECTURE section 2: the main
+# process parses nothing from a server).
+[dependencies]
+# Bounded bytes, strings and lists for every field whose length the other side chooses, and the
+# envelope these messages travel in.
+asya-connect-ipc = { path = "../ipc" }
+# What a terminal is told and says, and how a server's text is made plain.
+asya-connect-terminal-wire = { path = "../terminal-wire" }
+postcard = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["std", "derive"] }
+thiserror.workspace = true
+# Wipes what was encoded: a message can hold what the user types into a terminal.
+zeroize = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

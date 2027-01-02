@@ -25,9 +25,9 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE, GetFileType,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
-    WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_DISK,
+    FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
@@ -278,6 +278,13 @@ pub(crate) fn inherited(start: ChannelStart) -> Result<OwnedHandle, Error> {
         ChannelStart::Fixed => Err(HandleRejection::NotAChannel.into()),
         ChannelStart::Named(number) => adopt(number),
     }
+}
+
+/// Whether `handle` is a file with its data on a disk. It holds no folder: the main process opens
+/// none for a worker in this way, and a read or a write of one fails.
+pub(crate) fn is_file(handle: BorrowedHandle<'_>) -> io::Result<bool> {
+    // SAFETY: an open handle.
+    Ok(unsafe { GetFileType(handle.as_raw_handle()) == FILE_TYPE_DISK })
 }
 
 // --- Pipes ---------------------------------------------------------------------------------------

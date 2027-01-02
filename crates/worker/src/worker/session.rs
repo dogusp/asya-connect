@@ -48,7 +48,13 @@ pub(crate) fn step(received: Result<MainCommand, Error>) -> Step {
         Ok(MainCommand::FolderAnswer { answer, file }) => Step::Folder(answer, file),
         // Dropped with the command: the connection closes here and now. One whose server was gone
         // before it arrived was to start a session all the same.
-        Ok(MainCommand::Stream { .. } | MainCommand::StreamEnded { .. }) => broken(NO_PROTOCOL),
+        // A protocol's message neither: nobody here could decode it, and what came beside it is
+        // overwritten or closed with it.
+        Ok(
+            MainCommand::Stream { .. }
+            | MainCommand::StreamEnded { .. }
+            | MainCommand::Protocol { .. },
+        ) => broken(NO_PROTOCOL),
         Ok(MainCommand::BufferReleased { .. } | MainCommand::BufferArrived { .. }) => {
             broken("a framebuffer came, but this session has no screen")
         }
@@ -140,7 +146,7 @@ pub(crate) async fn serve(
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_ipc::{BufferId, SocketId, StreamEnd};
+    use asya_connect_ipc::{BufferId, ProtocolBytes, ReceivedExtra, SocketId, StreamEnd};
 
     use super::*;
 
@@ -180,6 +186,16 @@ mod tests {
             why: StreamEnd::Reset,
         })));
         assert!(text.starts_with("no protocol for this session kind"));
+    }
+
+    #[test]
+    fn a_message_of_a_protocol_is_refused_plainly() {
+        let text = reason(step(Ok(MainCommand::Protocol {
+            message: ProtocolBytes::copy_from(b"hunter2").unwrap(),
+            extra: ReceivedExtra::Nothing,
+        })));
+        assert!(text.starts_with("no protocol for this session kind"));
+        assert!(!text.contains("hunter2"));
     }
 
     #[test]

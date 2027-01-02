@@ -1,4 +1,4 @@
-//! Strings and vectors with a maximum length that is enforced while decoding.
+//! Strings, bytes and vectors with a maximum length that is enforced while decoding.
 //!
 //! A hostile peer controls the length prefixes of everything it sends. These types refuse a
 //! length above their maximum before allocating for it, so the memory a decoded message can take
@@ -11,6 +11,7 @@ use std::str::FromStr;
 
 use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
+use zeroize::Zeroize;
 
 use crate::error::LengthError;
 
@@ -127,6 +128,119 @@ impl<'de, const MAX: usize> Deserialize<'de> for BoundedString<MAX> {
     }
 }
 
+/// At most `MAX` bytes, wiped when dropped: a key, a signature, a name as a server wrote it, a whole
+/// message of a session's protocol. `Debug` says how many there are and nothing of what they are.
+///
+/// Comparing two of them takes as long as they are alike: it is for public values and for tests,
+/// never for checking a secret.
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
+pub struct BoundedBytes<const MAX: usize>(Vec<u8>);
+
+impl<const MAX: usize> BoundedBytes<MAX> {
+    /// The maximum length.
+    pub const MAX: usize = MAX;
+
+    /// Wraps `bytes` if there are at most `MAX` of them.
+    ///
+    /// # Errors
+    ///
+    /// [`LengthError`] for more; they are wiped then.
+    pub fn new(mut bytes: Vec<u8>) -> Result<Self, LengthError> {
+        if let Err(error) = Self::check(bytes.len()) {
+            bytes.zeroize();
+            return Err(error);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Copies `bytes` if there are at most `MAX` of them.
+    ///
+    /// # Errors
+    ///
+    /// [`LengthError`] for more; nothing is copied then.
+    pub fn copy_from(bytes: &[u8]) -> Result<Self, LengthError> {
+        Self::check(bytes.len())?;
+        Ok(Self(bytes.to_vec()))
+    }
+
+    fn check(len: usize) -> Result<(), LengthError> {
+        if len > MAX {
+            return Err(LengthError { len, max: MAX });
+        }
+        Ok(())
+    }
+
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The bytes, unwrapped. Nobody wipes them any more but the caller.
+    pub fn into_inner(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl<const MAX: usize> Drop for BoundedBytes<MAX> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl<const MAX: usize> Deref for BoundedBytes<MAX> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<const MAX: usize> fmt::Debug for BoundedBytes<MAX> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} bytes]", self.0.len())
+    }
+}
+
+impl<const MAX: usize> TryFrom<Vec<u8>> for BoundedBytes<MAX> {
+    type Error = LengthError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, LengthError> {
+        Self::new(bytes)
+    }
+}
+
+impl<const MAX: usize> Serialize for BoundedBytes<MAX> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de, const MAX: usize> Deserialize<'de> for BoundedBytes<MAX> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BytesVisitor<const MAX: usize>;
+
+        impl<const MAX: usize> Visitor<'_> for BytesVisitor<MAX> {
+            type Value = BoundedBytes<MAX>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {MAX} bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                // The check comes before the copy: nothing is allocated for too many.
+                BoundedBytes::copy_from(value).map_err(|_| E::invalid_length(value.len(), &self))
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
+                let len = value.len();
+                BoundedBytes::new(value).map_err(|_| E::invalid_length(len, &self))
+            }
+        }
+
+        deserializer.deserialize_bytes(BytesVisitor::<MAX>)
+    }
+}
+
 /// A vector of at most `MAX` elements.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct BoundedVec<T, const MAX: usize>(Vec<T>);
@@ -234,6 +348,7 @@ mod tests {
 
     type Short = BoundedString<4>;
     type Few = BoundedVec<u8, 3>;
+    type Raw = BoundedBytes<4>;
 
     #[test]
     fn string_within_bound_is_kept() {
@@ -292,6 +407,47 @@ mod tests {
         bytes.push(0x01);
         assert!(postcard::from_bytes::<Few>(&bytes).is_err());
         assert!(postcard::from_bytes::<Short>(&bytes).is_err());
+        assert!(postcard::from_bytes::<Raw>(&bytes).is_err());
+    }
+
+    #[test]
+    fn bytes_are_bounded_however_they_are_made() {
+        let too_many = LengthError { len: 5, max: 4 };
+        assert_eq!(Raw::new(vec![7; 5]), Err(too_many.clone()));
+        assert_eq!(Raw::copy_from(&[7; 5]), Err(too_many.clone()));
+        assert_eq!(Raw::try_from(vec![7; 5]), Err(too_many));
+        assert_eq!(Raw::new(vec![7; 4]), Raw::copy_from(&[7; 4]));
+        assert_eq!(
+            Raw::new(vec![1, 2]).map(Raw::into_inner),
+            Ok(vec![1, 2]),
+            "they survive being unwrapped"
+        );
+        assert!(Raw::default().is_empty());
+    }
+
+    #[test]
+    fn decoding_enforces_the_bound_of_bytes() {
+        let encoded = |bytes: &[u8]| postcard::to_allocvec(bytes).unwrap_or_default();
+        assert_eq!(
+            postcard::from_bytes::<Raw>(&encoded(&[1, 2, 3, 4])).ok(),
+            Raw::new(vec![1, 2, 3, 4]).ok()
+        );
+        assert!(postcard::from_bytes::<Raw>(&encoded(&[0; 5])).is_err());
+        // Cut short.
+        assert!(postcard::from_bytes::<Raw>(&[3, 1, 2]).is_err());
+        // One length byte and the bytes as they are.
+        let raw = Raw::new(vec![0xff, 0]).unwrap_or_default();
+        assert_eq!(encoded_form(&raw), [2, 0xff, 0]);
+    }
+
+    fn encoded_form(raw: &Raw) -> Vec<u8> {
+        postcard::to_allocvec(raw).unwrap_or_default()
+    }
+
+    #[test]
+    fn debug_says_how_many_bytes_and_not_which() {
+        let raw = BoundedBytes::<16>::copy_from(b"hunter2").unwrap_or_default();
+        assert_eq!(format!("{raw:?}"), "[7 bytes]");
     }
 
     #[test]

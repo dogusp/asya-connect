@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use asya_connect_broker::{Broker, BrokerConfig, Relays, SessionId, Target, hand_over};
 use asya_connect_ipc::{
-    AsyncMainEndpoint, Channel, Error, FatalKind, PeerProcess, SocketId, WorkerEvent,
+    AsyncMainEndpoint, Channel, Error, FatalKind, PeerProcess, SocketId, StreamKind, WorkerEvent,
 };
 use asya_connect_sandbox::{LockRole, Worker, WorkerCommand, WorkerExit, WorkerProgram};
 use asya_connect_worker::exit_code;
@@ -110,7 +110,7 @@ async fn a_connected_socket_is_refused_without_a_protocol() {
         .expect("a TCP connection");
     let handover = hand_over(made.into_socket()).expect("it can be handed over");
     endpoint
-        .send_stream(SocketId(1), handover.handles)
+        .send_stream(SocketId(1), StreamKind::Server, handover.handles)
         .expect("the connection is sent");
     let mut relays = Relays::default();
     if let Some(relay) = handover.relay {
