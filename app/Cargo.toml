@@ -1,6 +1,6 @@
 [package]
 name = "asya-connect"
-description = "A connection manager for Linux: SSH, RDP and VNC in one window"
+description = "A connection manager for Linux, Windows and macOS: SSH, RDP and VNC in one window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-broker"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "asya-connect-sandbox",
  "futures-util",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-hashivault"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "asya-connect-hostkeys",
  "base64ct",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-hostkeys"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "base64ct",
  "hmac",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-import"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "aes-gcm",
  "asya-connect-model",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-ipc"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "postcard",
  "rustix",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-model"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "blake2",
  "thiserror",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-platform"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "ashpd",
  "asya-connect-ipc",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-sandbox"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "landlock",
  "libc",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-sources"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "asya-connect-model",
  "blake2",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-ssh-config"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "asya-connect-hostkeys",
  "libc",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-terminal"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "alacritty_terminal",
  "asya-connect-ipc",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-terminal-wire"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "asya-connect-ipc",
  "serde",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "asya-connect-vault"
-version = "0.1.0"
+version = "1.0.0-dev"
 dependencies = [
  "argon2",
  "asya-connect-model",
