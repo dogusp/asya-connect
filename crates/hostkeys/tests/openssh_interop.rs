@@ -21,9 +21,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_hostkeys::{
     CertificateOutcome, CertificateProblem, HostKey, KeyError, KnownHosts, Line, PublicKey,
-    RevokedKey, Snapshot, Source, Target, TrustedBy, Verdict, lines,
+    RevokedKey, RsaHashes, SignatureProblem, Snapshot, Source, Target, TrustedBy, Verdict, lines,
+    verify,
 };
 use base64ct::{Base64, Encoding};
+
+mod common;
 
 fn ssh_keygen(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("ssh-keygen")
@@ -959,4 +962,102 @@ fn without_ca_key(krl: &[u8]) -> Vec<u8> {
     out.extend(body);
     out.extend_from_slice(&krl[at + 5 + section_len..]);
     out
+}
+
+/// A signature as a server makes one: `ssh-keygen -Y sign` signs with the same function as `sshd`.
+#[test]
+fn signatures_of_every_kind_of_key_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("message"), "what was said").unwrap();
+    let ml_dsa = openssh_has_ml_dsa();
+    for (name, kind) in [
+        ("ed25519", &["-t", "ed25519"][..]),
+        ("p256", &["-t", "ecdsa", "-b", "256"]),
+        ("p384", &["-t", "ecdsa", "-b", "384"]),
+        ("p521", &["-t", "ecdsa", "-b", "521"]),
+        ("rsa", &["-t", "rsa", "-b", "2048"]),
+        ("ml_dsa", &["-t", "mldsa44-ed25519"]),
+    ] {
+        if name == "ml_dsa" && !ml_dsa {
+            continue;
+        }
+        generate(d, name, kind);
+        ssh_keygen(
+            d,
+            &[
+                "-q",
+                "-Y",
+                "sign",
+                "-n",
+                "asya-connect",
+                "-f",
+                name,
+                "message",
+            ],
+        );
+        let armoured = fs::read_to_string(d.join("message.sig")).unwrap();
+        fs::remove_file(d.join("message.sig")).unwrap();
+        let (signed, signature) = common::sshsig(&armoured, b"what was said");
+        let key = key(d, &format!("{name}.pub"));
+        for rsa in [RsaHashes::Sha2, RsaHashes::Sha1Too] {
+            assert_eq!(verify(&key, &signed, &signature, rsa), Ok(()), "{name}");
+        }
+        assert_eq!(
+            verify(&key, b"what was not said", &signature, RsaHashes::Sha2),
+            Err(SignatureProblem::DoesNotHold),
+            "{name}"
+        );
+    }
+}
+
+/// An RSA key made by OpenSSH signs here with each hash, as today's OpenSSH no longer signs with SHA-1.
+#[test]
+fn rsa_signatures_with_each_hash() {
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::sha2::{Sha256, Sha512};
+    use sha1::Sha1;
+    use signature::{SignatureEncoding, Signer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let message = b"the exchange";
+    for (bits, strong) in [("1024", false), ("2048", true), ("3071", true)] {
+        let name = format!("rsa{bits}");
+        generate(dir.path(), &name, &["-t", "rsa", "-b", bits]);
+        let public = key(dir.path(), &format!("{name}.pub"));
+        let text = fs::read_to_string(dir.path().join(&name)).unwrap();
+        let pair = ssh_key::PrivateKey::from_openssh(&text).unwrap();
+        let pair = pair.key_data().rsa().unwrap();
+        let private = rsa::PrivateKey::try_from(pair).unwrap();
+        let sha1 = SigningKey::<Sha1>::new(private.clone()).sign(message);
+        let sha256 = SigningKey::<Sha256>::new(private.clone()).sign(message);
+        let sha512 = SigningKey::<Sha512>::new(private).sign(message);
+        for (algorithm, number, sha1) in [
+            ("ssh-rsa", sha1.to_bytes(), true),
+            ("rsa-sha2-256", sha256.to_bytes(), false),
+            ("rsa-sha2-512", sha512.to_bytes(), false),
+        ] {
+            let blob = [ssh_string(algorithm.as_bytes()), ssh_string(&number)].concat();
+            let wanted = if strong {
+                Ok(())
+            } else {
+                Err(SignatureProblem::WeakKey)
+            };
+            assert_eq!(
+                verify(&public, message, &blob, RsaHashes::Sha1Too),
+                wanted,
+                "{bits} {algorithm}"
+            );
+            let wanted = if sha1 {
+                Err(SignatureProblem::WrongAlgorithm)
+            } else {
+                wanted
+            };
+            assert_eq!(
+                verify(&public, message, &blob, RsaHashes::Sha2),
+                wanted,
+                "{bits} {algorithm}"
+            );
+        }
+    }
 }

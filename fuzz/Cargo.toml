@@ -285,3 +285,17 @@ path = "fuzz_targets/proxy_command.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "host_signature"
+path = "fuzz_targets/host_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x11_display"
+path = "fuzz_targets/x11_display.rs"
+test = false
+doc = false
+bench = false

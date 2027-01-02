@@ -4,11 +4,11 @@
 use std::fmt;
 
 use base64ct::{Base64, Base64Unpadded, Encoding};
-use signature::Verifier;
 use ssh_key::public::KeyData;
 use ssh_key::{Certificate, EcdsaCurve, HashAlg};
 
 use crate::error::{KeyError, algorithm_name};
+use crate::verify::{RsaHashes, verify_at_least};
 
 /// The largest key or certificate blob accepted, in bytes.
 ///
@@ -18,7 +18,7 @@ use crate::error::{KeyError, algorithm_name};
 pub const MAX_KEY_BLOB: usize = 32 * 1024;
 
 /// The CA signature algorithms verified when a certificate is read: OpenSSH 10.6p1's default
-/// `CASignatureAlgorithms`, all of which `ssh-key` verifies with the features enabled here.
+/// `CASignatureAlgorithms`. SHA-1 (`ssh-rsa`) is not among them, and [`verify_at_least`] is told so too.
 const VERIFIABLE_SIGNATURES: &[&str] = &[
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
@@ -34,10 +34,7 @@ const VERIFIABLE_SIGNATURES: &[&str] = &[
 /// The RSA modulus sizes OpenSSH 10.6 reads: `SSH_RSA_MINIMUM_MODULUS_SIZE` and
 /// `SSHBUF_MAX_BIGNUM` bytes (`sshkey_check_rsa_length`).
 const RSA_MIN_BITS: u32 = 1024;
-const RSA_MAX_BITS: u32 = 16_384;
-/// The largest RSA modulus `ssh-key`'s verifier accepts (`rsa::PublicKey::MAX_SIZE`); larger
-/// CA keys, up to [`RSA_MAX_BITS`], are verified here directly.
-const SSH_KEY_RSA_MAX_BITS: u32 = 8192;
+pub(crate) const RSA_MAX_BITS: u32 = 16_384;
 
 /// OpenSSH refuses a certificate with more principals than this (`SSHKEY_CERT_MAX_PRINCIPALS`).
 const MAX_PRINCIPALS: usize = 256;
@@ -100,6 +97,10 @@ impl PublicKey {
                 other.algorithm().as_str(),
             ))),
         }
+    }
+
+    pub(crate) fn data(&self) -> &KeyData {
+        &self.data
     }
 
     /// The key's type name on the wire, such as `ssh-ed25519` or `ecdsa-sha2-nistp256`
@@ -184,7 +185,7 @@ impl fmt::Debug for PublicKey {
 }
 
 /// The number of bits of a big-endian unsigned integer, leading zero bytes ignored.
-fn significant_bits(bytes: &[u8]) -> u32 {
+pub(crate) fn significant_bits(bytes: &[u8]) -> u32 {
     let Some(start) = bytes.iter().position(|&b| b != 0) else {
         return 0;
     };
@@ -371,7 +372,7 @@ impl HostCertificate {
         // instead, as OpenSSH does for a CA algorithm `CASignatureAlgorithms` refuses.
         let signature_verified = VERIFIABLE_SIGNATURES.contains(&signature_algorithm.as_str());
         if signature_verified {
-            verify_signature(certificate, blob)?;
+            verify_signature(certificate, &ca, blob)?;
         }
         Ok(Self {
             key,
@@ -466,77 +467,28 @@ impl HostCertificate {
 
 /// Verifies the CA signature over the signed part of the blob: everything before the final
 /// `string signature` field (`PROTOCOL.certkeys`).
-fn verify_signature(certificate: &Certificate, blob: &[u8]) -> Result<(), KeyError> {
+fn verify_signature(
+    certificate: &Certificate,
+    ca: &PublicKey,
+    blob: &[u8],
+) -> Result<(), KeyError> {
     use ssh_key::encoding::Encode;
 
-    let signature = certificate.signature();
-    let inner = signature
-        .encoded_len()
-        .map_err(|_| KeyError::BadCertificateSignature)?;
+    let bad = || KeyError::BadCertificateSignature;
+    let inner = certificate.signature().encoded_len().map_err(|_| bad())?;
     // The blob ends with a 32-bit length and the signature it announces.
-    let signed_len = blob
+    let (signed, last) = blob
         .len()
         .checked_sub(inner)
         .and_then(|n| n.checked_sub(4))
-        .ok_or(KeyError::BadCertificateSignature)?;
-    let announced = blob
-        .get(signed_len..signed_len + 4)
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_be_bytes)
-        .ok_or(KeyError::BadCertificateSignature)?;
-    if usize::try_from(announced).ok() != Some(inner) {
-        return Err(KeyError::BadCertificateSignature);
+        .and_then(|signed| blob.split_at_checked(signed))
+        .ok_or_else(bad)?;
+    let (announced, signature) = last.split_first_chunk::<4>().ok_or_else(bad)?;
+    if usize::try_from(u32::from_be_bytes(*announced)).ok() != Some(inner) {
+        return Err(bad());
     }
-    let message = &blob[..signed_len];
-    if let KeyData::Rsa(ca) = certificate.signature_key()
-        && significant_bits(ca.n().as_bytes()) > SSH_KEY_RSA_MAX_BITS
-    {
-        return verify_large_rsa(ca, message, signature);
-    }
-    certificate
-        .signature_key()
-        .verify(message, signature)
-        .map_err(|_| KeyError::BadCertificateSignature)
-}
-
-/// RSA PKCS#1 v1.5 verification for CA keys of 8,193 to 16,384 bits, which OpenSSH accepts
-/// and `ssh-key` refuses (it builds `rsa::PublicKey` with the default 8,192-bit limit). The
-/// same `rsa` crate checks the signature; only the size limit differs.
-fn verify_large_rsa(
-    ca: &ssh_key::public::RsaPublicKey,
-    message: &[u8],
-    signature: &ssh_key::Signature,
-) -> Result<(), KeyError> {
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::sha2::{Sha256, Sha512};
-    use ssh_key::{Algorithm, HashAlg};
-
-    let bad = |_| KeyError::BadCertificateSignature;
-    let n = ca.n().as_bytes();
-    let e = ca.e().as_bytes();
-    let width = |bytes: &[u8]| u32::try_from(bytes.len() * 8).unwrap_or(u32::MAX);
-    let n = rsa::BoxedUint::from_be_slice(n, width(n))
-        .map_err(|_| KeyError::BadCertificateSignature)?;
-    let e = rsa::BoxedUint::from_be_slice(e, width(e).max(64))
-        .map_err(|_| KeyError::BadCertificateSignature)?;
-    let key =
-        rsa::PublicKey::new_with_size_limits(n, e, RSA_MIN_BITS as usize..=RSA_MAX_BITS as usize)
-            .map_err(|_| KeyError::BadCertificateSignature)?;
-    let sig = Signature::from_bytes_with_max_len(signature.as_bytes(), RSA_MAX_BITS as usize / 8)
-        .map_err(bad)?;
-    match signature.algorithm() {
-        Algorithm::Rsa {
-            hash: Some(HashAlg::Sha512),
-        } => VerifyingKey::<Sha512>::new(key)
-            .verify(message, &sig)
-            .map_err(bad),
-        Algorithm::Rsa {
-            hash: Some(HashAlg::Sha256),
-        } => VerifyingKey::<Sha256>::new(key)
-            .verify(message, &sig)
-            .map_err(bad),
-        _ => Err(KeyError::BadCertificateSignature),
-    }
+    // OpenSSH reads certificates of every CA whose key it reads, from 1,024 bits on.
+    verify_at_least(ca, signed, signature, RsaHashes::Sha2, RSA_MIN_BITS).map_err(|_| bad())
 }
 
 #[cfg(test)]

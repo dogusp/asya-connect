@@ -1942,7 +1942,7 @@ crates/
   terminal-wire/ the terminal's commands and frames, and the main process's checks of them
   import/       other managers' formats (helper)
   hashivault/   HashiCorp Vault / OpenBao client (helper)
-  platform/     Secret Service, portals, single instance, screen lock
+  platform/     Secret Service, portals, single instance, screen lock, X display
   worker/       the asya-connect-worker executable (sessions and the helpers); its library is
                 only the launch contract the main process needs
 app/            the Asya Connect executable: interface and bridge
@@ -2234,6 +2234,9 @@ nothing in `crates/` depends on the interface toolkit).
 - **Flatpak's names are given whole**: with `org.freedesktop.secrets` Asya Connect could read the whole open
   keyring, with ScreenSaver keep the screen from locking, with login1 ask for what the user may do. Once all
   that is kept in the keyring goes through the Secret portal, which gives only our own key, the first may go.
+- **An X server's cookie** (2027-01-02): on Windows whoever listens at the X port gets the user's X cookie. A
+  cookie goes to an X server on another computer in the clear, and only if the user's file has one for its
+  address.
 - **A pasted private key** is read from the clipboard, where it stays. A chosen or pasted key is held in
   memory until it is saved, the editor closes or the vault locks.
 - **Ubuntu's rule against user namespaces** (2027-01-02): the `.deb` brings an AppArmor profile that lets our

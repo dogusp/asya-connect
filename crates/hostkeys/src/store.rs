@@ -27,6 +27,9 @@ use crate::system;
 use crate::time::{ADDED_PREFIX, added_at, format_rfc3339};
 
 mod lock;
+mod update;
+
+pub use update::{MAX_OFFERED_KEYS, NotUpdated, verify_proof};
 
 /// The SSH port; a host on it is written without a port (`put_host_port`).
 const DEFAULT_PORT: u16 = 22;
@@ -1251,43 +1254,58 @@ impl Snapshot {
     /// Puts first the host key algorithms of `configured` (in their order) whose key type is
     /// saved for the target, and every certificate algorithm when a CA is trusted for it, so
     /// the server is asked for a key that can be verified: OpenSSH's `order_hostkeyalgs`
-    /// (`sshconnect2.c`). When the first algorithm's type is already saved, `configured` is
-    /// returned as it is.
+    /// (`sshconnect2.c`). When the first algorithm's type is already saved, the order stays as it is.
+    ///
+    /// Two differences. Where nothing is saved under the host and its port, what is saved under the bare
+    /// name counts, as in [`Snapshot::check`]: a server asked for another kind would look like a new one.
+    /// And `ssh-rsa`, whose signatures are made with SHA-1, is always last, whatever is saved: a
+    /// saved RSA key is asked for with SHA-2 first, and somebody in between cannot have the weak
+    /// signature while the server has a better one. It is never added: only what is in `configured`
+    /// comes back.
     #[must_use]
     pub fn order_host_key_algorithms(&self, target: &Target, configured: &[String]) -> Vec<String> {
+        let (older, configured): (Vec<String>, Vec<String>) = configured
+            .iter()
+            .cloned()
+            .partition(|name| signs_with_sha1(name));
         let mut skipped = Vec::new();
-        let found = self.collect(&target.lookup_name(), &mut skipped);
+        let mut found = self.collect(&target.lookup_name(), &mut skipped);
+        if let Some(bare) = target.portless_name()
+            && found.iter().all(|f| f.marker.is_some())
+        {
+            found.extend(self.collect(&bare, &mut skipped));
+        }
         let has_ca = found
             .iter()
             .any(|f| f.marker == Some(Marker::CertAuthority));
-        // `lookup_key_in_hostkeys_by_type`: the first saved key of that type, unless it is
-        // revoked.
         let known_type = |kind: KeyKind| {
-            found
-                .iter()
-                .find(|f| f.marker.is_none() && KeyKind::of(&f.key) == kind)
-                .is_some_and(|f| revoked(&found, &f.key, None).is_none())
+            found.iter().any(|f| {
+                f.marker.is_none()
+                    && KeyKind::of(&f.key) == kind
+                    && revoked(&found, &f.key, None).is_none()
+            })
         };
-        if let Some(best) = configured.first().and_then(|name| algorithm_kind(name))
-            && known_type(best.0)
-        {
-            return configured.to_vec();
-        }
-        let (mut first, mut last) = (Vec::new(), Vec::new());
+        let best_is_known = configured
+            .first()
+            .and_then(|name| algorithm_kind(name))
+            .is_some_and(|(kind, _)| known_type(kind));
+        let (mut ordered, mut last) = (Vec::new(), Vec::new());
         for name in configured {
-            let preferred = match algorithm_kind(name) {
-                Some((_, true)) if has_ca => true,
-                Some((kind, _)) => known_type(kind),
-                None => false,
-            };
+            let preferred = best_is_known
+                || match algorithm_kind(&name) {
+                    Some((_, true)) if has_ca => true,
+                    Some((kind, _)) => known_type(kind),
+                    None => false,
+                };
             if preferred {
-                first.push(name.clone());
+                ordered.push(name);
             } else {
-                last.push(name.clone());
+                last.push(name);
             }
         }
-        first.extend(last);
-        first
+        ordered.extend(last);
+        ordered.extend(older);
+        ordered
     }
 
     /// The entries naming `name`, decoded, in file order; damaged lines go to `skipped`.
@@ -1463,6 +1481,11 @@ fn algorithm_kind(name: &str) -> Option<(KeyKind, bool)> {
         _ => return None,
     };
     Some((kind, is_cert))
+}
+
+/// Whether a host key algorithm signs with SHA-1: RSA's first one, and its certificates'.
+fn signs_with_sha1(name: &str) -> bool {
+    matches!(name, "ssh-rsa" | "ssh-rsa-cert-v01@openssh.com")
 }
 
 /// A file's lines with their numbers and line ends, as [`lines`] counts them.
@@ -1851,6 +1874,90 @@ mod tests {
         // Nothing known: unchanged.
         assert_eq!(
             snapshot_of("").order_host_key_algorithms(&target, &configured),
+            configured
+        );
+    }
+
+    /// An RSA key of 2,048 bits, made for these tests (its private half was thrown away).
+    const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDL/s6CXCIJ5gXStGXD6Og+dNDuQ94q0uIMO3Gtm56FO9Hv0ME5TeJly+uyNKotWhjrLNnldpIwjEpeiJgS7mvN5HISzq9EEt9cQYc7UL4RYCTk0HFuhpWSlAIt9WWccIH2RiX7EdBFFqw4KWhVOLpDp8sYzZM7T2FJ3VejtJvLViBemgV/rthVRJd5ZIXLbmUA+ykffRAUpsmTHifW370txlQBTMNdp90tzBoWHtWPmk4AHtjVmd5N/Fc3cnhxbbYRb8MUYsiYvtpUvjhGJkwxggOYPqAdNIPfFPSzUgLNurphV9BblohTlkNgEgggaWZPSkrl/IRIMmCYMvZrlb2h";
+
+    #[test]
+    fn sha1_is_always_asked_for_last() {
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let target = Target::new("a.example.org", 22).unwrap();
+        // Wherever it stands in the list.
+        let first = names(&["ssh-rsa", "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"]);
+        let middle = names(&["ssh-ed25519", "ssh-rsa", "rsa-sha2-512", "rsa-sha2-256"]);
+        for configured in [&first, &middle] {
+            for (saved, wanted) in [
+                // Nothing, the best, and an authority: as configured but for this.
+                (
+                    String::new(),
+                    ["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
+                ),
+                (
+                    format!("a.example.org {ED}\n"),
+                    ["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
+                ),
+                (
+                    format!("@cert-authority * {RSA}\n"),
+                    ["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
+                ),
+                // A saved RSA key is asked for with SHA-2 before everything else.
+                (
+                    format!("a.example.org {RSA}\n"),
+                    ["rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519", "ssh-rsa"],
+                ),
+            ] {
+                assert_eq!(
+                    snapshot_of(&saved).order_host_key_algorithms(&target, configured),
+                    wanted,
+                    "{saved}"
+                );
+            }
+        }
+        // It is never added, and alone it is what there is.
+        let without = names(&["ssh-ed25519", "rsa-sha2-512"]);
+        let saved = snapshot_of(&format!("a.example.org {RSA}\n"));
+        assert_eq!(
+            saved.order_host_key_algorithms(&target, &without),
+            ["rsa-sha2-512", "ssh-ed25519"]
+        );
+        let alone = names(&["ssh-rsa"]);
+        assert_eq!(saved.order_host_key_algorithms(&target, &alone), alone);
+    }
+
+    /// A server asked for a kind that is not saved would be a new one, and nobody would see that
+    /// the saved key is not its key.
+    #[test]
+    fn a_key_saved_without_the_port_is_asked_for_first_too() {
+        let configured = ["ssh-ed25519", "ecdsa-sha2-nistp256"].map(str::to_owned);
+        let target = Target::new("a.example.org", 2222).unwrap();
+        for (text, first) in [
+            (format!("a.example.org {EC}\n"), "ecdsa-sha2-nistp256"),
+            (
+                format!("a.example.org {EC}\n[a.example.org]:2222 {ED}\n"),
+                "ssh-ed25519",
+            ),
+            (
+                format!("a.example.org {EC}\n@revoked a.example.org {EC}\n"),
+                "ssh-ed25519",
+            ),
+        ] {
+            let ordered = snapshot_of(&text).order_host_key_algorithms(&target, &configured);
+            assert_eq!(ordered[0], first, "{text}");
+            assert_eq!(ordered.len(), 2);
+        }
+        // An alias stands for itself.
+        let alias = target.with_alias("other").unwrap();
+        assert_eq!(
+            snapshot_of(&format!("a.example.org {EC}\n"))
+                .order_host_key_algorithms(&alias, &configured),
             configured
         );
     }

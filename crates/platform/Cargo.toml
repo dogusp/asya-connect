@@ -20,6 +20,9 @@ fuzzing = []
 # The helpers' channels (handshake, bounded packets, no handles), the framing of what a later start
 # tells the running one, and the confinement report the portal helper shares with the workers.
 asya-connect-ipc = { path = "../ipc" }
+# The user's file of X cookies, read as an ordinary file with a limit; on macOS also the folder, the
+# lock and the socket of a single instance.
+asya-connect-fs = { path = "../fs" }
 # The one rule for plain text (`is_plain_line`), for every text that is shown by the desktop.
 asya-connect-model = { path = "../model" }
 # The portal helper confines itself as the workers do; the dialogs helper's program is checked and
@@ -32,15 +35,17 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net", "io-util"] }
 # Secrets read from or written to a credential store, wiped when dropped.
 zeroize = { workspace = true, features = ["alloc"] }
-# The random part of a notification's key; on Linux also the keys of the Secret Service's session.
+# The random part of a notification's key and the made-up cookies for X programs; on Linux also the
+# keys of the Secret Service's session.
 getrandom.workspace = true
 # The names and the check of a secret in Credential Manager (`secrets::parts`, tested everywhere).
 blake2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The user's number: for the default bus address, and for who is at the other end of a socket. On Linux
-# the portal helper's own resource limits too.
-rustix = { workspace = true, features = ["std", "process"] }
+# the portal helper's own resource limits too. This computer's name (`system`), under which X cookies are
+# kept.
+rustix = { workspace = true, features = ["std", "process", "system"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Settings portal (light or dark, contrast).
@@ -83,8 +88,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# The folder, the lock and the socket of a single instance.
-asya-connect-fs = { path = "../fs" }
 block2.workspace = true
 core-foundation = { workspace = true, features = ["link"] }
 dispatch2 = { workspace = true, features = ["std", "block2", "libc", "objc2"] }
@@ -133,7 +136,7 @@ security-framework.workspace = true
 postcard = { workspace = true, features = ["alloc"] }
 proptest = { workspace = true, features = ["std"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util", "test-util"] }
 
 # The portal helper's tests re-execute their own binary as the helper, which must be
 # single-threaded to confine itself; libtest would run it on a thread of its own.

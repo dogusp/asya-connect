@@ -13,6 +13,7 @@
 //! - [`appearance`]: light or dark, and contrast, followed as they change.
 //! - [`session_lock`]: when the user's session is locked.
 //! - [`agent`]: the connection to the user's ssh-agent.
+//! - [`display`]: the connection to the user's X server, for programs of a remote computer.
 //!
 //! On Linux there are besides: `SessionBus`, the connection to the session bus; `portal`, the helper
 //! process that makes the portal calls (the portal refuses the main process, which is not dumpable),
@@ -92,6 +93,7 @@ pub mod desktop;
 // The fuzz target elsewhere needs the decoding alone.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod dialogs;
+pub mod display;
 pub mod instance;
 #[cfg(target_os = "linux")]
 mod peer;

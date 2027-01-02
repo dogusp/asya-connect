@@ -50,7 +50,7 @@ Released 2026-12-22 (0.67.0 was withdrawn). M0 measured 0.66.2. What 0.67 change
 **Features**: `default-features = false`, with `aws-lc-rs`, `cipher-aes-gcm`, `cipher-aes-ctr`, `kex-mlkem`, `kex-sntrup`, `kex-ecdh`,
 `kex-dh`, `key-ecdsa`, `key-rsa`, `key-mldsa`. Left out: `flate2` (compression: OpenSSH 10.7 calls it deprecated [ossh-107], and it is
 attack surface before sign-in), `cipher-aes-cbc`, `cipher-3des`, `dsa`, `hash-sha1`, `key-encryption` (keys are read in the main process), `ring`.
-`ssh-key` stays `=0.7.1`, which russh asks for (`0.7`); russh's `key-rsa` turns on its feature `sha1`, and `crates/hostkeys` does so for `verify`, without which an `ssh-rsa` host key's signature can't be checked (4.3). Cargo joins the features of a crate over the whole workspace, so no code relies on `sha1` being off: what may not be SHA-1 is refused by the name of its algorithm. russh is a dependency of `crates/ssh` alone; **the main process does
+`ssh-key` stays `=0.7.1`, which russh asks for (`0.7`); russh's `key-rsa` turns on its feature `sha1`. `crates/hostkeys` checks RSA with the `rsa` crate itself and its own `sha1`, as `ssh-key` stops at 8,192 bits and takes no signature that is shorter than its key. Cargo joins the features of a crate over the whole workspace, so no code relies on `sha1` being off: what may not be SHA-1 is refused by the name of its algorithm. russh is a dependency of `crates/ssh` alone; **the main process does
 not link it**. russh writes debug lines about what it sends through `log`; the worker connects `log` to nothing (ARCHITECTURE 4.4).
 
 **Algorithms**, in this order, fixed in `crates/ssh/src/algorithms.rs`:
@@ -389,6 +389,8 @@ pub enum SignatureProblem { Malformed, WrongAlgorithm, WeakKey, DoesNotHold }
 
 `Sha1Too` is for `Binding` in a connection that accepts older keys, and for nothing else: there the exchange itself was signed that way, and `Binding` could never hold otherwise. Tested with signatures made by OpenSSH for each kind of key, and fuzzed (`host_signature`).
 
+Ed25519 keys and `R` of small order never hold, as in OpenSSH 10.7.
+
 ### 4.4 `UpdateHostKeys`
 
 Yes, as OpenSSH's default is [ossh-client]. Without it every planned change of a server's key becomes the "someone may be listening" screen, and people learn to type the name without thinking.
@@ -415,7 +417,7 @@ away under "Server keys" in `settings-allowed`. Without an answer, or with Cance
 What is left: somebody who held the server for an hour and comes back later as somebody in between gets this card and not the alarm. It still saves nothing by itself, and its date tells an administrator whether a change was planned then (ARCHITECTURE 10.5).
 
 ```rust
-// crates/hostkeys/src/update.rs
+// crates/hostkeys/src/store/update.rs; `verify_proof` in verify.rs checks a key's proof. A line with a pattern or several hosts ends it; a name followed by its address does not.
 impl Snapshot {
     /// The offered keys that are new and may be remembered; empty when one of the conditions does not hold, with the reason for the log.
     pub fn news(&self, target: &Target, known: &PublicKey, offered: &[PublicKey]) -> Result<Vec<PublicKey>, NotUpdated>;
@@ -1254,6 +1256,8 @@ Only the user's own agent is forwarded; keys of our vault are not in it (the gui
 - **No `xauth`.** OpenSSH runs `xauth generate` [ossh-client]. We ask the user's own X server ourselves, in `crates/platform/src/display.rs`: connection setup, `QueryExtension("SECURITY")`, `SecurityGenerateAuthorization` (untrusted, timeout 60 s, which counts from when nobody uses it [x-security]), with the user's cookie from `XAUTHORITY` or `~/.Xauthority`. About 400
   lines, the same on three systems, no program needed and no cookie in a file. **One authorization for each X11 connection**, so that OpenSSH's rule "no new windows after 20 minutes" falls away. **[measure: S2]**
 - **If the display cannot tell untrusted programs apart** (no SECURITY extension): no X11, with the reason. There is no silent step down; OpenSSH has none either.
+- **That a server made a cookie does not say that it uses it**: one that lets this user in by a host rule (`xhost +si:localuser`) takes an unknown cookie for a trusted program. So each untrusted connection is proven by a second one with the same cookie, from which the server must hide SECURITY. Without that proof there is no connection.
+- A cookie for any display (`FamilyWild`) is never sent to another computer, which is stricter than libXau. The specification's request layout puts the value mask after the method's name; `securproto.h` and the server have it before, and so do we. The time limit is 15 s, as Xwayland and XQuartz start on demand.
 - **The cookie**: the server gets 16 made-up random bytes with `x11-req`, as 32 hex digits (one cookie for each terminal). For each `x11` channel the worker reads the setup request (at most 12 + 64 + 64 bytes of names, 10 s), checks byte order, `MIT-MAGIC-COOKIE-1` and the made-up bytes in constant time (`x11_open_helper` [ossh-channels]), and cuts it off. It sends
   `Wants(Display { big_endian, major, minor })`. The main process connects, writes the setup request **itself** with the real cookie, and gives the worker the rest of the stream through `Way::to`. So neither server nor worker ever learns a real cookie, and the main process parses nothing of theirs. The way is a copy, so X's own passing of descriptors ends there.
 - At most 32 X11 connections.
@@ -1261,15 +1265,16 @@ Only the user's own agent is forwarded; keys of our vault are not in it (the gui
 | | Which X server |
 | --- | --- |
 | Linux | `DISPLAY` (`:0`, `unix:0`, `host:0`), also under Wayland through Xwayland. In the Flatpak on Wayland there is none (`fallback-x11`): "This package can't reach an X display." |
-| macOS | XQuartz if installed: `DISPLAY` is a path of launchd (`/private/tmp/com.apple.launchd.…/org.xquartz:0`); a program started from the Finder has it from launchd **[measure: S2]** |
+| macOS | XQuartz if installed: `DISPLAY` is a path of launchd (`/private/tmp/com.apple.launchd.…/org.xquartz:0`); a program started from the Finder has it from launchd **[measure: S2]**. That socket lets everybody in without a cookie, so it is only for full access; untrusted programs go to `/tmp/.X11-unix/X<n>`. Without XQuartz: "Programs with windows need XQuartz on this Mac." |
 | Windows | `DISPLAY`, or else `127.0.0.1:6000`: VcXsrv, X410, Xming. A cookie is sent only if the user has one (`XAUTHORITY`): **whatever program listens there gets it**, as no such port shows whose it is (ARCHITECTURE 10.5). Without one: "Programs with windows need an X server on this computer, such as VcXsrv." |
 
 ```rust
-// crates/platform/src/display.rs, display/{unix,windows}.rs
+// crates/platform/src/display.rs, display/{linux,macos,windows}.rs and what they share
 pub enum X11Access { Untrusted, Full }
 pub struct Display { /* where it is, and the user's own cookie */ }
 impl Display {
-    pub async fn find(variable: Option<OsString>) -> Result<Self, DisplayError>;       // also tries SECURITY once
+    pub async fn find(variables: &DisplayVariables) -> Result<Self, DisplayError>;       // { display, xauthority, home }; also tries SECURITY once
+    pub fn tells_untrusted_apart(&self) -> bool;
     pub async fn open(&self, access: X11Access, setup: SetupAs) -> Result<DisplayStream, DisplayError>;      // SetupAs { big_endian, major, minor }
 }
 ```
@@ -1410,7 +1415,7 @@ In `research/p3/<name>/`, written with the parts, run in the build round before 
 | | Program | Question | If not |
 | --- | --- | --- | --- |
 | S1 | `jump-relay` | Throughput and memory through 1, 2 and 7 hops; a worker's memory without a terminal | larger blocks in `Way`; fewer hops allowed |
-| S2 | `x11-untrusted` | `SecurityGenerateAuthorization` on Xorg, Xwayland of GNOME and KDE, XQuartz, VcXsrv, X410; many authorizations at once; `DISPLAY` for a program from the Finder | that server: "can't tell untrusted programs apart" |
+| S2 | `x11-untrusted` | `SecurityGenerateAuthorization` on Xorg, Xwayland of GNOME and KDE, XQuartz, VcXsrv, X410; many authorizations at once; `DISPLAY` for a program from the Finder; whether XQuartz makes `/tmp/.X11-unix/X0` when launchd starts it; whether VcXsrv and X410 pass the proof by a second connection | that server: "can't tell untrusted programs apart" |
 | S3 | `session-limits` | 256 tunnel connections with 384 descriptors, and their memory against 7.3's sum; how many of the user's in-flight descriptors a worker can use up | 128 and 64 connections at once |
 | S4 | `russh-edges` | Message 60 after a password; a prompt that is not UTF-8; a write on a zero window when the channel closes; half closes; what `best_supported_rsa_hash` makes of OpenSSH 7.4's list; a server that sends small pieces into a channel nobody reads; whether a certificate's bytes come back unchanged from `check_server_key` | upstream first; words as in 11 |
 | S5 | `agents` | `session-bind` and the list with OpenSSH's, Apple's, gpg-agent, GNOME's (gcr), KeePassXC, 1Password, Pageant | that agent without bind |
@@ -1468,7 +1473,7 @@ At most five write at once. No file belongs to two parts that run together. `Car
 | A2 | `crates/sftp/**`, its two fuzz targets, live tests against `sftp-server` | – | protocol-engineer |
 | A3 | `crates/credentials/**`, beside `places.rs` (where a name leads, written): `SigningKey`, agents, key files, `SignInBy`, `signed_data.rs`; `key_file`, `agent_answers`, `signed_data`. The state's parts (announced keys, the agent key that worked, approvals of `~/.ssh/config`) are written. Then `crates/fido`: `sign` | A1, A8 | vault |
 | A4 | `crates/broker/**`: `way.rs`, `program.rs` with 6.2's rules, `listen.rs`, `handover.rs`, `handed.rs` and what `folder/` shares with it, `MAX_RELAYS`; `crates/fs/src/mark.rs`; `proxy_command` | the `StreamKind` of A1 (text above) | protocol-engineer |
-| A5 | `crates/hostkeys/**`: `verify` with its `sha1` and `host_signature`, `update.rs`, `ssh-rsa` in the order of algorithms. `crates/platform/src/display*`, `x11_display` | – | platform-integration |
+| A5 | `crates/hostkeys/**`: `verify` with its `sha1` and `host_signature`, `store/update.rs`, `ssh-rsa` in the order of algorithms. `crates/platform/src/display*`, `x11_display` | – | platform-integration |
 | A6 | `crates/terminal/**` with `set_cell_limit`, `crates/terminal-wire/**` (8.6, the schemes); `crates/sandbox/**`: `SessionKind`, the limits, `HEAVIEST_SSH` (7.3, 10.1) | – (the schemes' values are in DESIGN) | rust-core |
 | A7 | the screens of 14 in `docs/DESIGN.md` and the drawings | – | ux-designer |
 | A8 | `crates/model/**`: the two powers, their records and `PowerKind`s, the tokens. `crates/sources/**`: their keys. `crates/ssh-config/**`: the keywords of 7.6, `approval_digest`. `crates/settings/**`: `share_jump_hosts`. `crates/import/**`: notes for `%n` with another `HostName`, and for what 7.6 says | **the agents that have `model`, `sources` and `settings` now** | rust-core |
@@ -1533,7 +1538,7 @@ The service takes `SshPreferences` as values; they come from `crates/settings` a
 - [ossh-107] OpenSSH 10.7 release notes (2026-12-28), openssh.com/txt/release-10.7
 - [ossh-connect], [ossh-connect2], [ossh-client], [ossh-channels], [ossh-agent], [ossh-u2f], [ossh-proposal] OpenSSH 10.7p2: `sshconnect.c`, `sshconnect2.c`, `clientloop.c`, `channels.c`, `PROTOCOL.agent`, `PROTOCOL.u2f`, `myproposal.h`; also `PROTOCOL.sshsig`, `ssh-agent.c`, `PROTOCOL`, `readconf.c`, `sftp-client.c`, `ssh_config.5`
 - [hostkeys-draft] draft-miller-sshm-hostkey-update; [sftp-02] draft-ietf-secsh-filexfer-02
-- [x-security] X.Org, Security Extension Specification, version 7.1 (from memory of its text; S2 checks it)
+- [x-security] X.Org, Security Extension Specification, version 7.1, and `securproto.h` (xorgproto); xserver 21.1.18 `Xext/security.c`, `os/{auth,connection,mitauth}.c`; libXau; libxcb `xcb_auth.c`
 - RFC 4251, 4252, 4253, 4254 (SSH), 4256 (keyboard-interactive), 8308 (extensions), 8332 (RSA with SHA-2), 9987 (agent), 1928 (SOCKS 5); CTAP 2.1
 - CVE-2023-51385 (`%h` in a shell), CVE-2024-24576 and CVE-2024-43402 (arguments of batch files), CVE-2021-36367 (a sign-in without the key that was meant)
 - `research/m0/protocols/RESULTS.md`, `research/m0/terminal/RESULTS.md`
