@@ -1,5 +1,7 @@
 //! What the test worker claims and aims at on Linux.
 
+use std::fs::File;
+
 use asya_connect_ipc::{LandlockStatus, NamespaceStatus, SandboxReport};
 
 /// Every user can read it, and every Linux has it.
@@ -25,3 +27,8 @@ pub(crate) const REDUCED: SandboxReport = SandboxReport::Linux {
     seccomp: true,
     namespaces: NamespaceStatus::NotUsed,
 };
+
+/// Linux has no reparse points: `false`.
+pub(crate) fn make_reparse_point(_file: &File) -> bool {
+    false
+}

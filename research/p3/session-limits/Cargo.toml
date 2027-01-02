@@ -1,0 +1,20 @@
+[package]
+name = "session-limits"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "S3: what 301 channels cost in one worker (docs/SSH.md, sections 7.3 and 13)"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[dependencies]
+# As in crates/ssh.
+russh = { version = "=0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa"] }
+tokio = { version = "=1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1

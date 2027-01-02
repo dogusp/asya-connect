@@ -1,0 +1,10 @@
+[package]
+name = "listen-prompts"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "S10: what Windows and macOS ask when a program listens or looks into the local network (docs/SSH.md, sections 10.7 and 13)"
+
+# On its own, outside the product's workspace.
+[workspace]

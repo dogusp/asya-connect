@@ -1,5 +1,7 @@
 //! What the test worker claims and aims at on macOS.
 
+use std::fs::File;
+
 use asya_connect_ipc::SandboxReport;
 use asya_connect_ipc::report_bits::macos::{
     TRIED_CONNECTION, TRIED_HOME, TRIED_PROGRAM, TRIED_SYSTEM_FILE,
@@ -25,3 +27,8 @@ pub(crate) const REDUCED: SandboxReport = SandboxReport::Macos {
     profile: true,
     tried: 0,
 };
+
+/// macOS has no reparse points: `false`.
+pub(crate) fn make_reparse_point(_file: &File) -> bool {
+    false
+}

@@ -1,0 +1,20 @@
+[package]
+name = "agents"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "S5: what agents make of session-bind (docs/SSH.md, sections 5.3 and 13)"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[dependencies]
+# The product's own way to an agent, with its check whose it is.
+asya-connect-platform = { path = "../../../crates/platform" }
+ssh-key = { version = "=0.7.1", default-features = false, features = ["alloc", "ed25519"] }
+signature = { version = "=3.0.0", default-features = false }
+tokio = { version = "=1.55.0", features = ["io-util", "macros", "rt", "time"] }
+
+[profile.release]
+debug = false

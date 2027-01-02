@@ -3,7 +3,7 @@
 //! It runs the very same flow as `asya-connect-worker` (the shared `worker` folder) with hooks that
 //! misbehave at one point each, so the tests can prove how the main process handles a worker
 //! that does; and with a few that do what a protocol will do (use a folder, answer on a connection,
-//! draw), as no protocol is in the worker yet. It is built only with this package's `test-support`
+//! draw) without a server. It is built only with this package's `test-support`
 //! feature (the package's own dev-dependencies turn it on), is never installed, and is not the program
 //! the main process starts in the application: `asya-connect-worker` contains none of this.
 //!
@@ -13,8 +13,9 @@
 //! else. What a behaviour needs besides is in the file `given` next to it, read at the very start, as no
 //! file opens after the lock.
 //!
-//! What it claims and aims at on each system is in `system`.
+//! What it claims and aims at on each system is in `system`, and what it says in an SSH session in `ssh`.
 
+mod ssh;
 #[cfg_attr(target_os = "linux", path = "system/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "system/macos.rs")]
 #[cfg_attr(windows, path = "system/windows.rs")]
@@ -139,6 +140,8 @@ enum Behaviour {
     VaultOpenUrlForeign,
     /// A vault-client helper that asks for a second connection at once.
     VaultNeedStreamEarly,
+    /// An SSH session that is made up, and goes wrong at one point.
+    Ssh(ssh::Act),
 }
 
 /// The status when everything tried was refused, or everything needed was possible.
@@ -200,6 +203,7 @@ impl Behaviour {
             .iter()
             .find(|(known, _)| *known == name)
             .map(|(_, behaviour)| *behaviour)
+            .or_else(|| ssh::Act::named(name).map(Self::Ssh))
     }
 }
 
@@ -209,11 +213,16 @@ fn main() -> ExitCode {
     let Some(behaviour) = Behaviour::from_program(&program) else {
         return ExitCode::from(exit_code::USAGE);
     };
-    let given = program.with_file_name("given");
+    let own_file = program.with_file_name("given");
+    let given = std::fs::read(&own_file).unwrap_or_default();
     worker::run(&Misbehave {
         behaviour,
-        given: std::fs::read(&given).unwrap_or_default(),
-        own_file: given,
+        ssh: match behaviour {
+            Behaviour::Ssh(act) => Some(ssh::Session::new(act, &given)),
+            _ => None,
+        },
+        given,
+        own_file,
         drawn: Cell::new(false),
         came_back: Cell::new(false),
         sent: Cell::new(0),
@@ -223,6 +232,8 @@ fn main() -> ExitCode {
 
 struct Misbehave {
     behaviour: Behaviour,
+    /// For [`Behaviour::Ssh`].
+    ssh: Option<ssh::Session>,
     /// What the test put into the file `given`, and where that is.
     given: Vec<u8>,
     own_file: PathBuf,
@@ -503,6 +514,9 @@ impl worker::Hooks for Misbehave {
     }
 
     fn take(&self, command: MainCommand) -> Option<MainCommand> {
+        if let Some(ssh) = &self.ssh {
+            return ssh.take(command);
+        }
         if matches!(command, MainCommand::BufferReleased { .. }) {
             self.came_back.set(true);
         }
@@ -525,6 +539,9 @@ impl worker::Hooks for Misbehave {
     }
 
     async fn draw(&self, endpoint: &mut AsyncWorkerEndpoint) -> Result<(), Error> {
+        if let Some(ssh) = &self.ssh {
+            return ssh.speak(endpoint).await;
+        }
         match self.behaviour {
             Behaviour::AsksForAFile => {
                 let request = FolderRequest {

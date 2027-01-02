@@ -65,6 +65,12 @@ impl Over {
         // An error says that the sender is gone, which is the end too.
         let _ = over.wait_for(|over| *over).await;
     }
+
+    /// The same, and a moment for what is still to be read.
+    pub(crate) async fn past(&self) {
+        self.wait().await;
+        sleep(GRACE).await;
+    }
 }
 
 /// A connection somebody is signed in on.
@@ -85,6 +91,15 @@ pub struct Pumped {
     near: DuplexStream,
     /// Dropped with it, which the task sees.
     _held: watch::Sender<bool>,
+    over: Over,
+}
+
+impl Pumped {
+    /// The end of the connection it is on. Reading ends by itself then, but whoever only waits for somebody
+    /// else's bytes does not see that.
+    pub(crate) fn over(&self) -> Over {
+        self.over.clone()
+    }
 }
 
 impl AsyncRead for Pumped {
@@ -192,8 +207,12 @@ fn start(
 ) -> Pumped {
     let (near, far) = duplex(queue);
     let (held, dropped) = Over::new();
-    tokio::spawn(pump(read, write, far, over, dropped, ear));
-    Pumped { near, _held: held }
+    tokio::spawn(pump(read, write, far, over.clone(), dropped, ear));
+    Pumped {
+        near,
+        _held: held,
+        over,
+    }
 }
 
 async fn pump(
@@ -216,9 +235,8 @@ async fn pump(
         sleep(LINGER).await;
     };
     let ended = async {
-        over.wait().await;
         // What came before the end is still taken, as far as somebody reads it.
-        sleep(GRACE).await;
+        over.past().await;
     };
     tokio::select! {
         // russh has answered the server's close already.

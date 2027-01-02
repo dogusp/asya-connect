@@ -47,11 +47,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use asya_connect_broker::{
-    BrokeredSocket, FolderError, MAX_RELAYS, Relays, SessionFolders, SharedFolder, hand_over,
+    BrokeredSocket, FolderError, Handover, MAX_RELAYS, Relays, SessionFolders, SharedFolder, Way,
+    hand_over,
 };
 use asya_connect_ipc::{
-    AsyncMainEndpoint, Error, FatalKind, FatalReport, HeldFrame, MAX_UNTAKEN_STREAMS, SocketId,
-    StreamEnd, WorkerEvent,
+    AsyncMainEndpoint, Error, Extra, FatalKind, FatalReport, HeldFrame, MAX_UNTAKEN_STREAMS,
+    ProtocolBytes, SocketId, StreamEnd, WorkerEvent,
 };
 use asya_connect_sandbox::{MAX_FOLDERS, ReducedIsolation, WorkerProgram};
 use asya_connect_worker::{Invocation, Role};
@@ -175,12 +176,30 @@ impl SessionManager {
         &self.config
     }
 
-    /// Starts a session worker that may use `folders`, and returns once it is locked in and ready. Must
-    /// run inside a Tokio runtime with I/O and time enabled.
+    /// Starts a session worker for a remote screen that may use `folders`, and returns once it is locked
+    /// in and ready. Must run inside a Tokio runtime with I/O and time enabled.
     ///
     /// The session ends when its last [`Session`] or its [`SessionEvents`] is dropped.
     pub async fn start(
         &self,
+        folders: Vec<SharedFolder>,
+    ) -> Result<(Session, SessionEvents), StartError> {
+        self.start_role(Role::Session, folders).await
+    }
+
+    /// The same for SSH with one server: the one at the end of the way, or a jump host (`hop`). Neither
+    /// has folders; the files of a transfer come to the worker open.
+    pub(crate) async fn start_ssh(
+        &self,
+        hop: bool,
+    ) -> Result<(Session, SessionEvents), StartError> {
+        let role = if hop { Role::SshHop } else { Role::Ssh };
+        self.start_role(role, Vec::new()).await
+    }
+
+    async fn start_role(
+        &self,
+        role: Role,
         folders: Vec<SharedFolder>,
     ) -> Result<(Session, SessionEvents), StartError> {
         let id = SessionId(self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -193,7 +212,7 @@ impl SessionManager {
             });
         }
         let invocation = Invocation {
-            role: Role::Session,
+            role,
             allow_reduced_isolation: reduced == ReducedIsolation::Allow,
             folders: folders.iter().map(access).collect(),
         };
@@ -312,6 +331,7 @@ fn event_name(event: &WorkerEvent) -> &'static str {
         WorkerEvent::Frame(_) => "Damage",
         WorkerEvent::FolderRequest(_) => "FolderRequest",
         WorkerEvent::Took { .. } => "Took",
+        WorkerEvent::Protocol { .. } => "Protocol",
     }
 }
 
@@ -322,6 +342,9 @@ pub enum SessionEvent {
     /// A frame of the remote screen. Copy its rectangles and give it back with [`Session::release`]:
     /// until then the worker cannot draw into it.
     Frame(HeldFrame),
+    /// What the worker says in its session's own protocol (`asya_connect_ssh_wire` for SSH). Checked for
+    /// its size alone: who takes it decodes it, and ends the session if it is none.
+    Protocol(ProtocolBytes),
     /// The session ended and its worker was collected. The last event.
     Ended(SessionEnded),
 }
@@ -388,7 +411,20 @@ enum Command {
         socket: BrokeredSocket,
         given: oneshot::Sender<Result<SocketId, ConnectionRefused>>,
     },
+    /// One whose other end is in this process or behind a program, with the way that carries it.
+    Relayed {
+        handover: Handover,
+        way: Option<Way>,
+        given: oneshot::Sender<Result<SocketId, ConnectionRefused>>,
+    },
     Release(HeldFrame),
+    /// A message of the session's own protocol.
+    Protocol(ProtocolBytes, Extra),
+    /// Whoever reads the protocol's messages found one that may not be.
+    Broken {
+        expected: &'static str,
+        actual: &'static str,
+    },
 }
 
 /// A running session, to ask things of it. Clone it for everyone who does; dropping the last one ends
@@ -455,6 +491,45 @@ impl Session {
             .send(Command::Connection { socket, given })
             .map_err(|_| ConnectionRefused::Ended)?;
         answer.await.unwrap_or(Err(ConnectionRefused::Ended))
+    }
+
+    /// Gives the session a connection that leads through another session, or through a program
+    /// (docs/SSH.md 6): `handover` is the worker's end, and `way` what carries the bytes, where this
+    /// process does. Both end with the session at the latest.
+    ///
+    /// # Errors
+    ///
+    /// As [`give_connection`](Self::give_connection).
+    pub(crate) async fn give_relayed(
+        &self,
+        handover: Handover,
+        way: Option<Way>,
+    ) -> Result<SocketId, ConnectionRefused> {
+        let (given, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Relayed {
+                handover,
+                way,
+                given,
+            })
+            .map_err(|_| ConnectionRefused::Ended)?;
+        answer.await.unwrap_or(Err(ConnectionRefused::Ended))
+    }
+
+    /// Sends a message of the session's own protocol, with the secret or the file it speaks of. In the
+    /// order of the calls, also with the connections that were given. Does not wait. `false` once the
+    /// session has ended; the secret is wiped then.
+    pub(crate) fn send(&self, message: ProtocolBytes, extra: Extra) -> bool {
+        self.commands
+            .send(Command::Protocol(message, extra))
+            .is_ok()
+    }
+
+    /// Ends the session at once, as its worker said something that its protocol does not allow
+    /// ([`EndCause::ProtocolViolation`]).
+    pub(crate) fn broke_protocol(&self, expected: &'static str, actual: &'static str) {
+        // Fails when it has ended already.
+        let _ = self.commands.send(Command::Broken { expected, actual });
     }
 
     /// Gives a frame back once its rectangles are copied. Does not wait, so that it can be called
@@ -661,6 +736,11 @@ impl Supervisor {
                 let _ = self.events.try_send(SessionEvent::Frame(frame));
                 Ok(())
             }
+            WorkerEvent::Protocol { message } => {
+                // As with a frame.
+                let _ = self.events.try_send(SessionEvent::Protocol(message));
+                Ok(())
+            }
             WorkerEvent::FolderRequest(request) => self.folders.ask(request).map_err(|_| {
                 EndCause::ProtocolViolation(Error::Unexpected {
                     expected: "no more folder requests than may wait",
@@ -685,21 +765,34 @@ impl Supervisor {
     fn obey(&mut self, command: Command) -> Served {
         match command {
             Command::Release(frame) => sent(self.endpoint.release(frame)),
+            Command::Protocol(message, extra) => sent(self.endpoint.send_protocol(message, extra)),
+            Command::Broken { expected, actual } => {
+                Err(EndCause::ProtocolViolation(Error::Unexpected {
+                    expected,
+                    actual,
+                }))
+            }
             Command::Connection { socket, given } => {
-                let (answer, served) = match self.connect(socket) {
-                    Ok(id) => (Ok(id), Ok(())),
-                    Err(NotGiven::Refused(refused)) => (Err(refused), Ok(())),
-                    Err(NotGiven::Ends(cause)) => (Err(ConnectionRefused::Ended), Err(cause)),
-                };
-                // Whoever asked may have gone; the worker has the connection all the same.
-                let _ = given.send(answer);
-                served
+                let connected = self.room().and_then(|()| {
+                    let handover = hand_over(socket)
+                        .map_err(|error| NotGiven::Refused(ConnectionRefused::HandOver(error)))?;
+                    self.connect(handover, None)
+                });
+                answer(given, connected)
+            }
+            Command::Relayed {
+                handover,
+                way,
+                given,
+            } => {
+                let connected = self.room().and_then(|()| self.connect(handover, way));
+                answer(given, connected)
             }
         }
     }
 
-    /// Hands a connection to the worker, and starts its relay where there is one.
-    fn connect(&mut self, socket: BrokeredSocket) -> Result<SocketId, NotGiven> {
+    /// Whether another connection may be given. Asked before anything is made for it.
+    fn room(&self) -> Result<(), NotGiven> {
         // Asked before the worker hears of it. Without relays there are none to count, and the
         // system's limit for the worker holds. That many can be on their way without any fault of the
         // worker's, as when a program opens them all at once through a tunnel; one that never takes
@@ -707,8 +800,17 @@ impl Supervisor {
         if self.untaken >= MAX_UNTAKEN_STREAMS || self.relays.living() >= MAX_RELAYS {
             return Err(NotGiven::Refused(ConnectionRefused::TooMany));
         }
-        let handover = hand_over(socket)
-            .map_err(|error| NotGiven::Refused(ConnectionRefused::HandOver(error)))?;
+        Ok(())
+    }
+
+    /// Hands a connection to the worker, and starts its relay and its way where there are any.
+    fn connect(&mut self, handover: Handover, way: Option<Way>) -> Result<SocketId, NotGiven> {
+        // First, as it can still be refused: once the worker has its end, the other must be served.
+        if let Some(way) = way {
+            self.relays
+                .start_way(way)
+                .map_err(|_| NotGiven::Refused(ConnectionRefused::TooMany))?;
+        }
         let id = SocketId(self.next_stream);
         self.next_stream = self.next_stream.wrapping_add(1);
         self.endpoint
@@ -809,6 +911,21 @@ impl Supervisor {
             fatal,
         }
     }
+}
+
+/// Tells whoever asked for a connection what became of it.
+fn answer(
+    given: oneshot::Sender<Result<SocketId, ConnectionRefused>>,
+    connected: Result<SocketId, NotGiven>,
+) -> Served {
+    let (answer, served) = match connected {
+        Ok(id) => (Ok(id), Ok(())),
+        Err(NotGiven::Refused(refused)) => (Err(refused), Ok(())),
+        Err(NotGiven::Ends(cause)) => (Err(ConnectionRefused::Ended), Err(cause)),
+    };
+    // Whoever asked may have gone; the worker has the connection all the same.
+    let _ = given.send(answer);
+    served
 }
 
 /// Why [`Supervisor::connect`] gave nothing.

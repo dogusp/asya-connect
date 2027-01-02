@@ -30,6 +30,7 @@
 //!   file is written only after the key has given its secret; if another program changed the file by then,
 //!   nothing is written and nothing added ([`VaultError::ChangedOnDisk`]).
 
+mod aside;
 mod keyring;
 mod keys;
 #[cfg(test)]
@@ -43,6 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use asya_connect_fido::Window;
+use asya_connect_fs::Signature;
 use asya_connect_platform::PlatformContext;
 use asya_connect_platform::secrets::{Prompting, SecretStoreError};
 use asya_connect_vault::{
@@ -453,6 +455,13 @@ pub struct SavedOver {
     pub old_copies: OldCopies,
 }
 
+/// What a new vault may find in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Nothing,
+    Damaged,
+}
+
 /// What [`OwnVault::create_with_keyring`] did. The vault was made, whatever the keyring said.
 #[derive(Debug)]
 pub struct CreatedWithKeyring {
@@ -538,6 +547,8 @@ struct State {
     /// It was locked while it was away: whoever brings it back locks it.
     wanted: Option<LockReason>,
     closed: bool,
+    /// The version of the vault file that opening found damaged.
+    damaged: Option<Signature>,
 }
 
 impl State {
@@ -895,7 +906,12 @@ impl Inner {
         }
         let inner = Arc::clone(&self);
         self.blocking(move || {
-            let (vault, told) = work(&inner.path)?;
+            let worked = work(&inner.path);
+            if let Err(VaultError::Damaged { .. }) = worked {
+                let version = aside::version(&inner.path);
+                inner.state().damaged = version;
+            }
+            let (vault, told) = worked?;
             inner.put(epoch, stop.as_ref(), vault)?;
             Ok(told)
         })
@@ -1129,15 +1145,27 @@ impl Inner {
         });
     }
 
-    /// Makes the vault, and leaves it open.
+    /// Makes the vault, and leaves it open. With `beside` a damaged one is given another name first.
     async fn create(
         self: &Arc<Self>,
         epoch: u64,
         password: SecretString,
+        beside: Beside,
     ) -> Result<Saved, OwnVaultError> {
         let params = self.params;
+        let inner = Arc::clone(self);
         let saved = Arc::clone(self)
             .open(epoch, None, move |path| {
+                if beside == Beside::Damaged {
+                    // Before anything is moved for a vault that will not be made.
+                    check_new_password(&password)?;
+                    let found = inner.state().damaged;
+                    match aside::set_aside(path, found) {
+                        // It was moved before, and the new one could not be made then.
+                        Ok(()) | Err(VaultError::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 let vault = Vault::create(path, &password, params())?;
                 let saved = vault.saved();
                 Ok((vault, saved))
@@ -1491,6 +1519,7 @@ impl OwnVault {
                 talk: None,
                 wanted: None,
                 closed: false,
+                damaged: None,
             }),
             locks: watch::Sender::new(0),
             turn: Turn::new(()),
@@ -1571,9 +1600,26 @@ impl OwnVault {
     /// # Errors
     /// As [`Vault::create`]. [`OwnVaultError::Locked`]: it was made, and locked meanwhile.
     pub async fn create(&self, password: SecretString) -> Result<Saved, OwnVaultError> {
+        self.make(password, Beside::Nothing).await
+    }
+
+    /// [`create`](Self::create) where a vault is that is damaged, and its backup too: both are kept beside
+    /// the new one under other names, and are [`old_copies`](Self::old_copies) then. Ask the user first.
+    ///
+    /// # Errors
+    /// As [`create`](Self::create). [`VaultError::AlreadyExists`]: the vault that is there, or its backup, is
+    /// not damaged; nothing was touched. [`VaultError::InUse`]: another Asya Connect has it open.
+    pub async fn create_beside_damaged(
+        &self,
+        password: SecretString,
+    ) -> Result<Saved, OwnVaultError> {
+        self.make(password, Beside::Damaged).await
+    }
+
+    async fn make(&self, password: SecretString, beside: Beside) -> Result<Saved, OwnVaultError> {
         let inner = Arc::clone(&self.inner);
         let epoch = inner.epoch();
-        self.to_the_end(async move { inner.create(epoch, password).await })
+        self.to_the_end(async move { inner.create(epoch, password, beside).await })
             .await
     }
 
@@ -1588,10 +1634,30 @@ impl OwnVault {
         &self,
         password: SecretString,
     ) -> Result<CreatedWithKeyring, OwnVaultError> {
+        self.make_with_keyring(password, Beside::Nothing).await
+    }
+
+    /// [`create_beside_damaged`](Self::create_beside_damaged) and
+    /// [`create_with_keyring`](Self::create_with_keyring) in one.
+    ///
+    /// # Errors
+    /// As [`create_beside_damaged`](Self::create_beside_damaged).
+    pub async fn create_beside_damaged_with_keyring(
+        &self,
+        password: SecretString,
+    ) -> Result<CreatedWithKeyring, OwnVaultError> {
+        self.make_with_keyring(password, Beside::Damaged).await
+    }
+
+    async fn make_with_keyring(
+        &self,
+        password: SecretString,
+        beside: Beside,
+    ) -> Result<CreatedWithKeyring, OwnVaultError> {
         let inner = Arc::clone(&self.inner);
         let epoch = inner.epoch();
         self.to_the_end(async move {
-            let saved = inner.create(epoch, password).await?;
+            let saved = inner.create(epoch, password, beside).await?;
             let keyring = inner.add_keyring(epoch).await;
             Ok(CreatedWithKeyring { saved, keyring })
         })

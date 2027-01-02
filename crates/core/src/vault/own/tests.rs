@@ -16,6 +16,7 @@ use super::keyring::Answer;
 use super::keys::Made;
 use super::*;
 
+mod beside_damaged;
 mod ways_out;
 
 const PASSWORD: &str = "correct horse";

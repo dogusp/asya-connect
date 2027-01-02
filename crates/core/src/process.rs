@@ -91,7 +91,11 @@ impl Process {
         let (mut channel, theirs) = Channel::pair().map_err(ProcessError::Channel)?;
         let mut command = WorkerCommand::new(program).channel(theirs.into_raw());
         if let Some(role) = start.invocation.role.lock_role() {
-            command = command.role(role);
+            // The same kind as in the command line, by which the worker locks itself in: what the
+            // system is asked about the process later goes by it too.
+            command = command
+                .role(role)
+                .session(start.invocation.role.session_kind());
         }
         for arg in start.invocation.to_args() {
             command = command.arg(arg);

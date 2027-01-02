@@ -1,0 +1,18 @@
+[package]
+name = "x11-untrusted"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "S2: which X servers tell untrusted programs apart (docs/SSH.md, sections 10.6 and 13)"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[dependencies]
+# What is measured is the product's own code.
+asya-connect-platform = { path = "../../../crates/platform" }
+tokio = { version = "=1.55.0", features = ["io-util", "macros", "rt", "time"] }
+
+[profile.release]
+debug = false

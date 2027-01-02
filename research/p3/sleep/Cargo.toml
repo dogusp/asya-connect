@@ -1,0 +1,10 @@
+[package]
+name = "sleep"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "S8: what the two clocks say of a computer that slept (docs/SSH.md, sections 7.5 and 13)"
+
+# On its own, outside the product's workspace.
+[workspace]
