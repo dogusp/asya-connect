@@ -390,7 +390,8 @@ fn start(plan: &mut Plan) -> Result<Started, SpawnError> {
             // SAFETY: as above; a wait that was interrupted has collected nothing.
             while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == -1
                 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {}
+            {
+            }
         }
         return Err(SpawnError::Create(std::io::Error::from_raw_os_error(
             libc::ENOSYS,
