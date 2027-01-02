@@ -19,9 +19,9 @@ hmac.workspace = true
 sha1.workspace = true
 # RSA PKCS#1 v1.5 verification for CA keys larger than `ssh-key` verifies (8,193 to 16,384 bits).
 rsa = { workspace = true, features = ["pkcs1v15"] }
-# `fs`: open files without blocking and check them on the descriptor (`fstat`), and `flock` the
-# lock file that serialises writers of our known_hosts across processes.
-rustix = { workspace = true, features = ["std", "fs"] }
+# Files on every system: our known_hosts only where nobody else can change it, replaced in one
+# step, and the lock files that serialise its writers across processes.
+asya-connect-fs = { path = "../fs" }
 # The `Verifier` trait: a certificate's CA signature is checked over the bytes received.
 signature.workspace = true
 # Public keys, host certificates and their signatures. Every key type OpenSSH 10.6 offers as a
@@ -39,10 +39,8 @@ ssh-key = { workspace = true, features = [
     "rsa",
     "mldsa44-ed25519",
 ] }
-# A temporary file with a random name created with `O_EXCL` in our known_hosts' folder, then
-# renamed over it: every writer gets its own temporary file.
-tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest = { workspace = true, features = ["std"] }
+tempfile.workspace = true

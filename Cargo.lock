@@ -258,11 +258,11 @@ dependencies = [
 name = "asya-connect-hostkeys"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-fs",
  "base64ct",
  "hmac",
  "proptest",
  "rsa",
- "rustix",
  "sha1",
  "signature",
  "ssh-key",

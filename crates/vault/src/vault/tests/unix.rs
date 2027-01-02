@@ -1,0 +1,61 @@
+//! Linux and macOS: who may write to the vault's folder, by its mode.
+
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+
+#[test]
+fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("data").join("asya-connect");
+    let path = nested.join("vault.asyc");
+    drop(Vault::create_impl(&path, &pw(PASSWORD), PARAMS, Policy::TestVectors).unwrap());
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&nested), 0o700);
+    assert_eq!(mode(&dir.path().join("data")), 0o700);
+
+    for (shared, refused) in [(0o777, true), (0o770, true), (0o720, true), (0o755, false)] {
+        fs::set_permissions(&nested, Permissions::from_mode(shared)).unwrap();
+        let result = open(&path, PASSWORD);
+        assert_eq!(
+            matches!(result, Err(VaultError::UnsafeFolder(_))),
+            refused,
+            "{shared:o}: {result:?}"
+        );
+        drop(result);
+        let other = nested.join("other.asyc");
+        let created = Vault::create_impl(&other, &pw(PASSWORD), PARAMS, Policy::TestVectors);
+        assert_eq!(
+            matches!(created, Err(VaultError::UnsafeFolder(_))),
+            refused,
+            "{shared:o}"
+        );
+        drop(created);
+        for name in ["other.asyc", "other.asyc.lock"] {
+            let _ = fs::remove_file(nested.join(name));
+        }
+    }
+}
+
+#[test]
+fn a_backup_that_cannot_be_replaced_in_a_read_only_folder_is_replaced_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, vault) = create(dir.path());
+    drop(vault);
+    let bak = backup(&path);
+    fs::write(&bak, b"not this vault's").unwrap();
+    // The save cannot create its temporary file.
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+    let opened = open(&path, PASSWORD).unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(opened.retire_error, Some(VaultError::Io { .. })),
+        "{:?}",
+        opened.retire_error
+    );
+    let mut vault = opened.vault;
+    assert!(vault.is_dirty());
+    vault.save().unwrap();
+    assert_eq!(fs::read(&bak).unwrap(), fs::read(&path).unwrap());
+}

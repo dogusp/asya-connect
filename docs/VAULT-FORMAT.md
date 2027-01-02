@@ -266,7 +266,8 @@ this is never silent. If it fails, the error says what was wrong with the vault 
 became of the backup: there is none, it is damaged too (and how), or it did not open (and why).
 
 The next save after a recovery moves the damaged file aside as `<vault>.damaged-<unix seconds>`
-before writing a sound vault file, with `renameat2(RENAME_NOREPLACE)` so it never replaces an
+before writing a sound vault file, with a rename that never replaces (`renameat2(RENAME_NOREPLACE)`,
+`renameatx_np(RENAME_EXCL)`, on Windows a rename by handle without the replacing flag), so it never replaces an
 earlier one (`-1`, `-2`… are added within the same second); a file that could not be read is
 never deleted by Asya Connect. It still opens with the password or keyring key it had then, to the
 contents of then, so the interface lists such copies and offers to delete them once the user has
@@ -307,6 +308,8 @@ parameters were measured on the reference machine in M0 (`research/m0/vault-kdf/
 **Memory available.** Before every derivation Asya Connect compares the memory it needs with what
 the system can give now: `MemAvailable` from `/proc/meminfo`, lowered to the headroom
 (`memory.max` minus `memory.current`) of the process's cgroup v2 and of each of its ancestors.
+Windows: the least of the free physical memory, what may still be committed and the free addresses
+(`GlobalMemoryStatusEx`). macOS: the free and the inactive pages (`host_statistics64`).
 When it does not fit, the derivation is not started and the user is told how much is needed and
 how much is available (*not enough memory*), rather than the system's out-of-memory killer
 ending Asya Connect halfway. When neither figure can be read, the derivation is tried. Its memory is
@@ -437,10 +440,10 @@ resolved once, when it is opened, so the files sit next to the real file):
 | `vault.asyc` | the vault |
 | `vault.asyc.bak` | the previous version |
 | `vault.asyc.tmp`, `vault.asyc.bak.tmp` | being written; removed or replaced by the next save |
-| `vault.asyc.lock` | an exclusive `flock` held while the vault is open; a second Asya Connect is refused |
+| `vault.asyc.lock` | an exclusive lock (`flock`, `LockFileEx`) held while the vault is open; a second Asya Connect is refused |
 | `vault.asyc.damaged-<seconds>[-<n>]` | a damaged vault file moved aside after a recovery (section 5.1) |
 
-Every file is created with mode 0600.
+Every file is created for the user alone: mode 0600, on Windows a protected access list.
 
 ### 9.1 The folder
 
@@ -458,6 +461,10 @@ rename a folder on the way and put their own in its place. The folder itself is 
 (`fstat`), and every later operation is made relative to it: `openat`, `renameat2`, `unlinkat`,
 listing it and `fsync` of the descriptor. A folder renamed or replaced by a link after the check
 is therefore never used.
+
+On Windows owner and access lists are checked instead of modes, and links and junctions are refused
+through the open handle. A disk that keeps no rights (FAT, exFAT, a macOS disk that ignores
+ownership) is refused (*no private disk*).
 
 Every file is opened with `O_NOFOLLOW` and `O_NONBLOCK` and must be a regular file: a symbolic
 link, a FIFO or a device put in place of a vault file is refused (*not a file*), never followed
@@ -481,6 +488,10 @@ A save:
 5. **Replace** the vault file: rename `.tmp` over it, `fsync` the folder.
 6. **Retire the backup** (section 8.4 only): write the new version to `.bak.tmp`, rename it over
    `.bak`, `fsync` the folder.
+
+Files are flushed with `fsync`, `F_FULLFSYNC` on macOS and `FlushFileBuffers` on Windows. Where the
+folder cannot be flushed (always on Windows) the save succeeds and is reported as *unconfirmed*: a
+power cut can bring back the previous version, whole.
 
 At every point between two steps, the vault file is a complete version, the previous one or the
 new one, and the backup is a complete version too; a crash leaves at most `.tmp` files, which the
@@ -513,6 +524,7 @@ the old keyring key the same way.
 | not enough memory | the KDF needs more memory than is available now; not started | — |
 | out of memory | the KDF's memory could not be allocated | — |
 | unsafe folder | the vault's folder, or one above it, belongs to another user or others can write to it | — |
+| no private disk | the vault's disk does not keep who may open a file | — |
 | not a file | a folder, a link, a FIFO or a device is in the place of a vault file | the vault file: yes |
 | keyring slot present | adding a keyring slot to a vault that has one (replacing needs the password) | — |
 | weaker parameters | a password change would lower the Argon2id parameters without asking for it | — |
@@ -536,12 +548,13 @@ logged and shown as it is.
   so wiped); no generic decoder buffers any part of the contents.
 - Names, notes, user names and hosts are ordinary strings: they are shown in the interface
   without being revealed.
-- **No `mlock`.** Locking pages would cover only some of the copies: the 256 MiB of Argon2's
+- **No page locking** (`mlock`, `VirtualLock`). Locking pages would cover only some of the copies: the 256 MiB of Argon2's
   memory cannot be locked under the default `RLIMIT_MEMLOCK` (8 MiB), the secrets sit in ordinary
   heap pages shared with other data, the interface toolkit holds its own copy of a revealed
   password, and hibernation writes memory to disk whatever is locked. A partial lock would promise
   more than it keeps. What protects secrets in memory is that they are few, short-lived and
-  wiped; swap should be encrypted (Fedora's default zram swap never reaches the disk). Disabling
+  wiped; swap should be encrypted (Fedora's default zram swap never reaches the disk; macOS
+  encrypts its swap; Windows' page file is encrypted only if the disk is). Disabling
   core dumps and ptrace (`PR_SET_DUMPABLE` 0) while the vault is open is the main process's job
   (ARCHITECTURE 2.1).
 

@@ -1,7 +1,8 @@
 //! Asya Connect's local state: what belongs to this user on this computer and is never shared
 //! (ARCHITECTURE section 3.4). Used by the main process only.
 //!
-//! One SQLite file, `$XDG_STATE_HOME/asya-connect/state.sqlite` ([`default_path`]), holds:
+//! One SQLite file, `state.sqlite` in the user's folder for local state ([`default_path`];
+//! `$XDG_STATE_HOME/asya-connect` on Linux), holds:
 //!
 //! - **recent connections** ([`Store::recent`]), at most [`MAX_RECENT`];
 //! - **the window and the tree**: the window's size, the pane's width, what is expanded in each
@@ -35,16 +36,20 @@
 //! database written by a newer Asya Connect is refused and left unchanged ([`StateError::Newer`]),
 //! and a file the user cannot read is refused, not counted as damage ([`StateError::Unreadable`]).
 //!
+//! **Systems**: the store is the same on Linux, Windows and macOS. Files are `asya-connect-fs`;
+//! what differs here is how a download folder's path is kept (`path_bytes`, one file per system).
+//!
 //! **Threads**: every method blocks ([`Store`]); call it off the interface thread.
 
 mod error;
 mod file;
+mod path_bytes;
 mod schema;
 mod store;
 mod values;
 
 pub use error::{Damage, InvalidValue, IoStep, StateError};
-pub use file::{MAX_DAMAGED_COPIES, default_path, default_path_from};
+pub use file::{MAX_DAMAGED_COPIES, default_path};
 pub use schema::SCHEMA_VERSION;
 pub use store::{BUSY_TIMEOUT, Journal, MAX_VALUE_BYTES, Opened, Recovery, Store};
 pub use values::{

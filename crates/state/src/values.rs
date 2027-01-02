@@ -3,7 +3,6 @@
 //! them again (`CHECK` constraints), so nothing out of bounds is stored either way.
 
 use std::collections::BTreeSet;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -13,6 +12,7 @@ use asya_connect_model::{
 use asya_connect_sources::ItemPath;
 
 use crate::error::InvalidValue;
+use crate::path_bytes;
 
 /// The longest window side and pane width kept, in logical pixels (Qt's own limit on a window's
 /// size is 16,777,215; no screen comes near this one).
@@ -228,7 +228,8 @@ pub enum Bell {
     Sound,
 }
 
-/// A folder chosen for downloads: a full path without NUL of at most [`MAX_FOLDER_BYTES`].
+/// A folder chosen for downloads: a full path without NUL of at most [`MAX_FOLDER_BYTES`] (on
+/// Windows counted as UTF-8, and only one that is valid Unicode).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DownloadPath(PathBuf);
 
@@ -236,7 +237,7 @@ impl DownloadPath {
     /// A path, checked.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, InvalidValue> {
         let path = path.into();
-        let bytes = path.as_os_str().as_bytes();
+        let bytes = path_bytes::encode(&path).ok_or(InvalidValue::DownloadFolder)?;
         if !path.is_absolute() || bytes.len() > MAX_FOLDER_BYTES || bytes.contains(&0) {
             return Err(InvalidValue::DownloadFolder);
         }
@@ -516,16 +517,18 @@ mod tests {
 
     #[test]
     fn download_paths_are_full_and_bounded() {
-        assert!(DownloadPath::new("/home/u/Downloads").is_ok());
-        assert!(DownloadPath::new(format!("/{}", "a".repeat(4095))).is_ok());
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let of_length = |bytes: usize| format!("{root}{}", "a".repeat(bytes - root.len()));
+        assert!(DownloadPath::new(format!("{root}home")).is_ok());
+        assert!(DownloadPath::new(of_length(4096)).is_ok());
         for bad in [
             PathBuf::from("Downloads"),
             PathBuf::from(""),
-            PathBuf::from(format!("/{}", "a".repeat(4096))),
+            PathBuf::from(of_length(4097)),
         ] {
             assert_eq!(DownloadPath::new(bad), Err(InvalidValue::DownloadFolder));
         }
-        let nul = PathBuf::from(std::ffi::OsStr::from_bytes(b"/a\0b"));
+        let nul = format!("{root}a\0b");
         assert_eq!(DownloadPath::new(nul), Err(InvalidValue::DownloadFolder));
     }
 

@@ -1,13 +1,12 @@
 //! The store: opening it (recovering from damage), the connection's settings, and every read and
 //! write of local state.
 
-use std::ffi::OsStr;
 use std::fmt;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use asya_connect_fs::FileId;
 use asya_connect_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
 use asya_connect_sources::ItemPath;
 use rusqlite::config::DbConfig;
@@ -18,7 +17,8 @@ use rusqlite::{
 use uuid::Uuid;
 
 use crate::error::{Damage, StateError};
-use crate::file::{Lock, Place, default_path};
+use crate::file::{Checked, Lock, Place, default_path};
+use crate::path_bytes;
 use crate::schema::{self, MIGRATIONS, MigrateError, SCHEMA_VERSION};
 use crate::values::{
     Approval, Bell, ConnectionKey, CredentialService, CredentialTarget, CredentialUse, CursorShape,
@@ -47,6 +47,9 @@ const RECENT_LIMIT: i64 = MAX_RECENT as i64;
 
 /// The largest the write-ahead log is left after a checkpoint, in bytes.
 const JOURNAL_SIZE_LIMIT: i64 = 4 * 1024 * 1024;
+
+/// How often a damaged database that changes while it is about to be moved aside is judged again.
+const RECOVERY_TRIES: usize = 3;
 
 /// How the database keeps its writes safe until they are in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,15 +119,19 @@ impl fmt::Debug for Store {
     }
 }
 
-/// Opening flags: read and write an existing file only (it was made by `Place::check_files`,
-/// mode 0600), refuse a symbolic link anywhere in the path, extended result codes. One handle's
-/// connection is used under the handle's mutex, so SQLite's own per-connection mutex is not
-/// needed.
+/// Opening flags: read and write an existing file only (it was made by `Place::check_files`, for
+/// the user alone), refuse a symbolic link anywhere in the path, extended result codes. One
+/// handle's connection is used under the handle's mutex, so SQLite's own per-connection mutex is
+/// not needed.
+///
+/// **`SQLITE_OPEN_NOFOLLOW` does nothing on Windows**: SQLite refuses when its `xFullPathname`
+/// reports a link, which only the one for Unix does. There, and for a change between our check
+/// and SQLite's open everywhere, [`connect`] looks again (`Place::still_the_same`).
 ///
 /// URI file names: the bundled SQLite is compiled with `SQLITE_USE_URI`, so a name starting
 /// with `file:` would be read as a URI with options (`?vfs=`, `?mode=`, `?immutable=`). The name
-/// given here is always a resolved absolute path, which starts with `/` and is never read as
-/// one, so the setting is harmless here.
+/// given here is always a resolved absolute path, which starts with `/`, or with `\\?\` on
+/// Windows, and is never read as one, so the setting is harmless here.
 fn open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -182,6 +189,9 @@ const LIMITS: [(Limit, i32); 11] = [
 /// - Foreign keys on (the tree's expanded rows belong to its source's row), and deleted rows
 ///   overwritten with zeros (`secure_delete`), so a forgotten source's paths do not stay in the
 ///   file's free pages.
+/// - `fullfsync` and `checkpoint_fullfsync` on: on macOS `fsync` hands the data to the drive and
+///   does not wait until the drive has written it, so SQLite must ask for `F_FULLFSYNC`, or a
+///   withdrawn approval could come back after a power cut. On other systems they do nothing.
 pub(crate) fn configure(conn: &mut Connection) -> Result<(), StateError> {
     let mut since: Option<Instant> = None;
     conn.busy_handler(Some(move |count: i32| {
@@ -249,7 +259,12 @@ pub(crate) fn configure(conn: &mut Connection) -> Result<(), StateError> {
     if !disable_load_extension(conn) {
         return Err(StateError::Refused("no extension loading"));
     }
-    for (pragma, value) in [("secure_delete", 1), ("cell_size_check", 1)] {
+    for (pragma, value) in [
+        ("secure_delete", 1),
+        ("cell_size_check", 1),
+        ("fullfsync", 1),
+        ("checkpoint_fullfsync", 1),
+    ] {
         conn.pragma_update(None, pragma, value)?;
         let now: i64 = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
         if now != value {
@@ -337,17 +352,20 @@ fn synchronous(journal: Journal, durability: Durability) -> &'static str {
 ///
 /// When it fails, the connection is closed without a checkpoint, so a damaged database is moved
 /// aside as it was found: SQLite would otherwise copy its write-ahead log into it on closing.
-fn connect(file: &Path, network: bool) -> Result<(Connection, Journal), MigrateError> {
-    let mut conn = Connection::open_with_flags(file, open_flags())?;
-    let prepared = configure(&mut conn)
-        .map_err(|error| match error {
-            // Some settings read the file's header (`synchronous` reads the schema).
-            StateError::Database(error) => MigrateError::from(error),
-            other => MigrateError::Failed(other),
-        })
-        .and_then(|()| schema::quick_check(&conn))
-        .and_then(|()| schema::migrate(&mut conn, MIGRATIONS))
-        .and_then(|()| Ok(set_journal(&conn, network)?));
+///
+/// `checked` is the file [`Place::check_files`] found. SQLite opens the database by its path at
+/// once, and its own files when it first reads; so the names are looked at again before anything is
+/// read, and once more at the end.
+fn connect(
+    place: &Place,
+    checked: FileId,
+    network: bool,
+) -> Result<(Connection, Journal), MigrateError> {
+    let mut conn = Connection::open_with_flags(place.file(), open_flags())?;
+    let same = || place.still_the_same(checked).map_err(MigrateError::Failed);
+    let prepared = same()
+        .and_then(|()| prepare(&mut conn, network))
+        .and_then(|journal| same().map(|()| journal));
     match prepared {
         Ok(journal) => Ok((conn, journal)),
         Err(error) => {
@@ -358,11 +376,25 @@ fn connect(file: &Path, network: bool) -> Result<(Connection, Journal), MigrateE
     }
 }
 
+/// The settings, the checks and the migrations of a database just opened.
+fn prepare(conn: &mut Connection, network: bool) -> Result<Journal, MigrateError> {
+    configure(conn)
+        .map_err(|error| match error {
+            // Some settings read the file's header (`synchronous` reads the schema).
+            StateError::Database(error) => MigrateError::from(error),
+            other => MigrateError::Failed(other),
+        })
+        .and_then(|()| schema::quick_check(conn))
+        .and_then(|()| schema::migrate(conn, MIGRATIONS))
+        .and_then(|()| Ok(set_journal(conn, network)?))
+}
+
 impl Store {
-    /// Opens the store at `path`, making it (and its folder, mode 0700) if it is missing.
+    /// Opens the store at `path`, making it (and its folder, the user's alone) if it is missing.
     ///
-    /// The folder and every folder above it must belong to the user or to root and be writable
-    /// by no one else ([`StateError::UnsafeFolder`]). A database that is damaged (not a regular
+    /// The folder must belong to the user, and every folder above it to the user or to the system,
+    /// and no one else may change them ([`StateError::UnsafeFolder`]; a folder others can only read
+    /// is made private). A database that is damaged (not a regular
     /// file, another user's, hard linked, not a database, corrupt, or another program's) is moved
     /// aside to `<name>.damaged-<seconds>` and a fresh one is made: what it held is lost, so
     /// approvals are asked again, never granted ([`Opened::recovery`]). That happens only when no
@@ -376,13 +408,13 @@ impl Store {
     pub fn open(path: &Path) -> Result<Opened, StateError> {
         let place = Place::prepare(path)?;
         let network = place.is_network()?;
-        let lock = place.lock()?;
+        let mut lock = place.lock()?;
         let mut recovery: Option<Recovery> = None;
+        let mut tries = 0;
         loop {
-            let checked = place.check_files()?;
-            let damage = match checked {
-                Some(damage) => damage,
-                None => match connect(&place.file(), network) {
+            let damage = match place.check_files()? {
+                Checked::Damaged(damage) => damage,
+                Checked::Good(file) => match connect(&place, file, network) {
                     Ok((conn, journal)) => {
                         return Ok(Opened {
                             store: Self {
@@ -411,13 +443,25 @@ impl Store {
             }
             // No connection of this handle is open, and no other handle of this process exists;
             // with the lock exclusive, no other process has the file open either.
-            if !lock.try_exclusive()? {
+            let judged = place.database()?;
+            let (held, alone) = place.try_exclusive(lock)?;
+            lock = held;
+            tries += 1;
+            // Between the two locks another process may have moved the damaged one aside and made a
+            // fresh one, which holds its approvals by now: what is there is judged again, then.
+            // One that changes every time is in use.
+            let changed = place.database()? != judged;
+            if changed && tries < RECOVERY_TRIES {
+                lock = place.share(lock)?;
+                continue;
+            }
+            if changed || !alone {
                 tracing::warn!(%damage, "local state is damaged but in use by another Asya \
                                          Connect: left as it is");
                 return Err(StateError::DamagedInUse(damage));
             }
             let moved = place.move_aside();
-            lock.release_exclusive()?;
+            lock = place.share(lock)?;
             let moved_to = moved?;
             match &moved_to {
                 Some(copy) => {
@@ -821,10 +865,9 @@ impl Store {
                 None => (None, None),
                 Some(DownloadFolder::Downloads) => (Some("downloads"), None),
                 Some(DownloadFolder::AskEveryTime) => (Some("ask"), None),
-                Some(DownloadFolder::Folder(path)) => (
-                    Some("folder"),
-                    Some(path.as_path().as_os_str().as_bytes().to_vec()),
-                ),
+                Some(DownloadFolder::Folder(path)) => {
+                    (Some("folder"), path_bytes::encode(path.as_path()))
+                }
             };
             tx.execute(
                 "INSERT OR REPLACE INTO overrides
@@ -1248,8 +1291,7 @@ fn download_from(to: Option<&str>, folder: Option<Vec<u8>>) -> Option<DownloadFo
         "downloads" => Some(DownloadFolder::Downloads),
         "ask" => Some(DownloadFolder::AskEveryTime),
         "folder" => {
-            let bytes = folder?;
-            let path = PathBuf::from(OsStr::from_bytes(&bytes));
+            let path = path_bytes::decode(folder?)?;
             DownloadPath::new(path).ok().map(DownloadFolder::Folder)
         }
         _ => None,

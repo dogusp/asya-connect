@@ -10,9 +10,27 @@
 )]
 #![allow(dead_code, reason = "each test binary uses the helpers it needs")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
+
+/// Where a full path begins on this system.
+pub(crate) const ROOT: &str = if cfg!(windows) { "C:\\" } else { "/" };
+
+/// A private folder for one test, under `TMPDIR`.
+pub(crate) fn folder() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("asya-connect-state-")
+        .tempdir()
+        .unwrap()
+}
+
+/// The path with something after its last name.
+pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
 
 /// The child's role; absent in the parent.
 pub(crate) const ROLE: &str = "ASYA_CONNECT_STATE_CHILD_ROLE";

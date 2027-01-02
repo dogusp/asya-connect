@@ -1,37 +1,38 @@
 //! The store's folder and files on disk: where they are, the checks made before SQLite opens
-//! anything, and moving a damaged database aside.
+//! anything, and moving a damaged database aside. The same on every system; how each one opens,
+//! checks, locks and renames is `asya-connect-fs`.
 //!
-//! The folder is made mode 0700, resolved once (`realpath`), checked like OpenSSH's
-//! `StrictModes` (it and every folder above it belong to the user or to root and no one else can
-//! write to them), and opened; the checks of its files are made through that descriptor
-//! (`fstatat`, `openat` with `O_NOFOLLOW`). SQLite then opens the database by the resolved path
-//! with `SQLITE_OPEN_NOFOLLOW`, which refuses a symbolic link anywhere in it, and opens every
-//! file of its own with `O_NOFOLLOW`; since no other user can write to the folder or any folder
-//! above it, nothing can be swapped in between the check and the open.
+//! The folder is Asya Connect's own and becomes the user's alone. One that others could write to
+//! is refused all the same, and not only narrowed: what is in it may be theirs, an approval they
+//! planted for instance. The checks of its files are made in the folder that was opened, by single
+//! names.
 //!
-//! The database file is made by us, mode 0600, before SQLite opens it, so SQLite never creates
-//! it with its default 0644; SQLite gives its `-wal`, `-shm` and `-journal` files the mode and
-//! owner of the database file.
+//! SQLite then opens the database by the folder's path without links, and its own files beside it.
+//! On Linux and macOS it refuses a symbolic link on that path itself (`SQLITE_OPEN_NOFOLLOW`, and
+//! `O_NOFOLLOW` for its own files). **On Windows that flag does nothing**: SQLite learns of links
+//! from its Unix code only, and opens what a link points to. What holds on every system is the
+//! folder, in which no other user can put anything, and a second look
+//! ([`Place::still_the_same`]): after SQLite has opened the file, the names must still be what they
+//! were before.
+//!
+//! The database file is made by us, for the user alone, before SQLite opens it, so SQLite never
+//! creates it with the rights it would give. SQLite's `-wal`, `-shm` and `-journal` files get the
+//! mode and owner of the database file on Linux and macOS, and the rights of the folder on Windows.
 
-use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File};
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
-use rustix::io::Errno;
+use asya_connect_fs::{
+    Entry, EntryKind, FileId, FileName, Folder, Folders, FsError, LockFile, Privacy, Synced,
+    UnsafeWhy,
+};
 
 use crate::error::{Damage, IoStep, StateError};
 
-/// Asya Connect's folder in the state directory.
-const APP_DIR: &str = "asya-connect";
-/// The database's name in it.
+/// The database's name in Asya Connect's folder for local state.
 const FILE_NAME: &str = "state.sqlite";
 /// SQLite's own files beside a database: the write-ahead log, its shared-memory index, and the
 /// rollback journal (used on network file systems instead of the log).
@@ -41,44 +42,63 @@ pub(crate) const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const DAMAGED_INFIX: &str = ".damaged-";
 /// The lock file beside the database: `<name>.lock`.
 const LOCK_SUFFIX: &str = ".lock";
+/// The largest page SQLite has, so the largest database of one page.
+const MAX_PAGE: u64 = 65_536;
+/// How often the lock file is opened again when it is removed or replaced just as it is locked.
+const LOCK_TRIES: usize = 3;
+/// How long a handle sleeps between tries for the store's lock.
+const LOCK_POLL: Duration = Duration::from_millis(10);
 /// How many damaged copies are kept, newest first; older ones are removed when a newer one is
 /// made. Local state is not precious (losing it asks approvals again, never grants them), and a
 /// disk that damages it again and again must not fill the folder.
 pub const MAX_DAMAGED_COPIES: usize = 3;
 
-/// The local state's file for this user, from the environment: `$XDG_STATE_HOME/asya-connect/
-/// state.sqlite`, else `$HOME/.local/state/asya-connect/state.sqlite` (ARCHITECTURE section 3). `None`
-/// when neither names a full path.
+/// The local state's file for this user (ARCHITECTURE section 3): `state.sqlite` in
+/// `$XDG_STATE_HOME/asya-connect`, else `~/.local/state/asya-connect`, on Linux; in the same
+/// places' counterparts on Windows and macOS ([`Folders::state`]). `None` when the user has no home
+/// folder.
 pub fn default_path() -> Option<PathBuf> {
-    default_path_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+    Folders::of_user().map(|folders| path_in(&folders))
 }
 
-/// [`default_path`] from given values. Per the XDG Base Directory specification, an
-/// `XDG_STATE_HOME` that is empty or not absolute is ignored and `$HOME/.local/state` is used.
-pub fn default_path_from(
-    xdg_state_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
-    let absolute =
-        |value: Option<OsString>| value.map(PathBuf::from).filter(|path| path.is_absolute());
-    let state = absolute(xdg_state_home)
-        .or_else(|| absolute(home).map(|home| home.join(".local/state")))?;
-    Some(state.join(APP_DIR).join(FILE_NAME))
+fn path_in(folders: &Folders) -> PathBuf {
+    folders.state.join(FILE_NAME)
+}
+
+/// What a failed step with one of the files means.
+fn failed(step: IoStep) -> impl FnOnce(FsError) -> StateError {
+    move |error| StateError::io(step)(error.into())
+}
+
+/// Why the folder was not opened.
+fn not_opened(step: IoStep) -> impl FnOnce(FsError) -> StateError {
+    move |error| match error {
+        FsError::Unsafe(found) => StateError::UnsafeFolder(found),
+        FsError::NoRights => StateError::NoPrivateDisk,
+        error => failed(step)(error),
+    }
+}
+
+/// `base` with a suffix.
+fn sibling(base: &FileName, suffix: &str, step: IoStep) -> Result<FileName, StateError> {
+    base.with("", suffix)
+        .map_err(|problem| failed(step)(problem.into()))
 }
 
 /// The store's folder, open and checked, and its database's name in it.
 #[derive(Debug)]
 pub(crate) struct Place {
-    dir: OwnedFd,
-    /// The folder, resolved.
-    dir_path: PathBuf,
+    folder: Folder,
     /// The database's name.
-    name: OsString,
+    name: FileName,
+    /// The names of SQLite's own files, in the order of [`SIDECARS`].
+    sidecars: [FileName; SIDECARS.len()],
+    lock_name: FileName,
 }
 
 impl Place {
-    /// Makes the folder of `path` if it is missing (mode 0700), resolves it, checks it and the
-    /// folders above it, takes group and other permissions off it, and opens it.
+    /// Makes the folder of `path` if it is missing, follows the links in its path once, checks it
+    /// and the folders above it, takes the rights of others off it, and opens it.
     pub(crate) fn prepare(path: &Path) -> Result<Self, StateError> {
         let invalid = |what: &str| {
             StateError::io(IoStep::CheckFolder)(io::Error::new(io::ErrorKind::InvalidInput, what))
@@ -88,218 +108,192 @@ impl Place {
         }
         let name = path
             .file_name()
-            .ok_or_else(|| invalid("the local state path does not name a file"))?
-            .to_owned();
+            .ok_or_else(|| invalid("the local state path does not name a file"))?;
+        let name =
+            FileName::new(name).map_err(|problem| failed(IoStep::CheckFolder)(problem.into()))?;
         let parent = path
             .parent()
             .ok_or_else(|| invalid("the local state path has no folder"))?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(StateError::io(IoStep::CreateFolder))?;
-        let dir_path = fs::canonicalize(parent).map_err(StateError::io(IoStep::CheckFolder))?;
-        check_ancestors(&dir_path, home().as_deref())?;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let dir = rustix::fs::open(&dir_path, flags, Mode::empty())
-            .map_err(|e| StateError::io(IoStep::CheckFolder)(e.into()))?;
-        let stat =
-            rustix::fs::fstat(&dir).map_err(|e| StateError::io(IoStep::CheckFolder)(e.into()))?;
-        check_folder(&stat)?;
-        let mode = stat.st_mode & 0o7777;
-        if stat.st_uid == my_uid() && mode & 0o077 != 0 {
-            rustix::fs::fchmod(&dir, Mode::from_raw_mode(mode & 0o700))
-                .map_err(|e| StateError::io(IoStep::CheckFolder)(e.into()))?;
-        }
+        // Refused first if others can write to it, and only then made narrower, where others can
+        // read it.
+        drop(Folder::create(parent, Privacy::Private).map_err(not_opened(IoStep::CreateFolder))?);
+        let folder = Folder::claim(parent).map_err(not_opened(IoStep::CheckFolder))?;
+        let beside = |suffix| sibling(&name, suffix, IoStep::CheckFolder);
+        let [log, index, journal] = SIDECARS;
         Ok(Self {
-            dir,
-            dir_path,
+            sidecars: [beside(log)?, beside(index)?, beside(journal)?],
+            lock_name: beside(LOCK_SUFFIX)?,
+            folder,
             name,
         })
     }
 
     /// The database's path, resolved, which SQLite opens.
     pub(crate) fn file(&self) -> PathBuf {
-        self.dir_path.join(&self.name)
+        self.folder.path().join(&self.name)
     }
 
-    fn sibling(&self, base: &OsStr, suffix: &str) -> OsString {
-        let mut out = base.to_owned();
-        out.push(suffix);
-        out
+    /// The database and SQLite's files.
+    fn set(&self) -> impl Iterator<Item = &FileName> {
+        std::iter::once(&self.name).chain(&self.sidecars)
     }
 
     /// Checks the database file and SQLite's files beside it before SQLite opens them, and makes
-    /// the database file (mode 0600) when it is missing. Returns the damage found, if any:
-    /// something other than a regular file at one of the names, a file of another user, or one
-    /// with other names (hard links). A file of ours with another mode is set to 0600; one the
-    /// user still cannot read and write is [`StateError::Unreadable`].
+    /// the database file, for the user alone, when it is missing. Returns what it found.
     ///
-    /// **No existing file is opened here.** Closing any descriptor of a file drops every POSIX
-    /// lock the process holds on it, SQLite's included (SQLite's "How To Corrupt An SQLite
-    /// Database File", 2.2). Existing files are checked by name in the checked folder
-    /// (`statat`, `accessat`, `chmodat`, none following a link); the only descriptor opened
-    /// and closed is that of a file made here. Closing it cannot drop another connection's
-    /// lock: called only with this place's [`Lock`] held, and the process holds at most one
-    /// lock, so one handle, per store ([`Place::lock`]); no other SQLite connection of this
-    /// process has the file open. Another process's locks are its own and are not touched.
-    pub(crate) fn check_files(&self) -> Result<Option<Damage>, StateError> {
-        for suffix in SIDECARS {
-            let name = self.sibling(&self.name, suffix);
-            if let Inspected::Damaged(damage) = self.inspect(&name)? {
-                return Ok(Some(damage));
+    /// **On Linux and macOS no existing file is opened here.** Closing any descriptor of a file
+    /// drops every POSIX lock the process holds on it, SQLite's included (SQLite's "How To Corrupt
+    /// An SQLite Database File", 2.2). Existing files are checked by name ([`Folder::secure`]);
+    /// the only file opened and closed is one made here. Closing it cannot drop another
+    /// connection's lock: called only with this place's [`Lock`] held, and the process holds at
+    /// most one lock, so one handle, per store ([`Place::lock`]); no other SQLite connection of
+    /// this process has the file open. Another process's locks are its own and are not touched.
+    pub(crate) fn check_files(&self) -> Result<Checked, StateError> {
+        for name in &self.sidecars {
+            if let Inspected::Damaged(damage) = self.inspect(name)? {
+                return Ok(Checked::Damaged(damage));
             }
         }
         match self.inspect(&self.name)? {
-            Inspected::Damaged(damage) => return Ok(Some(damage)),
-            Inspected::Mine => return Ok(None),
+            Inspected::Damaged(damage) => return Ok(Checked::Damaged(damage)),
+            Inspected::Mine => return self.checked(),
             Inspected::Missing => {}
         }
-        let flags = OFlags::RDWR
-            | OFlags::CREATE
-            | OFlags::EXCL
-            | OFlags::NOFOLLOW
-            | OFlags::NOCTTY
-            | OFlags::CLOEXEC;
-        let fd = match rustix::fs::openat(&self.dir, &self.name, flags, Mode::from_raw_mode(0o600))
-        {
-            Ok(fd) => fd,
-            // Made meanwhile by another Asya Connect: checked as any existing file.
-            Err(Errno::EXIST) => {
-                return match self.inspect(&self.name)? {
-                    Inspected::Damaged(damage) => Ok(Some(damage)),
-                    _ => Ok(None),
-                };
+        match self.folder.create_file(&self.name) {
+            Ok(file) => {
+                file.sync().map_err(failed(IoStep::OpenFile))?;
+                drop(file);
+                self.sync()?;
             }
-            Err(errno) => return Err(StateError::io(IoStep::OpenFile)(errno.into())),
-        };
-        // The umask may have taken more than group and other away.
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o600))
-            .map_err(|e| StateError::io(IoStep::OpenFile)(e.into()))?;
-        File::from(fd)
-            .sync_all()
-            .map_err(StateError::io(IoStep::OpenFile))?;
-        self.sync()?;
-        Ok(None)
+            // Made meanwhile by another Asya Connect: checked as any existing file.
+            Err(FsError::AlreadyExists) => {
+                if let Inspected::Damaged(damage) = self.inspect(&self.name)? {
+                    return Ok(Checked::Damaged(damage));
+                }
+            }
+            Err(error) => return Err(failed(IoStep::OpenFile)(error)),
+        }
+        self.checked()
     }
 
-    /// What is at `name`, not following a link: missing, a regular file of the user's with no
-    /// other name that the user can read and write (its mode set to 0600 if it was anything
-    /// else), or damaged. A file of the user's that the user still cannot read or write (an
-    /// immutable file, a security module's refusal) is [`StateError::Unreadable`], not damage:
-    /// moving it aside would not make the next one readable, and every start would push a real
-    /// copy out.
-    fn inspect(&self, name: &OsStr) -> Result<Inspected, StateError> {
-        let failed = |errno: Errno| StateError::io(IoStep::OpenFile)(errno.into());
-        let stat = match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => return Ok(Inspected::Missing),
-            Err(errno) => return Err(failed(errno)),
-        };
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Ok(Inspected::Damaged(Damage::NotARegularFile));
-        }
-        if stat.st_uid != my_uid() {
-            return Ok(Inspected::Damaged(Damage::OtherOwner));
-        }
-        if stat.st_nlink != 1 {
-            return Ok(Inspected::Damaged(Damage::HardLinked));
-        }
-        if stat.st_mode & 0o7777 != 0o600 {
-            // A regular file, just checked without following a link, in a folder only the user
-            // can write to: `chmodat` (which would follow a link) changes this file.
-            rustix::fs::chmodat(
-                &self.dir,
-                name,
-                Mode::from_raw_mode(0o600),
-                AtFlags::empty(),
-            )
-            .map_err(failed)?;
-        }
-        let access = rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK;
-        access_verdict(rustix::fs::accessat(
-            &self.dir,
-            name,
-            access,
-            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-        ))
+    fn checked(&self) -> Result<Checked, StateError> {
+        let found = self
+            .folder
+            .look(&self.name)
+            .map_err(failed(IoStep::OpenFile))?;
+        Ok(match found {
+            Some(entry) => Checked::Good(entry.signature.id()),
+            None => return Err(changed()),
+        })
     }
 
-    /// Opens the store's lock file, `<name>.lock` (made 0600 if missing), and takes a shared
-    /// `flock` on it, waiting at most [`crate::BUSY_TIMEOUT`] for a handle that holds it
-    /// exclusively. Every handle holds it for its whole life, so a handle that finds the
-    /// database damaged can tell whether anyone else has it open ([`Lock::try_exclusive`]).
+    /// What is at `name`, not following a link: missing, an ordinary file of the user's with no
+    /// other name that the user can read and write (made the user's alone if it was not), or
+    /// damaged. A file of the user's that the user still cannot read or write (an immutable file, a
+    /// security module's refusal) is [`StateError::Unreadable`], not damage: moving it aside would
+    /// not make the next one readable, and every start would push a real copy out.
+    fn inspect(&self, name: &FileName) -> Result<Inspected, StateError> {
+        verdict(self.folder.secure(name))
+    }
+
+    /// Sees, after SQLite has opened the database, that what it opened is what
+    /// [`Place::check_files`] found: the same file at the same name, with no second name, and
+    /// SQLite's own files missing or ordinary files. An error otherwise, before anything of it is
+    /// used.
     ///
-    /// `flock`, not POSIX locks: a POSIX lock belongs to the process and would be dropped when
-    /// any descriptor of the file is closed; a `flock` belongs to its own open file.
+    /// No other user can change anything in the folder, so this is about a program of the user's
+    /// own that does so at that moment. It opens no file on Linux and macOS ([`Folder::look`]).
+    pub(crate) fn still_the_same(&self, id: FileId) -> Result<(), StateError> {
+        let look = |name| self.folder.look(name).map_err(failed(IoStep::OpenFile));
+        let same = look(&self.name)?.is_some_and(|entry| {
+            entry.kind == EntryKind::File && entry.signature.id() == id && entry.links <= 1
+        });
+        if !same {
+            return Err(changed());
+        }
+        for name in &self.sidecars {
+            if look(name)?.is_some_and(|entry| entry.kind != EntryKind::File) {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the store's lock file, `<name>.lock` (made for the user alone if missing), and takes
+    /// it shared, waiting at most [`crate::BUSY_TIMEOUT`] for a handle that holds it exclusively.
+    /// Every handle holds it for its whole life, so a handle that finds the database damaged can
+    /// tell whether anyone else has it open ([`Place::try_exclusive`]).
     ///
-    /// **One handle per store in a process**: a second lock on the same lock file (by its device
-    /// and inode, so another spelling of the path counts too) is refused with
-    /// [`StateError::AlreadyOpen`], before a second descriptor of the lock file is opened. On
-    /// NFS (and SMB) Linux carries a `flock` as a POSIX lock on the whole file (`flock(2)`, "NFS
-    /// details"), which belongs to the process: there, a second handle's lock would be the same
-    /// lock as the first's, and closing its descriptor would drop the first's too. Keeping one
-    /// descriptor per process keeps the lock's meaning, "this process has the store open", on
-    /// every file system.
+    /// **One handle per store in a process**: a second lock on the same lock file, by another
+    /// spelling of the path too, is [`StateError::AlreadyOpen`], without a second descriptor of it
+    /// ever existing ([`FsError::HeldHere`]; on NFS closing one would drop the first one's lock).
+    ///
+    /// A lock on a file that no longer has the name keeps nobody out. When the file was removed or
+    /// replaced, it is opened again, [`LOCK_TRIES`] times at most.
     pub(crate) fn lock(&self) -> Result<Lock, StateError> {
-        let mut open = OPEN_STORES.lock().unwrap_or_else(PoisonError::into_inner);
-        let name = self.sibling(&self.name, LOCK_SUFFIX);
-        match rustix::fs::statat(&self.dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) if open.contains(&file_key(&stat)) => return Err(StateError::AlreadyOpen),
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(errno) => return Err(StateError::io(IoStep::Lock)(errno.into())),
-        }
-        let flags = OFlags::RDWR
-            | OFlags::CREATE
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::NOCTTY
-            | OFlags::CLOEXEC;
-        let failed = |errno: Errno| StateError::io(IoStep::Lock)(errno.into());
-        let fd = rustix::fs::openat(&self.dir, &name, flags, Mode::from_raw_mode(0o600)).map_err(
-            |errno| match errno {
-                Errno::LOOP => StateError::io(IoStep::Lock)(not_ours("the lock file is a link")),
-                errno => failed(errno),
-            },
-        )?;
-        let stat = rustix::fs::fstat(&fd).map_err(failed)?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-            || stat.st_uid != my_uid()
-            || stat.st_nlink != 1
-        {
-            return Err(StateError::io(IoStep::Lock)(not_ours(
-                "the lock file is not a regular file of the user's alone",
-            )));
-        }
-        // Made meanwhile by someone else is impossible within this process (the registry is
-        // held); another process's file at the name is checked like any.
-        let key = file_key(&stat);
-        if open.contains(&key) {
-            return Err(StateError::AlreadyOpen);
-        }
-        if stat.st_mode & 0o7777 != 0o600 {
-            rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(failed)?;
-        }
-        let file = File::from(fd);
-        take_shared(&file)?;
-        open.insert(key);
-        let lock = Lock {
-            file: Some(file),
-            key,
-        };
-        Ok(lock)
+        self.lock_steps(&mut || {})
     }
 
-    /// Whether the folder is on a network or FUSE file system, where SQLite's write-ahead log
-    /// cannot work: its index is shared memory, which other computers sharing the folder do not
-    /// see (SQLite's documentation, "WAL mode does not work over a network filesystem").
+    /// `opened` is called between opening the lock file and locking it, for the tests.
+    fn lock_steps(&self, opened: &mut dyn FnMut()) -> Result<Lock, StateError> {
+        for _ in 0..LOCK_TRIES {
+            let file = match self.folder.lock(&self.lock_name) {
+                Ok(file) => file,
+                Err(FsError::HeldHere) => return Err(StateError::AlreadyOpen),
+                Err(error) => return Err(failed(IoStep::Lock)(error)),
+            };
+            opened();
+            let lock = Lock { file };
+            if lock.shared()? {
+                return Ok(lock);
+            }
+        }
+        Err(StateError::InUse)
+    }
+
+    /// Turns the shared lock into an exclusive one if no other process holds it; returns whether
+    /// it did. Either way a lock is held when this returns, shared when it failed.
+    ///
+    /// No system can turn one into the other in one step, and the lock file may have been replaced
+    /// meanwhile, so **another handle can have been at work in between**, also after `true`: what
+    /// was found under the shared lock is compared again ([`Place::database`]).
+    pub(crate) fn try_exclusive(&self, mut lock: Lock) -> Result<(Lock, bool), StateError> {
+        for _ in 0..LOCK_TRIES {
+            match lock.file.try_exclusive() {
+                Ok(true) => return Ok((lock, true)),
+                Ok(false) if lock.file.held().is_some() => return Ok((lock, false)),
+                // Somebody came in between, or the file was replaced: nothing is held.
+                Ok(false) | Err(FsError::NotFound) => lock = self.share(lock)?,
+                Err(error) => return Err(failed(IoStep::Lock)(error)),
+            }
+        }
+        Ok((lock, false))
+    }
+
+    /// Turns an exclusive lock back into a shared one, or takes the shared one again.
+    pub(crate) fn share(&self, lock: Lock) -> Result<Lock, StateError> {
+        if lock.shared()? {
+            return Ok(lock);
+        }
+        // Closed first: this process can have a lock file open only once.
+        drop(lock);
+        self.lock()
+    }
+
+    /// What is at the database's name now, to tell whether it is still what was judged.
+    pub(crate) fn database(&self) -> Result<Option<Entry>, StateError> {
+        self.folder
+            .look(&self.name)
+            .map_err(failed(IoStep::OpenFile))
+    }
+
+    /// Whether the folder is on a network or FUSE file system, or on one the system does not name,
+    /// where SQLite's write-ahead log cannot work: its index is shared memory, which other
+    /// computers sharing the folder do not see (SQLite's documentation, "WAL mode does not work
+    /// over a network filesystem").
     pub(crate) fn is_network(&self) -> Result<bool, StateError> {
-        let stat = rustix::fs::fstatfs(&self.dir)
-            .map_err(|e| StateError::io(IoStep::CheckFolder)(e.into()))?;
-        // `f_type` is a signed word on some architectures; every magic number fits 32 bits.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let magic = stat.f_type as u32;
-        Ok(is_network_magic(magic))
+        let volume = self.folder.volume().map_err(failed(IoStep::CheckFolder))?;
+        Ok(!volume.kind.is_local())
     }
 
     /// Moves the database and SQLite's files beside it aside, to `<name>.damaged-<seconds>`
@@ -314,17 +308,10 @@ impl Place {
     /// exclusively, so no other process has it open either (and this process has one handle).
     pub(crate) fn move_aside(&self) -> Result<Option<PathBuf>, StateError> {
         if self.holds_no_data()? {
-            let mut names = vec![self.name.clone()];
-            names.extend(
-                SIDECARS
-                    .iter()
-                    .map(|suffix| self.sibling(&self.name, suffix)),
-            );
-            for name in names {
-                match rustix::fs::unlinkat(&self.dir, &name, AtFlags::empty()) {
-                    Ok(()) | Err(Errno::NOENT) => {}
-                    Err(errno) => return Err(StateError::io(IoStep::MoveAside)(errno.into())),
-                }
+            for name in self.set() {
+                self.folder
+                    .remove_file(name)
+                    .map_err(failed(IoStep::MoveAside))?;
             }
             self.sync()?;
             return Ok(None);
@@ -360,10 +347,10 @@ impl Place {
             .into_iter()
             .flat_map(|first| first..first.saturating_add(1000))
         {
-            let base = self.damaged_name(seconds, attempt);
+            let base = self.damaged_name(seconds, attempt)?;
             let mut free = !self.exists(&base)?;
             for suffix in SIDECARS {
-                free = free && !self.exists(&self.sibling(&base, suffix))?;
+                free = free && !self.exists(&sibling(&base, suffix, IoStep::MoveAside)?)?;
             }
             if free {
                 chosen = Some(base);
@@ -377,15 +364,12 @@ impl Place {
             ))
         })?;
         self.rename_aside(&self.name, &base)?;
-        for suffix in SIDECARS {
-            self.rename_aside(
-                &self.sibling(&self.name, suffix),
-                &self.sibling(&base, suffix),
-            )?;
+        for (name, suffix) in self.sidecars.iter().zip(SIDECARS) {
+            self.rename_aside(name, &sibling(&base, suffix, IoStep::MoveAside)?)?;
         }
         self.sync()?;
         self.prune(&base)?;
-        Ok(self.dir_path.join(base))
+        Ok(self.folder.path().join(base))
     }
 
     /// Whether the database and its SQLite files certainly hold nothing: the database missing,
@@ -394,91 +378,62 @@ impl Place {
     /// missing or empty regular files; the shared-memory index missing or a regular file (it is
     /// rebuilt from the log). A link, a folder or anything else is kept, whatever it holds.
     fn holds_no_data(&self) -> Result<bool, StateError> {
-        let size = |name: &OsStr| -> Result<Option<(FileType, u64)>, StateError> {
-            match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(stat) => Ok(Some((
-                    FileType::from_raw_mode(stat.st_mode),
-                    u64::try_from(stat.st_size).unwrap_or(u64::MAX),
-                ))),
-                Err(Errno::NOENT) => Ok(None),
-                Err(errno) => Err(StateError::io(IoStep::MoveAside)(errno.into())),
-            }
+        let size = |name: &FileName| -> Result<Option<(EntryKind, u64)>, StateError> {
+            let found = self.folder.look(name).map_err(failed(IoStep::MoveAside))?;
+            Ok(found.map(|entry| (entry.kind, entry.signature.len())))
         };
-        let regular = FileType::RegularFile;
-        for suffix in ["-wal", "-journal"] {
-            match size(&self.sibling(&self.name, suffix))? {
-                None => {}
-                Some((kind, 0)) if kind == regular => {}
+        let [log, index, journal] = &self.sidecars;
+        for name in [log, journal] {
+            match size(name)? {
+                None | Some((EntryKind::File, 0)) => {}
                 Some(_) => return Ok(false),
             }
         }
-        match size(&self.sibling(&self.name, "-shm"))? {
-            None => {}
-            Some((kind, _)) if kind == regular => {}
+        match size(index)? {
+            None | Some((EntryKind::File, _)) => {}
             Some(_) => return Ok(false),
         }
         match size(&self.name)? {
-            None => Ok(true),
-            Some((kind, 0)) if kind == regular => Ok(true),
-            Some((kind, bytes)) if kind == regular && bytes <= 65_536 => self.one_empty_page(bytes),
+            None | Some((EntryKind::File, 0)) => Ok(true),
+            Some((EntryKind::File, bytes)) if bytes <= MAX_PAGE => self.one_empty_page(),
             Some(_) => Ok(false),
         }
     }
 
     /// Whether the database file is an SQLite file of exactly one page without an application
     /// id. Read only here, with the lock held exclusively, so no SQLite connection of any handle
-    /// has the file open and closing this descriptor drops no one's lock.
-    fn one_empty_page(&self, bytes: u64) -> Result<bool, StateError> {
-        let flags =
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        let failed = |errno: Errno| StateError::io(IoStep::MoveAside)(errno.into());
-        let fd = rustix::fs::openat(&self.dir, &self.name, flags, Mode::empty()).map_err(failed)?;
-        let mut header = [0_u8; 100];
-        let mut read = 0;
-        while read < header.len() {
-            let Some(rest) = header.get_mut(read..) else {
-                break;
-            };
-            match rustix::io::read(&fd, rest) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(Errno::INTR) => {}
-                Err(errno) => return Err(failed(errno)),
-            }
-        }
-        Ok(read == header.len() && is_one_empty_page(&header, bytes))
+    /// has the file open and closing it again drops no one's lock.
+    fn one_empty_page(&self) -> Result<bool, StateError> {
+        let read = self
+            .folder
+            .read(&self.name, MAX_PAGE)
+            .map_err(failed(IoStep::MoveAside))?;
+        Ok(read.is_some_and(|(bytes, _)| {
+            bytes
+                .first_chunk::<100>()
+                .is_some_and(|header| is_one_empty_page(header, bytes.len() as u64))
+        }))
     }
 
-    fn damaged_name(&self, seconds: u64, attempt: u32) -> OsString {
-        let mut name = self.sibling(&self.name, DAMAGED_INFIX);
-        if attempt == 0 {
-            name.push(seconds.to_string());
+    fn damaged_name(&self, seconds: u64, attempt: u32) -> Result<FileName, StateError> {
+        let suffix = if attempt == 0 {
+            format!("{DAMAGED_INFIX}{seconds}")
         } else {
-            name.push(format!("{seconds}-{attempt}"));
-        }
-        name
+            format!("{DAMAGED_INFIX}{seconds}-{attempt}")
+        };
+        sibling(&self.name, &suffix, IoStep::MoveAside)
     }
 
-    fn exists(&self, name: &OsStr) -> Result<bool, StateError> {
-        match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => Ok(true),
-            Err(Errno::NOENT) => Ok(false),
-            Err(errno) => Err(StateError::io(IoStep::MoveAside)(errno.into())),
-        }
+    fn exists(&self, name: &FileName) -> Result<bool, StateError> {
+        let found = self.folder.look(name).map_err(failed(IoStep::MoveAside))?;
+        Ok(found.is_some())
     }
 
     /// Renames `from` to `to` if `from` exists, never replacing `to`.
-    fn rename_aside(&self, from: &OsStr, to: &OsStr) -> Result<(), StateError> {
-        let dir = &self.dir;
-        match rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
-            // A file system without RENAME_NOREPLACE: `to` was checked free just before, and no
-            // one but the user can write to the folder.
-            Err(Errno::INVAL | Errno::NOSYS) => match rustix::fs::renameat(dir, from, dir, to) {
-                Ok(()) | Err(Errno::NOENT) => Ok(()),
-                Err(errno) => Err(StateError::io(IoStep::MoveAside)(errno.into())),
-            },
-            Err(errno) => Err(StateError::io(IoStep::MoveAside)(errno.into())),
+    fn rename_aside(&self, from: &FileName, to: &FileName) -> Result<(), StateError> {
+        match self.folder.rename_new(from, &self.folder, to) {
+            Ok(()) | Err(FsError::NotFound) => Ok(()),
+            Err(error) => Err(failed(IoStep::MoveAside)(error)),
         }
     }
 
@@ -489,37 +444,34 @@ impl Place {
         Ok(self
             .damaged_bases()?
             .into_iter()
-            .map(|(_, base)| self.dir_path.join(base))
+            .map(|(_, base)| self.folder.path().join(base))
             .collect())
     }
 
     /// The base names of the damaged copies, with the (seconds, attempt) they were named by,
     /// newest first. Only names exactly of the form [`Place::move_aside`] makes are listed.
-    fn damaged_bases(&self) -> Result<Vec<(Stamp, OsString)>, StateError> {
-        let prefix = self.sibling(&self.name, DAMAGED_INFIX);
-        let list = |e: Errno| StateError::io(IoStep::RemoveOldCopy)(e.into());
-        let mut bases: Vec<(Stamp, OsString)> = Vec::new();
-        for entry in rustix::fs::Dir::read_from(&self.dir).map_err(list)? {
-            let entry = entry.map_err(list)?;
-            let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            let Some(rest) = name.as_bytes().strip_prefix(prefix.as_bytes()) else {
-                continue;
-            };
-            let stem = SIDECARS
-                .iter()
-                .find_map(|suffix| rest.strip_suffix(suffix.as_bytes()))
-                .unwrap_or(rest);
-            let Some(order) = parse_stamp(stem) else {
-                continue;
-            };
-            let mut base = prefix.clone();
-            base.push(OsStr::from_bytes(stem));
-            if !bases.iter().any(|(_, known)| *known == base) {
-                bases.push((order, base));
-            }
-        }
-        bases.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
-        Ok(bases)
+    fn damaged_bases(&self) -> Result<Vec<(Stamp, FileName)>, StateError> {
+        let mut prefix: OsString = self.name.as_os_str().to_owned();
+        prefix.push(DAMAGED_INFIX);
+        let mut stems: Vec<(Stamp, String)> = Vec::new();
+        self.folder
+            .names(|name| {
+                if let Some(found) = stem_of(&name.to_os_string(), &prefix)
+                    && !stems.contains(&found)
+                {
+                    stems.push(found);
+                }
+                ControlFlow::Continue(())
+            })
+            .map_err(failed(IoStep::RemoveOldCopy))?;
+        stems.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+        stems
+            .into_iter()
+            .map(|(stamp, stem)| {
+                let suffix = format!("{DAMAGED_INFIX}{stem}");
+                Ok((stamp, sibling(&self.name, &suffix, IoStep::RemoveOldCopy)?))
+            })
+            .collect()
     }
 
     /// Keeps [`MAX_DAMAGED_COPIES`] copies: `kept`, the copy just made, and the newest of the
@@ -532,134 +484,106 @@ impl Place {
     /// the recovery would name a copy that is gone. The others are still ordered by their
     /// names, the only time of theirs that is ours: a file's change time moves with every
     /// rename or `chmod`, and follows the same clock anyway.
-    fn prune(&self, kept: &OsStr) -> Result<(), StateError> {
+    fn prune(&self, kept: &FileName) -> Result<(), StateError> {
+        let gone = IoStep::RemoveOldCopy;
         let bases = self.damaged_bases()?;
-        let others = bases.iter().filter(|(_, base)| base.as_os_str() != kept);
+        let others = bases.iter().filter(|(_, base)| base != kept);
         for (_, base) in others.skip(MAX_DAMAGED_COPIES.saturating_sub(1)) {
             let mut names = vec![base.clone()];
-            names.extend(SIDECARS.iter().map(|suffix| self.sibling(base, suffix)));
+            for suffix in SIDECARS {
+                names.push(sibling(base, suffix, gone)?);
+            }
             for name in names {
-                let regular = match rustix::fs::statat(&self.dir, &name, AtFlags::SYMLINK_NOFOLLOW)
-                {
-                    Ok(stat) => FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
-                    Err(Errno::NOENT) => false,
-                    Err(errno) => return Err(StateError::io(IoStep::RemoveOldCopy)(errno.into())),
-                };
-                if regular {
-                    match rustix::fs::unlinkat(&self.dir, &name, AtFlags::empty()) {
-                        Ok(()) | Err(Errno::NOENT) => {}
-                        Err(errno) => {
-                            return Err(StateError::io(IoStep::RemoveOldCopy)(errno.into()));
-                        }
-                    }
+                let found = self.folder.look(&name).map_err(failed(gone))?;
+                if found.is_some_and(|entry| entry.kind == EntryKind::File) {
+                    self.folder.remove_file(&name).map_err(failed(gone))?;
                 }
             }
         }
         self.sync()
     }
 
+    /// Asks for the folder's names to be on the disk. Where the system has no way to say so (always
+    /// on Windows) the work goes on: a power cut that undoes the renames brings the damaged
+    /// database back, which the next start finds damaged again, and never an approval that was not
+    /// in it.
     fn sync(&self) -> Result<(), StateError> {
-        rustix::fs::fsync(self.dir.as_fd())
-            .map_err(|e| StateError::io(IoStep::SyncFolder)(e.into()))
-    }
-}
-
-/// The lock files this process holds, by device and inode: one handle per store
-/// ([`Place::lock`]).
-static OPEN_STORES: Mutex<BTreeSet<FileKey>> = Mutex::new(BTreeSet::new());
-
-/// A file's device and inode.
-type FileKey = (u64, u64);
-
-fn file_key(stat: &Stat) -> FileKey {
-    // `st_dev` and `st_ino` are unsigned on Linux; the cast only names the width.
-    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-    (stat.st_dev as u64, stat.st_ino as u64)
-}
-
-/// Takes the lock file's `flock` shared, waiting at most [`crate::BUSY_TIMEOUT`] for a handle
-/// of another process that holds it exclusively (only while it moves a damaged database aside).
-fn take_shared(file: &File) -> Result<(), StateError> {
-    let deadline = std::time::Instant::now() + crate::BUSY_TIMEOUT;
-    loop {
-        match rustix::fs::flock(file, FlockOperation::NonBlockingLockShared) {
-            Ok(()) => return Ok(()),
-            Err(Errno::WOULDBLOCK | Errno::INTR) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(Errno::WOULDBLOCK | Errno::INTR) => return Err(StateError::InUse),
-            Err(errno) => return Err(StateError::io(IoStep::Lock)(errno.into())),
+        match self.folder.sync().map_err(failed(IoStep::SyncFolder))? {
+            Synced::Done | Synced::NotOffered => Ok(()),
+            Synced::Failed => Err(StateError::io(IoStep::SyncFolder)(io::Error::other(
+                "the folder could not be written to the disk",
+            ))),
         }
     }
 }
 
-/// The store's lock file, held with a shared `flock` while the handle lives ([`Place::lock`]).
+/// The store's lock file, held shared while the handle lives ([`Place::lock`]).
 #[derive(Debug)]
 pub(crate) struct Lock {
-    /// Always `Some` until dropped.
-    file: Option<File>,
-    key: FileKey,
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // The descriptor is closed before the store is let go, so a handle opened next in this
-        // process never has its lock dropped by this close (as it would be on NFS).
-        drop(self.file.take());
-        OPEN_STORES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
-    }
+    file: LockFile,
 }
 
 impl Lock {
-    fn file(&self) -> Result<&File, StateError> {
-        self.file.as_ref().ok_or_else(|| {
-            StateError::io(IoStep::Lock)(io::Error::other("the lock file was closed"))
-        })
-    }
-
-    /// Takes the lock shared again.
-    fn shared(&self) -> Result<(), StateError> {
-        take_shared(self.file()?)
-    }
-
-    /// Turns the shared lock into an exclusive one if no other process holds it; returns whether
-    /// it did. Either way the handle holds the lock again when this returns (shared when it
-    /// failed: Linux drops the old lock before it tries the new one).
-    pub(crate) fn try_exclusive(&self) -> Result<bool, StateError> {
-        match rustix::fs::flock(self.file()?, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(true),
-            Err(Errno::WOULDBLOCK) => {
-                self.shared()?;
-                Ok(false)
+    /// Takes the lock shared (also from exclusive), waiting at most [`crate::BUSY_TIMEOUT`] for a
+    /// handle of another process that holds it exclusively (only while it moves a damaged database
+    /// aside). `false` when the lock file was removed or replaced: then nothing is held, and the
+    /// file has to be opened again.
+    fn shared(&self) -> Result<bool, StateError> {
+        let deadline = Instant::now() + crate::BUSY_TIMEOUT;
+        loop {
+            match self.file.try_shared() {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(FsError::NotFound) => return Ok(false),
+                Err(error) => return Err(failed(IoStep::Lock)(error)),
             }
-            Err(errno) => Err(StateError::io(IoStep::Lock)(errno.into())),
+            if Instant::now() >= deadline {
+                return Err(StateError::InUse);
+            }
+            std::thread::sleep(LOCK_POLL);
         }
-    }
-
-    /// Turns an exclusive lock back into a shared one.
-    pub(crate) fn release_exclusive(&self) -> Result<(), StateError> {
-        self.shared()
     }
 }
 
+/// What [`Place::check_files`] found.
+#[derive(Debug)]
+pub(crate) enum Checked {
+    /// The database is an ordinary file of the user's alone; which one it is.
+    Good(FileId),
+    Damaged(Damage),
+}
+
 /// What a name in the folder holds.
+#[derive(Debug)]
 enum Inspected {
     Missing,
     Mine,
     Damaged(Damage),
 }
 
-/// The verdict of `accessat` on a file of the user's: readable and writable, or
-/// [`StateError::Unreadable`]; any other failure is an error of the step.
-fn access_verdict(result: Result<(), Errno>) -> Result<Inspected, StateError> {
-    match result {
-        Ok(()) => Ok(Inspected::Mine),
-        Err(errno @ (Errno::ACCESS | Errno::PERM)) => Err(StateError::Unreadable(errno.into())),
-        Err(errno) => Err(StateError::io(IoStep::OpenFile)(errno.into())),
+/// What [`Folder::secure`] says about a file of the set.
+fn verdict(secured: Result<bool, FsError>) -> Result<Inspected, StateError> {
+    match secured {
+        Ok(true) => Ok(Inspected::Mine),
+        Ok(false) => Ok(Inspected::Missing),
+        Err(FsError::Link | FsError::NotAFile) => Ok(Inspected::Damaged(Damage::NotARegularFile)),
+        Err(FsError::Unsafe(found)) => Ok(Inspected::Damaged(match found.why {
+            UnsafeWhy::OtherOwner => Damage::OtherOwner,
+            UnsafeWhy::SecondName => Damage::HardLinked,
+            // Others could write to it: what it says may not be the user's.
+            UnsafeWhy::OthersMayWrite | UnsafeWhy::AccessList | UnsafeWhy::NoAccessList => {
+                Damage::OpenToOthers
+            }
+        })),
+        Err(FsError::Denied(source)) => Err(StateError::Unreadable(source)),
+        Err(error) => Err(failed(IoStep::OpenFile)(error)),
     }
+}
+
+fn changed() -> StateError {
+    StateError::io(IoStep::OpenFile)(io::Error::other(
+        "another program changed it while it was being opened",
+    ))
 }
 
 /// Whether a database header (its first 100 bytes) is SQLite's, for a file of `bytes` bytes that
@@ -675,10 +599,6 @@ fn is_one_empty_page(header: &[u8; 100], bytes: u64) -> bool {
     };
     let application_id = header.get(68..72) == Some([0_u8; 4].as_slice());
     magic && page >= 512 && bytes == page && application_id
-}
-
-fn not_ours(what: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
 /// When a damaged copy was made: the seconds since 1970 and the attempt within that second.
@@ -698,114 +618,36 @@ fn parse_stamp(stem: &[u8]) -> Option<Stamp> {
     }
 }
 
-/// Whether a file system's magic number (`statfs.f_type`, from `linux/magic.h` and the file
-/// systems' own sources) is a network or FUSE file system.
-pub(crate) fn is_network_magic(magic: u32) -> bool {
-    matches!(
-        magic,
-        0x0000_6969 // NFS_SUPER_MAGIC
-            | 0x0000_517B // SMB_SUPER_MAGIC
-            | 0xFF53_4D42 // CIFS_MAGIC_NUMBER
-            | 0xFE53_4D42 // SMB2_MAGIC_NUMBER
-            | 0x6573_5546 // FUSE_SUPER_MAGIC (sshfs, rclone, gvfs…)
-            | 0x00C3_6400 // CEPH_SUPER_MAGIC
-            | 0x0102_1997 // V9FS_MAGIC (9p)
-            | 0x5346_414F // AFS_FS_MAGIC
-            | 0x6B41_4653 // AFS_SUPER_MAGIC
-            | 0x7375_7245 // CODA_SUPER_MAGIC
-            | 0x0116_1970 // GFS2_MAGIC
-            | 0x7461_636F // OCFS2_SUPER_MAGIC
-            | 0x0BD0_0BD0 // LL_SUPER_MAGIC (Lustre)
-    )
-}
-
-fn my_uid() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
-
-/// The user's home folder, resolved, if `$HOME` names one.
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .and_then(|home| fs::canonicalize(home).ok())
-}
-
-/// Checks the store's folder itself, on its open descriptor: a folder, belonging to the user
-/// (or to root), that neither its group nor others can write to.
-fn check_folder(stat: &Stat) -> Result<(), StateError> {
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return Err(StateError::io(IoStep::CheckFolder)(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            "the local state folder is not a folder",
-        )));
-    }
-    if stat.st_uid != my_uid() && stat.st_uid != 0 {
-        return Err(StateError::UnsafeFolder("belongs to another user"));
-    }
-    if stat.st_mode & 0o022 != 0 {
-        return Err(StateError::UnsafeFolder(
-            "can be written by other users or by its group",
-        ));
-    }
-    Ok(())
-}
-
-/// Checks every folder above the store's, up to the home folder when the store is inside it
-/// (else up to `/`), as OpenSSH's `StrictModes` does and as the vault does: each belongs to the
-/// user or to root, and no other user can rename the folder below it. A folder others can write
-/// to is accepted only with the sticky bit (like `/tmp`).
-fn check_ancestors(dir: &Path, home: Option<&Path>) -> Result<(), StateError> {
-    let home = home.filter(|home| dir.starts_with(home));
-    let mut current = dir.parent();
-    while let Some(folder) = current {
-        if home.is_some_and(|home| !folder.starts_with(home)) {
-            break;
-        }
-        let stat =
-            rustix::fs::stat(folder).map_err(|e| StateError::io(IoStep::CheckFolder)(e.into()))?;
-        if stat.st_uid != my_uid() && stat.st_uid != 0 {
-            return Err(StateError::UnsafeFolder(
-                "is inside a folder that belongs to another user",
-            ));
-        }
-        let sticky = stat.st_mode & 0o1000 != 0;
-        if stat.st_mode & 0o022 != 0 && !sticky {
-            return Err(StateError::UnsafeFolder(
-                "is inside a folder that other users or its group can write to",
-            ));
-        }
-        current = folder.parent();
-    }
-    Ok(())
+/// The stamp in the name of a damaged copy, or of one of SQLite's files beside it, and its text.
+fn stem_of(name: &OsStr, prefix: &OsStr) -> Option<(Stamp, String)> {
+    let rest = name
+        .as_encoded_bytes()
+        .strip_prefix(prefix.as_encoded_bytes())?;
+    let stem = SIDECARS
+        .iter()
+        .find_map(|suffix| rest.strip_suffix(suffix.as_bytes()))
+        .unwrap_or(rest);
+    let stamp = parse_stamp(stem)?;
+    Some((stamp, std::str::from_utf8(stem).ok()?.to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use asya_connect_fs::Unsafe;
+
     use super::*;
 
     #[test]
-    fn the_default_path_follows_xdg_and_ignores_relative_values() {
-        let path = default_path_from(Some("/state".into()), Some("/home/u".into()));
-        assert_eq!(
-            path,
-            Some(PathBuf::from("/state/asya-connect/state.sqlite"))
-        );
-        let path = default_path_from(Some("relative".into()), Some("/home/u".into()));
-        assert_eq!(
-            path,
-            Some(PathBuf::from(
-                "/home/u/.local/state/asya-connect/state.sqlite"
-            ))
-        );
-        let path = default_path_from(Some("".into()), Some("/home/u".into()));
-        assert_eq!(
-            path,
-            Some(PathBuf::from(
-                "/home/u/.local/state/asya-connect/state.sqlite"
-            ))
-        );
-        assert_eq!(default_path_from(None, Some("home".into())), None);
-        assert_eq!(default_path_from(None, None), None);
+    fn the_file_is_in_the_folder_for_local_state() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = Folders::below(root.path());
+        let path = path_in(&folders);
+        assert_eq!(path, folders.state.join("state.sqlite"));
+        assert!(path.starts_with(root.path()));
+        // And this user's is a full path.
+        assert!(default_path().unwrap().is_absolute());
     }
 
     #[test]
@@ -818,33 +660,143 @@ mod tests {
     }
 
     #[test]
-    fn network_file_systems_are_known_by_their_magic() {
-        for magic in [0x6969, 0xFF53_4D42, 0xFE53_4D42, 0x6573_5546, 0x00C3_6400] {
-            assert!(is_network_magic(magic), "{magic:#x}");
-        }
-        // ext4, btrfs, xfs, tmpfs, overlayfs.
-        for magic in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994, 0x794C_7630] {
-            assert!(!is_network_magic(magic), "{magic:#x}");
+    fn copies_are_known_by_their_names_only() {
+        let prefix = OsStr::new("state.sqlite.damaged-");
+        let stem = |name: &str| stem_of(OsStr::new(name), prefix);
+        assert_eq!(
+            stem("state.sqlite.damaged-17-2"),
+            Some(((17, 2), "17-2".to_owned()))
+        );
+        assert_eq!(
+            stem("state.sqlite.damaged-17-wal"),
+            Some(((17, 0), "17".to_owned()))
+        );
+        for other in [
+            "state.sqlite",
+            "state.sqlite-wal",
+            "state.sqlite.damaged-",
+            "state.sqlite.damaged-notes.txt",
+            "other.sqlite.damaged-17",
+        ] {
+            assert_eq!(stem(other), None, "{other}");
         }
     }
 
     #[test]
-    fn a_file_the_user_cannot_read_is_an_error_not_damage() {
-        assert!(matches!(access_verdict(Ok(())), Ok(Inspected::Mine)));
-        for errno in [Errno::ACCESS, Errno::PERM] {
+    fn what_is_wrong_with_a_file_is_told_apart() {
+        assert!(matches!(verdict(Ok(true)), Ok(Inspected::Mine)));
+        assert!(matches!(verdict(Ok(false)), Ok(Inspected::Missing)));
+        for error in [FsError::Link, FsError::NotAFile] {
+            assert!(matches!(
+                verdict(Err(error)),
+                Ok(Inspected::Damaged(Damage::NotARegularFile))
+            ));
+        }
+        for (why, damage) in [
+            (UnsafeWhy::OtherOwner, Damage::OtherOwner),
+            (UnsafeWhy::SecondName, Damage::HardLinked),
+            (UnsafeWhy::AccessList, Damage::OpenToOthers),
+        ] {
+            let path = PathBuf::from("state.sqlite");
+            let found = verdict(Err(FsError::Unsafe(Unsafe { path, why })));
             assert!(
-                matches!(access_verdict(Err(errno)), Err(StateError::Unreadable(_))),
-                "{errno:?}"
+                matches!(found, Ok(Inspected::Damaged(found)) if found == damage),
+                "{why:?}"
             );
         }
-        // A read-only file system, say: the step's error.
+        // A file the user may not read is an error, not damage.
+        let refused = io::Error::from(io::ErrorKind::PermissionDenied);
         assert!(matches!(
-            access_verdict(Err(Errno::ROFS)),
-            Err(StateError::Io {
-                step: IoStep::OpenFile,
-                ..
-            })
+            verdict(Err(FsError::Denied(refused))),
+            Err(StateError::Unreadable(_))
         ));
+        // A read-only disk, or a file another program holds: the step's error.
+        for error in [
+            FsError::ReadOnly(io::ErrorKind::ReadOnlyFilesystem.into()),
+            FsError::InUse(io::ErrorKind::ResourceBusy.into()),
+        ] {
+            assert!(matches!(
+                verdict(Err(error)),
+                Err(StateError::Io {
+                    step: IoStep::OpenFile,
+                    ..
+                })
+            ));
+        }
+    }
+
+    fn good(place: &Place) -> FileId {
+        match place.check_files().unwrap() {
+            Checked::Good(id) => id,
+            Checked::Damaged(damage) => panic!("{damage:?}"),
+        }
+    }
+
+    /// Nobody is kept out by a lock on a file that has lost its name.
+    #[test]
+    fn a_lock_file_removed_while_it_is_locked_is_opened_again() {
+        let root = tempfile::tempdir().unwrap();
+        let place = Place::prepare(&root.path().join("state.sqlite")).unwrap();
+        let file = root.path().join("state.sqlite.lock");
+        let mut times = 0;
+        let lock = place
+            .lock_steps(&mut || {
+                times += 1;
+                if times == 1 {
+                    fs::remove_file(&file).unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(times, 2);
+        assert!(matches!(place.lock(), Err(StateError::AlreadyOpen)));
+
+        // Removed while it is held: the next change of the lock notices and takes the new file's.
+        fs::remove_file(&file).unwrap();
+        let (lock, alone) = place.try_exclusive(lock).unwrap();
+        assert!(alone);
+        assert!(file.is_file());
+        fs::remove_file(&file).unwrap();
+        let lock = place.share(lock).unwrap();
+        assert!(file.is_file());
+        assert!(matches!(place.lock(), Err(StateError::AlreadyOpen)));
+        drop(lock);
+
+        // Removed every time: an end, and nothing stays held.
+        let refused = place.lock_steps(&mut || fs::remove_file(&file).unwrap());
+        assert!(matches!(refused, Err(StateError::InUse)));
+        place.lock().unwrap();
+    }
+
+    /// The second look finds every way in which the names can have changed since the first, on
+    /// every system; on Windows nothing else would.
+    #[test]
+    fn a_set_changed_while_sqlite_opens_it_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let place = Place::prepare(&root.path().join("state.sqlite")).unwrap();
+        let id = good(&place);
+        place.still_the_same(id).unwrap();
+        // SQLite's own files come and go.
+        let log = root.path().join("state.sqlite-wal");
+        fs::write(&log, b"").unwrap();
+        place.still_the_same(id).unwrap();
+        fs::remove_file(&log).unwrap();
+        // Something else than a file in the place of one of them.
+        fs::create_dir(&log).unwrap();
+        assert!(place.still_the_same(id).is_err());
+        fs::remove_dir(&log).unwrap();
+        place.still_the_same(id).unwrap();
+        // A second name.
+        let second = root.path().join("second");
+        fs::hard_link(place.file(), &second).unwrap();
+        assert!(place.still_the_same(id).is_err());
+        fs::remove_file(&second).unwrap();
+        place.still_the_same(id).unwrap();
+        // Another file at the name; the first one stays, so it cannot have the same number.
+        fs::rename(place.file(), &second).unwrap();
+        assert!(place.still_the_same(id).is_err());
+        fs::write(place.file(), b"").unwrap();
+        assert!(place.still_the_same(id).is_err());
+        assert_ne!(good(&place), id);
     }
 
     fn header(page: u16, application_id: [u8; 4]) -> [u8; 100] {

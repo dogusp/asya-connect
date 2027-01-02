@@ -5,6 +5,8 @@
 use std::io;
 use std::path::PathBuf;
 
+use asya_connect_fs::Unsafe;
+
 /// A key or certificate could not be read.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -93,6 +95,34 @@ pub enum KnownHostsError {
         /// What went wrong.
         #[source]
         source: io::Error,
+    },
+    /// The folder of Asya Connect's own file, or one above it, belongs to another user or can be
+    /// changed by others: they could put a file with keys of theirs in its place, and a false
+    /// server would be known. The file is neither read nor written then, and nothing is decided.
+    /// (OpenSSH's server ignores such files, `StrictModes`; its client does not look.) The message
+    /// names the folder and both ways out.
+    #[error(
+        "the known hosts are not used, as somebody else could change them: {0}; let only yourself \
+         change that folder, or keep the file in another one"
+    )]
+    UnsafeFolder(Unsafe),
+    /// The disk of Asya Connect's own file does not keep who may open a file (FAT and exFAT, on
+    /// Windows and macOS; on macOS also a disk set to ignore ownership), so everybody could change
+    /// it. It is neither read nor written.
+    #[error(
+        "the known hosts in {} are not used: that disk does not keep who may change a file; keep \
+         them on another disk", path.display()
+    )]
+    NoPrivateDisk {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The new version of Asya Connect's own file is in its place and is what is read from now on,
+    /// but the disk failed to confirm it: a power cut may bring the version before it back.
+    #[error("{} was saved, but the disk failed to confirm it", path.display())]
+    NotConfirmed {
+        /// The file.
+        path: PathBuf,
     },
     /// A host name or alias is empty, longer than 1,024 bytes, or holds whitespace, control
     /// characters or brackets.

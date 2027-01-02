@@ -19,13 +19,7 @@ use asya_connect_sources::ItemPath;
 use asya_connect_state::{
     BUSY_TIMEOUT, ConnectionKey, SCHEMA_VERSION, StateError, Store, Switch, TreeState,
 };
-
-fn folder() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("asya-connect-state-")
-        .tempdir()
-        .unwrap()
-}
+use common::folder;
 
 fn digest(n: usize) -> PowersDigest {
     let mut bytes = [0; 32];
@@ -165,8 +159,9 @@ fn threads_share_one_handle_and_a_second_open_is_refused() {
     let path = root.path().join("state.sqlite");
     let store = Arc::new(Store::open(&path).unwrap().store);
     // The same store by another spelling of its path is the same store.
-    std::os::unix::fs::symlink(root.path(), root.path().join("again")).unwrap();
-    for other in [path.clone(), root.path().join("again").join("state.sqlite")] {
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    let roundabout = root.path().join("sub").join("..").join("state.sqlite");
+    for other in [path.clone(), roundabout] {
         assert!(matches!(
             Store::open(&other).unwrap_err(),
             StateError::AlreadyOpen

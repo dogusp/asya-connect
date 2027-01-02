@@ -1,8 +1,8 @@
 //! SSH host-key trust for Asya Connect's main process (ARCHITECTURE sections 2.5, 3 and 4.1).
 //!
 //! A session worker passes on the host key blob its server offered; the main process decides
-//! here whether it is trusted, against Asya Connect's own known_hosts file
-//! (`$XDG_DATA_HOME/asya-connect/known_hosts`, read and written) and the user's and the system's
+//! here whether it is trusted, against Asya Connect's own known_hosts file (`known_hosts` in its
+//! data folder, read and written) and the user's and the system's
 //! OpenSSH files (read only). Nothing here opens a network connection or links russh: the
 //! crate parses keys, certificates and known_hosts files and nothing else.
 //!
@@ -22,11 +22,16 @@
 //!   or is damaged, stops every connection, as in OpenSSH.
 //! - [`KnownHosts::trust`], [`KnownHosts::replace`] and [`KnownHosts::forget`] change Asya
 //!   Connect's own file only: under a lock shared by the threads of this process and, through
-//!   `flock(2)` on two sibling files (a gate and the lock), by other processes, each one
+//!   two lock files beside it (a gate and the lock), by other processes, each one
 //!   rereads the file, decides
 //!   again on what it holds now ([`KnownHostsError::KeyChangedMeanwhile`]) and replaces it
 //!   atomically; no writer loses another's entry.
 //! - [`PublicKey::fingerprint`] prints like `ssh-keygen -l`: `SHA256:` and unpadded Base64.
+//!
+//! Asya Connect's own file is used only where nobody else can change it
+//! ([`KnownHostsError::UnsafeFolder`]). Everything is the same on Linux, Windows and macOS, files
+//! being `asya-connect-fs`; only the system's known hosts are in another place and believed on
+//! other terms, one file per system in `system`.
 //!
 //! There is no way to switch the check off: every path ends in a [`Verdict`].
 //!
@@ -61,6 +66,7 @@ mod known_hosts;
 mod krl;
 mod pattern;
 mod store;
+mod system;
 mod time;
 
 pub use address::canonical_host_name;

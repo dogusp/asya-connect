@@ -17,6 +17,11 @@ use crate::error::IoStep;
 use crate::format::MAGIC;
 use crate::secret::SecretBytes;
 
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
 const PARAMS: KdfParams = KdfParams::test(64, 1);
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -1352,8 +1357,7 @@ fn a_failure_at_any_step_keeps_the_vault_usable() {
                 calls += 1;
                 if calls - 1 == fail_at {
                     failed_step = Some(step);
-                    // ENOSPC: the disk is full.
-                    return Err(io::Error::from_raw_os_error(28));
+                    return Err(io::ErrorKind::StorageFull.into());
                 }
                 Ok(())
             });
@@ -1361,7 +1365,7 @@ fn a_failure_at_any_step_keeps_the_vault_usable() {
             match result {
                 Err(VaultError::Io { step: s, source }) => {
                     assert_eq!(s, step);
-                    assert_eq!(source.raw_os_error(), Some(28));
+                    assert_eq!(source.kind(), io::ErrorKind::StorageFull);
                 }
                 other => panic!("{name}, {step:?}: {other:?}"),
             }
@@ -1493,40 +1497,6 @@ fn a_folder_in_the_place_of_a_vault_file_is_named_clearly() {
 }
 
 #[test]
-fn a_new_vault_gets_a_private_folder_and_a_shared_one_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let nested = dir.path().join("data").join("asya-connect");
-    let path = nested.join("vault.asyc");
-    drop(Vault::create_impl(&path, &pw(PASSWORD), PARAMS, Policy::TestVectors).unwrap());
-    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&nested), 0o700);
-    assert_eq!(mode(&dir.path().join("data")), 0o700);
-
-    for (shared, refused) in [(0o777, true), (0o770, true), (0o720, true), (0o755, false)] {
-        fs::set_permissions(&nested, fs::Permissions::from_mode(shared)).unwrap();
-        let result = open(&path, PASSWORD);
-        assert_eq!(
-            matches!(result, Err(VaultError::UnsafeFolder(_))),
-            refused,
-            "{shared:o}: {result:?}"
-        );
-        drop(result);
-        let other = nested.join("other.asyc");
-        let created = Vault::create_impl(&other, &pw(PASSWORD), PARAMS, Policy::TestVectors);
-        assert_eq!(
-            matches!(created, Err(VaultError::UnsafeFolder(_))),
-            refused,
-            "{shared:o}"
-        );
-        drop(created);
-        for name in ["other.asyc", "other.asyc.lock"] {
-            let _ = fs::remove_file(nested.join(name));
-        }
-    }
-}
-
-#[test]
 fn opening_removes_what_an_interrupted_save_left() {
     let dir = tempfile::tempdir().unwrap();
     let (path, mut vault) = create(dir.path());
@@ -1641,24 +1611,22 @@ fn a_backup_that_is_not_this_vaults_previous_version_is_replaced_at_open() {
     assert!(!vault.is_dirty());
     assert_eq!(fs::read(&bak).unwrap(), newer);
 
-    // When replacing it fails, the vault opens anyway, says so and stays dirty.
-    fs::write(&bak, &other_password).unwrap();
+    // When replacing it fails, the vault opens anyway, says so and stays dirty. (A folder is in the
+    // way; what each system itself can refuse is in its own file.)
+    fs::remove_file(&bak).unwrap();
+    fs::create_dir(&bak).unwrap();
     drop(vault);
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // A read-only folder: the save cannot create its temporary file.
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-        let opened = open(&path, PASSWORD).unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            matches!(opened.retire_error, Some(VaultError::Io { .. })),
-            "{:?}",
-            opened.retire_error
-        );
-        vault = opened.vault;
-        assert!(vault.is_dirty());
-    }
+    let opened = open(&path, PASSWORD).unwrap();
+    assert!(
+        matches!(opened.retire_error, Some(VaultError::NotAFile(_))),
+        "{:?}",
+        opened.retire_error
+    );
+    vault = opened.vault;
+    assert!(vault.is_dirty());
+    fs::remove_dir(&bak).unwrap();
     vault.save().unwrap();
+    assert!(!vault.is_dirty());
     assert_eq!(fs::read(&bak).unwrap(), fs::read(&path).unwrap());
 }
 
@@ -1671,7 +1639,7 @@ fn a_crash_while_creating_leaves_no_vault() {
     let result = store::create(&paths, b"bytes", &mut |_| {
         calls += 1;
         if calls == 3 {
-            Err(io::Error::from_raw_os_error(28))
+            Err(io::ErrorKind::StorageFull.into())
         } else {
             Ok(())
         }
@@ -1680,6 +1648,28 @@ fn a_crash_while_creating_leaves_no_vault() {
     assert!(!path.exists());
     assert!(!dir.path().join("vault.asyc.tmp").exists());
     assert!(matches!(open(&path, PASSWORD), Err(VaultError::NotFound)));
+}
+
+/// The caller learns whether a save outlives a power cut; it is what the system said, on every one.
+#[test]
+fn a_save_says_whether_the_system_confirmed_it() {
+    let expected = if cfg!(windows) {
+        Saved::Unconfirmed
+    } else {
+        Saved::Confirmed
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = create(dir.path());
+    assert_eq!(vault.saved(), expected);
+    vault.add("a", password(b"pa"), "").unwrap();
+    assert_eq!(vault.save().unwrap(), expected);
+    // Nothing to save: what the last one said.
+    assert_eq!(vault.save().unwrap(), expected);
+    // One that retires the backup too.
+    vault.rotate_vault_key(&pw(PASSWORD)).unwrap();
+    assert_eq!(vault.save().unwrap(), expected);
+    drop(vault);
+    assert_eq!(reopen(&path).saved(), Saved::Confirmed);
 }
 
 // ----- Nothing secret is printed -----
@@ -1788,7 +1778,7 @@ proptest! {
                     let mut calls = 0u8;
                     let result = vault.save_with(&mut |_| {
                         calls += 1;
-                        if calls > n { Err(io::Error::from_raw_os_error(5)) } else { Ok(()) }
+                        if calls > n { Err(io::Error::other("the device failed")) } else { Ok(()) }
                     });
                     drop(vault);
                     let opened = open(&path, PASSWORD).unwrap();

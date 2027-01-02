@@ -17,9 +17,9 @@ asya-connect-sources = { path = "../sources" }
 # SQLite with the amalgamation bundled (ARCHITECTURE sections 3.4 and 9); `limits` for
 # `sqlite3_limit`, which bounds what a database written by something else makes SQLite allocate.
 rusqlite = { workspace = true, features = ["bundled", "limits"] }
-# Opening the folder and the file without following links, their owner and mode, the file
-# system's type, `renameat2(RENAME_NOREPLACE)` for damaged copies, `flock` on the lock file.
-rustix = { workspace = true, features = ["std", "fs", "process"] }
+# The folder and its files on every system: the user's alone, never through a link, whether the
+# disk is a network's, renaming without replacing for damaged copies, the lock file.
+asya-connect-fs = { path = "../fs" }
 thiserror.workspace = true
 # Ids kept as their 16 bytes are read back through `Uuid::from_bytes`.
 uuid.workspace = true

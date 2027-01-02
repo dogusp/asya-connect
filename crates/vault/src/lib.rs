@@ -13,7 +13,8 @@
 //! - The contents are deterministic CBOR ([`Entry`], [`Secret`]), and only that encoding is
 //!   read.
 //! - Saving is atomic, keeps the previous version as `<vault>.bak`, and opening falls back to it
-//!   (and says so, [`Opened::recovery`]) when the vault file is damaged or missing.
+//!   (and says so, [`Opened::recovery`]) when the vault file is damaged or missing. A save says
+//!   whether it is known to outlive a power cut ([`Saved`]); on Windows that is never known.
 //! - Changing the password, or replacing or removing the keyring slot, replaces the vault key,
 //!   so an old copy of the file opens with the old password or keyring key only to its own old
 //!   contents. A new keyring key is handed over after the save that writes it
@@ -57,9 +58,15 @@
 //! # Memory
 //!
 //! Keys and secrets are wiped when dropped; transient plaintext (the encoded and the decrypted
-//! contents, Argon2's working memory) is wiped too. Pages are not `mlock`ed: see
-//! `docs/VAULT-FORMAT.md`, "Memory", for why. Disabling core dumps (`PR_SET_DUMPABLE`) while the
-//! vault is open is the main process's job.
+//! contents, Argon2's working memory) is wiped too. Pages are not locked in memory, on any system:
+//! see `docs/VAULT-FORMAT.md`, "Memory", for why. Keeping the program's memory out of crash dumps
+//! while the vault is open is the main process's job.
+//!
+//! # Systems
+//!
+//! The format, the steps of a save and their order are the same on Linux, Windows and macOS. Files
+//! are `asya-connect-fs`; what is left that differs is how much memory is free
+//! ([`available_memory`]), one file per system in `memory`.
 
 mod contents;
 mod crypto;
@@ -69,6 +76,9 @@ mod format;
 #[doc(hidden)]
 pub mod fuzzing;
 mod kdf;
+mod memory;
+#[cfg(any(windows, target_os = "macos"))]
+mod raw;
 mod secret;
 mod store;
 mod text;
@@ -83,8 +93,10 @@ pub use contents::{
 pub use crypto::{NONCE_LEN, TAG_LEN};
 pub use error::{BackupOutcome, Damage, EntryError, IoStep, VaultError};
 pub use format::{FORMAT_VERSION, MAGIC, MAX_FILE_BYTES, VaultId, VaultInfo, inspect};
-pub use kdf::{KdfParams, SALT_LEN, available_memory};
+pub use kdf::{KdfParams, SALT_LEN};
+pub use memory::available_memory;
 /// The password type the API takes, re-exported so callers use the same `secrecy` version.
 pub use secrecy::SecretString;
 pub use secret::{KEY_LEN, KeyringKey, SecretBytes};
+pub use store::Saved;
 pub use vault::{KeyringUpdate, Opened, Recovery, Vault};

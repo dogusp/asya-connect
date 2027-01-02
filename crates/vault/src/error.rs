@@ -7,6 +7,8 @@
 use std::fmt;
 use std::io;
 
+use asya_connect_fs::Unsafe;
+
 /// Everything that can go wrong with the vault.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -17,8 +19,9 @@ pub enum VaultError {
     /// [`crate::Vault::create`] found a vault (or its backup) already at the path.
     #[error("a vault already exists at this path")]
     AlreadyExists,
-    /// Another process holds the vault's lock: Asya Connect is running twice.
-    #[error("the vault is open in another Asya Connect process")]
+    /// The vault's lock is held: Asya Connect is running twice, or this process has the vault open
+    /// already or is opening it on another thread. Nothing was changed; trying again is safe.
+    #[error("the vault is already open in Asya Connect")]
     InUse,
     /// The password did not open the password key slot. Either the password is wrong or the slot
     /// was changed on purpose (accidental damage is caught by the checksum first).
@@ -84,9 +87,9 @@ pub enum VaultError {
     /// The memory for the key derivation (or for the contents) could not be allocated.
     #[error("not enough memory for the key derivation")]
     OutOfMemory,
-    /// The key derivation needs more memory than the system has available now (`MemAvailable`,
-    /// or the limit of the process's control group): it was not started, so the system's
-    /// out-of-memory killer is not met. Closing other programs and trying again helps.
+    /// The key derivation needs more memory than the system has available now
+    /// ([`crate::available_memory`]): it was not started, so that the computer does not run out of
+    /// memory halfway. Closing other programs and trying again helps.
     #[error(
         "unlocking needs {} MiB of free memory and {} MiB is available; close other programs and try again",
         needed / (1024 * 1024),
@@ -98,12 +101,24 @@ pub enum VaultError {
         /// Bytes available.
         available: u64,
     },
-    /// The vault's folder is not private, or a folder above it (up to the home folder) belongs
-    /// to another user or can be written by others without the sticky bit: other users could
-    /// replace or remove the vault's files. Like OpenSSH's `StrictModes`, the vault is not
-    /// opened or created there.
-    #[error("the vault's folder {0}; make it private to you (chmod 700) or choose another folder")]
-    UnsafeFolder(&'static str),
+    /// The vault's folder, or one above it (up to the home folder), belongs to another user or can
+    /// be changed by others: they could replace or remove the vault's files. Like OpenSSH's
+    /// `StrictModes`, the vault is not opened or created there.
+    ///
+    /// Which folder it is and what is wrong with it is in the value. The message says only what is
+    /// wrong, as a path can hold the user's name; the interface shows the folder beside it.
+    #[error(
+        "the vault's folder, or one above it, {}; let only yourself change that folder, or choose \
+         another one for the vault", .0.why
+    )]
+    UnsafeFolder(Unsafe),
+    /// The disk does not keep who may open a file (FAT and exFAT, on Windows and macOS; on macOS
+    /// also a disk set to ignore ownership), so the vault's files could not be kept from others.
+    #[error(
+        "the vault's disk does not keep who may open a file, as memory sticks do not; choose a \
+         folder on another disk"
+    )]
+    NoPrivateDisk,
     /// The change would make the vault larger than [`crate::MAX_FILE_BYTES`].
     #[error("the vault would grow beyond its size limit")]
     TooLarge,
@@ -333,6 +348,21 @@ impl fmt::Display for IoStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asya_connect_fs::UnsafeWhy;
+
+    #[test]
+    fn an_unsafe_folder_says_what_is_wrong_and_what_to_do_but_not_where() {
+        let error = VaultError::UnsafeFolder(Unsafe {
+            path: "somewhere/of-the-user".into(),
+            why: UnsafeWhy::OthersMayWrite,
+        });
+        assert_eq!(
+            error.to_string(),
+            "the vault's folder, or one above it, can be written by other users; let only \
+             yourself change that folder, or choose another one for the vault"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+    }
 
     #[test]
     fn damaged_says_what_happened_to_the_backup() {

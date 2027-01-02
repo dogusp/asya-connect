@@ -323,7 +323,12 @@ fn full_overrides() -> Overrides {
         paste_line_break_question: Some(false),
         show_hidden_files: Some(true),
         download_folder: Some(DownloadFolder::Folder(
-            DownloadPath::new(PathBuf::from("/home/u/Transfers")).unwrap(),
+            DownloadPath::new(if cfg!(windows) {
+                "C:\\Users\\u\\Transfers"
+            } else {
+                "/home/u/Transfers"
+            })
+            .unwrap(),
         )),
         name_clash: Some(NameClash::KeepBoth),
     }
@@ -733,7 +738,12 @@ fn safety_settings_and_limits_hold_on_every_connection() {
         )
     };
     assert_eq!((rc, load), (rusqlite::ffi::SQLITE_OK, 0));
-    for (pragma, value) in [("secure_delete", 1), ("cell_size_check", 1)] {
+    for (pragma, value) in [
+        ("secure_delete", 1),
+        ("cell_size_check", 1),
+        ("fullfsync", 1),
+        ("checkpoint_fullfsync", 1),
+    ] {
         let now: i64 = conn
             .pragma_query_value(None, pragma, |row| row.get(0))
             .unwrap();

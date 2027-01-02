@@ -606,11 +606,6 @@ fn the_store_trusts_replaces_and_forgets_atomically() {
             a.to_openssh().unwrap()
         )
     );
-    let mode = fs::metadata(store.own_path()).unwrap().permissions();
-    assert_eq!(
-        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
-        0o600
-    );
     // `ssh-keygen -F` reads what we wrote.
     let found = keygen_find(
         store.own_path().parent().unwrap(),

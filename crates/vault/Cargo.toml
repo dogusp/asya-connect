@@ -30,13 +30,21 @@ getrandom.workspace = true
 # The connection model's text rule, applied to what is written (src/text.rs): an entry's name is
 # a valid credential name, the name connections refer to it by.
 asya-connect-model = { path = "../model" }
-# Opening the vault's files without following links or blocking (`O_NOFOLLOW`, `O_NONBLOCK`),
-# `renameat2(RENAME_NOREPLACE)` for damaged copies, the user id for the folder check.
-rustix = { workspace = true, features = ["std", "fs", "process"] }
+# The vault's folder and files on every system: private, never through a link, replaced in one
+# step, locked.
+asya-connect-fs = { path = "../fs" }
 # Secrets in memory: wiped on drop, redacted in `Debug`.
 secrecy.workspace = true
 thiserror.workspace = true
 zeroize = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# How much memory is free (`host_statistics64`), asked before a key derivation.
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The same (`GlobalMemoryStatusEx`). Microsoft's own declarations, no code.
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 # An independent CBOR encoder, to build the hostile and non-canonical inputs the tests feed.

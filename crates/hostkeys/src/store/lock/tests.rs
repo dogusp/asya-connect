@@ -6,16 +6,50 @@
 
 use super::*;
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::channel;
+
+use asya_connect_fs::Privacy;
+
+#[cfg(unix)]
+mod unix;
 
 const CHILD_ENV: &str = "ASYA_CONNECT_HOSTKEYS_LOCK_HOLDER";
 /// A child never outlives this, even if the parent test died without stopping it.
 const CHILD_LIFETIME: Duration = Duration::from_secs(60);
 
-fn paths(dir: &Path) -> (PathBuf, PathBuf) {
-    (dir.join(".known_hosts.gate"), dir.join(".known_hosts.lock"))
+const GATE: &str = ".known_hosts.gate";
+const LOCK: &str = ".known_hosts.lock";
+
+/// The folder of a test, and the two names in it.
+struct Files {
+    folder: Folder,
+    gate: FileName,
+    lock: FileName,
+}
+
+impl Files {
+    fn new(dir: &Path) -> Self {
+        Self {
+            folder: Folder::open(dir, Privacy::Private).unwrap(),
+            gate: FileName::new(GATE).unwrap(),
+            lock: FileName::new(LOCK).unwrap(),
+        }
+    }
+
+    fn acquire(&self, queue: &'static Queue, deadline: Instant) -> Result<WritersLock, Failure> {
+        WritersLock::acquire(queue, &self.folder, &self.gate, &self.lock, deadline)
+    }
+
+    /// The two files, opened without the protocol.
+    fn open(&self) -> (LockFile, LockFile) {
+        (
+            self.folder.lock(&self.gate).unwrap(),
+            self.folder.lock(&self.lock).unwrap(),
+        )
+    }
 }
 
 fn far() -> Instant {
@@ -80,7 +114,7 @@ fn holder_process() {
         parts.next().unwrap(),
         PathBuf::from(parts.next().unwrap()),
     );
-    let (gate, lock) = paths(&dir);
+    let files = Files::new(&dir);
     let ready = dir.join(format!("ready-{id}"));
     let end = Instant::now() + CHILD_LIFETIME;
     match mode {
@@ -88,13 +122,12 @@ fn holder_process() {
         // 2 ms of work, and the lock let go and asked for again at once, on descriptors kept
         // open (no thread, no queue, no open between two holds), until told to stop.
         "loop" => {
-            let gate = open_lock_file(&gate).unwrap();
-            let lock = open_lock_file(&lock).unwrap();
+            let (gate, lock) = files.open();
             let mut stop = false;
             while !stop {
-                flock_blocking(&gate).unwrap();
-                flock_blocking(&lock).unwrap();
-                rustix::fs::flock(&gate, FlockOperation::Unlock).unwrap();
+                gate.exclusive().unwrap();
+                lock.exclusive().unwrap();
+                gate.release().unwrap();
                 if !ready.exists() {
                     File::create(&ready).unwrap();
                 }
@@ -103,12 +136,12 @@ fn holder_process() {
                 while Instant::now() < until {
                     std::hint::spin_loop();
                 }
-                rustix::fs::flock(&lock, FlockOperation::Unlock).unwrap();
+                lock.release().unwrap();
             }
         }
         // Holds the lock until told to let it go.
         "hold" => {
-            let held = WritersLock::acquire(&CHILD, &gate, &lock, far()).unwrap();
+            let held = files.acquire(&CHILD, far()).unwrap();
             File::create(&ready).unwrap();
             while !dir.join("release").exists() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(1));
@@ -119,20 +152,12 @@ fn holder_process() {
         // let go: retried for at most 20 s (it stops at the first success), so a loaded
         // machine is not mistaken for a leak, while a leaked lock still fails.
         "try" => {
-            let gate = open_lock_file(&gate).unwrap();
-            let lock = open_lock_file(&lock).unwrap();
+            let (gate, lock) = files.open();
             let give_up = Instant::now() + Duration::from_secs(20);
             for file in [&gate, &lock] {
-                loop {
-                    match rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
-                        Ok(()) => break,
-                        Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR)
-                            if Instant::now() < give_up =>
-                        {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(errno) => panic!("still locked: {errno}"),
-                    }
+                while !file.try_exclusive().unwrap() {
+                    assert!(Instant::now() < give_up, "still locked");
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
         }
@@ -214,13 +239,13 @@ fn a_thread_gives_up_at_its_deadline_and_the_queue_moves_on() {
 fn a_waiter_is_not_starved_by_a_process_relocking_at_once() {
     static QUEUE: Queue = Queue::new();
     let dir = tempfile::tempdir().unwrap();
-    let (gate, lock) = paths(dir.path());
+    let files = Files::new(dir.path());
     let holder = ChildGuard::spawn("loop", dir.path(), 0);
     wait_for(&dir.path().join("ready-0"));
     let mut total = Duration::ZERO;
     for _ in 0..50 {
         let start = Instant::now();
-        let held = WritersLock::acquire(&QUEUE, &gate, &lock, start + LOCK_TIMEOUT);
+        let held = files.acquire(&QUEUE, start + LOCK_TIMEOUT);
         let waited = start.elapsed();
         assert!(held.is_ok(), "gave up after {waited:?}");
         total += waited;
@@ -239,24 +264,19 @@ fn a_waiter_is_not_starved_by_a_process_relocking_at_once() {
 fn a_waiter_gives_up_at_the_deadline_and_leaves_nothing_locked() {
     static QUEUE: Queue = Queue::new();
     let dir = tempfile::tempdir().unwrap();
-    let (gate, lock) = paths(dir.path());
+    let files = Files::new(dir.path());
     let holder = ChildGuard::spawn("hold", dir.path(), 0);
     wait_for(&dir.path().join("ready-0"));
 
     let start = Instant::now();
-    let outcome = WritersLock::acquire(&QUEUE, &gate, &lock, start + Duration::from_secs(1));
+    let outcome = files.acquire(&QUEUE, start + Duration::from_secs(1));
     let waited = start.elapsed();
     assert!(matches!(outcome, Err(Failure::Busy)));
     assert!(waited >= Duration::from_secs(1), "{waited:?}");
     assert!(waited < Duration::from_secs(6), "{waited:?}");
     // The abandoned waiter keeps this process's turn while it still waits for the holder.
     assert!(matches!(
-        WritersLock::acquire(
-            &QUEUE,
-            &gate,
-            &lock,
-            Instant::now() + Duration::from_millis(200)
-        ),
+        files.acquire(&QUEUE, Instant::now() + Duration::from_millis(200)),
         Err(Failure::Busy)
     ));
 
@@ -266,32 +286,59 @@ fn a_waiter_gives_up_at_the_deadline_and_leaves_nothing_locked() {
     assert!(ChildGuard::spawn("try", dir.path(), 1).wait_success());
     // And the turn here has passed on.
     let start = Instant::now();
-    let held = WritersLock::acquire(&QUEUE, &gate, &lock, start + LOCK_TIMEOUT);
+    let held = files.acquire(&QUEUE, start + LOCK_TIMEOUT);
     assert!(held.is_ok());
     assert!(start.elapsed() < LOCK_TIMEOUT / 4);
 }
 
 #[test]
-fn lock_files_are_private_and_never_followed() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_folder_in_a_lock_files_place_is_an_error_and_gives_the_turn_back() {
     static QUEUE: Queue = Queue::new();
     let dir = tempfile::tempdir().unwrap();
-    let (gate, lock) = paths(dir.path());
-    let held = WritersLock::acquire(&QUEUE, &gate, &lock, far()).unwrap();
-    for path in [&gate, &lock] {
-        let mode = std::fs::metadata(path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+    let files = Files::new(dir.path());
+    for name in [GATE, LOCK] {
+        let _ = std::fs::remove_file(dir.path().join(name));
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        assert!(matches!(files.acquire(&QUEUE, far()), Err(Failure::Io(_))));
+        std::fs::remove_dir(dir.path().join(name)).unwrap();
+        assert!(files.acquire(&QUEUE, Instant::now() + LOCK_TIMEOUT).is_ok());
     }
-    drop(held);
-    // A link in place of a lock file is refused, and its target is not created.
-    std::fs::remove_file(&lock).unwrap();
-    std::os::unix::fs::symlink(dir.path().join("elsewhere"), &lock).unwrap();
-    assert!(matches!(
-        WritersLock::acquire(&QUEUE, &gate, &lock, far()),
-        Err(Failure::Io(_))
-    ));
-    assert!(!dir.path().join("elsewhere").exists());
-    // The turn was given back after the failure.
-    std::fs::remove_file(&lock).unwrap();
-    assert!(WritersLock::acquire(&QUEUE, &gate, &lock, Instant::now() + LOCK_TIMEOUT).is_ok());
+}
+
+/// A lock on a file that has lost its name keeps nobody out, so it is never taken for one.
+#[test]
+fn a_lock_file_removed_while_it_is_locked_is_opened_again() {
+    static QUEUE: Queue = Queue::new();
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::new(dir.path());
+    let acquire = |opened: &mut dyn FnMut()| {
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let (gate, lock) = (&files.gate, &files.lock);
+        WritersLock::acquire_steps(&QUEUE, &files.folder, gate, lock, deadline, opened)
+    };
+    for name in [GATE, LOCK] {
+        let mut times = 0;
+        let held = acquire(&mut || {
+            times += 1;
+            if times == 1 {
+                std::fs::remove_file(dir.path().join(name)).unwrap();
+            }
+        });
+        assert!(held.is_ok(), "{name}");
+        assert_eq!(times, 2, "{name}");
+        // What is held is the file that has the name.
+        assert!(matches!(
+            files.folder.lock(&files.lock),
+            Err(FsError::HeldHere)
+        ));
+    }
+    // Removed every time: an end well before the deadline, and nothing stays held.
+    let mut times = 0;
+    let refused = acquire(&mut || {
+        times += 1;
+        std::fs::remove_file(dir.path().join(LOCK)).unwrap();
+    });
+    assert!(matches!(refused, Err(Failure::Busy)));
+    assert_eq!(times, OPEN_TRIES);
+    assert!(files.acquire(&QUEUE, Instant::now() + LOCK_TIMEOUT).is_ok());
 }

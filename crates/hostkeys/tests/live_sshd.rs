@@ -10,7 +10,11 @@
 //! Marked `#[ignore]` and run with `ASYA_CONNECT_LIVE=1` (the `testing` skill):
 //! `ASYA_CONNECT_LIVE=1 cargo test -p asya-connect-hostkeys --test live_sshd -- --ignored`.
 //! Needs `sshd`, `ssh`, `ssh-keygen` and `ssh-keyscan` (OpenSSH 10).
+//!
+//! Linux and macOS: on Windows OpenSSH's server is a service of the system and does not run
+//! unprivileged from a folder. What is compared, the decision, has nothing of a system in it.
 
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

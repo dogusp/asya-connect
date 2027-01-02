@@ -8,6 +8,8 @@
     reason = "test helpers stop at the line that failed, as tests do"
 )]
 
+mod common;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,8 +49,8 @@ fn overrides() -> impl Strategy<Value = Overrides> {
     let download = prop_oneof![
         Just(DownloadFolder::Downloads),
         Just(DownloadFolder::AskEveryTime),
-        "/[\\PC]{1,200}".prop_filter_map("a full path", |text| {
-            DownloadPath::new(PathBuf::from(text))
+        "[\\PC]{1,200}".prop_filter_map("a full path", |text| {
+            DownloadPath::new(PathBuf::from(format!("{}{text}", common::ROOT)))
                 .ok()
                 .map(DownloadFolder::Folder)
         }),

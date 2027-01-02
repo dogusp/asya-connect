@@ -424,7 +424,7 @@ All paths follow the XDG base directories.
 | Default source | `$XDG_DATA_HOME/asya-connect/connections/` | folders and TOML files (3.1) |
 | Other sources | any folder the user adds, local or mounted (NFS, SMB, synced) | same |
 | The vault | `$XDG_DATA_HOME/asya-connect/vault.asyc` and `vault.asyc.bak` | 3.2 |
-| Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; `~/.ssh/known_hosts` read, never written |
+| Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; the user's `.ssh/known_hosts` and the system's files read, never written |
 | Pinned certificates | `$XDG_DATA_HOME/asya-connect/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
 | Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned |
 | Local state | `$XDG_STATE_HOME/asya-connect/state.sqlite` (folder 0700, file 0600) | SQLite (3.4): recent connections, window and tree state, per-user overrides and switches, approvals of powers, credentials allowed for a service, host and port; never a secret |
@@ -681,30 +681,30 @@ event loop starts), never on the interface thread.
   changed certificate into a new one. **No secret**: no column can hold a password, key,
   passphrase or token (a test fixes every table and column and refuses such names); a
   credential is only named.
-- **The file**: its folder is made 0700, resolved once, and it and every folder above it must
-  belong to the user or root and be writable by no one else (as the vault's, 3.2; a folder of
-  the user's that others may only read is narrowed to 0700). The database file is made by us, 0600, before SQLite opens it;
-  SQLite gives its `-wal` and `-shm` files the same mode. SQLite opens it by the resolved path
-  with `SQLITE_OPEN_NOFOLLOW` (a link anywhere in the path is refused) and opens its own files
-  with `O_NOFOLLOW`. Existing files are checked by name (`statat`, `accessat`, `chmodat`) and
-  never opened by us: closing any descriptor of a file drops every POSIX lock the process holds
-  on it, SQLite's included. The name is always a resolved absolute path: the bundled SQLite is
+- **The file**: its folder is claimed for the user alone (0700; on Windows a protected access list,
+  which SQLite's `-wal` and `-shm` take over), resolved once; it must belong to the user, every
+  folder above it to the user or the system, and nobody else may change them. We make the database
+  file, private, before SQLite opens it by the resolved path with `SQLITE_OPEN_NOFOLLOW`. That flag
+  does nothing on Windows, so the file's identity is compared before reading and at the end of
+  opening. On Linux and macOS existing files are checked by name and never opened by us: closing any
+  descriptor of a file drops every POSIX lock the process holds on it, SQLite's included. The name is always a resolved absolute path: the bundled SQLite is
   built with `SQLITE_USE_URI`, so a name starting with `file:` would be read as a URI with
   options, and one starting with `/` never is.
 - **One handle per process, several processes**: a process opens the store once and shares
-  that handle between its threads; a second open of the same store (by device and inode of its
-  lock file, so another spelling of the path counts too) is refused (`AlreadyOpen`), a mistake
+  that handle between its threads; a second open of the same store (`crates/fs` opens a lock file once per
+  process, so another spelling of the path counts too) is refused (`AlreadyOpen`), a mistake
   of the caller rather than a second user. Asya Connect opens the store only after it has taken its
   single-instance name on the session bus, so normally one process has it open; a second
   graphical session of the same user (another seat, a nested session) is a second process and
-  shares the file through SQLite's locks. Every handle holds a shared `flock` on
+  shares the file through SQLite's locks. Every handle holds a shared lock (`flock`; `LockFileEx` on Windows) on
   `state.sqlite.lock` (made 0600 beside the database) for its whole life, which tells a handle
   that finds the database damaged whether another process has it open (tested with two
   processes on a local file system). One handle per process is what keeps that meaning on
   every file system: `flock(2)` documents that NFS clients carry a `flock` as a POSIX lock on
   the whole file, which belongs to the process and is dropped when any of its descriptors of the
   file closes; with one descriptor per process, neither matters. Asya Connect has not been run with
-  its state on NFS.
+  its state on NFS. A handle that finds damage takes the lock exclusively and judges the file again,
+  as another process may have recovered it in between.
 - **Journal and durability**: the write-ahead log with `synchronous = NORMAL` on local file
   systems (measured on btrfs: 0.03 ms a commit, 24.8 ms with `FULL`, during which another handle
   waits); writes that take a permission away or make a check stricter (a withdrawn approval or
@@ -713,7 +713,8 @@ event loop starts), never on the interface thread.
   question off) commit with `FULL`, so they are on the disk before the call returns and a power
   cut cannot bring the laxer state back; a lost approval is only asked again. On
   network and FUSE file systems (NFS, SMB, sshfs…, by `statfs`), where the log's shared memory
-  cannot work, the rollback journal with `FULL`. Busy timeout 5 s, tried every millisecond
+  cannot work, the rollback journal with `FULL`. On macOS `fullfsync` and `checkpoint_fullfsync` are
+  on. Busy timeout 5 s, tried every millisecond
   (SQLite's own handler sleeps up to 100 ms between tries and starved a writer waiting for
   another that commits back to back with `FULL`); writes take the lock at their start
   (`BEGIN IMMEDIATE`). Hardening, as the file is parsed in the main process: the
@@ -738,7 +739,7 @@ event loop starts), never on the interface thread.
   that every later version must open with its data (`tests/migrations.rs`). A database of a
   newer version is refused and not written at all, and Asya Connect runs with a store in memory.
 - **Damage**: a database that is not a regular file (nor its `-wal`, `-shm` or `-journal`),
-  belongs to another user, has other names (hard links), is not a database, fails SQLite's
+  belongs to another user, can be opened by others and cannot be made private, has other names (hard links), is not a database, fails SQLite's
   `quick_check`, holds a value over the length limit, is another program's or has a schema
   other than its version's, is moved aside with its SQLite files to
   `state.sqlite.damaged-<seconds>[-<n>]` (within one second `n` above every copy of that second
@@ -800,8 +801,12 @@ OpenSSH's order, empty principals refused, CA signatures by SHA-1 RSA or DSA nev
 Asya Connect writes its own file in OpenSSH's format with names in clear (`HashKnownHosts no`, the
 upstream and Fedora default: the source file already names the host), atomically, mode 0600,
 never touching the user's `~/.ssh/known_hosts`, which is read; an unreadable file of ours fails
-closed. Writers hold a lock across read, change and rename (a first-come, first-served turn
-among the threads of the process, then blocking `flock` on a gate file and a lock file beside
+closed. Our own file is neither read nor written where somebody else could change it, or on a disk
+that keeps no rights, as a planted key would be trusted; the message names the folder and the way
+out. On Windows the system's files are in `%ProgramData%\ssh` and are read only if nobody but the
+user and the administrators can change that folder, since any user may make it first; otherwise they
+are reported as unread. Writers hold a lock across read, change and rename (a first-come, first-served turn
+among the threads of the process, then a blocking lock on a gate file and a lock file beside
 it, so a process that just released cannot overtake a waiter; one 10 s deadline for both,
 without polling), each with its own exclusive temporary file, and leftover temporary files of
 ours are removed under the lock; trusting a host re-reads under the lock
@@ -1631,14 +1636,15 @@ nothing in `crates/` depends on the interface toolkit).
   | `cc` | 1 | MIT/Apache-2.0 | app (tests only) | builds the Qt Quick Test entry point |
   | `futures-util` | 0.3 | MIT/Apache-2.0 | platform, broker | stream combinators on D-Bus signal streams |
   | `tempfile` | 3 | MIT/Apache-2.0 | tests only | private folders for test buses |
-  | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox | the syscall layer: safe wrappers, no libc needed |
+  | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox, fs | the syscall layer: safe wrappers, no libc needed |
   | `postcard` | 1.2 | MIT/Apache-2.0 | ipc | compact serde encoding, no allocation when decoding from a slice |
   | `serde` | 1 | MIT/Apache-2.0 | ipc, hashivault, import | message types; Vault's answers; the bounded visitor of the JSON import (no derive there) |
   | `proptest` | 1.12 | MIT/Apache-2.0 | tests only | property tests |
   | `libfuzzer-sys` | 0.4 | MIT/Apache-2.0/NCSA | `fuzz/` only | cargo-fuzz targets |
   | `landlock` | 0.4.8 | MIT/Apache-2.0 | sandbox | Landlock rulesets, by the Landlock maintainers |
   | `seccompiler` | 0.5 | Apache-2.0/BSD-3-Clause | sandbox | Firecracker's seccomp-bpf compiler; only libc underneath |
-  | `libc` | 0.2 | MIT/Apache-2.0 | sandbox, broker, worker, ssh-config | the calls `rustix` lacks (`clone3`, `close_range`, signal masks, `execve`, `getaddrinfo`, `getpwuid_r`, `_exit` in the worker's panic hook), each justified in a comment |
+  | `libc` | 0.2 | MIT/Apache-2.0 | sandbox, broker, worker, ssh-config, ipc, fs, vault (macOS) | the calls `rustix` lacks (`clone3`, `close_range`, signal masks, `execve`, `getaddrinfo`, `getpwuid_r`, `_exit` in the worker's panic hook), each justified in a comment |
+  | `windows-sys` | 0.61 | MIT/Apache-2.0 | fs, ipc, sandbox, vault (Windows) | Microsoft's own declarations, no code; 0.61 because `mio` and `socket2` have it |
   | `toml_edit` | 0.25 | MIT/Apache-2.0 | sources | connection files: keeps unknown keys, comments and formatting on rewrite; nesting limited (no `unbounded` feature) |
   | `uuid` | 1.29 | MIT/Apache-2.0 | model, sources | ids (UUIDv7 for new items, temporary and deleted file names) |
   | `blake2` | 0.11 | MIT/Apache-2.0 | model, sources, vault | BLAKE2b-256: revisions of connection files for conflict checks (a hash a writer cannot forge), the digest of a connection's powers, the vault's checksum |
@@ -1843,6 +1849,9 @@ nothing in `crates/` depends on the interface toolkit).
   it is not used while the default keyring has one, and a sign-out asks to unlock it.
 - A secret handed to a vault-client helper that dies before reading it is not overwritten by us; the
   kernel frees the pages with the last descriptor and clears them before anyone gets them again.
+- **On Windows a save is not confirmed.** There is no documented way to flush a folder, so a power cut
+  in the next seconds can bring back the previous version of the vault or the known hosts, whole.
+  After a password change that version opens with the old password.
 - **The import helper cannot wipe `serde_json`'s scratch buffer** for strings with escapes (2027-01-02): a
   password from a Remote Desktop Manager export may stay in the helper's freed memory until the helper ends,
   which is right after the import was read.

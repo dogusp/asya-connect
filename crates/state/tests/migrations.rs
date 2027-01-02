@@ -12,6 +12,8 @@
     reason = "test helpers stop at the line that failed, as tests do"
 )]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -22,13 +24,7 @@ use asya_connect_state::{
     Bell, ConnectionKey, CredentialService, CredentialTarget, CursorShape, DownloadFolder,
     NameClash, SCHEMA_VERSION, Store, Switch, TreeRow, WindowState,
 };
-
-fn folder() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("asya-connect-state-")
-        .tempdir()
-        .unwrap()
-}
+use common::folder;
 
 const SOURCE: &str = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c01";
 const CONNECTION: &str = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c02";
@@ -133,6 +129,11 @@ INSERT INTO credential_targets VALUES
     ('team-deploy', 'ssh', 'db.example.org', 22, 1766400000000);
 ";
 
+/// The download folder in the rows.
+fn transfers() -> String {
+    format!("{}home/u/Transfers", common::ROOT)
+}
+
 /// Builds a database at version `version` at `path`, with its frozen rows.
 fn fixture(version: u32, path: &Path) {
     match version {
@@ -141,7 +142,9 @@ fn fixture(version: u32, path: &Path) {
         1 => {
             let conn = rusqlite::Connection::open(path).unwrap();
             conn.execute_batch(V1_FROZEN).unwrap();
-            conn.execute_batch(V1_ROWS).unwrap();
+            // The rows are as frozen; only a full path begins in its own way on Windows.
+            let rows = V1_ROWS.replace("/home/u/Transfers", &transfers());
+            conn.execute_batch(&rows).unwrap();
         }
         other => panic!("no fixture for version {other}: add one with the migration"),
     }
@@ -202,7 +205,7 @@ fn check(version: u32, store: &Store) {
     assert_eq!(overrides.show_hidden_files, Some(true));
     match &overrides.download_folder {
         Some(DownloadFolder::Folder(path)) => {
-            assert_eq!(path.as_path(), Path::new("/home/u/Transfers"));
+            assert_eq!(path.as_path(), Path::new(&transfers()));
         }
         other => panic!("{other:?}"),
     }

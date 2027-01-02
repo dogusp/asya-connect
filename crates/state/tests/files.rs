@@ -1,4 +1,5 @@
-//! The store on disk: where and how its files are made, and what happens to damaged ones.
+//! The store on disk: where and how its files are made, and what happens to damaged ones. Modes
+//! and symbolic links are in `files_unix.rs`, what only Windows has in `files_windows.rs`.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,7 +12,6 @@ mod common;
 
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,18 +19,7 @@ use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
 use asya_connect_state::{
     ConnectionKey, Damage, Journal, MAX_DAMAGED_COPIES, Opened, SCHEMA_VERSION, StateError, Store,
 };
-
-/// A private folder for one test, under `TMPDIR`.
-fn folder() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("asya-connect-state-")
-        .tempdir()
-        .unwrap()
-}
-
-fn mode(path: &Path) -> u32 {
-    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
-}
+use common::{folder, sibling};
 
 fn open(path: &Path) -> Opened {
     Store::open(path).unwrap()
@@ -44,12 +33,6 @@ fn digest() -> PowersDigest {
     PowersDigest::from_bytes([9; 32])
 }
 
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 /// The names in a folder, sorted.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -61,20 +44,17 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn a_new_store_is_private_and_uses_the_write_ahead_log() {
+fn a_new_store_is_made_with_its_folder_and_uses_the_write_ahead_log() {
     let root = folder();
     let path = root.path().join("asya-connect").join("state.sqlite");
     let opened = open(&path);
     assert!(opened.recovery.is_none());
     let store = opened.store;
-    assert_eq!(mode(&root.path().join("asya-connect")), 0o700);
-    assert_eq!(mode(&path), 0o600);
     assert_eq!(store.journal(), Journal::WriteAheadLog);
     assert_eq!(store.path(), Some(fs::canonicalize(&path).unwrap()));
     store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
-    // SQLite gives its own files the database file's mode.
     for suffix in ["-wal", "-shm"] {
-        assert_eq!(mode(&sibling(&path, suffix)), 0o600, "{suffix}");
+        assert!(sibling(&path, suffix).is_file(), "{suffix}");
     }
 }
 
@@ -97,59 +77,9 @@ fn what_is_written_is_there_after_reopening() {
 }
 
 #[test]
-fn wider_modes_of_our_own_files_and_folder_are_narrowed() {
-    let root = folder();
-    let dir = root.path().join("asya-connect");
-    fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = dir.join("state.sqlite");
-    fs::write(&path, b"").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    open(&path);
-    assert_eq!(mode(&dir), 0o700);
-    assert_eq!(mode(&path), 0o600);
-    // A file of ours the user cannot even read is ours to set right, not damage.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    let opened = open(&path);
-    assert!(opened.recovery.is_none());
-    assert_eq!(mode(&path), 0o600);
-}
-
-#[test]
-fn a_folder_others_can_write_to_is_refused() {
-    let root = folder();
-    let dir = root.path().join("shared");
-    fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
-    let error = Store::open(&dir.join("state.sqlite")).unwrap_err();
-    assert!(matches!(error, StateError::UnsafeFolder(_)), "{error:?}");
-    assert!(!dir.join("state.sqlite").exists());
-
-    let below = dir.join("below");
-    fs::create_dir(&below).unwrap();
-    fs::set_permissions(&below, fs::Permissions::from_mode(0o700)).unwrap();
-    let error = Store::open(&below.join("state.sqlite")).unwrap_err();
-    assert!(matches!(error, StateError::UnsafeFolder(_)), "{error:?}");
-}
-
-#[test]
 fn a_relative_path_is_refused() {
     let error = Store::open(Path::new("state.sqlite")).unwrap_err();
     assert!(matches!(error, StateError::Io { .. }), "{error:?}");
-}
-
-#[test]
-fn a_linked_folder_is_resolved_once() {
-    let root = folder();
-    let real = root.path().join("real");
-    fs::create_dir(&real).unwrap();
-    symlink(&real, root.path().join("link")).unwrap();
-    let store = open(&root.path().join("link").join("state.sqlite")).store;
-    assert_eq!(
-        store.path(),
-        Some(fs::canonicalize(&real).unwrap().join("state.sqlite"))
-    );
-    assert!(real.join("state.sqlite").is_file());
 }
 
 /// Opens `path`, expects it to be moved aside for `damage`, and returns the copy's path.
@@ -162,7 +92,6 @@ fn expect_recovery(path: &Path, damage: Damage) -> PathBuf {
     assert!(!opened.store.is_approved(key, &digest()).unwrap());
     opened.store.approve(key, &digest(), UNIX_EPOCH).unwrap();
     assert!(opened.store.is_approved(key, &digest()).unwrap());
-    assert_eq!(mode(path), 0o600);
     assert!(
         opened
             .store
@@ -239,7 +168,7 @@ fn another_programs_database_is_moved_aside() {
 }
 
 #[test]
-fn things_that_are_not_files_are_moved_aside_and_link_targets_left_alone() {
+fn a_folder_in_a_files_place_is_moved_aside() {
     let root = folder();
     let path = root.path().join("state.sqlite");
     fs::create_dir(&path).unwrap();
@@ -247,33 +176,14 @@ fn things_that_are_not_files_are_moved_aside_and_link_targets_left_alone() {
     let copy = expect_recovery(&path, Damage::NotARegularFile);
     assert_eq!(fs::read(copy.join("inside")).unwrap(), b"kept");
 
-    let root = folder();
-    let path = root.path().join("state.sqlite");
-    let target = root.path().join("target");
-    fs::write(&target, b"not ours to touch").unwrap();
-    symlink(&target, &path).unwrap();
-    let copy = expect_recovery(&path, Damage::NotARegularFile);
-    assert!(
-        fs::symlink_metadata(&copy)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert_eq!(fs::read(&target).unwrap(), b"not ours to touch");
-
-    // A link in place of the write-ahead log moves the whole set aside.
+    // One in the place of the write-ahead log moves the whole set aside.
     let root = folder();
     let path = root.path().join("state.sqlite");
     drop(open(&path));
-    symlink(&target, sibling(&path, "-wal")).unwrap();
+    fs::create_dir(sibling(&path, "-wal")).unwrap();
     let copy = expect_recovery(&path, Damage::NotARegularFile);
-    assert!(
-        fs::symlink_metadata(sibling(&copy, "-wal"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert_eq!(fs::read(&target).unwrap(), b"not ours to touch");
+    assert!(copy.is_file());
+    assert!(sibling(&copy, "-wal").is_dir());
 }
 
 #[test]
@@ -439,8 +349,8 @@ fn a_damaged_database_another_process_has_open_is_left_alone() {
 }
 
 #[test]
-fn processes_share_the_lock_file_and_a_link_there_is_refused() {
-    const TEST: &str = "processes_share_the_lock_file_and_a_link_there_is_refused";
+fn processes_share_the_lock_file_and_a_folder_there_is_refused() {
+    const TEST: &str = "processes_share_the_lock_file_and_a_folder_there_is_refused";
     if let Some(role) = common::role() {
         let store = open(Path::new(&common::var(common::PATH))).store;
         let key = key_from(&common::var(common::VALUE));
@@ -456,7 +366,6 @@ fn processes_share_the_lock_file_and_a_link_there_is_refused() {
     let first = open(&path).store;
     let lock = sibling(&path, ".lock");
     assert!(fs::symlink_metadata(&lock).unwrap().is_file());
-    assert_eq!(mode(&lock), 0o600);
     let key = key();
     // Another process opens the store while this one has it open.
     common::run(TEST, "approver", &path, root.path(), &key_text(key));
@@ -466,9 +375,7 @@ fn processes_share_the_lock_file_and_a_link_there_is_refused() {
     drop(first);
 
     fs::remove_file(&lock).unwrap();
-    let target = root.path().join("target");
-    fs::write(&target, b"the user's").unwrap();
-    symlink(&target, &lock).unwrap();
+    fs::create_dir(&lock).unwrap();
     match Store::open(&path).unwrap_err() {
         StateError::Io {
             step: asya_connect_state::IoStep::Lock,
@@ -476,7 +383,7 @@ fn processes_share_the_lock_file_and_a_link_there_is_refused() {
         } => {}
         other => panic!("{other:?}"),
     }
-    assert_eq!(fs::read(&target).unwrap(), b"the user's");
+    assert!(lock.is_dir());
 }
 
 #[test]

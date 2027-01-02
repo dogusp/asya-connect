@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 
+use asya_connect_fs::Unsafe;
 use thiserror::Error;
 
 /// The step of opening the store, or of moving a damaged one aside, that failed.
@@ -50,6 +51,9 @@ pub enum Damage {
     OtherOwner,
     /// It had other names too (hard links): a file shared with another path is not ours alone.
     HardLinked,
+    /// It had rights of its own that let other users in (an access list, on macOS): what it says
+    /// may be theirs.
+    OpenToOthers,
     /// It was not an SQLite database.
     NotADatabase,
     /// SQLite found it corrupt.
@@ -67,6 +71,7 @@ impl fmt::Display for Damage {
             Self::NotARegularFile => "it was not a regular file",
             Self::OtherOwner => "it belonged to another user",
             Self::HardLinked => "it had other names (hard links)",
+            Self::OpenToOthers => "it had an access list that let other users in",
             Self::NotADatabase => "it was not a database",
             Self::Corrupt => "it was corrupt",
             Self::NotOurs => "it was not Asya Connect's local state",
@@ -101,7 +106,8 @@ pub enum InvalidValue {
         crate::SchemeName::MAX_CHARS
     )]
     SchemeName,
-    /// A download folder that is not an absolute path of at most 4,096 bytes without NUL.
+    /// A download folder that is not an absolute path of at most 4,096 bytes without NUL (on
+    /// Windows also one that is not valid Unicode).
     #[error("a download folder must be a full path of at most 4,096 bytes")]
     DownloadFolder,
     /// More expanded rows than [`crate::MAX_EXPANDED`] for one source.
@@ -116,15 +122,23 @@ pub enum InvalidValue {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StateError {
-    /// Neither `XDG_STATE_HOME` nor `HOME` names a full path.
+    /// The system names no home folder for the user.
     #[error(
-        "Asya Connect cannot find a folder for its local state: set HOME or XDG_STATE_HOME to a \
-         full path"
+        "Asya Connect cannot find a folder for its local state: the system names no home folder \
+         for you"
     )]
     NoLocation,
-    /// The folder, or one above it, can be changed by another user.
-    #[error("the local state folder {0}")]
-    UnsafeFolder(&'static str),
+    /// The folder, or one above it, belongs to another user or can be changed by others. Which
+    /// folder it is, is in the value and not in the message: a path can hold the user's name.
+    #[error(
+        "the local state folder, or one above it, {}; let only yourself change that folder",
+        .0.why
+    )]
+    UnsafeFolder(Unsafe),
+    /// The disk does not keep who may open a file (FAT and exFAT, on Windows and macOS; on macOS
+    /// also a disk set to ignore ownership).
+    #[error("the local state's disk does not keep who may open a file, as memory sticks do not")]
+    NoPrivateDisk,
     /// A file system step failed.
     #[error("could not {step}")]
     Io {
@@ -156,12 +170,13 @@ pub enum StateError {
         "the local state is damaged ({0}) but another Asya Connect is using it; it is left as it is"
     )]
     DamagedInUse(Damage),
-    /// This process has the store open already. Asya Connect opens it once and shares that handle;
+    /// This process has the store open already, or is opening it on another thread. Asya Connect opens it once and shares that handle;
     /// a second open is a mistake of the caller, refused so the lock keeps its meaning on every
     /// file system ([`crate::Store::open`]).
     #[error("the local state is already open in this process")]
     AlreadyOpen,
-    /// Another process held the store's lock file exclusively for longer than the busy timeout.
+    /// Another process held the store's lock file exclusively for longer than the busy timeout, or
+    /// the lock file was removed or replaced each time it was locked. Nothing was changed.
     #[error("the local state is busy: another Asya Connect kept it locked for too long")]
     InUse,
     /// SQLite did not take a safety setting the store asks for.
@@ -202,7 +217,7 @@ impl From<rusqlite::Error> for StateError {
 /// The damage an SQLite error means, if it means any. Only what is certainly the file's own
 /// fault counts: a database moved aside for a passing cause (no descriptors left, a full disk)
 /// would lose the user's approvals for nothing. Things that are not files of ours are found
-/// before SQLite opens anything (`file::check_files`); a file the user cannot read is an error,
+/// before SQLite opens anything (`Place::check_files`); a file the user cannot read is an error,
 /// not damage ([`StateError::Unreadable`]). A value over the store's
 /// length limit can only have been written by something else, since every value of ours is
 /// checked far below it.

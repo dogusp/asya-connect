@@ -2,13 +2,15 @@
 //! system's OpenSSH files, read only (ARCHITECTURE section 3). The decision follows OpenSSH
 //! 10.6p1's `check_host_key` (`sshconnect.c`) and `check_hostkeys_by_key_or_type` (`hostfile.c`).
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{Mode, OFlags};
+use asya_connect_fs::{
+    EntryKind, FileName, Folder, Folders, FsError, Place, Privacy, Replace, Synced, place_of,
+    read_file,
+};
 
 use self::lock::{Failure, LOCK_TIMEOUT, Queue, WritersLock};
 
@@ -18,6 +20,7 @@ use crate::error::KnownHostsError;
 use crate::key::{HostCertificate, HostKey, PublicKey};
 use crate::known_hosts::{Line, LineProblem, MAX_FILE_SIZE, Marker, lines};
 use crate::krl::{MAX_REVOKED_KEYS_FILE, Revocations};
+use crate::system;
 use crate::time::{ADDED_PREFIX, added_at, format_rfc3339};
 
 mod lock;
@@ -39,7 +42,8 @@ pub enum Source {
     AsyaConnect,
     /// The user's OpenSSH files (`~/.ssh/known_hosts`, `known_hosts2`): read, never written.
     User,
-    /// The system's files (`/etc/ssh/ssh_known_hosts`, `ssh_known_hosts2`): read only.
+    /// The system's files (`ssh_known_hosts` and `ssh_known_hosts2` in `/etc/ssh`, on Windows in
+    /// `%ProgramData%\ssh`): read only.
     System,
     /// A `RevokedHostKeys` file (`ssh_config(5)`): a key revocation list, whose entries have
     /// no line (0), or a list of keys. Read only.
@@ -272,19 +276,17 @@ impl KnownHosts {
         self
     }
 
-    /// The standard places (ARCHITECTURE section 3): `<data_home>/asya-connect/known_hosts`,
-    /// `<home>/.ssh/known_hosts` and `known_hosts2`, `/etc/ssh/ssh_known_hosts` and
-    /// `ssh_known_hosts2` (OpenSSH's `UserKnownHostsFile` and `GlobalKnownHostsFile` defaults).
+    /// The standard places (ARCHITECTURE section 3): `known_hosts` in Asya Connect's data folder,
+    /// `<home>/.ssh/known_hosts` and `known_hosts2`, and `ssh_known_hosts` and `ssh_known_hosts2`
+    /// in `/etc/ssh`, on Windows in `%ProgramData%\ssh` (OpenSSH's `UserKnownHostsFile` and
+    /// `GlobalKnownHostsFile` defaults on each system).
     #[must_use]
-    pub fn standard(data_home: &Path, home: &Path) -> Self {
+    pub fn standard(folders: &Folders, home: &Path) -> Self {
         let ssh = home.join(".ssh");
         Self::new(
-            data_home.join("asya-connect").join("known_hosts"),
+            folders.data.join("known_hosts"),
             vec![ssh.join("known_hosts"), ssh.join("known_hosts2")],
-            vec![
-                PathBuf::from("/etc/ssh/ssh_known_hosts"),
-                PathBuf::from("/etc/ssh/ssh_known_hosts2"),
-            ],
+            system::files(),
         )
     }
 
@@ -298,14 +300,20 @@ impl KnownHosts {
     ///
     /// # Errors
     /// When Asya Connect's own file exists but cannot be read or is too large, or is a symbolic
-    /// link to nothing: deciding without it could show a changed key as new. When a revoked-keys
+    /// link to nothing: deciding without it could show a changed key as new. When somebody else
+    /// could change it ([`KnownHostsError::UnsafeFolder`], [`KnownHostsError::NoPrivateDisk`]):
+    /// deciding with it could trust a key of theirs. When a revoked-keys
     /// file cannot be used ([`KnownHosts::with_revoked_host_keys`]). The other files'
     /// problems are reported in the snapshot instead ([`Check::unread`]), as OpenSSH skips
     /// known_hosts files it cannot open.
     pub fn snapshot(&self) -> Result<Snapshot, KnownHostsError> {
+        self.snapshot_with(OwnFile::find(&self.own)?.as_ref())
+    }
+
+    /// [`KnownHosts::snapshot`] with our own file already found; `None` when its folder is missing.
+    fn snapshot_with(&self, own: Option<&OwnFile>) -> Result<Snapshot, KnownHostsError> {
         let mut snapshot = Snapshot::default();
-        let own = own_target(&self.own)?;
-        if let Some(contents) = read_bounded(&own, MAX_FILE_SIZE)? {
+        if let Some(contents) = own.map(OwnFile::read).transpose()?.flatten() {
             snapshot.files.push(File_ {
                 source: Source::AsyaConnect,
                 path: self.own.clone(),
@@ -318,7 +326,11 @@ impl KnownHosts {
             .map(|path| (Source::User, path))
             .chain(self.system.iter().map(|path| (Source::System, path)));
         for (source, path) in others {
-            match read_bounded(path, MAX_FILE_SIZE) {
+            let read = match source {
+                Source::System => system::read(path, MAX_FILE_SIZE),
+                _ => read_file(path, MAX_FILE_SIZE),
+            };
+            match read.map_err(not_read(path)) {
                 Ok(Some(contents)) => snapshot.files.push(File_ {
                     source,
                     path: path.clone(),
@@ -337,7 +349,7 @@ impl KnownHosts {
                 path: path.clone(),
                 reason,
             };
-            let contents = match read_bounded(path, MAX_REVOKED_KEYS_FILE) {
+            let contents = match read_file(path, MAX_REVOKED_KEYS_FILE).map_err(not_read(path)) {
                 Ok(Some(contents)) => contents,
                 Ok(None) => return Err(unusable("it does not exist".to_owned())),
                 Err(error) => return Err(unusable(error_reason(&error))),
@@ -375,7 +387,8 @@ impl KnownHosts {
     /// [`KnownHostsError::KeyChangedMeanwhile`] and [`KnownHostsError::KeyRevoked`] as above;
     /// [`KnownHostsError::UnsavableHostName`] for names OpenSSH would not record (the key can
     /// still be trusted once); [`KnownHostsError::Busy`] when another writer holds the lock
-    /// too long; read or write failures. On failure the file is unchanged.
+    /// too long; read or write failures. On failure the file is unchanged, except after
+    /// [`KnownHostsError::NotConfirmed`]: then the key is saved.
     pub fn trust(
         &self,
         target: &Target,
@@ -385,14 +398,18 @@ impl KnownHosts {
         let name = target.savable_name()?;
         self.locked(|own| {
             let offered = HostKey::Plain(key.clone());
-            match self.snapshot()?.check(target, &offered, now).verdict {
+            match self
+                .snapshot_with(Some(own))?
+                .check(target, &offered, now)
+                .verdict
+            {
                 Verdict::Known(_) => Ok(()),
                 Verdict::Changed { .. } => Err(KnownHostsError::KeyChangedMeanwhile),
                 Verdict::Revoked { .. } => Err(KnownHostsError::KeyRevoked),
                 Verdict::Unknown => {
-                    let mut updated = read_bounded(own, MAX_FILE_SIZE)?.unwrap_or_default();
+                    let mut updated = own.read()?.unwrap_or_default();
                     append_line(&mut updated, &name, key, now)?;
-                    write_own(own, &updated)
+                    own.write(&updated)
                 }
             }
         })
@@ -417,15 +434,17 @@ impl KnownHosts {
         self.locked(|own| {
             let offered = HostKey::Plain(key.clone());
             if matches!(
-                self.snapshot()?.check(target, &offered, now).verdict,
+                self.snapshot_with(Some(own))?
+                    .check(target, &offered, now)
+                    .verdict,
                 Verdict::Revoked { .. }
             ) {
                 return Err(KnownHostsError::KeyRevoked);
             }
-            let contents = read_bounded(own, MAX_FILE_SIZE)?.unwrap_or_default();
+            let contents = own.read()?.unwrap_or_default();
             let (mut kept, removed) = without_entries_for(&contents, &name);
             append_line(&mut kept, &name, key, now)?;
-            write_own(own, &kept)?;
+            own.write(&kept)?;
             Ok(removed)
         })
     }
@@ -436,51 +455,49 @@ impl KnownHosts {
     ///
     /// # Errors
     /// [`KnownHostsError::Busy`], and read or write failures; on failure the file is
-    /// unchanged.
+    /// unchanged, except after [`KnownHostsError::NotConfirmed`]: then the keys are gone from it.
     pub fn forget(&self, target: &Target) -> Result<usize, KnownHostsError> {
         let name = target.lookup_name();
         self.locked(|own| {
-            let Some(contents) = read_bounded(own, MAX_FILE_SIZE)? else {
+            let Some(contents) = own.read()? else {
                 return Ok(0);
             };
             let (kept, removed) = without_entries_for(&contents, &name);
             if removed > 0 {
-                write_own(own, &kept)?;
+                own.write(&kept)?;
             }
             Ok(removed)
         })
     }
 
-    /// Runs a read-modify-write of Asya Connect's own file (given its resolved path) while holding
-    /// the writers' lock ([`lock`]): a fair turn among the threads of this process and `flock`
-    /// on two files beside it for other processes, all within one deadline of
-    /// [`LOCK_TIMEOUT`]. Temporary files a crashed writer left behind are removed first.
+    /// Runs a read-modify-write of Asya Connect's own file while holding the writers' lock
+    /// ([`lock`]): a fair turn among the threads of this process and two lock files beside it for
+    /// other processes, all within one deadline of [`LOCK_TIMEOUT`]. Temporary files a crashed
+    /// writer left behind are removed first.
     ///
     /// One queue serves every [`KnownHosts`] in the process, whatever file it names (the app
     /// has one store): writers of two different files wait for each other too, which costs
-    /// nothing in practice and keeps the NFS rule simple (one thread at a time holds lock
-    /// files open).
+    /// nothing in practice and keeps the rule simple (one thread at a time has lock files open).
     fn locked<T>(
         &self,
-        action: impl FnOnce(&Path) -> Result<T, KnownHostsError>,
+        action: impl FnOnce(&OwnFile) -> Result<T, KnownHostsError>,
     ) -> Result<T, KnownHostsError> {
         static WRITERS: Queue = Queue::new();
         let deadline = Instant::now() + LOCK_TIMEOUT;
-        let own = own_target(&self.own)?;
-        let write_error = |source| KnownHostsError::Write {
-            path: own.clone(),
-            source,
+        let own = OwnFile::make(&self.own)?;
+        let beside = |suffix| {
+            own.name
+                .with(".", suffix)
+                .map_err(|problem| own.not_written(problem.into()))
         };
-        let dir = parent_dir(&own);
-        create_private_dir(dir).map_err(write_error)?;
-        let gate = dir.join(sibling_name(&own, ".gate").map_err(write_error)?);
-        let lock = dir.join(sibling_name(&own, ".lock").map_err(write_error)?);
-        let held = match WritersLock::acquire(&WRITERS, &gate, &lock, deadline) {
+        let (gate, lock) = (beside(".gate")?, beside(".lock")?);
+        let held = match WritersLock::acquire(&WRITERS, &own.folder, &gate, &lock, deadline) {
             Ok(held) => held,
             Err(Failure::Busy) => return Err(KnownHostsError::Busy),
-            Err(Failure::Io(error)) => return Err(write_error(error)),
+            Err(Failure::Io(error)) => return Err(own.not_written(FsError::Io(error))),
         };
-        remove_leftover_temporary_files(&own).map_err(write_error)?;
+        own.remove_leftovers()
+            .map_err(|error| own.not_written(error))?;
         let result = action(&own);
         // Released after the action, the file closed before the turn passes on.
         drop(held);
@@ -488,32 +505,142 @@ impl KnownHosts {
     }
 }
 
-fn write_own(own: &Path, contents: &[u8]) -> Result<(), KnownHostsError> {
-    write_atomically(own, contents).map_err(|source| KnownHostsError::Write {
-        path: own.to_path_buf(),
-        source,
-    })
+/// Asya Connect's own file: its folder, open and checked, and its name there. Everything read and
+/// written of it goes through that folder.
+#[derive(Debug)]
+struct OwnFile {
+    folder: Folder,
+    name: FileName,
+    /// For messages.
+    path: PathBuf,
 }
 
-/// The file Asya Connect's own known_hosts really is: the path itself, or, when it is a symbolic
-/// link (a user's dotfiles), the file it points to, so the link is kept when the file is
-/// replaced. A link to nothing is an error, never "no keys saved".
-fn own_target(own: &Path) -> Result<PathBuf, KnownHostsError> {
-    let read_error = |source| KnownHostsError::Read {
-        path: own.to_path_buf(),
-        source,
-    };
-    match fs::symlink_metadata(own) {
-        Ok(metadata) if metadata.file_type().is_symlink() => match fs::canonicalize(own) {
-            Ok(target) => Ok(target),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(read_error(
-                io::Error::new(io::ErrorKind::NotFound, "a symbolic link to nothing"),
-            )),
-            Err(error) => Err(read_error(error)),
+impl OwnFile {
+    /// Finds the file to read it; `None` when its folder is missing.
+    fn find(own: &Path) -> Result<Option<Self>, KnownHostsError> {
+        let place = own_place(own)?;
+        match Folder::open(&place.folder, Privacy::Private) {
+            Ok(folder) => Ok(Some(Self::in_folder(folder, place.name))),
+            Err(FsError::NotFound) => Ok(None),
+            Err(error) => Err(not_opened(own, error, |path, source| {
+                KnownHostsError::Read { path, source }
+            })),
+        }
+    }
+
+    /// Finds the file to write it, and makes its folder, for the user alone, if it is missing.
+    fn make(own: &Path) -> Result<Self, KnownHostsError> {
+        let place = own_place(own)?;
+        match Folder::create(&place.folder, Privacy::Private) {
+            Ok(folder) => Ok(Self::in_folder(folder, place.name)),
+            Err(error) => Err(not_opened(own, error, |path, source| {
+                KnownHostsError::Write { path, source }
+            })),
+        }
+    }
+
+    fn in_folder(folder: Folder, name: FileName) -> Self {
+        let path = folder.path().join(&name);
+        Self { folder, name, path }
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>, KnownHostsError> {
+        let read = self.folder.read(&self.name, MAX_FILE_SIZE);
+        Ok(read
+            .map_err(not_read(&self.path))?
+            .map(|(contents, _)| contents))
+    }
+
+    /// Replaces the file in one step; a crash leaves the old or the new version, and two writers
+    /// never share a temporary file. Where the system has no way to confirm that the new name is
+    /// on the disk (always on Windows) a power cut right after it can bring the old version back:
+    /// the user is asked about the host again, or finds a forgotten key still saved.
+    fn write(&self, contents: &[u8]) -> Result<(), KnownHostsError> {
+        let written = self
+            .folder
+            .write(&self.name, contents, Replace::Existing)
+            .map_err(|error| self.not_written(error))?;
+        match written.folder {
+            Synced::Done | Synced::NotOffered => Ok(()),
+            Synced::Failed => Err(KnownHostsError::NotConfirmed {
+                path: self.path.clone(),
+            }),
+        }
+    }
+
+    fn not_written(&self, error: FsError) -> KnownHostsError {
+        KnownHostsError::Write {
+            path: self.path.clone(),
+            source: error.into(),
+        }
+    }
+
+    /// Removes the temporary files a writer that crashed between creating and renaming one left
+    /// beside the file, and returns how many. Only names made exactly as [`Folder::write`] makes
+    /// them for this file ([`FileName::is_temporary_of`]), and only ordinary files: a link or a
+    /// folder of that name is left alone, and nothing is followed. Called under the writers' lock,
+    /// when no writer can be between creating and renaming one.
+    fn remove_leftovers(&self) -> Result<usize, FsError> {
+        let mut named = Vec::new();
+        self.folder.names(|name| {
+            if let Ok(name) = name.to_file_name()
+                && name.is_temporary_of(&self.name)
+            {
+                named.push(name);
+            }
+            ControlFlow::Continue(())
+        })?;
+        let mut removed = 0;
+        for name in named {
+            let found = self.folder.look(&name)?;
+            if found.is_some_and(|entry| entry.kind == EntryKind::File)
+                && self.folder.remove_file(&name)?
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Where Asya Connect's own known_hosts really is: links in its path and at its end (a user's
+/// dotfiles) are followed, so the link is kept when the file is replaced. A link to nothing is an
+/// error, never "no keys saved".
+fn own_place(own: &Path) -> Result<Place, KnownHostsError> {
+    let place = place_of(own).map_err(not_read(own))?;
+    if place.dangling {
+        return Err(KnownHostsError::Read {
+            path: own.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::NotFound, "a symbolic link to nothing"),
+        });
+    }
+    Ok(place)
+}
+
+/// Why our own file's folder was not opened; `otherwise` for what is no matter of trust.
+fn not_opened(
+    own: &Path,
+    error: FsError,
+    otherwise: impl FnOnce(PathBuf, io::Error) -> KnownHostsError,
+) -> KnownHostsError {
+    match error {
+        FsError::Unsafe(found) => KnownHostsError::UnsafeFolder(found),
+        FsError::NoRights => KnownHostsError::NoPrivateDisk {
+            path: own.to_path_buf(),
         },
-        Ok(_) => Ok(own.to_path_buf()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(own.to_path_buf()),
-        Err(error) => Err(read_error(error)),
+        error => otherwise(own.to_path_buf(), error.into()),
+    }
+}
+
+/// Why a file was not read.
+fn not_read(path: &Path) -> impl FnOnce(FsError) -> KnownHostsError {
+    let path = path.to_path_buf();
+    move |error| match error {
+        FsError::TooLarge { max } => KnownHostsError::FileTooLarge { path, max },
+        error => KnownHostsError::Read {
+            path,
+            source: error.into(),
+        },
     }
 }
 
@@ -1021,51 +1148,6 @@ fn append_line(
     Ok(())
 }
 
-/// Reads a whole file of at most [`MAX_FILE_SIZE`] bytes; `None` when it does not exist.
-fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, KnownHostsError> {
-    let read_error = |source| KnownHostsError::Read {
-        path: path.to_path_buf(),
-        source,
-    };
-    // Opened without blocking (a FIFO would otherwise wait for a writer), checked on the
-    // descriptor itself (no window between a check and the open), then read normally.
-    let fd = match rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(errno) => return Err(read_error(io::Error::from(errno))),
-    };
-    let file = File::from(fd);
-    let metadata = file.metadata().map_err(read_error)?;
-    if !metadata.is_file() {
-        return Err(read_error(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        )));
-    }
-    if metadata.len() > max {
-        return Err(KnownHostsError::FileTooLarge {
-            path: path.to_path_buf(),
-            max,
-        });
-    }
-    rustix::fs::fcntl_setfl(&file, OFlags::empty()).map_err(|errno| read_error(errno.into()))?;
-    let mut contents = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut contents)
-        .map_err(read_error)?;
-    if u64::try_from(contents.len()).map_or(true, |len| len > max) {
-        return Err(KnownHostsError::FileTooLarge {
-            path: path.to_path_buf(),
-            max,
-        });
-    }
-    Ok(Some(contents))
-}
-
 fn error_reason(error: &KnownHostsError) -> String {
     match error {
         KnownHostsError::Read { source, .. } => source.to_string(),
@@ -1073,96 +1155,16 @@ fn error_reason(error: &KnownHostsError) -> String {
     }
 }
 
-/// Writes `contents` to `path` atomically: a new file with a random name created with
-/// `O_EXCL` in the same folder (mode 0600), synced, renamed over the old one, and the folder
-/// synced; a crash leaves the old or the new file, and two writers never share a temporary
-/// file.
-fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let dir = parent_dir(path);
-    create_private_dir(dir)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(&sibling_name(path, "")?)
-        .rand_bytes(TEMPORARY_RANDOM_CHARACTERS)
-        .suffix(TEMPORARY_SUFFIX)
-        .permissions(fs::Permissions::from_mode(0o600))
-        .tempfile_in(dir)?;
-    temp.write_all(contents)?;
-    temp.as_file().sync_all()?;
-    // On failure the temporary file is removed when `temp` is dropped.
-    temp.persist(path).map_err(|error| error.error)?;
-    File::open(dir)?.sync_all()
-}
-
-/// How many random characters (`A-Z a-z 0-9`, tempfile's alphabet) a temporary file's name
-/// holds between `.<file name>` and [`TEMPORARY_SUFFIX`].
-const TEMPORARY_RANDOM_CHARACTERS: usize = 6;
-/// The end of a temporary file's name.
-const TEMPORARY_SUFFIX: &str = ".tmp";
-
-/// Removes the temporary files a writer that crashed between creating and renaming one left
-/// beside `own`, and returns how many. Only names made exactly as [`write_atomically`] makes
-/// them (`.<file name>`, six of `A-Z a-z 0-9`, `.tmp`) and only regular files: a symbolic link
-/// or a folder of that name is left alone, and nothing is followed. Called under the writers'
-/// lock, when no writer can be between creating and renaming one.
-fn remove_leftover_temporary_files(own: &Path) -> io::Result<usize> {
-    use std::os::unix::ffi::OsStrExt;
-    let prefix = sibling_name(own, "")?;
-    let prefix = prefix.as_bytes();
-    let mut removed = 0;
-    for entry in fs::read_dir(parent_dir(own))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let is_ours = name
-            .as_bytes()
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(TEMPORARY_SUFFIX.as_bytes()))
-            .is_some_and(|random| {
-                random.len() == TEMPORARY_RANDOM_CHARACTERS
-                    && random.iter().all(u8::is_ascii_alphanumeric)
-            });
-        // `file_type` does not follow a symbolic link.
-        if !is_ours || !entry.file_type()?.is_file() {
-            continue;
-        }
-        match fs::remove_file(entry.path()) {
-            Ok(()) => removed += 1,
-            // Gone already: what was wanted.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(removed)
-}
-
-/// The folder of a file (`.` for a bare name).
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
-/// Creates the folder (and its parents) private to the user, if missing.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-/// `.<file name><suffix>`: a hidden name beside the file.
-fn sibling_name(path: &Path, suffix: &str) -> io::Result<std::ffi::OsString> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-    let mut name = std::ffi::OsString::from(".");
-    name.push(file_name);
-    name.push(suffix);
-    Ok(name)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    #[cfg(unix)]
+    mod unix;
+    #[cfg(windows)]
+    mod windows;
 
     /// Test keys generated with `ssh-keygen` for these tests only.
     const ED: &str =
@@ -1422,22 +1424,72 @@ mod tests {
     #[test]
     fn non_regular_files_are_not_read() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_bounded(dir.path(), MAX_FILE_SIZE).is_err());
-        assert_eq!(
-            read_bounded(&dir.path().join("missing"), MAX_FILE_SIZE).unwrap(),
-            None
-        );
-        let store = KnownHosts::new(
-            dir.path().join("own"),
-            vec![dir.path().to_path_buf()],
-            vec![],
-        );
-        let snapshot = store.snapshot().unwrap();
-        assert_eq!(snapshot.unread().len(), 1);
-        assert_eq!(snapshot.unread()[0].source, Source::User);
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let own = dir.path().join("own");
+        for (user, system) in [
+            (vec![folder.clone()], vec![]),
+            (vec![], vec![folder.clone()]),
+        ] {
+            let wanted = if system.is_empty() {
+                Source::User
+            } else {
+                Source::System
+            };
+            let snapshot = KnownHosts::new(own.clone(), user, system)
+                .snapshot()
+                .unwrap();
+            assert_eq!(snapshot.unread().len(), 1);
+            assert_eq!(snapshot.unread()[0].source, wanted);
+        }
+        // Missing ones are no problem.
+        let missing = vec![
+            dir.path().join("missing"),
+            dir.path().join("no").join("such"),
+        ];
+        let store = KnownHosts::new(own, missing.clone(), missing);
+        assert!(store.snapshot().unwrap().unread().is_empty());
         // Our own file unreadable: no verdict at all.
-        let store = KnownHosts::new(dir.path().to_path_buf(), vec![], vec![]);
-        assert!(store.snapshot().is_err());
+        let store = KnownHosts::new(folder, vec![], vec![]);
+        assert!(matches!(
+            store.snapshot(),
+            Err(KnownHostsError::Read { .. })
+        ));
+    }
+
+    #[test]
+    fn files_too_large_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(MAX_FILE_SIZE + 1).unwrap();
+        drop(file);
+        let own = dir.path().join("own");
+        let store = KnownHosts::new(own, vec![big.clone()], vec![]);
+        assert_eq!(store.snapshot().unwrap().unread().len(), 1);
+        let store = KnownHosts::new(big, vec![], vec![]);
+        assert!(matches!(
+            store.snapshot(),
+            Err(KnownHostsError::FileTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn the_standard_places() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = Folders::below(root.path());
+        let store = KnownHosts::standard(&folders, root.path());
+        assert_eq!(store.own_path(), folders.data.join("known_hosts"));
+        let ssh = root.path().join(".ssh");
+        assert_eq!(
+            store.user,
+            [ssh.join("known_hosts"), ssh.join("known_hosts2")]
+        );
+        assert_eq!(store.system.len(), 2);
+        assert!(store.system.iter().all(|path| path.is_absolute()));
+        // Looking makes nothing.
+        assert!(store.snapshot().is_ok());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1485,72 +1537,39 @@ mod tests {
     }
 
     #[test]
-    fn our_file_behind_a_symbolic_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let link = dir.path().join("known_hosts");
-        let ed = PublicKey::from_openssh(ED).unwrap();
-        let target = Target::new("a.example.org", 22).unwrap();
-        // A link to nothing fails closed: it is not "no keys saved".
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
-        let store = KnownHosts::new(link.clone(), vec![], vec![]);
-        assert!(matches!(
-            store.snapshot(),
-            Err(KnownHostsError::Read { .. })
-        ));
-        assert!(store.trust(&target, &ed, SystemTime::now()).is_err());
-        assert!(!dir.path().join("elsewhere").exists());
-        // A link to a file: read and written through, and kept a link.
-        fs::write(dir.path().join("elsewhere"), "").unwrap();
-        store.trust(&target, &ed, SystemTime::now()).unwrap();
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(
-            fs::read_to_string(dir.path().join("elsewhere"))
-                .unwrap()
-                .starts_with("a.example.org ssh-ed25519 ")
-        );
-        assert!(matches!(
-            store
-                .check(&target, &offered(ED), SystemTime::now())
-                .unwrap()
-                .verdict,
-            Verdict::Known(_)
-        ));
-    }
-
-    #[test]
     fn leftover_temporary_files_are_removed_under_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let own_dir = dir.path().join("asya-connect");
         fs::create_dir(&own_dir).unwrap();
         let own = own_dir.join("known_hosts");
-        // Left by a writer that crashed between creating and renaming.
-        let leftovers = [".known_hostsAbC123.tmp", ".known_hosts000000.tmp"];
+        // Left by a writer that crashed between creating and renaming: one name as it is really
+        // made, and one written down.
+        let name = FileName::new("known_hosts").unwrap();
+        let made = name.temporary().unwrap().to_str().unwrap().to_owned();
+        let leftovers = [made.as_str(), ".known_hosts.0123456789abcdef.tmp"];
         for name in leftovers {
             fs::write(own_dir.join(name), "partial").unwrap();
         }
         // Not ours: other lengths, characters, prefixes or suffixes.
         let others = [
-            ".known_hostsAbC12.tmp",
-            ".known_hostsAbC1234.tmp",
-            ".known_hostsAb-123.tmp",
-            ".known_hostsAbC123.tmp~",
-            "known_hostsAbC123.tmp",
-            ".other_fileAbC123.tmp",
+            ".known_hosts.0123456789abcde.tmp",
+            ".known_hosts.0123456789abcdef0.tmp",
+            ".known_hosts.0123456789abcdeg.tmp",
+            ".known_hosts.0123456789ABCDEF.tmp",
+            ".known_hosts.0123456789abcdef.tmp~",
+            "known_hosts.0123456789abcdef.tmp",
+            ".other_file.0123456789abcdef.tmp",
             ".known_hosts.lock.tmp",
         ];
-        for name in others {
-            fs::write(own_dir.join(name), "keep").unwrap();
+        for (n, name) in others.iter().enumerate() {
+            // Two differ only in case, which Windows and macOS do not tell apart.
+            if n != 3 || cfg!(target_os = "linux") {
+                fs::write(own_dir.join(name), "keep").unwrap();
+            }
         }
-        // Our name, but a folder and a symbolic link: left alone, the link not followed.
-        fs::create_dir(own_dir.join(".known_hostsFolder.tmp")).unwrap();
-        let outside = dir.path().join("outside");
-        fs::write(&outside, "keep").unwrap();
-        std::os::unix::fs::symlink(&outside, own_dir.join(".known_hostsLink00.tmp")).unwrap();
+        // Our name, but a folder: left alone.
+        let folder = own_dir.join(".known_hosts.00000000000000ff.tmp");
+        fs::create_dir(&folder).unwrap();
 
         let store = KnownHosts::new(own.clone(), vec![], vec![]);
         let target = Target::new("a.example.org", 22).unwrap();
@@ -1559,40 +1578,15 @@ mod tests {
         for name in leftovers {
             assert!(!own_dir.join(name).exists(), "{name}");
         }
-        for name in others {
-            assert_eq!(fs::read_to_string(own_dir.join(name)).unwrap(), "keep");
+        for (n, name) in others.iter().enumerate() {
+            if n != 3 || cfg!(target_os = "linux") {
+                assert_eq!(fs::read_to_string(own_dir.join(name)).unwrap(), "keep");
+            }
         }
-        assert!(own_dir.join(".known_hostsFolder.tmp").is_dir());
-        assert!(
-            fs::symlink_metadata(own_dir.join(".known_hostsLink00.tmp"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(folder.is_dir());
         // Nothing left to remove the second time.
-        assert_eq!(remove_leftover_temporary_files(&own).unwrap(), 0);
-    }
-
-    #[test]
-    fn a_fifo_is_never_waited_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        // As a user file: reported, not waited for.
-        let store = KnownHosts::new(dir.path().join("own"), vec![fifo.clone()], vec![]);
-        let snapshot = store.snapshot().unwrap();
-        assert_eq!(snapshot.unread().len(), 1);
-        // As our own file: an error.
-        let store = KnownHosts::new(fifo, vec![], vec![]);
-        assert!(store.snapshot().is_err());
+        let own = OwnFile::find(&own).unwrap().unwrap();
+        assert_eq!(own.remove_leftovers().unwrap(), 0);
     }
 
     #[test]

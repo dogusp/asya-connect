@@ -694,6 +694,8 @@ to which every name is relative, `write` by a temporary file and a rename, `rena
 - **macOS:** disks that keep no rights are refused for private folders, as on Windows; the groups `wheel` and `admin` are trusted for
   programs and for the folders above ours.
 
+The vault, the state and the known hosts refuse a disk without rights; a save there says `Unconfirmed` or `NotOffered` where the folder cannot be flushed.
+
 The crates keep what is theirs: the vault its save steps and hooks, state its damaged copies, hostkeys its queue of waiters.
 
 - **Windows, private:** made with `CreateDirectoryW`/`CreateFileW` and the access list `D:P(A;OICI;FA;;;<user SID>)(A;OICI;FA;;;SY)`: protected, nothing from above, the files take it from the folder. Checked through an open handle with
@@ -719,7 +721,7 @@ The crates keep what is theirs: the vault its save steps and hooks, state its da
   - **Pageant: yes.** Many people on Windows have their keys there. Today's offers a named pipe with the same protocol, which PuTTY documents for Windows' own OpenSSH [putty]. So it is only another name:
     `\\.\pipe\pageant.<user>.<hash>`, the hash being SHA-256 over the length and the text "Pageant" run through `CryptProtectMemory(CRYPTPROTECTMEMORY_CROSS_PROCESS)`. We work it out ourselves (30 lines); the crate
     `pageant` does not show the pipe, so its owner could not be checked. The old way (a window message with shared memory) is left out: it lets any program with a window named "Pageant" answer. **[measure: W6]**
-- **Known hosts.** User: `%USERPROFILE%\.ssh\known_hosts` (profile folder from `SHGetKnownFolderPath(FOLDERID_Profile)`). System: `%ProgramData%\ssh\ssh_known_hosts` and `ssh_known_hosts2`. macOS: as Linux.
+- **Known hosts.** User: `%USERPROFILE%\.ssh\known_hosts` (profile folder from `SHGetKnownFolderPath(FOLDERID_Profile)`). System: `%ProgramData%\ssh\ssh_known_hosts` and `ssh_known_hosts2`, read only from a folder nobody else can change, as `ProgramData` lets every user make one. macOS: as Linux.
 - **Configuration.** User: `.ssh\config` in the profile. System: `%ProgramData%\ssh\ssh_config` [w32-conf]. `__PROGRAMDATA__` at the start of a path is replaced, `/` and `\` both divide. The user's file must belong to the user,
   Administrators or SYSTEM and be writable by nobody else, as OpenSSH for Windows demands. Local user name: `GetUserNameW`, in small letters. No `/etc/services`: `%SystemRoot%\System32\drivers\etc\services`. macOS: as Linux, and Apple's own `UseKeychain` is
   known and has no effect, with a note in the import's report.

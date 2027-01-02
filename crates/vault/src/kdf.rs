@@ -4,6 +4,7 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
+use crate::memory::available_memory;
 use crate::secret::{KEY_LEN, Key32};
 
 /// The Argon2 version byte stored in the file: 0x13, the version RFC 9106 specifies.
@@ -77,7 +78,7 @@ impl KdfParams {
     }
 
     /// The parameters to use on a machine with `available_bytes` of memory available (usually
-    /// [`available_memory`]): the default when it is at most a quarter of what is available,
+    /// [`crate::available_memory`]): the default when it is at most a quarter of what is available,
     /// otherwise the floor.
     #[must_use]
     pub fn for_available_memory(available_bytes: u64) -> Self {
@@ -162,81 +163,11 @@ impl Default for KdfParams {
     }
 }
 
-/// The memory the system can give this process now, in bytes: `MemAvailable` from
-/// `/proc/meminfo`, lowered to what the process's control group (cgroup v2) and each of its
-/// ancestors still allow (`memory.max` minus `memory.current`). `None` when none of them can be
-/// read.
-///
-/// The vault checks it before every key derivation; [`KdfParams::for_available_memory`] takes
-/// it to choose the parameters of a new password.
-#[must_use]
-pub fn available_memory() -> Option<u64> {
-    let system = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| mem_available(&text));
-    let group = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|text| cgroup_headroom(&text));
-    match (system, group) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-/// `MemAvailable` from the text of `/proc/meminfo`, in bytes.
-fn mem_available(meminfo: &str) -> Option<u64> {
-    let line = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kib = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
-    kib.checked_mul(1024)
-}
-
-/// The cgroup v2 path of the process from the text of `/proc/self/cgroup` (`0::/path`).
-fn cgroup_path(cgroup: &str) -> Option<&str> {
-    cgroup
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .map(|path| path.trim_end())
-        .filter(|path| path.starts_with('/'))
-}
-
-/// What a group with limit `max` (`max` for none) and usage `current` still allows.
-fn headroom(max: &str, current: &str) -> Option<u64> {
-    let max = max.trim();
-    if max == "max" {
-        return None;
-    }
-    let max = max.parse::<u64>().ok()?;
-    let current = current.trim().parse::<u64>().ok()?;
-    Some(max.saturating_sub(current))
-}
-
-/// The least headroom of the process's cgroup and its ancestors, from `/sys/fs/cgroup`.
-fn cgroup_headroom(cgroup: &str) -> Option<u64> {
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let path = cgroup_path(cgroup)?;
-    let mut group = root.join(path.trim_start_matches('/'));
-    let mut least: Option<u64> = None;
-    while group.starts_with(root) && group != root {
-        let read = |name: &str| std::fs::read_to_string(group.join(name)).ok();
-        if let (Some(max), Some(current)) = (read("memory.max"), read("memory.current"))
-            && let Some(room) = headroom(&max, &current)
-        {
-            least = Some(least.map_or(room, |least| least.min(room)));
-        }
-        if !group.pop() {
-            break;
-        }
-    }
-    least
-}
-
 /// Derives the 32-byte key-encryption key from `password` with Argon2id.
 ///
 /// First the memory it needs is compared with what the system has available
 /// ([`available_memory`]): when it is short, [`VaultError::NotEnoughMemory`] is returned at once
-/// rather than meeting the out-of-memory killer halfway. The working memory is then allocated
+/// rather than running the computer out of memory halfway. The working memory is then allocated
 /// here, fallibly (an allocation failure is [`VaultError::OutOfMemory`], not an abort), and
 /// wiped before it is freed: it holds values derived from the password. This takes as long as
 /// the parameters say (about a second at the default on the reference machine): call it off the
@@ -374,27 +305,6 @@ mod tests {
         ));
         assert!(derive_kek_within(b"pw", &[1; 16], &params, Some(64 * 1024)).is_ok());
         assert!(derive_kek_within(b"pw", &[1; 16], &params, None).is_ok());
-    }
-
-    #[test]
-    fn available_memory_is_read_from_the_system_and_the_cgroup() {
-        let meminfo =
-            "MemTotal:       32000000 kB\nMemFree:  100 kB\nMemAvailable:   20000000 kB\n";
-        assert_eq!(mem_available(meminfo), Some(20_000_000 * 1024));
-        assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
-        assert_eq!(mem_available("MemAvailable: lots\n"), None);
-        assert_eq!(
-            cgroup_path("0::/user.slice/user-1000.slice/app.scope\n"),
-            Some("/user.slice/user-1000.slice/app.scope")
-        );
-        assert_eq!(cgroup_path("1:name=systemd:/x\n"), None);
-        assert_eq!(headroom("max\n", "123\n"), None);
-        assert_eq!(headroom("1000\n", "300\n"), Some(700));
-        assert_eq!(headroom("1000", "3000"), Some(0));
-        assert_eq!(headroom("junk", "1"), None);
-        // On this machine at least one source is readable and says something sensible.
-        let available = available_memory().unwrap();
-        assert!(available > 0);
     }
 
     fn hex(bytes: &[u8]) -> String {

@@ -16,7 +16,7 @@ use crate::error::{BackupOutcome, Damage, EntryError, VaultError};
 use crate::format::{self, Header, KeyringSlot, MAX_FILE_BYTES, PasswordSlot, VaultId};
 use crate::kdf::{self, KdfParams, Policy};
 use crate::secret::{Key32, KeyringKey};
-use crate::store::{self, Backup, Folder, Found, Hook, Lock, Paths, Save, Which};
+use crate::store::{self, Backup, Folder, Found, Hook, Lock, Paths, Save, Saved, Which};
 
 /// The most a vault's header, tag and checksum can add to its contents (both slots present):
 /// the contents may be at most [`MAX_FILE_BYTES`] minus this.
@@ -46,6 +46,8 @@ pub struct Vault {
     /// removed or replaced, and the previous version still has it.
     retire_backup: bool,
     dirty: bool,
+    /// How sure the last save of this vault is ([`Vault::saved`]).
+    saved: Saved,
     /// The keyring slot the vault file on disk has.
     disk_keyring: Option<KeyringSlot>,
     /// The key of the keyring slot in `header`, while that slot is not on disk yet.
@@ -218,16 +220,16 @@ pub(crate) fn unlock_bytes(
 impl Vault {
     /// Creates a new, empty vault at `path`, protected by `password`, and writes it.
     ///
-    /// A missing folder is created, private to the user (mode 0700); an existing one must be
-    /// private already, and the folders above it safe (see [`VaultError::UnsafeFolder`]). `params` is usually
+    /// A missing folder is created, for the user alone; an existing one must be safe from others
+    /// already, and the folders above it too (see [`VaultError::UnsafeFolder`]). `params` is usually
     /// [`KdfParams::for_available_memory`] of [`crate::available_memory`]. This derives a key
     /// from the password (about a second at the default parameters): call it off the interface
-    /// thread.
+    /// thread. [`Vault::saved`] says whether the new file is known to outlive a power cut.
     ///
     /// # Errors
     /// [`VaultError::AlreadyExists`] when a vault or its backup is already there (it is never
     /// overwritten), [`VaultError::EmptyPassword`], [`VaultError::UnsafeFolder`],
-    /// [`VaultError::NotAFile`],
+    /// [`VaultError::NoPrivateDisk`], [`VaultError::NotAFile`],
     /// [`VaultError::InUse`], [`VaultError::NotEnoughMemory`], [`VaultError::OutOfMemory`],
     /// [`VaultError::Random`], [`VaultError::Io`].
     pub fn create(
@@ -271,7 +273,7 @@ impl Vault {
         let contents = Contents::default();
         let mut plaintext = contents::encode(&contents)?;
         let bytes = format::encode(&header, &crypto::random()?, &vault_key, &mut plaintext)?;
-        store::create(&paths, &bytes, &mut |_| Ok(()))?;
+        let saved = store::create(&paths, &bytes, &mut |_| Ok(()))?;
         Ok(Self {
             paths,
             _lock: lock,
@@ -284,6 +286,7 @@ impl Vault {
             recovered: false,
             retire_backup: false,
             dirty: false,
+            saved,
             disk_keyring: None,
             keyring_key: None,
             keyring_written: None,
@@ -306,6 +309,7 @@ impl Vault {
     /// [`VaultError::EmptyPassword`], [`VaultError::Damaged`] (with what became of the backup),
     /// [`VaultError::UnsupportedVersion`] (the file is left untouched and the backup is not
     /// tried), [`VaultError::KdfParamsRejected`], [`VaultError::UnsafeFolder`],
+    /// [`VaultError::NoPrivateDisk`],
     /// [`VaultError::NotAFile`] (something other than a file in the vault file's place),
     /// [`VaultError::InUse`], [`VaultError::NotEnoughMemory`], [`VaultError::OutOfMemory`],
     /// [`VaultError::Io`].
@@ -414,7 +418,7 @@ impl Vault {
         }
         self.retire_backup = true;
         self.dirty = true;
-        self.save()
+        self.save().map(drop)
     }
 
     fn from_unlocked(
@@ -439,12 +443,21 @@ impl Vault {
             retire_backup: false,
             // A recovered vault is dirty, so the next save repairs the vault file.
             dirty: recovered,
+            saved: Saved::Confirmed,
             keyring_key: None,
             keyring_written: None,
         }
     }
 
     // ----- Facts -----
+
+    /// How sure it is that the last save of this vault (its creation counts) outlives a power cut.
+    /// A vault that was opened and not saved since has nothing of its own to lose:
+    /// [`Saved::Confirmed`].
+    #[must_use]
+    pub const fn saved(&self) -> Saved {
+        self.saved
+    }
 
     /// The vault file's path (symbolic links resolved).
     #[must_use]
@@ -971,8 +984,9 @@ impl Vault {
     /// failure flushing the folder or replacing the backup): so a new keyring key is never lost
     /// while the vault file needs it. It stays set, through later saves, until
     /// [`Vault::keyring_updated`] says the Secret Service holds the change. A key stored after a
-    /// failed save may not be durable on disk yet; if the system then crashes, the vault file
-    /// can come back as the version before it, which the password still opens.
+    /// failed save, or after one that is [`Saved::Unconfirmed`], may not be durable on disk yet;
+    /// if the system then crashes, the vault file can come back as the version before it, which
+    /// the password still opens.
     /// Locking the vault (or dropping it) before that wipes the key too: automatic unlock is
     /// then lost, never the vault, which the password opens; so the caller acts on this right
     /// after each save.
@@ -1002,18 +1016,23 @@ impl Vault {
     /// one, and this vault keeps its changes, so the save can be tried again. A new keyring key
     /// is handed over as soon as the vault file has it ([`Vault::keyring_update`]).
     ///
+    /// Returns whether the save is known to outlive a power cut in the seconds after it; when
+    /// nothing changed, what [`Vault::saved`] says. After a change of the password or of automatic
+    /// unlock, [`Saved::Unconfirmed`] is worth a word to the user: until the system has written its
+    /// journal, a power cut can bring the version back that the old way still opens.
+    ///
     /// # Errors
     /// [`VaultError::ChangedOnDisk`] when something else wrote the vault file since it was
     /// opened (nothing is written), [`VaultError::TooLarge`], [`VaultError::Random`],
     /// [`VaultError::NotAFile`] (a folder in the backup's place), [`VaultError::Io`] (a full
     /// disk is `Io` at [`crate::IoStep::WriteTemp`] or [`crate::IoStep::SyncTemp`]).
-    pub fn save(&mut self) -> Result<(), VaultError> {
+    pub fn save(&mut self) -> Result<Saved, VaultError> {
         self.save_with(&mut |_| Ok(()))
     }
 
-    pub(crate) fn save_with(&mut self, hook: Hook<'_>) -> Result<(), VaultError> {
+    pub(crate) fn save_with(&mut self, hook: Hook<'_>) -> Result<Saved, VaultError> {
         if !self.dirty {
-            return Ok(());
+            return Ok(self.saved);
         }
         let mut header = self.header.clone();
         header.generation = header.generation.saturating_add(1);
@@ -1034,7 +1053,7 @@ impl Vault {
         };
         let result = store::save(&self.paths, &plan, hook);
         let replaced = match &result {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(failed) => failed.replaced,
         };
         if replaced {
@@ -1052,10 +1071,11 @@ impl Vault {
             self.recovered = false;
         }
         match result {
-            Ok(()) => {
+            Ok(saved) => {
                 self.retire_backup = false;
                 self.dirty = false;
-                Ok(())
+                self.saved = saved;
+                Ok(saved)
             }
             // Still dirty: the next save writes (and flushes) again, and still retires the
             // backup if this one was to.
