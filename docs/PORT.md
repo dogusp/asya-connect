@@ -3,8 +3,10 @@
 The design of the port (ROADMAP P1 and P2): how everything that Linux does in its own way is done on
 Windows 10 and 11 and on macOS 14.4 and later. Written 2027-01-02. **Nothing in here is built.** What was
 looked up names its source in square brackets (list at the end). What could not be confirmed is marked
-**[measure: X]**, and section 11 describes the small program X that answers it. A part that depends on a
-measurement is not written before the measurement is in.
+**[measure: X]**, and section 11 describes the small program X that answers it. The
+programs are written now and run in the build round, before the product's own build there (the owner,
+2027-01-02: nothing is compiled until all code is written). Until then the parts are written after this design,
+each assumption behind its interface, so that a measurement that says otherwise changes one file.
 
 The rules this follows: one interface per thing a system does in its own way, one file per system behind
 it, no `cfg` in logic; every session confined, and no session where it cannot be; no code shared with other
@@ -914,7 +916,7 @@ screens, where it can be watched. Live protocol tests against the containers on 
 
 ## 11. To be measured
 
-Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the macOS lock has. Run by the main session before the part that needs it is written.
+Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the macOS lock has. Run by the main session at the start of the build round, before the product is built; "Before" names the parts that rest on the answer.
 
 | # | Program | Answers | Before |
 | --- | --- | --- | --- |
@@ -951,7 +953,7 @@ Not edited here; for whoever does:
 At most five write at the same time. No file belongs to two parts of one stage. `Cargo.toml` and `Cargo.lock` of the workspace, `ports.yml`, `docs/` and `CLAUDE.md` belong to the main session in every stage; each part says what it needs there. Linux must stay as it is: every stage
 ends with Linux's own tests in the build round.
 
-**Stage 0: measure.** W1, W3, W5, M1, M2, M3, N1 (`research/p1/…`, one folder each, so they can be written side by side). Afterwards this document is corrected. W6, M4, M5 and M6 follow before B5; they need a
+**Stage 0: the measuring programs**, written first and run at the start of the build round. W1, W3, W5, M1, M2, M3, N1 (`research/p1/…`, one folder each, so they can be written side by side). Then this document and the parts that rest on an answer are corrected. W6, M4, M5 and M6 follow before B5; they need a
 real bundle or other programs installed.
 
 **Stage A: the ground.**
