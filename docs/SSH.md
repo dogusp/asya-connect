@@ -1440,7 +1440,7 @@ Most of what was missing here is drawn (to-draw J1 to J8, 2027-01-02). The owner
 9. **Quick connect**: "3 settings of your ~/.ssh/config aren't used here", and their list.
 10. **Reconnect after a server that wasn't one** (7.4): the card says that it opens in a new tab.
 
-To be changed in what is there: an unanswered connection is lost "after about 90 seconds" with the defaults (7.5), not "two minutes"; the schemes are *Graphite dark* and *Graphite light*, as `settings.toml` and D3 have them.
+All ten are drawn (2027-01-02, docs/DESIGN.md), and an unanswered connection is lost "after about 90 seconds" there, too.
 
 ## 15. What this changed elsewhere
 

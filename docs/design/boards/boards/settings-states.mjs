@@ -1,15 +1,14 @@
 // Extra to D2 and D4 to D8: the states of the settings pages that the screens can't show at once.
-import { btn, btns, card, check, cols, error, field, gap, group, icon, item, key, message, mono, note, progress, question, ring, row, seg, sheet, small, sp, sw, toggle } from "../kit/kit.mjs";
-import { rows, sign, stateCard } from "../kit/settings.mjs";
-import { certificates, connections, credentials, keys } from "../kit/allowed.mjs";
+import { btn, btns, card, cols, field, gap, group, icon, item, message, note, progress, question, ring, row, seg, sheet, small, sp, sw, toggle } from "../kit/kit.mjs";
+import { sign, stateCard } from "../kit/settings.mjs";
+import { certificates, credentials, keys, kinds, questions, vaultServers } from "../kit/allowed.mjs";
 
 const W = 586;
 const w = (inner) => `<div class="onpane" style="width:${W}px;padding:15px">${Array.isArray(inner) ? inner.join(gap(8)) : inner}</div>`;
 const q = (title, ...x) => question({ shadow: false, w: 500, title }, ...x);
 const md = (t, o = {}) => btn(t, { size: "md", ...o });
-const ok = (t) => `<div class="row" style="gap:10px;padding:5px 0"><span class="pos">${icon("check")}</span>${t}</div>`;
-const fact = (t, names) => ok(`<span class="ui t grow">${t}</span><span class="m12 m">${names}</span>`);
-const allowed = (n, counts, inner, above = "") => `<div style="margin-bottom:10px">${seg([["Connections", counts[0]], ["Credentials", counts[1]], ["Server keys", counts[2]], ["Certificates", counts[3]]], n)}</div>${above}${inner}`;
+const above = (s) => small(s, { style: "margin-bottom:8px" });
+const allowed = (n, inner, counts) => `<div style="width:782px"><div style="margin-bottom:10px">${kinds(n, counts)}</div>${inner}</div>`;
 
 export default sheet("Settings: the other states", "Of Sessions, Appearance, Keyboard, Security, Allowed on this computer and About.", cols([
   item("Sessions: a time that isn't possible", w(group("Wait for an answer", field({ v: "300", suf: "seconds", w: 120, err: true }), "", { err: "Choose 5 to 120 seconds." }))),
@@ -25,19 +24,16 @@ export default sheet("Settings: the other states", "Of Sessions, Appearance, Key
     stateCard(sign("tri", "warn"), "GitHub didn't answer", "Are you online?", md("Try again")), stateCard(sign("tri", "warn"), "GitHub takes no more questions from your network for now", "Try again in an hour."),
     stateCard(sign("tri", "warn"), "GitHub's answer couldn't be read", "", md("Open the download page", { end: "out" }))])),
 ], [
-  item("Security: isolation that isn't there, or is weaker", w([
-    card([row([sign("tri", "neg"), `<div class="grow"><div class="ui-strong t">Sessions can't start on this computer</div>${small("The kernel has neither Landlock 4 nor user namespaces, so a session can't be locked in.")}</div>`, md("Details")], { gap: 12 }), `<div style="margin:12px 0 0 28px">${toggle(false, "Allow weaker isolation")}</div>`], { style: "padding:11px 15px" }),
-    stateCard(sign("shieldOpen", "warn"), "Sessions are only partly locked in", "You allowed this on 3 January.", md("Details")),
-    note("tri", "warn", "This system lets your programs look into each other. Set kernel.yama.ptrace_scope to 1 to stop that.")])),
-  item("Security: allowing it", q("Allow weaker isolation?", '<div class="body s">A server that takes over its session could then reach your files. Every session will say so.</div>', btns([sp, btn("Cancel", { focus: true }), btn("Allow it")]))),
-  item("Security: Details of the isolation", w(card([fact("No files", "Landlock"), fact("No connections of its own", "Landlock, network namespace"), fact("Only the system calls it needs", "seccomp"), fact("No other processes", "PID namespace, no_new_privs")], { style: "padding:6px 15px" }))),
-  item("Security: Change password", q("Change the vault password", group("Password now", field({ hidden: 14, eye: true })), gap(16), group("New password", field({ hidden: 19, eye: true })), row([`<div style="width:160px">${progress(85)}</div>`, '<span class="small pos">Strong</span>'], { style: "margin:10px 0 16px" }), group("Repeat", field({ hidden: 19 })), gap(16), note("info", "m", "Older copies of the vault keep the old password. Afterwards you can see which, and delete them."), btns([sp, btn("Cancel"), btn("Change password", { kind: "accent", key: "Enter" })]))),
+  item("Security: Change password", q("Change the vault password", group("Password now", field({ hidden: 14, eye: true })), gap(16), group("New password", field({ hidden: 19, eye: true })), row([`<div style="width:160px">${progress(85)}</div>`, '<span class="small pos">Strong</span>'], { style: "margin:10px 0 16px" }), group("Repeat", field({ hidden: 19 })), gap(16), note("info", "m", "Older copies of the vault keep the old password. Afterwards you can see which, and delete them."), btns([btn("I forgot it…", { kind: "plain flush" }), sp, btn("Cancel"), btn("Change password", { kind: "accent", key: "Enter" })]))),
   item("While it works, and done", [w(row([btn("Change password", { off: true, busy: true }), '<span class="small s">Encrypting again…</span>'], { gap: 12 })), gap(8), message("The vault password was changed.", [], { style: "box-shadow:none" })]),
   item("Security: turning “This computer” off, or removing a key", q("Enter your vault password to take this away", group("Vault password", field({ caret: true, focus: true, eye: true })), btns([sp, btn("Cancel"), btn("Take it away", { kind: "accent", key: "Enter" })]))),
   item("Security: the vault's other states", w([stateCard(sign("lock", "m"), "You have no vault yet.", "", md("Create a vault")), `<div data-off>${stateCard("", "This computer", "This desktop has no keyring (Secret Service).", sw(false, { off: true }))}</div>`, stateCard(sign("tri", "warn"), "The keyring no longer opens the vault.", "", md("Set it up again"))])),
 ]), cols([
-  item("Allowed on this computer: credentials, two of them chosen", `<div style="width:782px">${row([`<div class="grow">${seg([["Connections", 3], ["Credentials", 7], ["Server keys", 41], ["Certificates", 4]], 1)}</div>`, btn("Withdraw 2")], { style: "margin-bottom:10px" })}${credentials(true)}</div>`),
-  item("Server keys", `<div style="width:782px">${allowed(2, [3, 7, 41, 4], keys(), small("Keys in ~/.ssh/known_hosts are used too, and only read.", { style: "margin-bottom:8px" }))}</div>`),
-  item("Certificates", `<div style="width:782px">${allowed(3, [3, 7, 41, 4], certificates())}</div>`),
-  item("None", `<div style="width:782px">${allowed(0, [0, 0, 0, 0], card(small("Nothing allowed yet. Asya Connect asks when a shared connection needs it.")))}</div>`),
+  item("Allowed on this computer: credentials, two of them chosen", allowed(1, credentials(true) + `<div class="row" style="margin-top:10px;justify-content:flex-end">${btn("Withdraw 2")}</div>`)),
+  item("Server keys, one that the server announced among them", allowed(2, above("Keys in ~/.ssh/known_hosts are used too, and only read.") + keys())),
+  item("Certificates, and a server without one", allowed(3, certificates())),
+  item("HashiCorp Vault", allowed(4, above("Your sign-in goes only to these. Withdrawing one signs you out there.") + vaultServers())),
+  item("Questions that can be switched off. The number counts the ones that are off", allowed(5, questions())),
+  item("None", allowed(0, card(small("Nothing allowed yet. Asya Connect asks when a connection needs it.")), [0, 0, 0, 0, 0, 0])),
+  item("After Withdraw, and after Ask again", [message("vault.example.internal is no longer allowed. You were signed out there.", ["<span>Undo</span>"], { style: "box-shadow:none" }), gap(8), message("Asya Connect asks again before it pastes line breaks into web-01.", ["<span>Undo</span>"], { style: "box-shadow:none" })]),
 ]));

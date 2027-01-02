@@ -9,6 +9,7 @@ export default window({ over: settings("Sessions", [
     section("Connecting", "", { col: true }),
     group("Wait for an answer", field({ v: "15", suf: "seconds", w: 120 }), "From 5 to 120. Then the connection counts as failed."),
     toggle(true, "Reconnect when a connection is lost", "Five tries, each after a longer pause."),
+    toggle(true, "Share jump hosts between tabs", "So a code or password there is asked for once."),
     toggle(true, "Ask before closing a window with open sessions"),
     `<div class="sepl"></div>`,
     section("Files", "", { col: true }),

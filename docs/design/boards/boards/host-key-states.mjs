@@ -7,11 +7,10 @@ const msg = (t, acts = []) => message(t, acts, { style: "box-shadow:none;max-wid
 const print = "Hq81nZ5tVw3KbYc9Lm2RsXd7PfGj4QaUe6TiOo0Ck1c";
 const fresh = (o) => newKey({ shadow: false, print, ...o });
 
-export default sheet("Host keys: the other states", "The screens are host-key-new, host-key-changed, host-key-revoked and known-hosts-damaged.", cols([
+export default sheet("Host keys: the other states", "The screens are host-key-new, host-key-changed, host-key-revoked, host-key-announced and known-hosts-damaged.", cols([
   item("A new key of a jump host: the question names both", fresh({ name: "bastion-01", under: `<span class="t">On the way to web-01.</span> ` })),
   item("A new key, beside a certificate that does not hold", fresh({ name: "app-03", lines: say("tri", "warn", "It also showed a certificate, which expired on 2 December. It doesn't count, so the key itself has to be checked.") })),
   item("The other reasons, in the same place", `<div class="card" style="width:540px;padding:13px 15px 5px">${["The certificate was signed by an authority you don't trust for this server. It doesn't count, so the key itself has to be checked.", "The certificate is for app-3.example.internal, not for app-03.example.internal. It doesn't count, so the key itself has to be checked.", "The certificate isn't valid before 4 January. Is this computer's clock right?"].map((t) => say("tri", "warn", t)).join("")}</div>`),
-  item("A new key that the server announced while its old one was verified", question({ shadow: false, w: 540, title: "web-01 has a new key", ic: "shieldAsk" }, body("It announced it on 3 January, when its old key was verified."), sides(side("New key", "m", `ED25519 · SHA256:${print}`, "Announced on 3 January 2027", true)), btns([sp, btn("Cancel", { focus: true }), btn("Use the new key", { kind: "accent" })]))),
   item("A new key after Repair", fresh({ name: "web-01", lines: say("info", "acc", "You repaired your saved host keys today. You may have known this server before, with another key.") })),
 ], [
   item("A changed key of a “localhost” behind a jump host", q("The host key of build-vm has changed", body("build-vm is “localhost” behind bastion-01, and another connection uses the name “localhost” too. This may be that other computer. Asya Connect stopped before sending anything."),

@@ -59,6 +59,13 @@ export default sheet("Files: the other states", "Of the pane beside the terminal
     transfer({ ic: "check", icColor: "pos", t: "Downloaded shop to Downloads", sub: "3 links were left out.", end: link("Show") }),
     transfer({ ic: "tri", icColor: "warn", t: "Downloaded releases: 211 of 214 files", sub: `3 failed. ${link("Which ones")}`, end: link("Try again") }),
     transfer({ ic: "tri", icColor: "neg", t: "logs.tar.gz wasn't uploaded", sub: "web-01 has no space left.", end: link("Try again") }),
+    transfer({ ic: "tri", icColor: "neg", t: "fifo.pipe wasn't downloaded", sub: "It isn't a file, so there is nothing to copy." }),
     transfer({ ic: "info", icColor: "m", t: "Downloading release.tar.gz", about: "3 of 84 MB", pct: 4, sub: "It changed meanwhile, so it was started again." }),
   ].join(""))),
+  item("A file was to be replaced, on a server that can't do it in one step", card([
+    transfer({ ic: "tri", icColor: "neg", t: "site.conf wasn't replaced", sub: `The new one isn't there, and the old one is now called ${mono(".site.conf.1.old", "s")}.`, end: link("Give it its name back") }),
+    transfer({ ic: "check", icColor: "pos", t: "Uploaded site.conf", sub: `The old one couldn't be deleted. It is still there as ${mono(".site.conf.1.old", "s")}.`, end: link("Delete it") }),
+  ].join(""))),
+  item("After Give it its name back, and when that fails too", [done("site.conf is the old one again.", []), gap(8), done("You may not rename it. Ask whoever runs web-01.", [])]),
+  item("Too much is open at once: eight folders are being read already", pane({ path: ["srv", "www", "shop", "shared"], body: middle(icon("tri", { size: 24 }), "warn", "Too many folders are being read at once", `<div style="margin-top:12px">${btn("Try again", { size: "md" })}</div>`) })),
 ]));

@@ -427,8 +427,7 @@ interface code follows them now. The decisions they carry, with their reasons:
     file. The alias is a power: the host-key screens show it next to the real host.
   - *Keep-alive every* and *give up after* (`ServerAliveInterval`, `ServerAliveCountMax`; M3's
     keep-alives): 30 seconds and 3 by default (decided 2026-12-22), so a server that stops
-    answering is shown as lost after two minutes at most (`docs/SSH.md` 7.5; "about 90 seconds"
-    until 2027-01-02). OpenSSH's own default is off, but then
+    answering is shown as lost after about 90 seconds (`docs/SSH.md` 7.5). OpenSSH's own default is off, but then
     NAT routers and firewalls drop an idle session's state and the session dies silently, found
     only at the next key press. The broker's TCP keep-alive already notices a vanished computer
     in two minutes; SSH's own keep-alive also keeps the idle state alive and finds a server whose
@@ -619,9 +618,9 @@ other Settings pages) is among the boards of `docs/design/to-draw.md`, which the
 
 ## Connecting, files and trust: the boards of 2027-01-02
 
-Written as boards in `docs/design/boards/boards/`. **Not yet seen by the owner**: no interface code is
-written for them before that. A board with the name of an approved picture takes its place once the owner
-has approved it; until then the picture in `docs/design/screens` holds.
+Written as boards in `docs/design/boards/boards/`. The owner approved the screens of v1.0.0 in advance
+(2027-01-02), looks at the pictures when they are done and may still change them. A board with the name of an
+older picture takes its place.
 
 | Board | Kind | What it settles | Takes the place of |
 | --- | --- | --- | --- |
@@ -631,18 +630,29 @@ has approved it; until then the picture in `docs/design/screens` holds.
 | `host-key-new`, `host-key-changed` | screens | the product's name; the focus on Cancel in the first | the same names |
 | `connecting` | screen | a way through a jump host, one line for each hop that is done | the same name |
 | `auth-failed` | screen | "db-primary says", folded | the same name |
-| `ssh-states` | sheet | two jump hosts, a hop that refuses, what the server said, hints of a proxy command | new |
+| `ssh-states` | sheet | two jump hosts, a hop that refuses, what the server said, hints of a proxy command, settings of `~/.ssh/config` that aren't used, a server with outdated host keys only | new |
 | `files-menu` | screen | `sftp.png` with the menu of a file | new; `sftp.png` stays |
 | `files-states` | sheet | the list's states, renaming, permissions, several rows, every end of a transfer | new |
 | `delete-remote` | screen | deleting on a server | new |
-| `editor-tunnels` | screen | the hints for remote tunnels and X11 | the same name |
-| `editor-advanced` | screen | lost "after two minutes at most" | the same name |
+| `editor-tunnels` | screen | the hints for remote tunnels and X11, "Full access to your screen and keyboard" | the same name |
+| `editor-advanced` | screen | lost "after about 90 seconds", "Accept older host keys (ssh-rsa)" | the same name |
+| `host-key-announced` | screen | a new key that the server announced while its old one was verified | new |
+| `header-warnings` | sheet | what the session header warns of, and where that goes in a narrow tab | new |
+| `isolation` | sheet | Check, what held, allowing weaker isolation, and where it stays visible | new |
+| `session-stopped` | sheet | a server that wasn't one: Reconnect opens in a new tab | the same name |
+| `approval-questions` | sheet | full screen access, older host keys, what "Connect without them" leaves out, a command that changed, a name that leads elsewhere, the first sign-in to a HashiCorp Vault server | the same name |
+| `connect-questions` | sheet | the SSH agent's question in its four forms | the same name |
+| `settings-sessions` | screen | "Share jump hosts between tabs" | the same name |
+| `settings-allowed` | screen | six kinds, hosts of `~/.ssh/config` among the connections | the same name |
+| `vault-password` | sheet | checking the password, a new one in place of a forgotten one, turning on the keyring | new |
+| `vault-trouble` | sheet | "Save mine over it" when the versions open differently | the same name |
+| `credential-edit` | sheet | changing a user name alone, import, what is said after an export | the same name |
 | `editor-terminal`, `settings-terminal` | screens | the names *Graphite light* and *Graphite dark* | the same names |
 | `session-panels` | sheet | "no answer for 20 s", the lines of an ended and of a renewed shell, more states of a tunnel | the same name |
 | `colour-schemes` | sheet | every scheme, and the list they are chosen from | new |
-| `security-key` | sheet | the PIN before the touch, several keys, Windows | the same name |
-| `settings-security`, `settings-states` | screen, sheet | the row "Older copies", whether the screen's lock is heard | the same names |
-| `vault-copies` | sheet | the older copies, a save nobody can confirm, the three answers about the screen's lock | new |
+| `security-key` | sheet | the PIN before the touch, several keys, Windows, the command for the Flatpak | the same name |
+| `settings-security`, `settings-states` | screen, sheet | the row "Older copies", whether the screen's lock is heard, Check for the password and for isolation, the other kinds of what is allowed | the same names |
+| `vault-copies` | sheet | the older copies with what opens each, a save nobody can confirm, whether the lock and sleep are heard | new |
 | `tree-unreadable` | screen | what can't be read now, and what can't be connected to because of it | new |
 | `file-dialog` | sheet | waiting for the system's file window, and stopping it | new |
 
@@ -669,8 +679,72 @@ has approved it; until then the picture in `docs/design/screens` holds.
   terminal never answers it.
 - **After replacing a key that may not be on the disk yet**, one sentence says that the old one may count again
   if the power fails in the next few seconds.
+- **A key that the server announced is the mild question** (`host-key-announced`): blue shield, no `neg`, no name to
+  type, as the old key vouched for it. Cancel has the focus, and it is asked again next time. The old key stays
+  beside it. Announced keys are listed under "Server keys" with when they were announced, and Forget.
+- **Older host keys (`ssh-rsa`) are a switch of the connection, off**, and a power, also of a jump host. The switch
+  says only what it costs: "They can be forged. For old devices only."
+
+### The session header's warnings (decided 2027-01-02)
+
+- **A button between the address and Files**, `warn`, with the triangle and the warning in words: "signed in without
+  your key", "older host key", "full access to your screen", "partly isolated". It lasts as long as the session.
+  Reason: a warning that can be pointed at and reached with the keyboard can also explain itself.
+- **Two or more are one button**, "3 warnings", with the list behind it.
+- **When the tab is narrow the warning goes last.** First the address is cut; under 720 Search, Split, Tunnels and Files
+  go into "…", in this order; under 420 the button shows only the triangle and the number, also for one.
+- Enter or a click opens the words, Escape closes them. Accessible name: the warning, or "3 warnings: " and all of them;
+  the description is the sentence. A screen reader hears it once, when the session starts.
+- "No answer for 20 s" stays plain text in the header: it passes, and there is nothing to open.
+
+### How well a session is locked in (decided 2027-01-02)
+
+- **Check** (Settings, Security) starts a process as a session does, without a connection, and lists what held, each
+  line with a check mark or a triangle. Reason: what the system promises is a forecast; only a locked process is proof.
+- **Nothing starts when a wall is missing**, until "Allow weaker isolation" is switched on. The switch asks, names what
+  is missing on this computer ("could then open connections of its own, into your network too"), and Cancel has the focus.
+  It is there only on Linux and only while a wall is missing. What can't be allowed (no seccomp, and everything on Windows
+  and macOS) has no switch.
+- **The way out comes before the switch**: a newer Linux, another package than the Flatpak, or the system's setting by
+  its name.
+- **It stays visible**: the open shield and "partly isolated" in the header of every session, and the card in Settings. Open
+  sessions keep what they have when it is switched off. Once every wall is there again, a message offers to switch it off.
+
+### A server that wasn't one (decided 2027-01-02)
+
+- **Nothing is tried again by itself** after a wrong signature, a broken protocol or a changed or withdrawn key, and
+  the button says "Reconnect in a new tab". The old tab keeps its text until it is closed, to be read, copied and saved.
+- **Reconnect has no key there** and isn't in focus: Enter typed into a terminal must not reach such a server again.
+
+### What a connection may do, and with which credential (decided 2027-01-02)
+
+- **"Connect without them" says what it leaves out**: "Without them: no keys from your SSH agent, no tunnel on port
+  5432." It is offered only when every row can be left out: agent, X11, full access, tunnels, shared devices, older host
+  keys. With a jump host, a command, a key file, where keys are looked up, or a credential among them it isn't there. It counts for this
+  one connection and is asked again next time.
+- **Full access to the screen** has the triangle and a row of its own beside the one for X11.
+- **A changed command says "Changed" and no "Was"**: of a command only its digest is kept.
+- **A credential is allowed with the secret its name leads to.** Leads the name elsewhere, it is asked again: "`bank` was
+  allowed for this server when it led to another secret.", with where it leads now, never the secret.
+- **The first sign-in to a HashiCorp Vault server is asked**, with its address, its namespace and who vouches for it, and
+  again when one of them changes. Reason: whoever can change the settings file could otherwise collect the sign-in.
+- **The SSH agent's question** says for what the key is wanted, as far as the request tells: to sign in as whom on which
+  known server, to sign in somewhere, to sign a file, or something unknown. It never says "on web-01", as nothing proves that.
+- **Jump hosts are shared between tabs**, so a code is asked for once (Settings, Sessions). It counts for new connections.
+
+### What was allowed on this computer (decided 2027-01-02)
+
+- **Six kinds**: Connections, Credentials, Server keys, Certificates, HashiCorp Vault, Questions off. The filter stands beside the title,
+  as six kinds take the width. Hosts of the user's `~/.ssh/config` are among the connections, with "In your ~/.ssh/config"; VNC
+  servers without encryption are among the certificates.
+- **Questions** are listed with a switch for every connection; a question switched off for one connection has "Ask again". The
+  number counts those that are off. There is no date, as none is kept.
+- **Withdrawing a HashiCorp Vault server signs out there.** Undo allows it again; signing in is the user's.
 
 ### Connecting (decided 2027-01-02)
+
+- **Settings of `~/.ssh/config` that aren't used** are counted on the connecting card ("3 settings of your ~/.ssh/config
+  aren't used here."), with "Show them": the keyword and why. The connection doesn't wait for it, and the log has them too.
 
 - **A hop that is done is one line** ("Through bastion-01", with its host key and its sign-in under it); the
   hop being made shows its steps. So three hops still fit, and a failing step is still seen.
@@ -706,6 +780,10 @@ has approved it; until then the picture in `docs/design/screens` holds.
   from when it is, and can't be used.
 - **Two transfers run, the others wait in order.** How one ended stays until the pane is closed: what was left
   out, a name that was changed, which files failed, with Try again for those only.
+- **A file that could not be replaced is never lost silently.** When the old one lies under another name, the line gives
+  that name and "Give it its name back"; when only the old one could not be deleted, "Delete it".
+- **What isn't a file** (a pipe, a device) says "It isn't a file, so there is nothing to copy." **Too much open**: "Too many
+  folders are being read at once", with Try again.
 
 ### The security key (decided 2027-01-02)
 
@@ -717,6 +795,8 @@ has approved it; until then the picture in `docs/design/screens` holds.
 - **On Windows, Windows' own windows ask** for the PIN and the touch. Ours says "Follow Windows' window." and has
   Cancel. As Windows does not tell whether a key is in, unlocking begins with the button there.
 - A PIN that is too short is refused here and costs no try.
+- **In the Flatpak the key can't be seen** until the user allows it in a terminal. The card gives the command with Copy,
+  which has the focus, says that it lets Asya Connect use every device, and keeps "Use the password".
 
 ### The vault's older copies, and saving (decided 2027-01-02)
 
@@ -732,7 +812,36 @@ has approved it; until then the picture in `docs/design/screens` holds.
   sentence in the message, and only after a change of a password, a key or the keyring. On Windows that is every
   such change, so it is said calmly and no disk is blamed.
 
+- **Each copy says what opens it** ("Opens with the password the vault had then or the security key Blue."), in the list
+  itself, as that decides whether it is deleted. When nobody can know, it says "may".
+- **"Save mine over it" is asked once more when the two versions open differently**, titled "The password and security keys of
+  this version will count": a password changed or a key removed in the other version would count again. The other version is
+  kept beside it.
+
+### The vault's password (decided 2027-01-02)
+
+- **Check…** beside Change… tells whether the user still knows it. While it wasn't typed since the vault was opened, the row
+  says so. Nothing pops up.
+- **"I forgot it…"** is in Check and Change. With a security key that opens the vault a new password is set by that key (its PIN
+  and a touch). Without one it says plainly that a forgotten password can't be replaced, and what to do while the
+  vault still opens here.
+- **Turning on the keyring asks for the password**, and says that whoever can use the account can then open the vault.
+
+### Changing, exporting and importing credentials (decided 2027-01-02)
+
+- **A user name can be changed without typing the secret again.** The secret's row says "Stays as it is", with Replace….
+- **An import adds a credential whose name is taken under a free name; replacing is always the user's choice.** What is the same is
+  left out. Each row says how yours differs; what can't be imported says why.
+- **The button after an import says "Put the replaced one back"** and not Undo: what was added stays.
+- **When others may read an export, the message says that only its password protects it**, and to delete it when it isn't needed any
+  more.
+- An export asks for the vault's password and for one of its own; the import asks for the file's.
+
 ### Whether the screen's lock is heard (decided 2027-01-02)
+
+**Sleep has a line of its own** under the same switch, only when it isn't heard or may not be: "This computer doesn't tell Asya
+Connect when it goes to sleep, so the vault may stay open meanwhile. It still locks after its own time without use."
+With the time limit on "Never": "…and there is no time limit. Lock the vault yourself before you leave."
 
 Under the switch "When the screen locks or the computer sleeps", with an icon and in words, as it can change at any
 time: *yes*, "This desktop tells Asya Connect when it locks."; *perhaps*, "Only if your desktop reports it. To find out,
@@ -829,7 +938,7 @@ The approved shortcuts (`shortcuts.png`):
 | | Filter | Ctrl+F |
 | | Lock the vault | Ctrl+Shift+L |
 | | Settings / this list | Ctrl+, / Ctrl+Shift+? |
-| Files (2027-01-02, not yet seen by the owner) | Download | Ctrl+Enter |
+| Files (2027-01-02) | Download | Ctrl+Enter |
 | | Upload | Ctrl+U |
 | | New folder | Ctrl+Shift+N |
 | | Rename / permissions / delete | F2 / Alt+Enter / Delete |

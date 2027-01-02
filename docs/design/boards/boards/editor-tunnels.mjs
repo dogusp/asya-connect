@@ -1,4 +1,5 @@
-// editor-tunnels.png with the hints for a remote tunnel and for X11.
+// editor-tunnels.png with the hints for a remote tunnel and for X11, and full access under X11 (docs/SSH.md 10.6).
+// That switch can be used only while the one above it is on. One tunnel fewer than in the picture makes room for it.
 import { btn, frame, gap, note, pageList, sep, sw, table, toggle, window } from "../kit/kit.mjs";
 
 const m = (s) => `<span class="m12 t">${s}</span>`;
@@ -9,7 +10,6 @@ export default window({ over: frame({ title: "Edit connection", crumb: "Team ›
   gap(14),
   table([{ w: 92, t: "Kind" }, { w: 120, t: "Listens on" }, { t: "Forwards to" }, { w: 112, t: "Starts" }, { w: 42, t: "On" }], [
     line("Local", "127.0.0.1:5432", "db-primary.example.internal:5432", "The database, from here", "With the session", true),
-    line("Local", "127.0.0.1:8080", "localhost:80 on web-01", "The site before the load balancer", "By hand", false),
     line("SOCKS proxy", "127.0.0.1:1080", "anywhere web-01 can reach", "Point a browser at it", "By hand", false),
     line("Remote", "web-01:9000", "127.0.0.1:3000 here", "web-01 reaches your dev server", "With the session", true),
   ], { h: 48 }),
@@ -18,5 +18,6 @@ export default window({ over: frame({ title: "Edit connection", crumb: "Team ›
   sep(14),
   `<div class="lab" style="margin-bottom:10px">Also forward</div>`,
   toggle(false, "My SSH agent", "Off: web-01 could use your keys while you are connected"), gap(10),
-  toggle(false, "X11 windows", "Off: lets programs on web-01 open windows here. Some programs don't run this way."),
+  toggle(true, "X11 windows", "On: programs on web-01 can open windows here. Some programs don't run this way."), gap(10),
+  toggle(false, "Full access to your screen and keyboard", "Off: with it, programs on web-01 can read everything you type in any window.", { style: "margin-left:46px" }),
 ].join("")}</div>`, [btn("Test connection"), '<span class="small m grow">Saved as web-01.toml in the Team share.</span>', btn("Cancel"), btn("Save", { kind: "accent", key: "Ctrl S" })]) });

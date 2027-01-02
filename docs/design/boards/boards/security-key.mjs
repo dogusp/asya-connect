@@ -1,6 +1,6 @@
 // H1: a FIDO2 key that opens the vault: adding it, using it, and what goes wrong.
 // The order is the one of crates/fido: put in, choose among several, PIN, touch.
-import { btn, btns, cols, field, gap, group, item, message, ring, sep, sessionCard, sheet, small, sp, steps, table } from "../kit/kit.mjs";
+import { btn, btns, card, cols, field, gap, group, item, message, ring, sep, sessionCard, sheet, small, sp, steps, table } from "../kit/kit.mjs";
 import { big, toast } from "../kit/big.mjs";
 
 const go = (t) => btn(t, { kind: "accent", key: "Enter" });
@@ -34,5 +34,7 @@ export default sheet("A security key that opens the vault", "Added in Settings �
   item("Windows: Windows' own windows ask for PIN and touch. Ours stays behind them, for adding…", big({ title: "Add a security key" }, "Follow Windows' window.", btns([sp, btn("Cancel", { focus: true })]))),
   item("…and for unlocking, which begins with the button: Windows doesn't say whether a key is in", big({ w: 440, title: "Unlock with a security key" }, "Follow Windows' window.", btns([...password, sp, btn("Cancel", { focus: true })]))),
   item("An SSH key that lives on a security key, in the connecting card", sessionCard({ w: 500, title: "Connecting to web-01", ic: "terminal" }, steps([["ok", "Through bastion-01", "host key matches · signed in as deploy"], ["ok", "Host key matches the saved one"], ["now", "Touch your key to sign in to web-01"]]), `<div style="margin:-4px 0 0 28px">${small("Only if you started this connection.")}</div>`, btns([btn("Show log"), sp, btn("Cancel", { focus: true })]))),
-  item("The same while Asya Connect is not in front", toast("A connection waits for your security key", "web-01")),
+  item("In the Flatpak, until it may see security keys", big({ w: 540, title: "Flatpak doesn't let Asya Connect see security keys", color: "warn" }, "Allow it once, in a terminal. Then start Asya Connect again.", card(`<div class="row" style="gap:12px"><span class="m12 t grow wrap">flatpak override --user --device=all io.github.dogusp.AsyaConnect</span>${btn("Copy", { size: "sm", focus: true })}</div>`, { style: "margin-top:14px;padding:9px 8px 9px 15px" }), small("This lets it use every device of this computer, as Flatpak has no smaller permission that is enough.", { style: "margin-top:10px" }), btns([...password, sp, btn("Close")]))),
+  item("Copied", message("The command was copied.", [], { style: "box-shadow:none" })),
+  item("A connection waits for the key while Asya Connect is not in front", toast("A connection waits for your security key", "web-01")),
 ]), cols([item("What can go wrong, said in the place of the waiting line", table([{ t: "What happened", w: 240 }, { t: "What is said" }], troubles.map(([a, c]) => [`<span class="s">${a}</span>`, `<span class="t">${c}</span>`]), { h: 40, style: "width:1206px" }))]));

@@ -73,6 +73,14 @@ work and why is in `docs/DESIGN.md`, "Connecting, files and trust":
 | J9 | `vault-copies` | sheet | older copies, a save nobody can confirm, the screen's lock |
 | J10 | `tree-unreadable` | screen | what can't be read now |
 | J11 | `file-dialog` | sheet | waiting for the system's file window |
+| J12 | `host-key-announced` | screen | a new key that the server announced |
+| J13 | `header-warnings` | sheet | the session header's warnings, wide and narrow |
+| J14 | `isolation` | sheet | Check, what held, allowing weaker isolation |
+| J15 | `vault-password` | sheet | checking the password, a forgotten one, turning on the keyring |
+
+Changed with J12 to J15, for section 14 of `docs/SSH.md` and the vault: B1's `approval-questions`, B3, D2, D6, D7,
+`settings-states`, H1, I3, I4, I5, J3, J5, J7, J9, `editor-advanced` and `editor-tunnels`. Where the descriptions below say
+otherwise, `docs/DESIGN.md` holds.
 
 Drawn again, with small changes: `host-key-new`, `host-key-changed`, `connecting`, `auth-failed`, `editor-tunnels`,
 `editor-advanced`, `editor-terminal`, and of the 35 D3, D6 (with `settings-states`), H1 and I2. Names, keys and the focus

@@ -196,7 +196,7 @@ svg { display: block; flex: none; }
 .cb.focus, .sw.focus { outline: var(--focus) solid var(--accent); outline-offset: 2px; }
 .rb { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--faint); flex: none; }
 .rb.on { border: 5px solid var(--accent); background: transparent; }
-.sw { width: 34px; height: 20px; border-radius: 10px; border: 1px solid var(--faint); padding: 2px; flex: none; }
+.sw { display: inline-block; vertical-align: middle; width: 34px; height: 20px; border-radius: 10px; border: 1px solid var(--faint); padding: 2px; flex: none; }
 .sw i { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); }
 .sw.on { background: var(--accent); border-color: var(--accent); } .sw.on i { background: var(--on); margin-left: 14px; }
 .sw.off { border-color: var(--border); } .sw.off i { background: var(--faint); }
