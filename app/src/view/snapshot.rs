@@ -2,7 +2,7 @@
 //! with only what the tree shows and acts on, taken after each refresh of the source
 //! (`crate::library`) and handed to the interface thread, which never touches the files.
 
-use asya_connect_model::{ConnectionId, Folder, Protocol};
+use asya_connect_model::{ConnectionId, Folder, Protocol, Unread};
 use asya_connect_sources::{
     Item, ItemPath, OfflineReason, Revision, Source, SourceState, VolumeKind,
 };
@@ -39,6 +39,8 @@ pub struct FolderNode {
     pub folder: Option<Folder>,
     /// The version of its `folder.toml` read, to save over (`None`: it has none).
     pub revision: Option<Revision>,
+    /// What of it, or of a folder it is in, cannot be read now.
+    pub unread: Option<Unread>,
 }
 
 /// A connection of a source.
@@ -57,6 +59,8 @@ pub struct ConnectionNode {
     pub address: String,
     /// The version of its file read, to save or delete over.
     pub revision: Revision,
+    /// What of it, or of a folder it is in, cannot be read now.
+    pub unread: Option<Unread>,
 }
 
 /// What a folder holds as the tree showed it: the folder itself and every folder and
@@ -73,6 +77,8 @@ pub struct SourceSnapshot {
     pub kind: VolumeKind,
     /// Whether it can be used and written.
     pub availability: Availability,
+    /// That what is directly in its own folder cannot be read now.
+    pub unread: Option<Unread>,
     /// Every folder, in no particular order.
     pub folders: Vec<FolderNode>,
     /// Every connection, in no particular order.
@@ -87,6 +93,7 @@ impl SourceSnapshot {
             name: name.into(),
             kind: VolumeKind::Local,
             availability,
+            unread: None,
             folders: Vec::new(),
             connections: Vec::new(),
         }
@@ -129,6 +136,7 @@ impl SourceSnapshot {
                     name: folder.name().to_owned(),
                     folder: folder.folder.clone(),
                     revision: folder.revision,
+                    unread: source.unread(&folder.path),
                 }),
                 Item::Connection(item) => {
                     let connection = &item.connection;
@@ -139,6 +147,7 @@ impl SourceSnapshot {
                         protocol: connection.protocol(),
                         address: address_of(connection),
                         revision: item.revision,
+                        unread: source.unread(&item.path),
                     });
                 }
             }
@@ -147,6 +156,7 @@ impl SourceSnapshot {
             name: name.into(),
             kind: source.volume(),
             availability,
+            unread: source.unread(&ItemPath::root()),
             folders,
             connections,
         }

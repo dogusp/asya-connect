@@ -122,6 +122,18 @@ impl UntrustedLink {
         }
     }
 
+    /// What kind of link it is, if it is one of ours: `ssh`, `rdp` or `vnc`, else `other`. All of a link
+    /// that a log may hold: what stands before the first colon of any other text may be a user's name or
+    /// a password.
+    #[must_use]
+    pub fn scheme(&self) -> &'static str {
+        let scheme = self.0.split_once(':').map_or("", |(scheme, _)| scheme);
+        ["ssh", "rdp", "vnc"]
+            .into_iter()
+            .find(|known| scheme.eq_ignore_ascii_case(known))
+            .unwrap_or("other")
+    }
+
     /// The link as it goes to the running instance.
     pub(crate) fn wire(&self) -> &str {
         &self.0
@@ -136,9 +148,15 @@ impl fmt::Display for UntrustedLink {
     }
 }
 
+/// Its kind and length only, as it may hold a password and what is debugged ends up in logs.
 impl fmt::Debug for UntrustedLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "UntrustedLink({self})")
+        write!(
+            f,
+            "UntrustedLink({}, {} bytes)",
+            self.scheme(),
+            self.0.len()
+        )
     }
 }
 
@@ -563,7 +581,21 @@ mod tests {
     fn links_display_as_they_are_and_nothing_else() -> Result<(), InvalidLink> {
         let link = UntrustedLink::new("vnc://h:5901")?;
         assert_eq!(link.to_string(), "vnc://h:5901");
-        assert_eq!(format!("{link:?}"), "UntrustedLink(vnc://h:5901)");
+        Ok(())
+    }
+
+    /// Neither a log nor what is debugged gets more of a link than one of our own words.
+    #[test]
+    fn nothing_of_a_link_but_its_kind_is_told() -> Result<(), InvalidLink> {
+        let link = UntrustedLink::new("ssh://user:secret@host.example")?;
+        assert_eq!(link.scheme(), "ssh");
+        assert_eq!(format!("{link:?}"), "UntrustedLink(ssh, 30 bytes)");
+        assert_eq!(UntrustedLink::new("RDP://host.example")?.scheme(), "rdp");
+        for other in ["user@secret:22", "secret", "secret:22", "sshsecret:x"] {
+            let link = UntrustedLink::new(other)?;
+            assert_eq!(link.scheme(), "other", "{other}");
+            assert!(!format!("{link:?}").contains("secret"));
+        }
         Ok(())
     }
 

@@ -145,10 +145,20 @@ pub enum Outcome {
         /// Why, in words.
         reason: String,
     },
-    /// A delete was undone.
+    /// A delete was undone, at once or by a later try of Asya Connect's own.
     Restored {
+        /// What it was the Undo of: it is done.
+        ticket: Ticket,
         /// Where the item is again.
         path: ItemPath,
+    },
+    /// An Undo can never be done: there is nothing to bring back. Like [`Outcome::Restored`] it may
+    /// come long after the Undo was asked for.
+    UndoOver {
+        /// What it was the Undo of: it is no longer offered.
+        ticket: Ticket,
+        /// What happened, in words.
+        message: String,
     },
     /// A copy of a connection was saved.
     Duplicated {
@@ -307,6 +317,9 @@ struct Task {
     /// Deleted items while their Undo is offered, by ticket number.
     pending: HashMap<u64, Pending>,
     next_ticket: u64,
+    /// Where the items are whose Undo was done, by ticket number: an Undo of one may be asked for again
+    /// while the window does not know yet.
+    restored: HashMap<u64, ItemPath>,
     /// The last snapshot sent, so an unchanged refresh sends nothing.
     last: Option<SourceSnapshot>,
     /// When the source was last read.
@@ -338,10 +351,8 @@ struct Pending {
 
 /// Why an Undo was not done.
 enum UndoError {
-    /// It was not known whether the item was deleted, and no deleted item is there; its name.
-    NeverDeleted(String),
-    /// The item is not there any more (someone else removed it); its name.
-    Gone(String),
+    /// The item is not there any more, or never was deleted. The interface was told.
+    Over,
     /// Not now (the source is offline or read-only…); why, in words. It is tried again.
     NotNow(String),
 }
@@ -426,6 +437,7 @@ async fn run(
         fallback: None,
         pending: HashMap::new(),
         next_ticket: 1,
+        restored: HashMap::new(),
         last: None,
         last_refresh: None,
         closed: false,
@@ -711,6 +723,10 @@ impl Task {
                 kept: None,
             },
         );
+        self.ticket(number)
+    }
+
+    fn ticket(&self, number: u64) -> Ticket {
         Ticket {
             source: self.index,
             number,
@@ -718,15 +734,28 @@ impl Task {
     }
 
     /// Undo: brings the item back. If that cannot be done now, the item stays held and Undo
-    /// stays offered.
+    /// stays offered. Every way it can go is told.
     async fn undo(&mut self, number: u64) {
-        if !self.pending.contains_key(&number) {
+        let Some(name) = self.pending.get(&number).map(|held| held.name.clone()) else {
+            let ticket = self.ticket(number);
+            self.outcome(match self.restored.get(&number) {
+                Some(path) => Outcome::Restored {
+                    ticket,
+                    path: path.clone(),
+                },
+                None => Outcome::UndoOver {
+                    ticket,
+                    message: "This can no longer be undone: what was deleted is not kept any more."
+                        .to_owned(),
+                },
+            });
             return;
-        }
+        };
+        let asked = number;
         // A folder deleted after this item, with the item in it, comes back first: the item
         // is in it.
-        let mut chain = self.enclosing(number);
-        chain.push(number);
+        let mut chain = self.enclosing(asked);
+        chain.push(asked);
         for &number in &chain {
             self.want_undo(number).await;
         }
@@ -735,43 +764,16 @@ impl Task {
             let _ = self.blocking(Source::refresh).await;
         }
         for number in chain {
-            match self.try_undo(number).await {
-                Ok(()) => {}
-                Err(UndoError::NeverDeleted(name)) => {
-                    self.outcome(Outcome::Failed {
-                        message: format!(
-                            "There is nothing to bring back: {} was not deleted, or someone else \
-                             removed it meanwhile. The list shows what is there now.",
-                            isolate(&name)
-                        ),
-                    });
-                }
-                Err(UndoError::Gone(name)) => {
-                    self.outcome(Outcome::Failed {
-                        message: format!(
-                            "{} could not be brought back: someone else removed it meanwhile.",
-                            isolate(&name)
-                        ),
-                    });
-                }
-                Err(UndoError::NotNow(reason)) => {
-                    let name = self
-                        .pending
-                        .get(&number)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_default();
-                    tracing::warn!("undo failed: {reason}");
-                    self.outcome(Outcome::UndoFailed {
-                        ticket: Ticket {
-                            source: self.index,
-                            number,
-                        },
-                        name,
-                        reason,
-                    });
-                    // What it is in did not come back: it cannot either.
-                    break;
-                }
+            if let Err(UndoError::NotNow(reason)) = self.try_undo(number).await {
+                tracing::warn!("undo failed: {reason}");
+                // About the item the user asked for, also when the folder it is in is what did not come
+                // back: then it cannot come back either.
+                self.outcome(Outcome::UndoFailed {
+                    ticket: self.ticket(asked),
+                    name,
+                    reason,
+                });
+                break;
             }
         }
         self.publish();
@@ -832,7 +834,7 @@ impl Task {
 
     /// One try at bringing back the item of `number`; on success it is no longer held, and
     /// the interface is told where it is. An item no longer there (someone else removed it)
-    /// is no longer held either.
+    /// is no longer held either, and the interface is told that as well: it may still offer the Undo.
     async fn try_undo(&mut self, number: u64) -> Result<(), UndoError> {
         let Some(deleted) = self.pending.get(&number).map(|p| p.deleted.clone()) else {
             return Ok(());
@@ -854,7 +856,11 @@ impl Task {
                 if let Some(pending) = self.pending.remove(&number) {
                     self.forget_kept(pending.kept).await;
                 }
-                self.outcome(Outcome::Restored { path });
+                self.restored.insert(number, path.clone());
+                self.outcome(Outcome::Restored {
+                    ticket: self.ticket(number),
+                    path,
+                });
                 Ok(())
             }
             // Not where it was deleted, nor in any folder of the source (`undo_delete` looks
@@ -864,11 +870,21 @@ impl Task {
                     return Ok(());
                 };
                 self.forget_kept(pending.kept).await;
-                Err(if pending.not_known {
-                    UndoError::NeverDeleted(pending.name)
-                } else {
-                    UndoError::Gone(pending.name)
-                })
+                let name = isolate(&pending.name);
+                self.outcome(Outcome::UndoOver {
+                    ticket: self.ticket(number),
+                    message: if pending.not_known {
+                        format!(
+                            "There is nothing to bring back: {name} was not deleted, or someone else \
+                             removed it meanwhile. The list shows what is there now."
+                        )
+                    } else {
+                        format!(
+                            "{name} could not be brought back: someone else removed it meanwhile."
+                        )
+                    },
+                });
+                Err(UndoError::Over)
             }
             Some(Err(error)) => Err(UndoError::NotNow(error.to_string())),
             None => Err(UndoError::NotNow(
@@ -1035,6 +1051,7 @@ impl Task {
         // Newest first: a folder deleted after an item in it comes back before the item.
         numbers.sort_unstable_by(|a, b| b.cmp(a));
         for number in numbers {
+            // Both ends are told in there. Not yet is no news: the message still says so.
             let _ = self.try_undo(number).await;
         }
         // What came back is shown (nothing is sent when nothing changed).

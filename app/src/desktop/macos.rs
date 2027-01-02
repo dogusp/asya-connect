@@ -10,6 +10,9 @@ pub(super) use super::toolkit::Look;
 pub use super::user::Place;
 pub(super) use super::user::context;
 
+/// Links are events (`cpp/platform_macos.cpp`).
+pub(super) const LINKS_COME_LATER: bool = true;
+
 /// The lock that says who runs is a file in our own folder: without it two could run.
 pub(super) const MAY_LACK_CONTEXT: bool = false;
 
@@ -42,13 +45,8 @@ impl WindowFeed {
 }
 
 pub(super) fn lock_watch(
-    context: PlatformContext,
+    _context: Option<PlatformContext>,
     _window: fn() -> Option<ParentWindow>,
-) -> (
-    WindowFeed,
-    impl Future<Output = Result<SessionLockWatch, SessionLockError>> + Send,
-) {
-    (WindowFeed, async move {
-        SessionLockWatch::start(&context).await
-    })
+) -> (WindowFeed, impl Future<Output = SessionLockWatch> + Send) {
+    (WindowFeed, SessionLockWatch::start())
 }

@@ -3,13 +3,20 @@
 //!
 //! Windows sends them to a window and not to a program. Qt destroys the window and makes another one when
 //! some of its properties change, and then nothing would come any more: the application calls
-//! [`SessionLockFeed::window_changed`] whenever the window has another number. What happened in between is
-//! asked for then. Only a session that was locked and unlocked again in between goes unnoticed.
+//! [`SessionLockFeed::window_changed`] whenever the window has another number. Each time they were asked
+//! for, it is also asked whether the session is locked already, so only a session that was locked and
+//! unlocked again in between goes unnoticed.
+//!
+//! Windows refuses while its service for sessions (`TermService`) is not up yet, as it can be for a
+//! program that starts when the user signs in. So what failed is tried again until it works.
 
 use std::io;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
 };
@@ -18,68 +25,150 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
-use super::{News, SessionLockError, SessionLockWatch};
+use super::{LockHeard, News, SessionLockError, SessionLockWatch};
 use crate::raw;
 use crate::values::ParentWindow;
 
-/// The window that gets the messages; `None` once the watch is over.
-type Window = Arc<Mutex<Option<NonZeroU32>>>;
+/// How long after a failure it is tried again; twice as long each time, up to [`LONGEST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// What Windows is asked, in tests something else.
+#[derive(Debug, Clone, Copy)]
+struct Windows {
+    /// Asks for the messages to a window, or ends them.
+    messages: fn(NonZeroU32, bool) -> io::Result<()>,
+    /// Whether the session is locked now.
+    locked: fn() -> io::Result<bool>,
+}
+
+/// The window that is to get the messages.
+#[derive(Debug, Default)]
+struct Window {
+    number: Option<NonZeroU32>,
+    /// Whether Windows said that it sends them.
+    asked: bool,
+    /// The watch was dropped.
+    over: bool,
+}
+
+#[derive(Debug)]
+struct Shared {
+    news: News,
+    window: Mutex<Window>,
+    windows: Windows,
+    /// Told when something failed that is to be tried again.
+    failed: Notify,
+}
+
+impl Shared {
+    fn window(&self) -> MutexGuard<'_, Window> {
+        self.window.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks for the messages, if that is still to be done, and whether the session is locked. Without an
+    /// answer to both nothing is counted on. `Ok` also when there is no window to ask for.
+    fn ask(&self) -> Result<(), SessionLockError> {
+        let mut window = self.window();
+        let Some(number) = window.number.filter(|_| !window.over) else {
+            return Ok(());
+        };
+        let asked = window.asked || (self.windows.messages)(number, true).is_ok();
+        window.asked = asked;
+        // After the messages were asked for, so that no lock falls between the two.
+        let locked = asked.then(|| (self.windows.locked)().ok()).flatten();
+        let Some(locked) = locked else {
+            self.news.heard(LockHeard::NotHeard);
+            return Err(SessionLockError);
+        };
+        self.news.tell(locked);
+        self.news.heard(LockHeard::Heard);
+        Ok(())
+    }
+
+    /// Goes on with `number` in the place of the window before.
+    fn replace(&self, number: Option<NonZeroU32>) -> Result<(), SessionLockError> {
+        {
+            let mut window = self.window();
+            if window.over {
+                return Err(SessionLockError);
+            }
+            // Each request is counted, so the old one is taken back, if its window is still there.
+            if let Some(old) = window.number.filter(|_| window.asked) {
+                let _ = (self.windows.messages)(old, false);
+            }
+            window.number = number;
+            window.asked = false;
+        }
+        if number.is_none() {
+            self.news.heard(LockHeard::NotHeard);
+            return Err(SessionLockError);
+        }
+        self.ask().inspect_err(|_| self.failed.notify_one())
+    }
+}
+
+/// Tries again what failed, until the watch is dropped.
+async fn try_again(shared: Arc<Shared>) {
+    loop {
+        shared.failed.notified().await;
+        let mut wait = FIRST_WAIT;
+        loop {
+            tokio::time::sleep(wait).await;
+            let again = Arc::clone(&shared);
+            // It asks a service, which may not answer at once.
+            let done = tokio::task::spawn_blocking(move || again.ask()).await;
+            if matches!(done, Ok(Ok(()))) {
+                break;
+            }
+            wait = (wait * 2).min(LONGEST_WAIT);
+        }
+    }
+}
 
 /// Asks Windows for the messages as long as it lives.
 #[derive(Debug)]
-pub(super) struct Source(Window);
+pub(super) struct Source {
+    shared: Arc<Shared>,
+    again: JoinHandle<()>,
+}
 
 impl Drop for Source {
     fn drop(&mut self) {
-        let window = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(window) = window {
+        self.again.abort();
+        let mut window = self.shared.window();
+        window.over = true;
+        if let Some(number) = window.number.take().filter(|_| window.asked) {
             // The window may be gone already, and its messages with it.
-            let _ = raw::session_messages(window, false);
+            let _ = (self.shared.windows.messages)(number, false);
         }
     }
 }
 
 /// Where the application puts the window's messages.
 #[derive(Debug)]
-pub struct SessionLockFeed {
-    news: News,
-    window: Window,
-    /// Whether the session is locked now.
-    ask: fn() -> io::Result<bool>,
-}
+pub struct SessionLockFeed(Arc<Shared>);
 
 impl SessionLockFeed {
     /// Looks at one native message: its number and its `wParam`. All but one kind are ignored.
     pub fn message(&self, number: u32, parameter: usize) {
         if let Some(locked) = locked(number, parameter) {
-            self.news.tell(locked);
+            self.0.news.tell(locked);
         }
     }
 
     /// Goes on with another window, which the toolkit made in the place of the first. To be called also
-    /// when the new one has the number of the old: the old one's messages ended with it. After the watch
-    /// was dropped this does nothing.
+    /// when the new one has the number of the old: the old one's messages ended with it.
     ///
     /// # Errors
     ///
-    /// [`SessionLockError`] when Windows refuses, or `window` is not one of Windows: nothing is heard
-    /// then until it is called with a window that Windows takes. Also when Windows does not say whether
-    /// the session was locked meanwhile: later messages are heard, but that lock may have been missed.
-    /// Either way the caller says that only the vault's own time limit holds for now.
-    pub fn window_changed(&self, window: &ParentWindow) -> Result<(), SessionLockError> {
-        let window = window.windows_handle().ok_or(SessionLockError)?;
-        let mut current = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(old) = *current else {
-            return Ok(());
-        };
-        // Each request is counted, so the old one is taken back, if its window is still there.
-        let _ = raw::session_messages(old, false);
-        raw::session_messages(window, true).map_err(|_| SessionLockError)?;
-        *current = Some(window);
-        // After the registration, so that no lock falls between the two.
-        let locked = (self.ask)().map_err(|_| SessionLockError)?;
-        self.news.tell(locked);
-        Ok(())
+    /// [`SessionLockError`] when nothing is heard for now: Windows refused, or did not say whether the
+    /// session was locked meanwhile. Both are tried again, and the watch tells when it worked
+    /// ([`SessionLockEvent::Heard`](super::SessionLockEvent::Heard)). Also when `window` is none or not
+    /// one of Windows, and after the watch was dropped; then nothing is tried again.
+    pub fn window_changed(&self, window: Option<&ParentWindow>) -> Result<(), SessionLockError> {
+        self.0
+            .replace(window.and_then(ParentWindow::windows_handle))
     }
 }
 
@@ -121,27 +210,45 @@ fn locked(number: u32, parameter: usize) -> Option<bool> {
 
 impl SessionLockWatch {
     /// Follows the lock through messages to `window`, a window of this process
-    /// ([`SessionLockFeed::window_changed`] when it is replaced).
+    /// ([`SessionLockFeed::window_changed`] when it is replaced, or when there was none yet). If Windows
+    /// refuses, that is tried again; [`SessionLockWatch::heard`] says how things are.
     ///
-    /// # Errors
+    /// # Panics
     ///
-    /// [`SessionLockError`] when Windows refuses, or `window` is not one of Windows.
-    pub fn at_window(window: &ParentWindow) -> Result<(SessionLockFeed, Self), SessionLockError> {
-        let window = window.windows_handle().ok_or(SessionLockError)?;
-        raw::session_messages(window, true).map_err(|_| SessionLockError)?;
+    /// Outside of a Tokio runtime, which what is tried again runs on.
+    pub fn at_window(window: Option<&ParentWindow>) -> (SessionLockFeed, Self) {
+        Self::asking(
+            window,
+            Windows {
+                messages: raw::session_messages,
+                locked: locked_now,
+            },
+        )
+    }
+
+    fn asking(window: Option<&ParentWindow>, windows: Windows) -> (SessionLockFeed, Self) {
         let (news, state) = News::new();
-        let window = Arc::new(Mutex::new(Some(window)));
-        let feed = SessionLockFeed {
+        let shared = Arc::new(Shared {
             news,
-            window: Arc::clone(&window),
-            ask: locked_now,
+            window: Mutex::default(),
+            windows,
+            failed: Notify::new(),
+        });
+        let feed = SessionLockFeed(Arc::clone(&shared));
+        // What failed is told through `heard`.
+        let _ = feed.window_changed(window);
+        let source = Source {
+            again: tokio::spawn(try_again(Arc::clone(&shared))),
+            shared,
         };
-        Ok((feed, Self::new(state, Source(window))))
+        (feed, Self::new(state, source))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::super::SessionLockEvent;
     use super::*;
 
@@ -190,43 +297,102 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_lock_between_two_windows_is_not_missed() {
-        let window = TestWindow::new();
-        let (mut feed, mut watch) = SessionLockWatch::at_window(&window.parent()).unwrap();
-        feed.ask = || Ok(true);
-        feed.window_changed(&window.parent()).unwrap();
-        assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
-
-        // If Windows does not say, the caller learns it, and later messages come all the same.
-        feed.ask = || Err(io::Error::other("unknown"));
-        assert!(feed.window_changed(&window.parent()).is_err());
-        assert_eq!(
-            *feed.window.lock().unwrap(),
-            window.parent().windows_handle()
-        );
-        feed.message(0x02b1, 7);
-        assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
+    /// A Windows that answers this.
+    fn of_windows(
+        messages: fn(NonZeroU32, bool) -> io::Result<()>,
+        locked: fn() -> io::Result<bool>,
+    ) -> Windows {
+        Windows { messages, locked }
     }
 
-    #[test]
-    fn the_watch_follows_the_window_that_replaces_the_first() {
+    async fn next(watch: &mut SessionLockWatch) -> Option<SessionLockEvent> {
+        tokio::time::timeout(Duration::from_secs(20), watch.next())
+            .await
+            .expect("an event in time")
+    }
+
+    #[tokio::test]
+    async fn a_session_that_is_locked_already_is_told() {
+        let window = TestWindow::new();
+        let windows = of_windows(raw::session_messages, || Ok(true));
+        let (feed, mut watch) = SessionLockWatch::asking(Some(&window.parent()), windows);
+        assert_eq!(watch.heard(), LockHeard::Heard);
+        assert_eq!(next(&mut watch).await, Some(SessionLockEvent::Locked));
+        // And again with each new window, as it may have been opened in between.
+        feed.window_changed(Some(&window.parent())).unwrap();
+        assert_eq!(next(&mut watch).await, Some(SessionLockEvent::Locked));
+    }
+
+    #[tokio::test]
+    async fn without_an_answer_it_is_not_heard_and_later_messages_count_all_the_same() {
+        let window = TestWindow::new();
+        let windows = of_windows(raw::session_messages, || Err(io::Error::other("unknown")));
+        let (feed, mut watch) = SessionLockWatch::asking(Some(&window.parent()), windows);
+        assert_eq!(watch.heard(), LockHeard::NotHeard);
+        assert!(feed.window_changed(Some(&window.parent())).is_err());
+        assert!(feed.0.window().asked);
+        feed.message(0x02b1, 7);
+        assert_eq!(next(&mut watch).await, Some(SessionLockEvent::Locked));
+    }
+
+    #[tokio::test]
+    async fn what_windows_refuses_is_tried_again() {
+        static REFUSALS: AtomicU32 = AtomicU32::new(3);
+        fn refuses_at_first(_: NonZeroU32, wanted: bool) -> io::Result<()> {
+            let left = REFUSALS.load(Ordering::SeqCst);
+            if !wanted || left == 0 {
+                return Ok(());
+            }
+            REFUSALS.store(left - 1, Ordering::SeqCst);
+            Err(io::Error::other("the service is not up"))
+        }
+        let window = ParentWindow::windows(0x1234).unwrap();
+        let windows = of_windows(refuses_at_first, || Ok(false));
+        let (feed, mut watch) = SessionLockWatch::asking(Some(&window), windows);
+        assert_eq!(watch.heard(), LockHeard::NotHeard);
+        // Also after another window failed.
+        assert!(feed.window_changed(Some(&window)).is_err());
+        assert_eq!(
+            next(&mut watch).await,
+            Some(SessionLockEvent::Heard(LockHeard::Heard))
+        );
+        assert_eq!(REFUSALS.load(Ordering::SeqCst), 0);
+        assert!(feed.0.window().asked);
+    }
+
+    /// The window may come only later, and it is followed then.
+    #[tokio::test]
+    async fn the_first_window_may_come_later() {
+        let windows = of_windows(|_, _| Ok(()), || Ok(false));
+        let (feed, mut watch) = SessionLockWatch::asking(None, windows);
+        assert_eq!(watch.heard(), LockHeard::NotHeard);
+        let window = ParentWindow::windows(0x1234).unwrap();
+        feed.window_changed(Some(&window)).unwrap();
+        assert_eq!(
+            next(&mut watch).await,
+            Some(SessionLockEvent::Heard(LockHeard::Heard))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_watch_follows_the_window_that_replaces_the_first() {
         let first = TestWindow::new();
-        let (mut feed, watch) = SessionLockWatch::at_window(&first.parent()).unwrap();
-        feed.ask = || Ok(false);
+        let windows = of_windows(raw::session_messages, || Ok(false));
+        let (feed, watch) = SessionLockWatch::asking(Some(&first.parent()), windows);
         // As Qt does it: the old one is gone by the time the new one is told.
         drop(first);
         let second = TestWindow::new();
-        feed.window_changed(&second.parent()).unwrap();
+        feed.window_changed(Some(&second.parent())).unwrap();
         // The same number may be another window.
-        feed.window_changed(&second.parent()).unwrap();
-        let number = second.parent().windows_handle();
-        assert_eq!(*feed.window.lock().unwrap(), number);
-        assert!(feed.window_changed(&ParentWindow::x11(1)).is_err());
+        feed.window_changed(Some(&second.parent())).unwrap();
+        assert_eq!(feed.0.window().number, second.parent().windows_handle());
+        assert!(feed.window_changed(Some(&ParentWindow::x11(1))).is_err());
+        assert!(feed.window_changed(None).is_err());
+        feed.window_changed(Some(&second.parent())).unwrap();
         drop(watch);
-        assert_eq!(*feed.window.lock().unwrap(), None);
-        // Nothing is asked for any more.
-        feed.window_changed(&second.parent()).unwrap();
-        assert_eq!(*feed.window.lock().unwrap(), None);
+        assert_eq!(feed.0.window().number, None);
+        // Nothing is asked for any more, and nobody is told that it is.
+        assert!(feed.window_changed(Some(&second.parent())).is_err());
+        assert_eq!(feed.0.window().number, None);
     }
 }

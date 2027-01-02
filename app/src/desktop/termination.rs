@@ -4,8 +4,10 @@
 //! exists, so one that comes before the window does is kept and acted on once the window is there (or
 //! the window is never opened).
 //!
-//! The end of the user's session on Windows, and Quit from the Dock on a Mac, come through Qt instead,
-//! which closes the window by itself.
+//! The end of the user's session on Windows, and Quit from the Dock on a Mac, come through Qt instead
+//! and not through here. Qt does not close the window then: it ends the event loop, and says so first
+//! (`aboutToQuit`, `bridge::native::on_quitting`). On Windows that is the answer to `WM_ENDSESSION`, and
+//! the process may be ended as soon as it was given.
 
 use std::sync::{Arc, Mutex, PoisonError};
 

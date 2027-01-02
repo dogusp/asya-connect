@@ -23,6 +23,10 @@ void set_identity(rust::Str app_id, rust::Str display_name);
 // the end of the event loop (src/bridge/native.rs). Once, after QGuiApplication exists.
 void watch_application();
 
+// Runs the event loop for this long, before there is a window: links for a program that was just started
+// come as events on macOS.
+void run_events(int milliseconds);
+
 // From now on the system's look is told at every change, and once now (Windows, macOS).
 void follow_look();
 

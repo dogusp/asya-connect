@@ -7,11 +7,13 @@
 
 #include <QtCore/QByteArray>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QEventLoop>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
 #include <QtCore/QSize>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
+#include <QtCore/QTimer>
 #include <QtGui/QClipboard>
 #include <QtGui/QFont>
 #include <QtGui/QFontDatabase>
@@ -83,6 +85,13 @@ void watch_application()
     // Also when the user signs out of Windows, where Qt emits it as the last thing before the process
     // may be ended.
     QObject::connect(qGuiApp, &QCoreApplication::aboutToQuit, qGuiApp, [] { quitting(); });
+}
+
+void run_events(int milliseconds)
+{
+    QEventLoop loop;
+    QTimer::singleShot(milliseconds, &loop, &QEventLoop::quit);
+    loop.exec();
 }
 
 void follow_look()

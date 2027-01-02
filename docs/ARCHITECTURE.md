@@ -40,7 +40,7 @@ port; each part's own section gains its Windows and macOS side when that part is
 | Confining a worker | Landlock, seccomp, namespaces | AppContainer without capabilities, a restricted token that is allowed nothing, a job and the mitigations | Seatbelt, by a profile of our own |
 | Starting it, its messages and the server's connection | `clone3`, `SOCK_SEQPACKET`, `SCM_RIGHTS` | `CreateProcessAsUserW`, a pair of pipes, a relay in the main process | `posix_spawn`, a stream socket with our framing, `SCM_RIGHTS` |
 | Screens | sealed `memfd` | a section of the page file | POSIX shared memory, its name removed at once |
-| Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | an access list of its own, safe library folders, no crash reports with its heap | `PT_DENY_ATTACH`, no core dumps, the package's hardened runtime |
+| Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | an access list of its own for it and each of its threads, safe library folders, no crash reports with its heap | `PT_DENY_ATTACH`, no core dumps, the package's hardened runtime |
 | The vault's key and the Vault token | Secret Service | Credential Manager | Keychain |
 | SSH agent | the socket of `SSH_AUTH_SOCK` | OpenSSH's named pipe | the socket of `SSH_AUTH_SOCK` |
 | File chooser, notifications, light and dark, links | portals, through the portal helper | the system's own | the system's own |
@@ -109,8 +109,9 @@ launcher's activation token (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`) is re
 from the environment while the process still has one thread, and the environment is never
 written after that. Before the runtime starts, the soft `RLIMIT_NOFILE` is raised to the hard
 limit (a source folder tree and many sessions need descriptors; every worker sets its own lower
-limit). SIGTERM and SIGINT take the same path as closing the window, so the single-instance name
-is released and the vault locked the same way; a signal that arrives before the window is
+limit). SIGTERM and SIGINT take the same path as closing the window, so later starts wait from that
+moment. The single-instance name is released only after the sources have ended, so the next start reads
+what this one wrote, and the vault is locked before. A signal that arrives before the window is
 created ends Asya Connect without showing it, and one that arrives while it is being created closes
 it as soon as it is shown.
 
@@ -1648,7 +1649,7 @@ On Windows and macOS each need has the system's own service behind the same inte
 | Notifications | toasts, text set through the DOM and never as XML; a click is the toast's event | Notification Center; a click comes to its delegate |
 | Light or dark, contrast | the toolkit's hints | the toolkit's hints |
 | One instance | the first pipe of a name made of user and session; a later start checks the pipe's owner and the server's user and program before it sends anything; a pipe that is never reached does not keep Asya Connect from starting | a locked file and a socket in our own folder; whoever has the lock counts as Asya Connect, and no second one starts beside it |
-| Session lock | `WM_WTSSESSION_CHANGE`: locked, disconnected here or from afar, signed out; asked for once more when the window was made anew | switching users, and the undocumented notice of the screen lock |
+| Session lock | `WM_WTSSESSION_CHANGE`: locked, disconnected here or from afar, signed out; asked for at the start too and once more when the window was made anew, and tried again when Windows refuses | switching users, and the undocumented notice of the screen lock |
 | ssh-agent | `IdentityAgent`, or else `SSH_AUTH_SOCK`, OpenSSH's pipe, Pageant; only pipes of this computer; the owner must be the user, SYSTEM or Administrators, otherwise the next is tried | `SSH_AUTH_SOCK`; the other end must be the user or root, on Linux too |
 
 The dialogs helper is started for one request and ends after it. It is not confined, holds no secret,
@@ -1795,7 +1796,7 @@ checked when configured: longer than zero, at most an hour.
 | Notifications while not in front | Notification portal, through the portal helper | `zbus` in the portal helper |
 | Choosing files to import, download targets, shared folders | File chooser portal (returns paths; the main process opens them by the rules on `PortalPath`) | `zbus` in the portal helper |
 | Light or dark | Settings portal `color-scheme`, through the portal helper, with a manual override | `zbus` in the portal helper |
-| Screen lock | logind / ScreenSaver signals | `zbus` |
+| Screen lock | logind (`Lock`, `LockedHint`, `PrepareForSleep`) and `org.freedesktop.ScreenSaver`. Three answers: heard; only if the desktop reports it; not heard. The settings say the last two. No sleep inhibitor is taken | `zbus` |
 | `ssh://`, `rdp://`, `vnc://` links | `.desktop` file with `MimeType=x-scheme-handler/…`; open the connect dialog, never connect by themselves | — |
 | One instance | a D-Bus name; a second start passes its arguments to the first | `zbus` |
 | ssh-agent | `SSH_AUTH_SOCK` | `ssh-agent-lib` or our own client (M3) |

@@ -17,6 +17,9 @@ use tokio::time::Instant;
 
 use super::Cause;
 
+/// Links are on the command line.
+pub(super) const LINKS_COME_LATER: bool = false;
+
 /// A system may have no session bus (a window manager started by hand, a container).
 pub(super) const MAY_LACK_CONTEXT: bool = true;
 
@@ -236,13 +239,10 @@ impl WindowFeed {
 }
 
 pub(super) fn lock_watch(
-    context: PlatformContext,
+    context: Option<PlatformContext>,
     _window: fn() -> Option<ParentWindow>,
-) -> (
-    WindowFeed,
-    impl Future<Output = Result<SessionLockWatch, SessionLockError>> + Send,
-) {
+) -> (WindowFeed, impl Future<Output = SessionLockWatch> + Send) {
     (WindowFeed, async move {
-        SessionLockWatch::start(&context).await
+        SessionLockWatch::start(context.as_ref()).await
     })
 }

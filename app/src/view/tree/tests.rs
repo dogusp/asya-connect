@@ -22,6 +22,7 @@ fn folder(at: &str, name: &str) -> FolderNode {
             defaults: FolderDefaults::default(),
         }),
         revision: Some(Revision::of(name.as_bytes())),
+        unread: None,
     }
 }
 
@@ -33,6 +34,7 @@ fn connection(at: &str, name: &str, protocol: Protocol, address: &str) -> Connec
         protocol,
         address: address.to_owned(),
         revision: Revision::of(at.as_bytes()),
+        unread: None,
     }
 }
 
@@ -43,6 +45,7 @@ fn drawn() -> Vec<SourceSnapshot> {
             name: "My connections".to_owned(),
             kind: VolumeKind::Local,
             availability: Availability::Writable,
+            unread: None,
             folders: vec![folder("home-lab", "Home lab")],
             connections: vec![
                 connection(
@@ -58,6 +61,7 @@ fn drawn() -> Vec<SourceSnapshot> {
             name: "Team".to_owned(),
             kind: VolumeKind::Nfs,
             availability: Availability::Writable,
+            unread: None,
             folders: vec![
                 folder("staging", "Staging"),
                 folder("production", "Production"),
@@ -113,6 +117,7 @@ fn drawn() -> Vec<SourceSnapshot> {
             name: "Customer A".to_owned(),
             kind: VolumeKind::Smb,
             availability: Availability::Offline(OfflineReason::Missing),
+            unread: None,
             folders: vec![],
             connections: vec![
                 connection(
@@ -523,6 +528,7 @@ fn equal_names_are_ordered_by_id() {
         name: "My connections".to_owned(),
         kind: VolumeKind::Local,
         availability: Availability::Writable,
+        unread: None,
         folders: vec![],
         connections: vec![first, second],
     }]);
@@ -696,6 +702,7 @@ fn a_large_tree_expands_and_filters() {
         name: "My connections".to_owned(),
         kind: VolumeKind::Local,
         availability: Availability::Writable,
+        unread: None,
         folders,
         connections,
     }]);
@@ -1017,4 +1024,51 @@ proptest::proptest! {
             }
         }
     }
+}
+
+/// What cannot be read now is on the row it concerns, and the list still shows what was read last.
+#[test]
+fn a_row_says_what_of_it_cannot_be_read() {
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+    let unread = |part, changed| {
+        Some(Unread {
+            part,
+            since: at,
+            changed,
+        })
+    };
+    let mut sources = drawn();
+    sources[0].unread = unread(UnreadPart::SourceContents, false);
+    sources[0].folders[0].unread = unread(UnreadPart::FolderSettings("Home lab".to_owned()), false);
+    sources[0].connections[0].unread =
+        unread(UnreadPart::Connection("personal-vps".to_owned()), true);
+    let mut tree = TreeState::new();
+    tree.set_sources(sources);
+    let marked: Vec<(&str, String)> = tree
+        .rows()
+        .iter()
+        .filter_map(|row| {
+            let unread = row.unread.as_ref()?;
+            Some((row.name.as_str(), unread_words(unread, at)))
+        })
+        .collect();
+    let [
+        (source, source_says),
+        (folder, folder_says),
+        (connection, connection_says),
+    ] = marked.as_slice()
+    else {
+        panic!("three rows are marked: {marked:?}");
+    };
+    assert_eq!(
+        (*source, *folder, *connection),
+        ("My connections", "Home lab", "personal-vps")
+    );
+    assert!(source_says.starts_with("The source\u{2019}s folder cannot be read now."));
+    assert!(folder_says.contains("The settings of the folder"));
+    // The words of what a connection is refused with.
+    assert!(
+        connection_says.contains("Connecting waits"),
+        "{connection_says}"
+    );
 }

@@ -4,6 +4,11 @@
 use std::ptr::NonNull;
 
 use block2::{DynBlock, RcBlock};
+use core_foundation::base::{CFType, TCFType as _};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::number::CFNumber;
+use core_foundation::string::CFString;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -107,15 +112,17 @@ define_class!(
     }
 );
 
-/// Calls `heard` when the system says that the user's session is locked (`true`) or free again, until
-/// the program ends. Both ways are listened to; the same news may come twice.
+/// Calls `switched` when the system says that it shows another user's session (`true`) or this one
+/// again, and `locked` when it says that the screen was locked (`true`) or unlocked, until the program
+/// ends. One lock may come both ways.
 pub(crate) fn hear_session(
-    heard: impl Fn(bool) + Clone + Send + Sync + 'static,
+    switched: impl Fn(bool) + Clone + Send + Sync + 'static,
+    locked: impl Fn(bool) + Send + Sync + 'static,
     _main: MainThreadMarker,
 ) {
-    let block = |locked: bool| {
-        let heard = heard.clone();
-        RcBlock::new(move |_: NonNull<NSNotification>| heard(locked))
+    let block = |away: bool| {
+        let switched = switched.clone();
+        RcBlock::new(move |_: NonNull<NSNotification>| switched(away))
     };
     // Switching to another user: documented.
     let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -126,7 +133,7 @@ pub(crate) fn hear_session(
             NSWorkspaceSessionDidBecomeActiveNotification,
         )
     };
-    for (name, locked) in [(resigned, true), (became, false)] {
+    for (name, away) in [(resigned, true), (became, false)] {
         // SAFETY: no object and no queue, and a block that may run on any thread. What is returned is
         // never let go of, so the observer stays.
         std::mem::forget(unsafe {
@@ -134,11 +141,11 @@ pub(crate) fn hear_session(
                 Some(name),
                 None,
                 None,
-                &block(locked),
+                &block(away),
             )
         });
     }
-    hear_screen_lock(Box::new(heard));
+    hear_screen_lock(Box::new(locked));
 }
 
 fn observer(heard: Heard) -> Retained<Observer> {
@@ -173,6 +180,41 @@ fn hear_screen_lock(heard: Heard) {
     std::mem::forget(observer);
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// `CGSession.h`: what the window server says of the caller's session, to be released; null when
+    /// the caller has none.
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+}
+
+/// Whether the user's session is locked now, or is not the one that is shown. `None` when the system
+/// does not say, as over ssh.
+pub(crate) fn session_is_locked() -> Option<bool> {
+    // SAFETY: takes nothing. What it returns is null or a dictionary that is ours to release.
+    let session = unsafe { CGSessionCopyCurrentDictionary() };
+    if session.is_null() {
+        return None;
+    }
+    // SAFETY: a dictionary that is ours, released by this; its keys are strings and its values objects.
+    let session: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_create_rule(session) };
+    Some(says_locked(&session))
+}
+
+/// What that dictionary means. `kCGSSessionOnConsoleKey` is documented (`kCGSessionOnConsoleKey`);
+/// `CGSSessionScreenIsLocked` is not, and is there only while the screen is locked.
+fn says_locked(session: &CFDictionary<CFString, CFType>) -> bool {
+    let entry = |name: &'static str| {
+        let value = session.find(&CFString::from_static_string(name))?;
+        value
+            .downcast::<CFBoolean>()
+            .map(bool::from)
+            .or_else(|| Some(value.downcast::<CFNumber>()?.to_i32()? != 0))
+    };
+    entry("CGSSessionScreenIsLocked") == Some(true)
+        || entry("kCGSSessionOnConsoleKey") == Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -197,5 +239,27 @@ mod tests {
             let _: () = msg_send![&observer, screenIsUnlocked: &*news];
         }
         assert_eq!(heard.try_iter().collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn a_session_that_is_locked_or_not_shown_counts_as_locked() {
+        let session = |entries: &[(&'static str, CFType)]| {
+            let entries: Vec<(CFString, CFType)> = entries
+                .iter()
+                .map(|(name, value)| (CFString::from_static_string(name), value.clone()))
+                .collect();
+            says_locked(&CFDictionary::from_CFType_pairs(&entries))
+        };
+        let (yes, no) = (CFBoolean::true_value(), CFBoolean::false_value());
+        let (locked, shown) = ("CGSSessionScreenIsLocked", "kCGSSessionOnConsoleKey");
+        assert!(!session(&[]));
+        assert!(!session(&[(shown, yes.as_CFType())]));
+        assert!(session(&[(shown, no.as_CFType())]));
+        assert!(session(&[
+            (shown, yes.as_CFType()),
+            (locked, yes.as_CFType())
+        ]));
+        assert!(session(&[(locked, CFNumber::from(1).as_CFType())]));
+        assert!(!session(&[(locked, CFNumber::from(0).as_CFType())]));
     }
 }

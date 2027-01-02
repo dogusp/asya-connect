@@ -231,6 +231,7 @@ async fn a_delete_is_undone_or_made_final() {
     assert_eq!(
         harness.outcome().await,
         Outcome::Restored {
+            ticket,
             path: target.path.clone()
         }
     );
@@ -247,6 +248,10 @@ async fn a_delete_is_undone_or_made_final() {
     assert!(harness.client().send(0, Request::Finish(ticket.number)));
     // An Undo after that has nothing to undo.
     assert!(harness.client().send(0, Request::Undo(ticket.number)));
+    assert!(matches!(
+        harness.outcome().await,
+        Outcome::UndoOver { ticket: over, .. } if over == ticket
+    ));
     assert!(harness.client().send(0, Request::Refresh));
     harness.snapshot_where(|s| names(s) == ["web-01"]).await;
     harness.shutdown().await;
@@ -509,11 +514,70 @@ async fn a_failed_undo_keeps_the_item_until_it_can_be_done() {
     assert_eq!(
         harness.outcome().await,
         Outcome::Restored {
+            ticket,
             path: target.path.clone()
         }
     );
     harness.snapshot_where(|s| names(s) == ["web-01"]).await;
     assert!(hidden_entries(&root).is_empty());
+    harness.shutdown().await;
+}
+
+/// An Undo that failed is tried again once the folder is back. Both ways it can end then are told with
+/// its ticket, so that the message that it failed goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_tried_again_by_itself_says_how_it_ended() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("src");
+    let away = data.path().join("away");
+    std::fs::create_dir(&root).unwrap();
+    add_connection(&root, "", "web-01");
+    let mut harness = Harness::start(&root, false);
+    let snapshot = harness.snapshot_where(|s| s.connections.len() == 1).await;
+    let target = snapshot.connections[0].clone();
+
+    for removed_meanwhile in [false, true] {
+        harness
+            .client()
+            .send(0, Request::Delete(delete_of(&target)));
+        let Outcome::Deleted { ticket, .. } = harness.outcome().await else {
+            panic!("deleted");
+        };
+        std::fs::rename(&root, &away).unwrap();
+        harness.client().send(0, Request::Undo(ticket.number));
+        assert!(matches!(
+            harness.outcome().await,
+            Outcome::UndoFailed { ticket: failed, .. } if failed == ticket
+        ));
+        if removed_meanwhile {
+            for hidden in hidden_entries(&away) {
+                std::fs::remove_file(away.join(hidden)).unwrap();
+            }
+        }
+        std::fs::rename(&away, &root).unwrap();
+        harness.client().send(0, Request::Refresh);
+        if removed_meanwhile {
+            let Outcome::UndoOver {
+                ticket: over,
+                message,
+            } = harness.outcome().await
+            else {
+                panic!("there is nothing to bring back");
+            };
+            assert_eq!(over, ticket);
+            assert!(message.contains("web-01"), "{message}");
+        } else {
+            let restored = Outcome::Restored {
+                ticket,
+                path: target.path.clone(),
+            };
+            assert_eq!(harness.outcome().await, restored);
+            // The user pressed Undo before the window knew: the same answer, not a failure.
+            harness.client().send(0, Request::Undo(ticket.number));
+            assert_eq!(harness.outcome().await, restored);
+            harness.snapshot_where(|s| names(s) == ["web-01"]).await;
+        }
+    }
     harness.shutdown().await;
 }
 
@@ -676,6 +740,7 @@ async fn a_second_delete_of_the_same_item_deletes_nothing() {
     assert_eq!(
         harness.outcome().await,
         Outcome::Restored {
+            ticket,
             path: target.path.clone()
         }
     );
@@ -922,15 +987,21 @@ async fn an_items_undo_brings_back_the_folder_deleted_after_it() {
             contents: shown.contents_of(&folder),
         }),
     );
-    assert!(matches!(harness.outcome().await, Outcome::Deleted { .. }));
+    let Outcome::Deleted { ticket, .. } = harness.outcome().await else {
+        panic!("the folder is deleted");
+    };
     harness.client().send(0, Request::Undo(first.number));
     assert_eq!(
         harness.outcome().await,
         Outcome::Restored {
+            ticket,
             path: folder.clone()
         }
     );
-    assert!(matches!(harness.outcome().await, Outcome::Restored { .. }));
+    assert!(matches!(
+        harness.outcome().await,
+        Outcome::Restored { ticket, .. } if ticket == first
+    ));
     harness
         .snapshot_where(|s| names(s) == ["Web/", "web-01"])
         .await;
@@ -962,6 +1033,7 @@ async fn an_undo_finds_its_item_after_its_folder_was_renamed() {
     assert_eq!(
         harness.outcome().await,
         Outcome::Restored {
+            ticket,
             path: ItemPath::parse("frontend/web-01.toml").unwrap()
         }
     );
@@ -1093,12 +1165,13 @@ async fn a_folder_and_an_item_in_it_both_waiting_come_back_at_the_next_start() {
     harness
         .snapshot_where(|s| s.availability == Availability::ReadOnly)
         .await;
-    for ticket in [second, first] {
-        harness.client().send(0, Request::Undo(ticket.number));
-        assert!(matches!(
-            harness.outcome().await,
-            Outcome::UndoFailed { .. }
-        ));
+    // Each is answered with the item that was asked for, also the one that only waits for its folder.
+    for (asked, its_name) in [(second, "Web"), (first, "web-01")] {
+        harness.client().send(0, Request::Undo(asked.number));
+        let Outcome::UndoFailed { ticket, name, .. } = harness.outcome().await else {
+            panic!("the Undo fails");
+        };
+        assert_eq!((ticket, name.as_str()), (asked, its_name));
     }
     let state = harness.shutdown_keeping().await;
 

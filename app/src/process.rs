@@ -6,7 +6,7 @@
 //! | | What [`harden`] does |
 //! | --- | --- |
 //! | Linux (`process/linux.rs`) | not dumpable, no core dumps |
-//! | Windows (`process/windows.rs`) | libraries from safe folders only, an access list of its own, no crash reports |
+//! | Windows (`process/windows.rs`) | libraries from safe folders only, an access list of its own for it and each of its threads, no crash reports |
 //! | macOS (`process/macos.rs`) | no debugger, no core dumps; the rest is the package's signature |
 //!
 //! Administrators are not kept out on any system.

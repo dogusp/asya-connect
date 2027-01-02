@@ -13,10 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asya_connect::desktop::{self, NoWindow, Place, Start, StartOptions};
-use asya_connect_platform::BusAddress;
 use asya_connect_platform::appearance::Theme;
-use asya_connect_platform::instance::{ActivationRequest, ClaimOptions, PlatformData, Request};
-use common::window::follow;
+use asya_connect_platform::instance::{
+    APPLICATION_INTERFACE, ActivationRequest, ClaimOptions, PlatformData, Request,
+};
+use asya_connect_platform::session_lock::LockHeard;
+use asya_connect_platform::values::{NotificationKey, NotificationTopic};
+use asya_connect_platform::{APP_ID, BusAddress, OBJECT_PATH};
+use common::window::{Lock, follow, follow_all, no_vault};
 use common::{PrivateBus, TestResult};
 use tokio::sync::mpsc;
 use zbus::object_server::SignalEmitter;
@@ -106,13 +110,27 @@ async fn a_later_start_reaches_the_window_with_its_token() -> TestResult {
 // One thread: after `quit()` nothing else of the first instance runs before the second start
 // asks, so the start can only become the instance if `quit()` itself stopped accepting.
 #[tokio::test(flavor = "current_thread")]
-async fn closing_the_window_hands_the_name_to_the_next_start() -> TestResult {
+async fn closing_the_window_hands_the_name_to_the_next_start_once_all_is_written() -> TestResult {
     let bus = PrivateBus::start()?;
     let (following, _looks, mut requests) = follow(run(&bus).await?);
 
-    // The window accepted its close: from now on a start waits and becomes Asya Connect itself.
+    // The window accepted its close: from now on a start waits, as long as this one still writes.
     following.quitter().quit();
-    match tokio::time::timeout(PROMPTLY, desktop::start(&activate(None), &options(&bus))).await?? {
+    let (asked, later) = (activate(None), options(&bus));
+    let mut next = std::pin::pin!(desktop::start(&asked, &later));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut next)
+            .await
+            .is_err(),
+        "the next start did not wait for the one that is quitting"
+    );
+    // Written: the name is given up, and the one that waits becomes Asya Connect.
+    let (stopped, next) = tokio::join!(
+        tokio::time::timeout(PROMPTLY, following.stop()),
+        tokio::time::timeout(PROMPTLY, next),
+    );
+    stopped?;
+    match next?? {
         Start::Run(next) => assert!(next.is_instance()),
         Start::Forwarded => {
             return Err("a start was handed to an Asya Connect that is quitting".into());
@@ -122,8 +140,6 @@ async fn closing_the_window_hands_the_name_to_the_next_start() -> TestResult {
         requests.try_recv().is_err(),
         "no request reached the closing window"
     );
-
-    tokio::time::timeout(PROMPTLY, following.stop()).await?;
     Ok(())
 }
 
@@ -142,7 +158,7 @@ async fn a_window_that_is_gone_ends_the_instance() -> TestResult {
     let first = run(&bus).await?;
     // The window takes nothing: it has gone.
     let runtime = tokio::runtime::Handle::current();
-    let following = first.follow(&runtime, Arc::new(NoWindow), || None);
+    let following = first.follow(&runtime, Arc::new(NoWindow), || None, no_vault());
     // Handed over, then the instance gives the name up instead of serving a dead window.
     let second = desktop::start(&activate(None), &options(&bus)).await?;
     assert!(matches!(second, Start::Forwarded));
@@ -198,6 +214,135 @@ async fn without_a_portal_the_look_is_the_default() -> TestResult {
     let bus = PrivateBus::start()?;
     let desktop = run_with_helper(&bus).await?;
     assert_eq!(desktop.theme(), Theme::DEFAULT);
+    Ok(())
+}
+
+/// The desktop's locker, as Plasma's.
+struct FakeLocker;
+
+#[zbus::interface(name = "org.freedesktop.ScreenSaver")]
+impl FakeLocker {
+    fn get_active(&self) -> bool {
+        false
+    }
+
+    #[zbus(signal)]
+    async fn active_changed(emitter: &SignalEmitter<'_>, active: bool) -> zbus::Result<()>;
+}
+
+const LOCKER_PATH: &str = "/org/freedesktop/ScreenSaver";
+
+async fn fake_locker(bus: &PrivateBus) -> zbus::Result<zbus::Connection> {
+    zbus::connection::Builder::address(bus.address())
+        .serve_at(LOCKER_PATH, FakeLocker)
+        .name("org.freedesktop.ScreenSaver")
+        .build()
+        .await
+}
+
+/// The next of `locks` that is not about how well it is heard: the computer's own logind may tell of
+/// that too.
+async fn next_lock(locks: &mut mpsc::UnboundedReceiver<Lock>) -> AnyResult<Lock> {
+    loop {
+        match received(locks).await? {
+            Lock::Heard(_) => {}
+            lock => return Ok(lock),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lock_of_the_screen_locks_the_vault_and_then_tells_the_window() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let locker = fake_locker(&bus).await?;
+    let (following, mut ears) = follow_all(run(&bus).await?);
+    assert_eq!(
+        received(&mut ears.locks).await?,
+        Lock::Heard(LockHeard::Heard)
+    );
+    FakeLocker::active_changed(&SignalEmitter::new(&locker, LOCKER_PATH)?, true).await?;
+    assert_eq!(next_lock(&mut ears.locks).await?, Lock::Vault);
+    assert_eq!(next_lock(&mut ears.locks).await?, Lock::Window);
+    tokio::time::timeout(PROMPTLY, following.stop()).await?;
+    Ok(())
+}
+
+/// Whether the window still takes anything makes no difference to the vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vault_locks_without_a_window_too() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let locker = fake_locker(&bus).await?;
+    let (locked, mut locks) = mpsc::unbounded_channel();
+    let following = run(&bus).await?.follow(
+        &tokio::runtime::Handle::current(),
+        Arc::new(NoWindow),
+        || None,
+        Arc::new(move || {
+            let _ = locked.send(());
+        }),
+    );
+    let emitter = SignalEmitter::new(&locker, LOCKER_PATH)?;
+    // The second time the window has said already that it is gone.
+    for _ in 0..2 {
+        // Sent until it is heard: nothing says here when the watch has begun.
+        let deadline = tokio::time::Instant::now() + PROMPTLY;
+        loop {
+            FakeLocker::active_changed(&emitter, true).await?;
+            let heard = tokio::time::timeout(Duration::from_millis(100), locks.recv()).await;
+            match heard {
+                Ok(Some(())) => break,
+                Ok(None) => return Err("the watch ended with the window".into()),
+                Err(_) if tokio::time::Instant::now() > deadline => {
+                    return Err("the vault was not locked".into());
+                }
+                Err(_) => {}
+            }
+        }
+        // What was sent more than once.
+        while let Ok(Some(())) =
+            tokio::time::timeout(Duration::from_millis(500), locks.recv()).await
+        {}
+    }
+    tokio::time::timeout(PROMPTLY, following.stop()).await?;
+    Ok(())
+}
+
+/// A click comes as a call of the desktop's to the running Asya Connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_click_on_a_notification_reaches_the_window_and_asks_for_nothing_else() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (following, mut ears) = follow_all(run_with_helper(&bus).await?);
+    let caller = zbus::connection::Builder::address(bus.address())
+        .build()
+        .await?;
+    let key = NotificationKey::new(NotificationTopic::SessionLost)?;
+    // Until the services have started a click only brings the window to the front.
+    let clicked = loop {
+        let data = HashMap::from([("activation-token", Variant::from("token-1"))]);
+        caller
+            .call_method(
+                Some(APP_ID),
+                OBJECT_PATH,
+                Some(APPLICATION_INTERFACE),
+                "ActivateAction",
+                &("show-notification", vec![Variant::from(key.as_str())], data),
+            )
+            .await?;
+        tokio::select! {
+            click = received(&mut ears.clicks) => break click?,
+            request = received(&mut ears.requests) => {
+                assert_eq!(request?.request, Request::Activate);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    assert_eq!(clicked.key, key);
+    assert_eq!(
+        clicked.platform_data.activation_token.as_deref(),
+        Some("token-1")
+    );
+    assert!(ears.requests.try_recv().is_err(), "a click is no request");
+    tokio::time::timeout(PROMPTLY, following.stop()).await?;
     Ok(())
 }
 

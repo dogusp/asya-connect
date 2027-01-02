@@ -42,7 +42,8 @@ pub struct Options {
 /// A command line that cannot be run.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CliError {
-    /// An option this program does not have.
+    /// An option this program does not have: its name, without what was given with it, which may be
+    /// anything.
     #[error("unknown option {0:?}")]
     UnknownOption(String),
     /// An option given without the value it needs.
@@ -89,6 +90,9 @@ Options:
 ";
 
 const COLOR_SCHEME: &str = "--color-scheme";
+
+/// How much of an unknown option is said again.
+const MAX_OPTION_NAME: usize = 32;
 
 /// Reads the arguments that follow the program's name.
 ///
@@ -145,10 +149,18 @@ where
                 });
             }
             "--" if inline.is_none() => only_links = true,
-            _ => return Err(CliError::UnknownOption(arg)),
+            _ => return Err(CliError::UnknownOption(option_name(&arg))),
         }
     }
     Ok(Command::Run(options))
+}
+
+/// The start of `arg` that looks like an option's name.
+fn option_name(arg: &str) -> String {
+    arg.chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(MAX_OPTION_NAME)
+        .collect()
 }
 
 /// `arg` as a link: text with a scheme (RFC 3986). Which schemes Asya Connect knows is the connect
@@ -199,7 +211,7 @@ mod tests {
         assert_eq!(parse(["--version"]), Ok(Command::Version));
         assert_eq!(
             parse(["--version=1"]),
-            Err(CliError::UnknownOption("--version=1".to_owned()))
+            Err(CliError::UnknownOption("--version".to_owned()))
         );
     }
 
@@ -229,6 +241,18 @@ mod tests {
             parse(["-platform", "xcb"]),
             Err(CliError::UnknownOption("-platform".to_owned()))
         );
+        // What comes with one is not said again.
+        for arg in [
+            "--password=secret",
+            "--password:secret",
+            "--password secret",
+        ] {
+            assert_eq!(
+                parse([arg]),
+                Err(CliError::UnknownOption("--password".to_owned())),
+                "{arg}"
+            );
+        }
     }
 
     fn links(text: &[&str]) -> Vec<UntrustedLink> {

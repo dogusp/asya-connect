@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use asya_connect_platform::appearance::{Appearance, Contrast};
 use asya_connect_platform::desktop::NotificationClick;
 use asya_connect_platform::instance::{ActivationRequest, PlatformData};
+use asya_connect_platform::session_lock::LockHeard;
 use asya_connect_platform::values::ParentWindow;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
@@ -81,7 +82,7 @@ pub mod qobject {
         #[qsignal]
         fn notification_clicked(self: Pin<&mut Shell>, target: QString);
 
-        /// The computer's screen was locked. May come more than once.
+        /// The computer's screen was locked, and the vault with it. May come more than once.
         #[qsignal]
         fn session_locked(self: Pin<&mut Shell>);
 
@@ -123,7 +124,7 @@ pub mod qobject {
         fn toggle_maximized(self: Pin<&mut Shell>);
 
         /// Asked when the window is about to close; false keeps it open. True starts quitting:
-        /// the single-instance name is given up at once.
+        /// later starts wait from then on.
         #[qinvokable]
         fn may_close(self: &Shell) -> bool;
     }
@@ -148,7 +149,7 @@ static STARTUP_LOOK: OnceLock<StartupLook> = OnceLock::new();
 /// has one; the QML tests create one per test file, and the latest is the live one.
 static SHELL_THREAD: Mutex<Option<CxxQtThread<qobject::Shell>>> = Mutex::new(None);
 
-/// What closing the window starts in the core (giving the single-instance name up).
+/// What closing the window starts in the core (telling later starts to wait).
 static QUIT_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// What the interface asks of the desktop.
@@ -236,7 +237,7 @@ impl desktop::Window for ShellWindow {
         self.queue(|shell| shell.session_locked())
     }
 
-    fn session_lock_heard(&self, heard: bool) -> bool {
+    fn session_lock_heard(&self, heard: LockHeard) -> bool {
         self.queue(move |shell| shell.set_session_lock_heard(heard))
     }
 
@@ -432,9 +433,9 @@ impl qobject::Shell {
         self.set_desktop_theme(look.theme());
     }
 
-    /// Whether anything tells that the screen was locked; if not, the settings say so.
-    pub fn set_session_lock_heard(mut self: Pin<&mut Self>, heard: bool) {
-        let problem = QString::from(if heard { "" } else { desktop::LOCK_NOT_HEARD });
+    /// How well the lock of the screen is heard; what is missing of it the settings say.
+    pub fn set_session_lock_heard(mut self: Pin<&mut Self>, heard: LockHeard) {
+        let problem = QString::from(desktop::lock_words(heard));
         if self.as_ref().rust().session_lock_problem != problem {
             self.as_mut().rust_mut().session_lock_problem = problem;
             self.session_lock_problem_changed();

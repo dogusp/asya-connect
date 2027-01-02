@@ -9,7 +9,7 @@
 
 use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::{
@@ -21,7 +21,7 @@ use crate::library::{Client, Event, Outcome, Request};
 use crate::view::keys::{self, Command, Press};
 use crate::view::message::{Effects, Message, Messages, isolate};
 use crate::view::rowdiff::ModelOp;
-use crate::view::tree::{RenameOutcome, Row, TreeState};
+use crate::view::tree::{RenameOutcome, Row, TreeState, unread_words};
 
 /// The QObject declaration (generated into C++ and Rust by cxx-qt).
 #[cxx_qt::bridge]
@@ -243,6 +243,8 @@ const ROLES: &[(i32, &str)] = &[
     (ROLE_RENAMING, "renaming"),
     (ROLE_MENU_TARGET, "menuTarget"),
     (ROLE_MARK_NAME, "markName"),
+    (ROLE_UNREAD, "unread"),
+    (ROLE_UNREAD_TEXT, "unreadText"),
 ];
 const ROLE_NAME: i32 = 256;
 const ROLE_KIND: i32 = 257;
@@ -260,6 +262,8 @@ const ROLE_SELECTED: i32 = 268;
 const ROLE_RENAMING: i32 = 269;
 const ROLE_MENU_TARGET: i32 = 270;
 const ROLE_MARK_NAME: i32 = 271;
+const ROLE_UNREAD: i32 = 272;
+const ROLE_UNREAD_TEXT: i32 = 273;
 
 /// The `Tree` the QML engine created last, for the core's threads (the program has one; the
 /// QML tests create one per test file, and the latest is the live one).
@@ -394,9 +398,23 @@ impl qobject::Tree {
                     self.as_mut().carry_out(effects);
                     self.sync();
                 }
-                Outcome::Restored { path }
-                | Outcome::Duplicated { path }
-                | Outcome::Renamed { path } => {
+                Outcome::Restored { ticket, path } => {
+                    self.as_mut()
+                        .rust_mut()
+                        .get_mut()
+                        .messages
+                        .undo_ended(ticket);
+                    self.change(|state| state.select_item(source, path));
+                }
+                Outcome::UndoOver { ticket, message } => {
+                    self.as_mut()
+                        .rust_mut()
+                        .get_mut()
+                        .messages
+                        .undo_ended(ticket);
+                    self.show_message(Message::plain(message, true));
+                }
+                Outcome::Duplicated { path } | Outcome::Renamed { path } => {
                     self.change(|state| state.select_item(source, path));
                 }
                 Outcome::AlreadyDeleted { path } => {
@@ -808,6 +826,19 @@ impl qobject::Tree {
             ROLE_DESCRIPTION => string(&row.description),
             ROLE_MARK => QVariant::from(&row.mark.code()),
             ROLE_MARK_NAME => string(row.mark.words()),
+            // 0: all of it can be read; 1: something cannot; 2: and that is known to have changed, so
+            // that no connection is made with it.
+            ROLE_UNREAD => QVariant::from(&match &row.unread {
+                None => 0_i32,
+                Some(unread) if unread.changed => 2,
+                Some(_) => 1,
+            }),
+            ROLE_UNREAD_TEXT => string(
+                &row.unread
+                    .as_ref()
+                    .map(|unread| unread_words(unread, SystemTime::now()))
+                    .unwrap_or_default(),
+            ),
             ROLE_SELECTED => QVariant::from(&(at == self.rust().state.current_row())),
             ROLE_RENAMING => QVariant::from(&(at == self.rust().state.renaming_row())),
             ROLE_MENU_TARGET => QVariant::from(&(at == self.rust().state.menu_row())),

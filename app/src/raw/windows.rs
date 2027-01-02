@@ -1,13 +1,17 @@
 //! Windows.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, c_void};
 use std::io;
 use std::mem::size_of_val;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
+    LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -22,15 +26,19 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
 use windows_sys::Win32::System::ErrorReporting::{
     WER_FAULT_REPORTING_FLAG_NOHEAP, WerAddExcludedApplication, WerSetFlags,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows_sys::Win32::System::SystemServices::DLL_THREAD_ATTACH;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
-    TerminateProcess,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcessToken, OpenThread,
+    ProcessImageLoadPolicy, SetProcessMitigationPolicy, THREAD_WRITE_DAC, TerminateProcess,
 };
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -128,6 +136,97 @@ pub(crate) fn set_process_access(sddl: &str) -> io::Result<()> {
     check(unsafe {
         SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, descriptor.0)
     })
+}
+
+/// The access list that every thread of this process puts on itself when it starts; null until
+/// [`set_threads_access`]. It is never freed.
+static THREADS_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// Windows calls what lies in this section in each thread of the process before the thread's own code,
+/// whoever made the thread: Rust, Qt, a driver or Windows itself.
+// SAFETY: the section for such callbacks, which the linker sorts by name between its own `.CRT$XLA`
+// and `.CRT$XLZ`, holds pointers to functions of exactly this type.
+#[unsafe(link_section = ".CRT$XLB")]
+#[used]
+static THREAD_STARTS: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = thread_starts;
+
+unsafe extern "system" fn thread_starts(_: *mut c_void, reason: u32, _: *mut c_void) {
+    if reason != DLL_THREAD_ATTACH {
+        return;
+    }
+    let access = THREADS_ACCESS.load(Ordering::Acquire);
+    if !access.is_null() {
+        // Under the loader's lock, so nothing but this one call into the kernel. There is nobody to
+        // tell if it fails, which it has no reason to: a thread may do this to itself.
+        // SAFETY: the number that stands for this thread, and a descriptor that is never freed.
+        unsafe { SetKernelObjectSecurity(GetCurrentThread(), DACL_SECURITY_INFORMATION, access) };
+    }
+}
+
+/// Puts the access list of `sddl` on every thread of this process, those that run and those to come.
+pub(crate) fn set_threads_access(sddl: &str) -> io::Result<()> {
+    // The linker leaves out what nothing refers to, `#[used]` or not, if it is in a library.
+    // SAFETY: reads a static of this program.
+    let _ = unsafe { (&raw const THREAD_STARTS).read_volatile() };
+    let access = std::mem::ManuallyDrop::new(Descriptor::parse(sddl)?).0;
+    // First the threads to come: one that starts during the rest is in no list below.
+    THREADS_ACCESS.store(access, Ordering::Release);
+    for thread in threads()? {
+        // SAFETY: takes no pointers.
+        let handle = unsafe { OpenThread(THREAD_WRITE_DAC, 0, thread) };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            // It has ended; or it started just now and has the new list already, which lets nobody change
+            // it.
+            let done = [ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED].map(u32::cast_signed);
+            if error
+                .raw_os_error()
+                .is_some_and(|code| done.contains(&code))
+            {
+                continue;
+            }
+            return Err(error);
+        }
+        // SAFETY: the call just made it, for this process alone.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        // SAFETY: an open thread, and a descriptor that is never freed.
+        check(unsafe {
+            SetKernelObjectSecurity(handle.as_raw_handle(), DACL_SECURITY_INFORMATION, access)
+        })?;
+    }
+    Ok(())
+}
+
+/// The numbers of this process's threads. There can be some before `main`: Windows loads libraries with
+/// several.
+fn threads() -> io::Result<Vec<u32>> {
+    // SAFETY: takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call just made it, for this process alone.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    // SAFETY: takes no pointers.
+    let own = unsafe { GetCurrentProcessId() };
+    let mut entry = THREADENTRY32 {
+        dwSize: u32::try_from(size_of::<THREADENTRY32>()).map_err(io::Error::other)?,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // SAFETY: an open list, and a structure that says its size.
+    let mut more = check(unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) });
+    while more.is_ok() {
+        if entry.th32OwnerProcessID == own {
+            found.push(entry.th32ThreadID);
+        }
+        // SAFETY: as above.
+        more = check(unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) });
+    }
+    match more {
+        Err(error) if error.raw_os_error() != Some(ERROR_NO_MORE_FILES.cast_signed()) => Err(error),
+        _ => Ok(found),
+    }
 }
 
 /// The user this process runs as (`S-1-5-21-…`).

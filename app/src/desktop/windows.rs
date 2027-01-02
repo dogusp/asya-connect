@@ -12,6 +12,9 @@ pub(super) use super::toolkit::Look;
 pub use super::user::Place;
 pub(super) use super::user::context;
 
+/// Links are on the command line.
+pub(super) const LINKS_COME_LATER: bool = false;
+
 /// What is asked first is who the user is, and a Windows that cannot say that is broken.
 pub(super) const MAY_LACK_CONTEXT: bool = false;
 
@@ -46,57 +49,62 @@ pub(super) fn identify() -> std::io::Result<()> {
     crate::raw::set_application_id(crate::APP_ID)
 }
 
-/// Where the window's messages go; nowhere when the watch could not begin.
-#[derive(Debug, Default)]
-pub(super) struct WindowFeed(Option<SessionLockFeed>);
+/// Where the window's messages go.
+#[derive(Debug)]
+pub(super) struct WindowFeed(SessionLockFeed);
 
 impl WindowFeed {
     pub(super) fn message(&self, number: u32, parameter: usize) {
-        if let Some(feed) = &self.0 {
-            feed.message(number, parameter);
-        }
+        self.0.message(number, parameter);
     }
 
     pub(super) fn window_changed(
         &self,
         window: Option<&ParentWindow>,
     ) -> Result<(), SessionLockError> {
-        match (&self.0, window) {
-            (Some(feed), Some(window)) => feed.window_changed(window),
-            _ => Err(SessionLockError),
-        }
+        self.0.window_changed(window)
     }
 }
 
-/// On the window's thread.
+/// On the window's thread, inside the runtime.
 pub(super) fn lock_watch(
-    _context: PlatformContext,
+    _context: Option<PlatformContext>,
     window: fn() -> Option<ParentWindow>,
-) -> (
-    WindowFeed,
-    impl Future<Output = Result<SessionLockWatch, SessionLockError>> + Send,
-) {
-    let watch = window()
-        .ok_or(SessionLockError)
-        .and_then(|window| SessionLockWatch::at_window(&window));
-    let (feed, watch) = match watch {
-        Ok((feed, watch)) => (Some(feed), Ok(watch)),
-        Err(error) => (None, Err(error)),
-    };
+) -> (WindowFeed, impl Future<Output = SessionLockWatch> + Send) {
+    let (feed, watch) = SessionLockWatch::at_window(window().as_ref());
     (WindowFeed(feed), std::future::ready(watch))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use asya_connect_platform::session_lock::{LockHeard, SessionLockEvent};
 
-    /// No watch could begin, so a new window does not make one: it goes on saying that nothing is heard.
-    #[test]
-    fn without_a_watch_a_new_window_changes_nothing() {
-        let feed = WindowFeed::default();
-        feed.message(0x02b1, 7);
-        let window = ParentWindow::windows(0x1234).unwrap();
-        assert!(feed.window_changed(Some(&window)).is_err());
+    use super::*;
+    use crate::bridge::native;
+
+    /// There was no window to ask for yet: the messages count all the same, and nobody says that it is
+    /// heard.
+    #[tokio::test]
+    async fn without_a_window_it_is_not_heard() {
+        let (feed, watch) = lock_watch(None, || None);
+        let mut watch = watch.await;
+        assert_eq!(watch.heard(), LockHeard::NotHeard);
         assert!(feed.window_changed(None).is_err());
+        feed.message(0x02b1, 7);
+        assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
+    }
+
+    /// As Qt calls it. The one test that uses the place for the window's feed: it is the process's own.
+    #[tokio::test]
+    async fn the_windows_messages_reach_the_watch_through_qts_hooks() {
+        let (feed, watch) = lock_watch(None, || None);
+        let mut watch = watch.await;
+        native::follow_window(super::super::WindowFeed(feed));
+        // No window has this number, so Windows refuses; what comes all the same counts.
+        native::native_window_made(0x7fff_fff0);
+        native::window_message(0x0010, 7);
+        native::window_message(0x02b1, 7);
+        assert_eq!(watch.next().await, Some(SessionLockEvent::Locked));
+        assert_eq!(watch.heard(), LockHeard::NotHeard);
     }
 }

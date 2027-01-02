@@ -59,6 +59,9 @@ pub(crate) mod ffi {
         /// application object exists.
         fn watch_application();
 
+        /// Runs Qt's event loop for this long, before there is a window.
+        fn run_events(milliseconds: i32);
+
         /// From now on [`look_changed`] is called at every change, and once now. Once, after the
         /// application object exists. On Linux it does nothing: Qt is told there not to look at the
         /// desktop.

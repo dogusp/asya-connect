@@ -2,7 +2,8 @@
 //! thread): the system's look, messages to the native window, links, and the end of the event loop.
 //! What comes before somebody is there to hear it is kept (links) or asked for again (the look).
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use asya_connect_platform::appearance::{AppearanceFeed, ColorScheme, Contrast};
 use asya_connect_platform::instance::{MAX_URIS, UntrustedLink};
@@ -11,13 +12,18 @@ use asya_connect_platform::values::ParentWindow;
 use super::qtglue::ffi::{self, SystemLook};
 use crate::desktop::WindowFeed;
 
-type OnLink = Box<dyn Fn(UntrustedLink) + Send>;
-type OnLockHeard = Box<dyn Fn(bool) + Send>;
+/// Takes a link, and what is dropped once the link was dealt with.
+type OnLink = Box<dyn Fn(UntrustedLink, Handled) + Send>;
+
+/// A link on its way counts as long as this lives ([`MAX_URIS`] at a time).
+pub(crate) struct Handled {
+    _counted: Arc<()>,
+}
 
 #[derive(Default)]
 struct Hooks {
     look: Option<AppearanceFeed>,
-    window: Option<(WindowFeed, OnLockHeard)>,
+    window: Option<Arc<WindowFeed>>,
     quitting: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -27,11 +33,38 @@ static HOOKS: Mutex<Option<Hooks>> = Mutex::new(None);
 struct Links {
     to: Option<OnLink>,
     early: Vec<UntrustedLink>,
+    /// Each link on its way holds one of these.
+    on_the_way: Option<Arc<()>>,
+}
+
+impl Links {
+    /// Hands `link` on, unless as many are on their way as a later start may send at once.
+    fn pass(&mut self, link: UntrustedLink) {
+        let Some(to) = &self.to else {
+            if self.early.len() < MAX_URIS {
+                self.early.push(link);
+            } else {
+                tracing::warn!("too many links before the window was there; one is dropped");
+            }
+            return;
+        };
+        let counted = self.on_the_way.get_or_insert_default();
+        // This one and one for each link.
+        if Arc::strong_count(counted) > MAX_URIS {
+            tracing::warn!("too many links at once; one is dropped");
+            return;
+        }
+        let handled = Handled {
+            _counted: Arc::clone(counted),
+        };
+        to(link, handled);
+    }
 }
 
 static LINKS: Mutex<Links> = Mutex::new(Links {
     to: None,
     early: Vec::new(),
+    on_the_way: None,
 });
 
 /// Every change of these is one assignment, so they are whole whatever panicked meanwhile.
@@ -49,10 +82,9 @@ pub(crate) fn follow_look(feed: AppearanceFeed) {
     ffi::follow_look();
 }
 
-/// The native window's messages go into `feed`; `heard` is told whether the lock of the screen is
-/// heard of with each new native window.
-pub(crate) fn follow_window(feed: WindowFeed, heard: OnLockHeard) {
-    with_hooks(|hooks| hooks.window = Some((feed, heard)));
+/// The native window's messages go into `feed`, and each new native window.
+pub(crate) fn follow_window(feed: WindowFeed) {
+    with_hooks(|hooks| hooks.window = Some(Arc::new(feed)));
 }
 
 /// What is done when the event loop ends, once.
@@ -62,14 +94,29 @@ pub(crate) fn on_quitting(quitting: Box<dyn FnOnce() + Send>) {
 
 /// Links go to `to` from now on, those that came before first.
 pub(crate) fn on_link(to: OnLink) {
-    let early = {
-        let mut links = lock(&LINKS);
-        std::mem::take(&mut links.early)
-    };
-    for link in early {
-        to(link);
+    let mut links = lock(&LINKS);
+    links.to = Some(to);
+    for link in std::mem::take(&mut links.early) {
+        links.pass(link);
     }
-    lock(&LINKS).to = Some(to);
+}
+
+/// Lets Qt's events come for at most `patience`, before any window, until a link is among them. Returns
+/// the links.
+pub(crate) fn wait_for_links(patience: Duration) -> Vec<UntrustedLink> {
+    /// Long enough for the links of one click to come together.
+    const SLICE: Duration = Duration::from_millis(50);
+    let started = Instant::now();
+    loop {
+        let before = lock(&LINKS).early.len();
+        ffi::run_events(i32::try_from(SLICE.as_millis()).unwrap_or(i32::MAX));
+        let mut links = lock(&LINKS);
+        // With one there, until no more come.
+        let all_there = before > 0 && links.early.len() == before;
+        if all_there || started.elapsed() >= patience {
+            return std::mem::take(&mut links.early);
+        }
+    }
 }
 
 /// The look as the platform crate knows it.
@@ -95,26 +142,26 @@ pub(super) fn look_changed(look: SystemLook) {
     }
 }
 
-pub(super) fn window_message(number: u32, parameter: usize) {
-    with_hooks(|hooks| {
-        if let Some((feed, _)) = &hooks.window {
-            feed.message(number, parameter);
-        }
-    });
+/// Used without holding the hooks: what it asks of Windows may send the window another message.
+fn window_feed() -> Option<Arc<WindowFeed>> {
+    with_hooks(|hooks| hooks.window.clone())
 }
 
-pub(super) fn native_window_made(id: isize) {
-    with_hooks(|hooks| {
-        // The first one is made before anybody follows it, and is asked for then.
-        let Some((feed, heard)) = &hooks.window else {
-            return;
-        };
-        let result = feed.window_changed(ParentWindow::windows(id).ok().as_ref());
-        if let Err(error) = &result {
-            tracing::warn!("{error}: only the vault's own time limit locks it");
-        }
-        heard(result.is_ok());
-    });
+pub(crate) fn window_message(number: u32, parameter: usize) {
+    if let Some(feed) = window_feed() {
+        feed.message(number, parameter);
+    }
+}
+
+pub(crate) fn native_window_made(id: isize) {
+    // The first one is made before anybody follows it, and is asked for then.
+    let Some(feed) = window_feed() else {
+        return;
+    };
+    // The window hears of it through the watch, and it is tried again there.
+    if let Err(error) = feed.window_changed(ParentWindow::windows(id).ok().as_ref()) {
+        tracing::warn!("the window was made anew: {error}");
+    }
 }
 
 pub(super) fn link_opened(link: &str) {
@@ -123,13 +170,7 @@ pub(super) fn link_opened(link: &str) {
         tracing::warn!("another program gave Asya Connect something that is no link");
         return;
     };
-    let mut links = lock(&LINKS);
-    let Links { to, early } = &mut *links;
-    match to {
-        Some(to) => to(link),
-        None if early.len() < MAX_URIS => early.push(link),
-        None => tracing::warn!("too many links before the window was there; one is dropped"),
-    }
+    lock(&LINKS).pass(link);
 }
 
 pub(super) fn quitting() {
@@ -142,7 +183,6 @@ pub(super) fn quitting() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::mpsc;
 
     use super::*;
@@ -171,12 +211,23 @@ mod tests {
         link_opened("ssh://first.example");
         link_opened("not a link");
         let (sender, links) = mpsc::channel();
-        on_link(Box::new(move |link| {
-            let _ = sender.send(link);
+        on_link(Box::new(move |link, handled| {
+            let _ = sender.send((link, handled));
         }));
         link_opened("rdp://second.example");
-        let links: Vec<String> = links.try_iter().map(|link| link.to_string()).collect();
-        assert_eq!(links, ["ssh://first.example", "rdp://second.example"]);
+        let came: Vec<_> = links.try_iter().collect();
+        let names: Vec<String> = came.iter().map(|(link, _)| link.to_string()).collect();
+        assert_eq!(names, ["ssh://first.example", "rdp://second.example"]);
+
+        // As many as a later start may send wait at a time, and the next come once those are done.
+        for _ in 0..MAX_URIS {
+            link_opened("vnc://more.example");
+        }
+        let more: Vec<_> = links.try_iter().collect();
+        assert_eq!(came.len() + more.len(), MAX_URIS);
+        drop((came, more));
+        link_opened("vnc://later.example");
+        assert_eq!(links.try_iter().count(), 1);
     }
 
     /// As above, for what is done at the end.

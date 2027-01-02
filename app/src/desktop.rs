@@ -27,7 +27,9 @@ use asya_connect_platform::instance::{
     self, ActivationRequest, Claim, ClaimOptions, InstanceError, InstanceEvent, Primary, Request,
     StopAccepting, UntrustedLink,
 };
-use asya_connect_platform::session_lock::{SessionLockError, SessionLockEvent, SessionLockWatch};
+use asya_connect_platform::session_lock::{
+    LockHeard, SessionLockError, SessionLockEvent, SessionLockWatch,
+};
 use asya_connect_platform::values::ParentWindow;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -59,6 +61,30 @@ pub const APPEARANCE_TIMEOUT: Duration = Duration::from_secs(3);
 /// What the settings say while nothing tells Asya Connect that the screen was locked.
 pub const LOCK_NOT_HEARD: &str = "This computer does not tell Asya Connect when its screen is \
                                   locked. The vault locks only after its own time without use.";
+
+/// What the settings say while it is not known yet whether it will be told.
+pub const LOCK_IF_REPORTED: &str = "The vault locks with the screen only if this desktop reports \
+                                    it, and it has not reported a lock yet. In any case the vault \
+                                    locks after its own time without use.";
+
+/// What the settings say about how well the lock of the screen is heard; nothing when it is.
+#[must_use]
+pub fn lock_words(heard: LockHeard) -> &'static str {
+    match heard {
+        LockHeard::Heard => "",
+        LockHeard::IfReported => LOCK_IF_REPORTED,
+        LockHeard::NotHeard => LOCK_NOT_HEARD,
+    }
+}
+
+/// Whether a link that Asya Connect is started for comes only once its event loop runs, and not on the
+/// command line.
+pub const LINKS_COME_LATER: bool = sys::LINKS_COME_LATER;
+
+/// Locks the vault, in the core. Called on one of the core's threads each time the screen was locked or
+/// the computer goes to sleep, before the window hears of it and also when there is no window any more.
+/// The vault is locked when it returns.
+pub type LockVault = Arc<dyn Fn() + Send + Sync>;
 
 /// Why something below did not work, as its maker says it.
 type Cause = Box<dyn std::error::Error + Send + Sync>;
@@ -224,10 +250,11 @@ pub trait Window: Send + Sync + 'static {
     fn requested(&self, request: ActivationRequest) -> bool;
     /// The user clicked a notification of ours. To be shown, and nothing more.
     fn notification_clicked(&self, click: NotificationClick) -> bool;
-    /// The screen was locked: the vault locks. May come more than once.
+    /// The screen was locked, and the vault with it ([`LockVault`]): what shows something of the vault
+    /// goes. May come more than once.
     fn session_locked(&self) -> bool;
-    /// Whether anything tells that the screen was locked ([`LOCK_NOT_HEARD`]).
-    fn session_lock_heard(&self, heard: bool) -> bool;
+    /// How well the lock of the screen is heard from now on ([`lock_words`]).
+    fn session_lock_heard(&self, heard: LockHeard) -> bool;
     /// Whether a file dialog is open, which the window then says.
     fn dialog_open(&self, open: bool) -> bool;
     /// Why notifications do not work, or `None`.
@@ -255,7 +282,7 @@ impl Window for NoWindow {
         false
     }
 
-    fn session_lock_heard(&self, _heard: bool) -> bool {
+    fn session_lock_heard(&self, _heard: LockHeard) -> bool {
         false
     }
 
@@ -283,7 +310,8 @@ impl WindowFeed {
     ///
     /// # Errors
     ///
-    /// [`SessionLockError`]: for now nothing tells when the screen is locked ([`LOCK_NOT_HEARD`]).
+    /// [`SessionLockError`]: for now nothing tells when the screen is locked. The window hears of it
+    /// too, and of its end ([`Window::session_lock_heard`]).
     pub fn window_changed(&self, window: Option<&ParentWindow>) -> Result<(), SessionLockError> {
         self.0.window_changed(window)
     }
@@ -293,13 +321,16 @@ impl Desktop {
     /// From now on, on `runtime`, what comes from the desktop goes to `window`, and the desktop's
     /// services start. `native` gives the window as the desktop knows it, where there is one; it is
     /// asked only on a system that needs it. To be called on the thread of the window, once it is shown.
+    /// `lock_vault` does not depend on the window, nor on its thread.
     ///
-    /// [`Following::quitter`] and [`Following::stop`] give the single-instance name up.
+    /// [`Following::quitter`] stops taking requests, and [`Following::stop`] gives the single-instance
+    /// name up.
     pub fn follow(
         self,
         runtime: &tokio::runtime::Handle,
         window: Arc<dyn Window>,
         native: fn() -> Option<ParentWindow>,
+        lock_vault: LockVault,
     ) -> Following {
         let Self {
             primary,
@@ -321,7 +352,12 @@ impl Desktop {
             })),
         ];
 
-        let mut feed = WindowFeed(sys::WindowFeed::default());
+        // Also without a context: on Linux the system bus can tell of the lock without a session bus.
+        let (window_feed, lock) = {
+            let _runtime = runtime.enter();
+            sys::lock_watch(context.clone(), native)
+        };
+        tasks.push(runtime.spawn(follow_lock(lock, lock_vault, Arc::clone(&window))));
         if let Some(context) = &context {
             tasks.push(runtime.spawn(serve_desktop(
                 context.clone(),
@@ -329,30 +365,28 @@ impl Desktop {
                 services.clone(),
                 Arc::clone(&window),
             )));
-            let (window_feed, lock) = sys::lock_watch(context.clone(), native);
-            feed = WindowFeed(window_feed);
-            tasks.push(runtime.spawn(follow_lock(lock, Arc::clone(&window))));
         } else {
             services.settle(Err(DesktopFailure::Missing.into()));
-            window.session_lock_heard(false);
         }
         // After its parts were taken: the services go on with what the look keeps running.
         tasks.push(runtime.spawn(follow_look(look, Arc::clone(&window))));
 
-        let quit = Arc::new(Notify::new());
+        let (quit, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let stop_accepting = primary.as_ref().map(Primary::stop_accepting_handle);
         let instance = primary.map(|primary| {
-            runtime.spawn(serve_instance(primary, window, Arc::clone(&quit), context))
+            let (quit, release) = (Arc::clone(&quit), Arc::clone(&release));
+            runtime.spawn(serve_instance(primary, window, quit, release, context))
         });
         Following {
             quit,
+            release,
             stop_accepting,
             instance,
             tasks,
             services,
             dialogs,
             notifications,
-            feed: Some(feed),
+            feed: Some(WindowFeed(window_feed)),
         }
     }
 }
@@ -411,37 +445,48 @@ async fn serve_desktop(
     }
 }
 
+/// Locks the vault with the screen until Asya Connect ends, whatever becomes of the window.
 async fn follow_lock(
-    watch: impl Future<Output = Result<SessionLockWatch, SessionLockError>>,
+    watch: impl Future<Output = SessionLockWatch>,
+    lock_vault: LockVault,
     window: Arc<dyn Window>,
 ) {
-    let mut watch = match watch.await {
-        Ok(watch) => watch,
-        Err(error) => {
-            tracing::warn!("{error}: only the vault's own time limit locks it");
-            window.session_lock_heard(false);
-            return;
-        }
-    };
+    let mut watch = watch.await;
+    tell_heard(watch.heard(), &*window);
     while let Some(event) = watch.next().await {
         match event {
             SessionLockEvent::Locked => {
-                if !window.session_locked() {
-                    return;
-                }
+                lock_vault();
+                window.session_locked();
             }
+            SessionLockEvent::Heard(heard) => tell_heard(heard, &*window),
             // The vault stays locked; the user opens it.
             SessionLockEvent::Unlocked => {}
         }
     }
-    tracing::warn!("nothing tells any more when the screen is locked");
-    window.session_lock_heard(false);
+    if watch.heard() != LockHeard::NotHeard {
+        tell_heard(LockHeard::NotHeard, &*window);
+    }
+}
+
+fn tell_heard(heard: LockHeard, window: &dyn Window) {
+    match heard {
+        LockHeard::Heard => tracing::info!("the lock of the screen is heard"),
+        LockHeard::IfReported => {
+            tracing::info!("the lock of the screen is heard only if the desktop reports it");
+        }
+        LockHeard::NotHeard => tracing::warn!(
+            "nothing tells when the screen is locked: only the vault's own time limit locks it"
+        ),
+    }
+    window.session_lock_heard(heard);
 }
 
 /// The running desktop side, until Asya Connect quits.
 #[derive(Debug)]
 pub struct Following {
     quit: Arc<Notify>,
+    release: Arc<Notify>,
     stop_accepting: Option<StopAccepting>,
     instance: Option<JoinHandle<()>>,
     tasks: Vec<JoinHandle<()>>,
@@ -451,7 +496,7 @@ pub struct Following {
     feed: Option<WindowFeed>,
 }
 
-/// Starts giving the single-instance name up; cheap to clone, callable from any thread.
+/// Says that Asya Connect is quitting; cheap to clone, callable from any thread.
 #[derive(Debug, Clone)]
 pub struct Quitter {
     quit: Arc<Notify>,
@@ -459,8 +504,10 @@ pub struct Quitter {
 }
 
 impl Quitter {
-    /// Asya Connect is quitting: from the moment this returns, later starts are told so, wait, and
-    /// become Asya Connect themselves instead of handing their request to a window that is closing.
+    /// Asya Connect is quitting: from the moment this returns, later starts are told so and wait,
+    /// instead of handing their request to a window that is closing. They become Asya Connect once
+    /// [`Following::stop`] has given the name up, and not before: until then this one still writes what
+    /// the next one reads (the Undos kept for later).
     pub fn quit(&self) {
         // At once, on the caller's thread: no start may be accepted between the window's
         // close and the instance task waking up.
@@ -505,9 +552,11 @@ impl Following {
         self.feed.take()
     }
 
-    /// Quits (if that has not started) and waits until the name is given up and the services ended.
+    /// Quits (if that has not started) and waits until the name is given up and the services ended. To
+    /// be called once nothing is written any more.
     pub async fn stop(self) {
         self.quitter().quit();
+        self.release.notify_one();
         if let Some(instance) = self.instance {
             // A panic in the task has been reported by the runtime already.
             let _ = instance.await;
@@ -519,12 +568,13 @@ impl Following {
     }
 }
 
-/// Serves requests from later starts until Asya Connect quits or the bus goes, then gives the name
-/// up.
+/// Serves requests from later starts until Asya Connect quits or the bus goes, and gives the name up
+/// once it is told to.
 async fn serve_instance(
     mut primary: Primary,
     window: Arc<dyn Window>,
     quit: Arc<Notify>,
+    release: Arc<Notify>,
     context: Option<PlatformContext>,
 ) {
     // The connection lives as long as the instance serves requests.
@@ -550,6 +600,9 @@ async fn serve_instance(
             },
         }
     }
+    // The window may be gone without anybody having said that Asya Connect quits.
+    primary.stop_accepting_handle().stop();
+    release.notified().await;
     match primary.release().await {
         // Each of these starts was told its request was handed over; the window is closing,
         // so there is nothing left to show them in. Said in the log.
@@ -557,7 +610,7 @@ async fn serve_instance(
             count = pending.len(),
             "Asya Connect quit with requests from later starts it had not handled yet"
         ),
-        Ok(_) => {}
+        Ok(_) => tracing::info!("the next start opens a window of its own"),
         Err(error) => tracing::warn!("{error}"),
     }
 }
@@ -588,36 +641,18 @@ pub fn respond(request: &Request) -> Response {
     }
 }
 
-/// The longest scheme the log shows.
-const LOGGED_SCHEME_CHARS: usize = 16;
-
 /// Logs a request. Links come from outside (a browser, another program) and may hold a password
-/// (`ssh://user:password@host`): the log gets how many there were and what kind the first one is.
+/// (`ssh://user:password@host`): the log gets how many there were and whether the first one is of a
+/// kind that Asya Connect knows.
 pub(crate) fn log_request(request: &Request) {
     match request {
         Request::Activate => tracing::info!("a later start asked for the window"),
         Request::Open(links) => tracing::info!(
             count = links.len(),
-            scheme = links
-                .first()
-                .map(|link| scheme(&link.to_string()))
-                .unwrap_or_default(),
+            scheme = links.first().map(UntrustedLink::scheme).unwrap_or_default(),
             "links for the connect dialog"
         ),
         Request::Action(action) => match *action {},
-    }
-}
-
-/// What kind of link `link` is; empty when it does not begin as one.
-fn scheme(link: &str) -> String {
-    match link.split_once(':') {
-        Some((scheme, _))
-            if scheme.len() <= LOGGED_SCHEME_CHARS
-                && scheme.bytes().all(|b| b.is_ascii_alphanumeric()) =>
-        {
-            scheme.to_owned()
-        }
-        _ => String::new(),
     }
 }
 
@@ -664,13 +699,12 @@ mod tests {
         assert_eq!(shown, links);
     }
 
-    /// What the log gets is never more than `ssh`, whatever else a link holds.
+    /// The settings stay quiet only when the lock is known to be heard.
     #[test]
-    fn nothing_of_a_link_but_its_kind_is_logged() {
-        assert_eq!(scheme("ssh://user:secret@host.example"), "ssh");
-        assert_eq!(scheme("user@secret:22"), "");
-        assert_eq!(scheme("secret"), "");
-        assert_eq!(scheme(&format!("{}:x", "a".repeat(200))), "");
+    fn each_answer_about_the_lock_has_its_own_words() {
+        assert_eq!(lock_words(LockHeard::Heard), "");
+        assert_eq!(lock_words(LockHeard::IfReported), LOCK_IF_REPORTED);
+        assert_eq!(lock_words(LockHeard::NotHeard), LOCK_NOT_HEARD);
     }
 
     #[test]

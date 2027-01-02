@@ -38,9 +38,15 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// How long, at exit, the sources' tasks may take to finish deleted items and to bring back
 /// those whose Undo was asked for (`library::Library::shutdown`). Longer than the rest: a
 /// source on a network share answers at its server's pace, and an Undo must not be lost to a
-/// short timer. A local folder takes milliseconds. When the user signs out of Windows, it ends the
-/// process after about as long.
-const LIBRARY_GRACE: Duration = Duration::from_secs(5);
+/// short timer. A local folder takes milliseconds. Shorter than the 5 seconds after which Windows takes
+/// a program for hung (`HungAppTimeout`) and ends it, when the user signs out and this runs inside the
+/// answer to its message. What is not done by then is kept on this computer and done at the next start,
+/// so there is no reason to hold the signing out up (`ShutdownBlockReasonCreate`).
+const LIBRARY_GRACE: Duration = Duration::from_secs(4);
+
+/// How long after Asya Connect was asked for a running one is waited for with a link, on a system that
+/// hands links over only once the program runs ([`desktop::LINKS_COME_LATER`]).
+const LINK_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Runs the program with the process's command line; returns its exit status.
 pub fn run() -> ExitCode {
@@ -119,20 +125,39 @@ pub fn run() -> ExitCode {
     // Before any window: a later start hands its request to the running Asya Connect and ends here.
     // A signal while this runs ends the start where it is.
     let start_options = desktop::StartOptions::default();
-    let started = runtime.block_on(async {
-        match &termination {
-            Some(termination) => {
-                desktop::start_unless(&request, &start_options, termination.wait()).await
+    let mut app = None;
+    let desktop = loop {
+        let started = runtime.block_on(async {
+            match &termination {
+                Some(termination) => {
+                    desktop::start_unless(&request, &start_options, termination.wait()).await
+                }
+                None => desktop::start(&request, &start_options).await.map(Some),
             }
-            None => desktop::start(&request, &start_options).await.map(Some),
-        }
-    });
-    let desktop = match started {
-        Ok(None | Some(desktop::Start::Forwarded)) => return ExitCode::SUCCESS,
-        Ok(Some(desktop::Start::Run(desktop))) => desktop,
-        Err(error) => {
-            console::fail(&error.to_string());
-            return ExitCode::FAILURE;
+        });
+        match started {
+            Ok(None) => return ExitCode::SUCCESS,
+            Ok(Some(desktop::Start::Forwarded)) => {
+                // The window is in front by now. A link that this start is for may still be coming, and
+                // is handed over in a second round.
+                if !desktop::LINKS_COME_LATER || request.request != Request::Activate {
+                    return ExitCode::SUCCESS;
+                }
+                app = Some(new_application());
+                let links = bridge::native::wait_for_links(LINK_PATIENCE);
+                if links.is_empty() {
+                    return ExitCode::SUCCESS;
+                }
+                request = ActivationRequest {
+                    request: Request::Open(links),
+                    platform_data: PlatformData::default(),
+                };
+            }
+            Ok(Some(desktop::Start::Run(desktop))) => break desktop,
+            Err(error) => {
+                console::fail(&error.to_string());
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -141,10 +166,16 @@ pub fn run() -> ExitCode {
         .is_some_and(desktop::Termination::requested)
     {
         // Asked to quit before there was a window: there is nothing to show.
-        let following = desktop.follow(runtime.handle(), Arc::new(desktop::NoWindow), || None);
+        let following = desktop.follow(
+            runtime.handle(),
+            Arc::new(desktop::NoWindow),
+            || None,
+            lock_vault(),
+        );
         (ExitCode::SUCCESS, Some(following))
     } else {
         run_window(
+            app.unwrap_or_else(new_application),
             desktop,
             &request,
             options.color_scheme,
@@ -152,6 +183,7 @@ pub fn run() -> ExitCode {
             termination.as_ref(),
         )
     };
+    // The last thing: until then a later start waits. What it reads, this one has written.
     if let Some(following) = following
         && runtime
             .block_on(async { tokio::time::timeout(SHUTDOWN_GRACE, following.stop()).await })
@@ -163,17 +195,31 @@ pub fn run() -> ExitCode {
     code
 }
 
+/// Makes Qt's application object: once, on the main thread.
+fn new_application() -> cxx::UniquePtr<QGuiApplication> {
+    let app = QGuiApplication::new();
+    qtglue::ffi::set_identity(APP_ID, DISPLAY_NAME);
+    qtglue::ffi::watch_application();
+    app
+}
+
+/// What locks the vault with the screen, on one of the core's threads.
+///
+/// The vault is not in the window's program yet, so there is nothing open that could be locked. Where it
+/// is opened, its lock is called from here (`asya_connect_core::vault`).
+fn lock_vault() -> desktop::LockVault {
+    Arc::new(|| tracing::info!("the screen was locked"))
+}
+
 /// Opens the window and runs Qt's event loop until it closes.
 fn run_window(
+    mut app: cxx::UniquePtr<QGuiApplication>,
     desktop: desktop::Desktop,
     request: &ActivationRequest,
     color_scheme: Option<view::appearance::Theme>,
     runtime: &tokio::runtime::Runtime,
     termination: Option<&desktop::Termination>,
 ) -> (ExitCode, Option<desktop::Following>) {
-    let mut app = QGuiApplication::new();
-    qtglue::ffi::set_identity(APP_ID, DISPLAY_NAME);
-    qtglue::ffi::watch_application();
     // Where the desktop's look comes through Qt, it is known now: before the window is made, so that
     // its first frame is right.
     if let Some(feed) = desktop.look_feed() {
@@ -238,33 +284,38 @@ fn run_window(
     }
 
     let window = Arc::new(bridge::shell::ShellWindow::new(shell.clone()));
-    let mut following = desktop.follow(runtime.handle(), window, bridge::shell::parent_window);
+    let mut following = desktop.follow(
+        runtime.handle(),
+        window,
+        bridge::shell::parent_window,
+        lock_vault(),
+    );
     bridge::shell::set_desktop(&following);
     if let Some(feed) = following.take_window_feed() {
-        let shell = shell.clone();
-        bridge::native::follow_window(
-            feed,
-            Box::new(move |heard| {
-                let _ = shell.queue(move |shell| shell.set_session_lock_heard(heard));
-            }),
-        );
+        bridge::native::follow_window(feed);
     }
     bridge::native::on_link({
         let shell = shell.clone();
-        Box::new(move |link| {
+        Box::new(move |link, handled| {
             let request = ActivationRequest {
                 request: Request::Open(vec![link]),
                 platform_data: PlatformData::default(),
             };
             desktop::log_request(&request.request);
-            let _ = shell.queue(move |shell| shell.handle_request(&request));
+            let _ = shell.queue(move |shell| {
+                shell.handle_request(&request);
+                drop(handled);
+            });
         })
     });
-    // Closing the window (its button, the window manager, a signal) gives the name up at once.
+    // From the moment the window closes (its button, the window manager, a signal) later starts wait.
     let quitter = following.quitter();
     bridge::shell::set_quit_hook(Box::new({
         let quitter = quitter.clone();
-        move || quitter.quit()
+        move || {
+            quitter.quit();
+            tracing::info!("the window closes; a later start waits from now on");
+        }
     }));
     if let Some(termination) = termination {
         termination.on_close(move || shell.queue(|_| qtglue::ffi::close_main_window()).is_ok());
@@ -299,9 +350,12 @@ fn end_library(library: &Library, runtime: &tokio::runtime::Handle) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
-    if let Some(library) = library
-        && !runtime.block_on(library.shutdown(LIBRARY_GRACE))
-    {
+    let Some(library) = library else {
+        return;
+    };
+    if runtime.block_on(library.shutdown(LIBRARY_GRACE)) {
+        tracing::info!("the sources are closed");
+    } else {
         tracing::warn!("a source did not finish in time; its deleted items are swept later");
     }
 }

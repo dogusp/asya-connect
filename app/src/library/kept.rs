@@ -10,12 +10,18 @@
 //! system's own (`kept/unix.rs`, `kept/windows.rs`). It holds paths only, never a secret. It is read
 //! and written through `asya_connect_fs`: for the user alone, never through a link, and whole, so that
 //! a crash leaves the old version or the new one.
+//!
+//! Normally one Asya Connect runs, but not always: without a session bus nothing keeps a second one
+//! from starting. Adding and forgetting read the file, change it and write it whole, so two doing that
+//! at once would lose what the other wrote. A lock file next to it ([`LOCK_NAME`]) keeps them apart.
+//! Reading alone needs no lock.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use asya_connect_fs::{FileName, Folder, FsError, Replace, Synced};
+use asya_connect_fs::{FileName, Folder, FsError, LockFile, Replace, Synced};
 use asya_connect_sources::ItemPath;
 
 #[cfg_attr(unix, path = "kept/unix.rs")]
@@ -24,6 +30,15 @@ mod sys;
 
 /// The file's name in Asya Connect's data folder.
 pub const FILE_NAME: &str = "undo-later";
+
+/// The lock file's name there. It stays empty.
+pub const LOCK_NAME: &str = "undo-later.lock";
+
+/// How long another Asya Connect is waited for. It holds the lock for one small file's writing.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// How often the lock is asked for meanwhile.
+const ASK_AGAIN: Duration = Duration::from_millis(20);
 
 /// The largest the file may be (it holds a few lines): a larger one is not read, and nothing
 /// is added that would make it larger.
@@ -49,13 +64,18 @@ pub enum KeptError {
     /// There are more than Asya Connect keeps.
     #[error("too many Undos are kept already")]
     TooMany,
+    /// Another Asya Connect is at the file and does not let go of it.
+    #[error("another running Asya Connect is using the list of kept Undos")]
+    Busy,
 }
 
-/// The file, shared by the sources' tasks (they write it one at a time).
+/// The file, shared by the sources' tasks (they write it one at a time). Its calls wait, for the disk
+/// and for another Asya Connect, so they belong on a blocking thread.
 #[derive(Clone, Debug)]
 pub struct Kept {
     folder: PathBuf,
     lock: Arc<Mutex<()>>,
+    patience: Duration,
 }
 
 impl Kept {
@@ -65,6 +85,7 @@ impl Kept {
         Self {
             folder,
             lock: Arc::new(Mutex::new(())),
+            patience: PATIENCE,
         }
     }
 
@@ -83,26 +104,68 @@ impl Kept {
     /// Keeps `entry`. If the file cannot be read, it is left as it is (never rewritten with
     /// only this entry) and the error says why.
     pub fn add(&self, entry: Entry) -> Result<(), KeptError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut file = read(&self.folder)?;
-        if file.entries.contains(&entry) {
-            return Ok(());
-        }
-        file.entries.push(entry);
-        write(&self.folder, &file)
+        self.change(|entries| {
+            let new = !entries.contains(&entry);
+            if new {
+                entries.push(entry);
+            }
+            new
+        })
     }
 
     /// Forgets `entry` (done, or its item is gone). If the file cannot be read, it is left as
     /// it is.
     pub fn remove(&self, entry: &Entry) -> Result<(), KeptError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut file = read(&self.folder)?;
-        let before = file.entries.len();
-        file.entries.retain(|kept| kept != entry);
-        if file.entries.len() == before {
+        // No folder yet is no Undo yet, and forgetting makes none.
+        if missing(&self.folder) {
             return Ok(());
         }
-        write(&self.folder, &file)
+        self.change(|entries| {
+            let before = entries.len();
+            entries.retain(|kept| kept != entry);
+            entries.len() != before
+        })
+    }
+
+    /// Reads the file, lets `change` change it, and writes it if that says so; nobody else writes it
+    /// in between.
+    fn change(&self, change: impl FnOnce(&mut Vec<Entry>) -> bool) -> Result<(), KeptError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _alone = self.alone()?;
+        let mut file = read(&self.folder)?;
+        if change(&mut file.entries) {
+            write(&self.folder, &file)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps every other Asya Connect from writing the file until the answer is dropped. `None` on a
+    /// disk that cannot lock files: an Undo is kept there all the same, as losing it for certain is
+    /// worse than losing it if two write at the same moment.
+    fn alone(&self) -> Result<Option<LockFile>, KeptError> {
+        let folder = Folder::claim(&self.folder)?;
+        let name = FileName::new(LOCK_NAME).map_err(FsError::from)?;
+        let started = Instant::now();
+        loop {
+            let asked = folder
+                .lock(&name)
+                .and_then(|lock| Ok(lock.try_exclusive()?.then_some(lock)));
+            match asked {
+                Ok(Some(lock)) => return Ok(Some(lock)),
+                // Held by another program, or by another part of this one; or the lock file was
+                // replaced just now.
+                Ok(None) | Err(FsError::HeldHere | FsError::NotFound) => {}
+                Err(FsError::NoLocks(error)) => {
+                    tracing::warn!("the list of kept Undos is written without a lock: {error}");
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if started.elapsed() >= self.patience {
+                return Err(KeptError::Busy);
+            }
+            std::thread::sleep(ASK_AGAIN);
+        }
     }
 }
 
@@ -118,12 +181,16 @@ fn name() -> Result<FileName, KeptError> {
     FileName::new(FILE_NAME).map_err(|problem| FsError::from(problem).into())
 }
 
+/// Whether `folder` is not there. Anything else that is wrong with it is said by opening it.
+fn missing(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn read(folder: &Path) -> Result<File, KeptError> {
     // No folder yet is no Undo yet, and reading makes none.
-    match std::fs::symlink_metadata(folder) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
-        // Anything else is said by opening it.
-        _ => {}
+    if missing(folder) {
+        return Ok(File::default());
     }
     let Some((bytes, _)) = Folder::claim(folder)?.read(&name()?, MAX_BYTES)? else {
         return Ok(File::default());
@@ -270,8 +337,58 @@ mod tests {
         let kept = Kept::new(folder.clone());
         assert!(kept.for_source(dir.path()).unwrap().is_empty());
         assert!(!folder.exists());
-        kept.add(entry(dir.path(), "", "x")).unwrap();
+        let one = entry(dir.path(), "", "x");
+        kept.remove(&one).unwrap();
+        assert!(!folder.exists(), "nor does forgetting");
+        kept.add(one).unwrap();
         assert_eq!(kept.for_source(dir.path()).unwrap().len(), 1);
+    }
+
+    /// Two Asya Connects at the same file, as two `Kept` that know nothing of each other.
+    #[test]
+    fn two_that_write_at_once_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a");
+        std::thread::scope(|scope| {
+            for writer in 0..2 {
+                let (folder, root) = (dir.path().to_owned(), &root);
+                scope.spawn(move || {
+                    let mut kept = Kept::new(folder);
+                    // What is asked here is that nothing is lost, not how long it takes.
+                    kept.patience = Duration::from_secs(60);
+                    for item in 0..5 {
+                        kept.add(entry(root, "", &format!("{writer}-{item}")))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let kept = Kept::new(dir.path().to_owned());
+        assert_eq!(kept.for_source(&root).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn one_that_does_not_let_go_is_not_waited_for_without_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = Kept::new(dir.path().to_owned());
+        kept.patience = Duration::from_millis(50);
+        let first = entry(dir.path(), "", "first");
+        kept.add(first.clone()).unwrap();
+
+        let folder = Folder::open(dir.path(), Privacy::Private).unwrap();
+        let other = folder.lock(&FileName::new(LOCK_NAME).unwrap()).unwrap();
+        other.exclusive().unwrap();
+        let second = entry(dir.path(), "", "second");
+        assert!(matches!(kept.add(second.clone()), Err(KeptError::Busy)));
+        assert!(matches!(kept.remove(&first), Err(KeptError::Busy)));
+        // Reading does not wait.
+        assert_eq!(
+            kept.for_source(dir.path()).unwrap(),
+            std::slice::from_ref(&first)
+        );
+        drop(other);
+        kept.add(second.clone()).unwrap();
+        assert_eq!(kept.for_source(dir.path()).unwrap(), [first, second]);
     }
 
     #[test]

@@ -22,11 +22,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use asya_connect_model::{Folder, Name, Protocol, natural_cmp};
+use asya_connect_model::{Folder, Name, NotCurrent, Protocol, Unread, UnreadPart, natural_cmp};
 use asya_connect_sources::{ItemPath, Revision, describe_volume};
 
+use super::message::isolate;
 use super::rowdiff::{self, ModelOp};
 use super::snapshot::{Availability, ConnectionNode, Contents, FolderNode, SourceSnapshot};
 
@@ -151,6 +152,23 @@ pub struct Row {
     pub description: String,
     /// A connection's session mark.
     pub mark: Mark,
+    /// What it is or takes something from that cannot be read now; the row shows what was read last.
+    pub unread: Option<Unread>,
+}
+
+/// What a row's [`Row::unread`] says at `now`, in words.
+#[must_use]
+pub fn unread_words(unread: &Unread, now: SystemTime) -> String {
+    if unread.changed {
+        return NotCurrent(unread.clone()).words(now);
+    }
+    let what = match &unread.part {
+        UnreadPart::Connection(name) => format!("The file of the connection {}", isolate(name)),
+        UnreadPart::FolderSettings(name) => format!("The settings of the folder {}", isolate(name)),
+        UnreadPart::FolderContents(name) => format!("The folder {}", isolate(name)),
+        UnreadPart::SourceContents => "The source\u{2019}s folder".to_owned(),
+    };
+    format!("{what} cannot be read now. The list shows what was read last.")
 }
 
 /// A move of the current row by the keyboard.
@@ -1293,6 +1311,7 @@ fn section_row(index: SourceIndex, snapshot: &SourceSnapshot) -> Row {
         locked,
         description,
         mark: Mark::None,
+        unread: snapshot.unread.clone(),
     }
 }
 
@@ -1316,6 +1335,7 @@ fn folder_row(source: SourceIndex, folder: &FolderNode, expandable: bool, expand
             "Empty folder".to_owned()
         },
         mark: Mark::None,
+        unread: folder.unread.clone(),
     }
 }
 
@@ -1339,6 +1359,7 @@ fn connection_row(source: SourceIndex, connection: &ConnectionNode) -> Row {
         locked: false,
         description,
         mark,
+        unread: connection.unread.clone(),
     }
 }
 
@@ -1357,6 +1378,7 @@ fn placeholder(key: RowKey, indent: u32, level: u32, text: String) -> Row {
         locked: false,
         description: String::new(),
         mark: Mark::None,
+        unread: None,
     }
 }
 

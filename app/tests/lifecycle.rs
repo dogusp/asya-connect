@@ -106,6 +106,11 @@ impl Program {
     /// Asks it to end and waits; the rest of its log.
     fn terminate(&mut self) -> AnyResult<(ExitStatus, String)> {
         kill_process(Pid::from_child(&self.child), Signal::TERM)?;
+        self.ended()
+    }
+
+    /// Waits for its end; the rest of its log.
+    fn ended(&mut self) -> AnyResult<(ExitStatus, String)> {
         let status = self.wait()?;
         if let Some(reader) = self.reader.take() {
             reader.join().map_err(|_| "the log reader panicked")?;
@@ -139,15 +144,27 @@ fn starts_hands_over_and_ends_cleanly_on_sigterm() -> TestResult {
     assert!(!line.contains("host.example"), "{line}");
     assert!(first.child.try_wait()?.is_none(), "the first keeps running");
 
-    let (status, log) = first.terminate()?;
+    kill_process(Pid::from_child(&first.child), Signal::TERM)?;
+    first.says("SIGTERM: Asya Connect is quitting")?;
+    first.says("a later start waits from now on")?;
+    // Started while the first may still be closing: it waits for it, and opens a window of its own.
+    let mut next = Program::start(&screen, &apart, &[])?;
+    let (status, log) = first.ended()?;
     assert!(
         status.success(),
         "SIGTERM closes the window like its Close button: {status}\n{log}"
     );
-    assert!(log.contains("SIGTERM: Asya Connect is quitting"), "{log}");
 
-    // Nothing is left of the first that would take this one's request.
-    let mut next = Program::start(&screen, &apart, &[])?;
+    // What the next start reads was written before it could begin.
+    let place = |words: &str| {
+        log.find(words)
+            .ok_or(format!("no {words:?} in the log:\n{log}"))
+    };
+    assert!(
+        place("the sources are closed")? < place("the next start opens a window of its own")?,
+        "{log}"
+    );
+
     next.says("the window is open")?;
     assert!(next.terminate()?.0.success());
     Ok(())

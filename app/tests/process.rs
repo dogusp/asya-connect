@@ -4,7 +4,8 @@
 #![allow(
     clippy::expect_used,
     clippy::panic,
-    reason = "a test stops at the line that failed"
+    clippy::print_stdout,
+    reason = "a test stops at the line that failed; a child process reports on stdout"
 )]
 
 #[cfg_attr(target_os = "linux", path = "process/linux.rs")]

@@ -43,8 +43,13 @@ pub enum Kind {
     Other,
     /// Items were deleted; their names, in order.
     Deleted(Vec<String>),
-    /// Undo could not bring these back yet; their names.
-    UndoFailed(Vec<String>),
+    /// Undo could not bring these back yet.
+    UndoFailed {
+        /// Their names, in order.
+        names: Vec<String>,
+        /// Why the last of them was not.
+        reason: String,
+    },
     /// It is not known whether this was deleted; its name.
     DeleteNotKnown(String),
 }
@@ -54,7 +59,10 @@ pub enum Kind {
 pub struct Message {
     /// What it says (plain text; it may quote a name from a shared source).
     pub text: String,
-    /// What Undo undoes (it is offered when this is not empty).
+    /// What `text` says without the sentence about `carried`.
+    own: String,
+    /// What Undo undoes (it is offered when this is not empty): first what `carried` names, then what
+    /// `kind` does, each in its order.
     pub undo: Vec<Ticket>,
     /// Whether it says that something failed.
     pub failure: bool,
@@ -68,13 +76,63 @@ impl Message {
     /// A message that is not about deleted items.
     #[must_use]
     pub fn plain(text: String, failure: bool) -> Self {
+        Self::about(Kind::Other, text, Vec::new(), failure)
+    }
+
+    fn about(kind: Kind, own: String, undo: Vec<Ticket>, failure: bool) -> Self {
         Self {
-            text,
-            undo: Vec::new(),
+            text: own.clone(),
+            own,
+            undo,
             failure,
-            kind: Kind::Other,
+            kind,
             carried: Vec::new(),
         }
+    }
+
+    /// The names of what it is about, as far as Undo has to do with them.
+    fn names(&self) -> &[String] {
+        match &self.kind {
+            Kind::Deleted(names) | Kind::UndoFailed { names, .. } => names,
+            Kind::DeleteNotKnown(name) => std::slice::from_ref(name),
+            Kind::Other => &[],
+        }
+    }
+
+    /// Says anew what the names it has now make of it.
+    fn say(&mut self) {
+        match &self.kind {
+            Kind::Deleted(names) => self.own = deleted_text(names),
+            Kind::UndoFailed { names, reason } => self.own = undo_failed_text(names, reason),
+            Kind::DeleteNotKnown(_) | Kind::Other => {}
+        }
+        self.text = with_carried(&self.own, &self.carried);
+    }
+
+    /// Takes `ticket` out, with its name; `false` when it was not in it.
+    fn take_out(&mut self, ticket: Ticket) -> bool {
+        let Some(at) = self.undo.iter().position(|offered| *offered == ticket) else {
+            return false;
+        };
+        self.undo.remove(at);
+        if at < self.carried.len() {
+            self.carried.remove(at);
+        } else {
+            let at = at - self.carried.len();
+            match &mut self.kind {
+                Kind::Deleted(names) | Kind::UndoFailed { names, .. } if at < names.len() => {
+                    names.remove(at);
+                }
+                Kind::DeleteNotKnown(_) => self.kind = Kind::Deleted(Vec::new()),
+                _ => {}
+            }
+        }
+        if self.kind != Kind::Other && self.names().is_empty() {
+            // Only what it took over is left, and that was deleted.
+            self.kind = Kind::Deleted(std::mem::take(&mut self.carried));
+        }
+        self.say();
+        true
     }
 }
 
@@ -126,17 +184,12 @@ impl Messages {
             && !old.undo.is_empty()
         {
             if carry {
-                let mut carried = old.carried;
-                match old.kind {
-                    Kind::Deleted(names) | Kind::UndoFailed(names) => carried.extend(names),
-                    Kind::DeleteNotKnown(name) => carried.push(name),
-                    Kind::Other => {}
-                }
+                let carried: Vec<String> = old.carried.iter().chain(old.names()).cloned().collect();
                 let mut undo = old.undo;
                 undo.append(&mut message.undo);
                 message.undo = undo;
                 message.carried.splice(0..0, carried);
-                message.text = with_carried(message.text, &message.carried);
+                message.say();
             } else {
                 finish = old.undo;
             }
@@ -158,53 +211,71 @@ impl Messages {
         {
             names.push(name.to_owned());
             shown.undo.push(ticket);
-            shown.text = with_carried(deleted_text(names), &shown.carried);
+            shown.say();
             return Effects {
                 finish: Vec::new(),
                 countdown: self.restart(),
             };
         }
         let names = vec![name.to_owned()];
-        self.show(Message {
-            text: deleted_text(&names),
-            undo: vec![ticket],
-            failure: false,
-            kind: Kind::Deleted(names),
-            carried: Vec::new(),
-        })
+        let text = deleted_text(&names);
+        self.show(Message::about(
+            Kind::Deleted(names),
+            text,
+            vec![ticket],
+            false,
+        ))
     }
 
     /// Undo could not bring an item back yet: the message says so and keeps Undo offered for it
     /// (Undo tries again). Several such answers in a row are one message.
     pub fn undo_failed(&mut self, name: &str, reason: &str, ticket: Ticket) -> Effects {
         if let Some(shown) = self.shown.as_mut()
-            && let Kind::UndoFailed(names) = &mut shown.kind
+            && let Kind::UndoFailed {
+                names,
+                reason: last,
+            } = &mut shown.kind
         {
-            names.push(name.to_owned());
-            shown.undo.push(ticket);
-            shown.text = with_carried(undo_failed_text(names, reason), &shown.carried);
+            reason.clone_into(last);
+            if !shown.undo.contains(&ticket) {
+                names.push(name.to_owned());
+                shown.undo.push(ticket);
+            }
+            shown.say();
             return Effects::default();
         }
         let names = vec![name.to_owned()];
-        self.show(Message {
-            text: undo_failed_text(&names, reason),
-            undo: vec![ticket],
-            failure: true,
-            kind: Kind::UndoFailed(names),
-            carried: Vec::new(),
-        })
+        let text = undo_failed_text(&names, reason);
+        let kind = Kind::UndoFailed {
+            names,
+            reason: reason.to_owned(),
+        };
+        self.show(Message::about(kind, text, vec![ticket], true))
+    }
+
+    /// The Undo of `ticket` has ended, done or not: the message no longer offers it nor names its item,
+    /// and goes when it was about nothing else. An Undo is tried again by itself, so this can come while
+    /// the message that it failed is still there.
+    pub fn undo_ended(&mut self, ticket: Ticket) {
+        if let Some(shown) = self.shown.as_mut()
+            && shown.take_out(ticket)
+            && shown.undo.is_empty()
+            && shown.kind != Kind::Other
+        {
+            self.shown = None;
+            self.stop();
+        }
     }
 
     /// The disk stopped answering while an item was being deleted: `text` says that nobody knows
     /// whether it was, and Undo is offered in case it was.
     pub fn delete_not_known(&mut self, name: &str, text: String, ticket: Ticket) -> Effects {
-        self.show(Message {
+        self.show(Message::about(
+            Kind::DeleteNotKnown(name.to_owned()),
             text,
-            undo: vec![ticket],
-            failure: true,
-            kind: Kind::DeleteNotKnown(name.to_owned()),
-            carried: Vec::new(),
-        })
+            vec![ticket],
+            true,
+        ))
     }
 
     /// The pointer or the keyboard focus came into the message (`true`) or left it (`false`).
@@ -281,9 +352,9 @@ fn deleted_text(names: &[String]) -> String {
 }
 
 /// `text`, and what Undo also brings back.
-fn with_carried(text: String, carried: &[String]) -> String {
+fn with_carried(text: &str, carried: &[String]) -> String {
     match carried {
-        [] => text,
+        [] => text.to_owned(),
         [one] => format!("{text} Undo also brings back {}.", isolate(one)),
         many => format!("{text} Undo also brings back {} other items.", many.len()),
     }
@@ -481,5 +552,72 @@ mod tests {
     #[test]
     fn names_are_set_apart_from_the_words_around_them() {
         assert_eq!(isolate("\u{202e}evil"), "\u{2068}\u{202e}evil\u{2069}");
+    }
+
+    /// Asya Connect brought it back by itself: the message that said it could not is not true any more.
+    #[test]
+    fn an_undo_that_was_done_later_leaves_the_message() {
+        let mut messages = Messages::new();
+        messages.undo_failed("web-01", "The source is offline.", ticket(1));
+        messages.undo_failed("web-02", "The source is offline.", ticket(2));
+        messages.undo_ended(ticket(1));
+        let shown = messages.shown().unwrap();
+        assert_eq!(
+            shown.text,
+            format!(
+                "{} could not be brought back: The source is offline. Try again with Undo.",
+                isolate("web-02")
+            )
+        );
+        assert_eq!(shown.undo, [ticket(2)]);
+        // One that is not in it changes nothing.
+        let before = messages.shown().cloned();
+        messages.undo_ended(ticket(9));
+        assert_eq!(messages.shown().cloned(), before);
+        messages.undo_ended(ticket(2));
+        assert_eq!(messages.shown(), None);
+    }
+
+    /// The same failure told twice is one item.
+    #[test]
+    fn a_ticket_is_in_a_message_once() {
+        let mut messages = Messages::new();
+        messages.undo_failed("web-01", "The source is offline.", ticket(1));
+        messages.undo_failed("web-01", "The source is read-only.", ticket(1));
+        let shown = messages.shown().unwrap();
+        assert_eq!(shown.undo, [ticket(1)]);
+        assert!(shown.text.contains("The source is read-only."));
+        assert!(shown.text.starts_with(&isolate("web-01")));
+    }
+
+    #[test]
+    fn what_a_message_took_over_leaves_it_too() {
+        let mut messages = Messages::new();
+        messages.undo_failed("web-01", "The source is offline.", ticket(1));
+        messages.deleted("web-02", ticket(2));
+        messages.undo_ended(ticket(1));
+        let shown = messages.shown().unwrap();
+        assert_eq!(shown.text, format!("{} was deleted.", isolate("web-02")));
+        assert_eq!(shown.undo, [ticket(2)]);
+
+        // The other way round: what it took over is all that is left.
+        messages.undo_failed("db-01", "The source is offline.", ticket(3));
+        messages.undo_ended(ticket(3));
+        let shown = messages.shown().unwrap();
+        assert_eq!(shown.text, format!("{} was deleted.", isolate("web-02")));
+        assert_eq!(shown.undo, [ticket(2)]);
+
+        // Another failure stays, without the Undo it had taken over.
+        messages.show(Message::plain("Nothing was copied.".to_owned(), true));
+        messages.undo_ended(ticket(2));
+        let shown = messages.shown().unwrap();
+        assert_eq!(shown.text, "Nothing was copied.");
+        assert!(shown.undo.is_empty() && shown.carried.is_empty());
+
+        // It was not known whether this one was deleted.
+        messages.dismiss();
+        messages.delete_not_known("web-03", "Nobody knows.".to_owned(), ticket(4));
+        messages.undo_ended(ticket(4));
+        assert_eq!(messages.shown(), None);
     }
 }
