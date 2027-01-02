@@ -377,7 +377,8 @@ interface code follows them now. The decisions they carry, with their reasons:
 - **Cursor**: block, bar or underline, block by default; blinking off by default (a blinking
   cursor is movement the user did not ask for; the check box is the way to have it).
 - **Scrollback**: 10,000 lines by default, at most 100,000 (Alacritty's own default and
-  maximum); held in the worker's memory only and never written to disk, because a session's
+  maximum); a terminal wider than 240 columns keeps fewer than 100,000, as its lines are larger
+  (50,000 at 480 columns). The oldest lines go first, without a message, and 10,000 fit at every width; held in the worker's memory only and never written to disk, because a session's
   output can hold secrets. It goes with the tab.
 - **Bell**: off, mark the tab (default) or sound. The mark is a bell on the tab until the tab is
   looked at. The screen never flashes (WCAG 2.3.1), and a bell counts at most once a second

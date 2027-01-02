@@ -217,7 +217,13 @@ fn the_memory_estimate_counts_the_buffers_and_the_worst_cells() {
         MAX_SCROLLBACK_LINES,
     );
     assert_eq!(largest, capped);
-    assert!(largest.worst > largest.typical);
+    assert!(largest.worst > largest.resizing && largest.resizing > largest.typical);
+    // Whatever the width is, half of a session's 4 GiB is left for the rest.
+    for columns in [2, 80, 240, 480, 960, 1565, MAX_COLUMNS] {
+        let estimate = memory_estimate(GridSize::clamped(columns, MAX_ROWS), u32::MAX);
+        assert!(estimate.typical < 900 << 20, "{columns}: {estimate:?}");
+        assert!(estimate.resizing < 2 << 30, "{columns}: {estimate:?}");
+    }
 }
 
 #[test]

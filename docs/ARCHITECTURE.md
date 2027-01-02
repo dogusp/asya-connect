@@ -217,7 +217,8 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   folders are directories (any other kept directory descriptor is refused), close every other
   descriptor, namespaces, `no_new_privs`, `RLIMIT_NOFILE` 128 (it also caps descriptors in flight
   through `SCM_RIGHTS`), `RLIMIT_AS` at the size it has and what its role may take (4 GiB for a session,
-  1 GiB for a helper; the arithmetic is in `crates/sandbox/src/memory.rs`), the isolation decision, capability drop, Landlock (best effort up to ABI
+  1 GiB for a helper; the arithmetic is in `crates/sandbox/src/memory.rs`; where the user's own
+  hard limit is lower than that, the worker does not lock itself in and says so), the isolation decision, capability drop, Landlock (best effort up to ABI
   10), seccomp last. A failed namespace step is recorded, not fatal. **Full** isolation needs a
   file-system wall (Landlock, or the empty root with every folder bound) and a network wall
   (Landlock ABI 4, or the empty network namespace); otherwise the session is Reduced and starts
@@ -226,7 +227,9 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   process applies the same function to them, so the two sides cannot disagree.
 - **What the main process checks from outside** (2027-01-02): the worker has more seccomp filters than
   the main process (`Seccomp_filters`; inside Flatpak every process inherits one, with
-  `no_new_privs`), `no_new_privs`, no tracer, and a limit on its memory. A kernel before 5.9 does not
+  `no_new_privs`), `no_new_privs`, no tracer, and a limit on its memory that
+  is no higher than its largest size so far (`VmPeak`) and what its role may take, so that a limit
+  inherited from the user's shell, or a helper locked in as a session, does not pass. A kernel before 5.9 does not
   count filters; there a worker is refused if the main process is filtered itself. Landlock and the
   namespaces cannot be seen from outside; the filter is installed after them.
 - **Folders are allowed by directory descriptor**, not by path, so they stay reachable after
@@ -1111,6 +1114,12 @@ before `vte` does:
   OSC strings over 4096 bytes are dropped whole (a byte-level shadow of `vte`'s state machine,
   checked against `vte` by differential property tests); titles plain, at most 1024 bytes; at
   most 16 combining marks per cell.
+- **Scrollback is bounded by cells as well as by lines**: 24,000,000 cells (549 MiB), which is
+  100,000 lines up to 240 columns, 50,000 at 480, 25,000 at 960 and 11,718 at 2,048.
+  `alacritty_terminal` 0.26.0 bounds lines only, and its reflow leaves buffers longer than their
+  lines. So a change of width goes in steps of a quarter at most when it gets narrower, and every line
+  gets a buffer of its own length after each. A terminal takes 1,975 MiB at most, for a moment while
+  its width changes **[measure: `crates/terminal/tests/memory.rs`]**.
 - **Work per step is bounded**: `ESC # 8`, erases, scrolls and `CSI n b` (REP) touch many cells
   for few bytes, in insert mode (`CSI 4 h`) every printed character shifts the rest of its
   line, and a line feed at the bottom of a scroll region moves the region's lines, so the filter

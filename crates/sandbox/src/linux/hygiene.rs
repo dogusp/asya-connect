@@ -97,26 +97,29 @@ pub(crate) fn memory_size() -> Result<u64, Error> {
         step: "reading /proc/self/status",
         source,
     })?;
-    parse_memory_size(&status).ok_or_else(|| Error::Step {
+    status_size(&status, "VmSize").ok_or_else(|| Error::Step {
         step: "reading VmSize",
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, "no VmSize line"),
     })
 }
 
-fn parse_memory_size(status: &str) -> Option<u64> {
+/// One of the sizes in a process's `/proc/<pid>/status`, in bytes.
+pub(super) fn status_size(status: &str, name: &str) -> Option<u64> {
     status
         .lines()
-        .find_map(|line| line.strip_prefix("VmSize:"))
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
         .and_then(|value| value.trim().strip_suffix("kB"))
         .and_then(|value| value.trim().parse::<u64>().ok())
         .and_then(|kibibytes| kibibytes.checked_mul(1024))
 }
 
 /// Limits the address space to `size`, which it has, and `room` (soft and hard `RLIMIT_AS`), and
-/// returns the limit. A lower hard limit, which the user set for all programs, stays.
+/// returns the limit. Where the user has set a lower hard limit for all programs, there is no lock:
+/// a worker that gets less than its role may need would end in the middle of its work, as if it had
+/// crashed, and nobody would know why.
 pub(crate) fn limit_memory(size: u64, room: u64) -> Result<u64, Error> {
     let allowed = rustix::process::getrlimit(Resource::As).maximum;
-    let limit = memory_limit(size, room, allowed);
+    let limit = memory_limit(size, room, allowed)?;
     rustix::process::setrlimit(
         Resource::As,
         Rlimit {
@@ -128,8 +131,12 @@ pub(crate) fn limit_memory(size: u64, room: u64) -> Result<u64, Error> {
     Ok(limit)
 }
 
-fn memory_limit(size: u64, room: u64, allowed: Option<u64>) -> u64 {
-    size.saturating_add(room).min(allowed.unwrap_or(u64::MAX))
+fn memory_limit(size: u64, room: u64, allowed: Option<u64>) -> Result<u64, Error> {
+    let needed = size.saturating_add(room);
+    match allowed {
+        Some(allowed) if allowed < needed => Err(Error::MemoryLimitTooLow { allowed, needed }),
+        _ => Ok(needed),
+    }
 }
 
 /// `no_new_privs`: no `execve` can ever grant privileges again (set-user-ID bits and file
@@ -250,17 +257,36 @@ mod tests {
     #[test]
     fn the_memory_limit_is_the_size_and_the_room() {
         assert_eq!(
-            parse_memory_size("Name:\tx\nVmPeak:\t  9 kB\nVmSize:\t    5 kB\n"),
+            status_size("Name:\tx\nVmPeak:\t  9 kB\nVmSize:\t    5 kB\n", "VmSize"),
             Some(5 * 1024)
         );
         for broken in ["Name:\tx\n", "VmSize:\t5\n", "VmSize:\tmany kB\n"] {
-            assert_eq!(parse_memory_size(broken), None);
+            assert_eq!(status_size(broken, "VmSize"), None);
         }
         assert!(memory_size().unwrap() > 0);
-        assert_eq!(memory_limit(5, 10, None), 15);
-        assert_eq!(memory_limit(5, 10, Some(20)), 15);
-        assert_eq!(memory_limit(5, 10, Some(12)), 12);
-        assert_eq!(memory_limit(5, u64::MAX, Some(12)), 12);
+        assert_eq!(memory_limit(5, 10, None).unwrap(), 15);
+        assert_eq!(memory_limit(5, 10, Some(20)).unwrap(), 15);
+        assert_eq!(memory_limit(5, 10, Some(15)).unwrap(), 15);
+    }
+
+    #[test]
+    fn a_limit_of_the_users_own_that_is_too_low_is_refused() {
+        for (room, allowed) in [(10, 14), (10, 3), (10, 0), (u64::MAX, 12)] {
+            assert!(matches!(
+                memory_limit(5, room, Some(allowed)),
+                Err(Error::MemoryLimitTooLow { allowed: found, needed })
+                    if found == allowed && needed == room.saturating_add(5)
+            ));
+        }
+        let error = Error::MemoryLimitTooLow {
+            allowed: 2 << 30,
+            needed: (4 << 30) + 1,
+        };
+        assert_eq!(
+            error.to_string(),
+            "programs may take 2048 MiB of address space here (`ulimit -v`), and this one needs \
+             4097 MiB; set a higher limit, or none"
+        );
     }
 
     #[test]

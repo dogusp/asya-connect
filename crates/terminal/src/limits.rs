@@ -18,6 +18,14 @@ pub const MAX_OSC_BYTES: usize = 4096;
 /// query flood cannot grow the worker's memory.
 pub const MAX_PENDING_REPLY_BYTES: usize = 64 * 1024;
 
+/// The most cells of scrollback a terminal keeps, whatever number of lines it is set to: 549 MiB at 24
+/// bytes a cell. That is all of [`MAX_SCROLLBACK_LINES`] up to 240 columns, 50,000 lines at 480 (3,840
+/// pixels at 8 a column) and 11,718 at [`MAX_COLUMNS`]; [`DEFAULT_SCROLLBACK_LINES`] fits at every width.
+///
+/// A change of width takes three times as much for a moment ([`crate::memory_estimate`]), and a
+/// session has 4 GiB for all it does (`asya-connect-sandbox`, `memory.rs`).
+pub const MAX_SCROLLBACK_CELLS: usize = 24_000_000;
+
 /// Bytes handed to the emulator in one step. Replies are collected after every step, so the
 /// queue of replies a single step can produce stays small.
 pub const FEED_STEP_BYTES: usize = 4096;

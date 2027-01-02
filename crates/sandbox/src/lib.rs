@@ -294,8 +294,11 @@ pub struct WorkerCommand {
     pub(crate) channel: Option<OwnedRaw>,
     pub(crate) folders: Vec<GrantedFolder>,
     #[cfg_attr(
-        unix,
-        allow(dead_code, reason = "a worker limits its memory itself there")
+        target_os = "macos",
+        allow(
+            dead_code,
+            reason = "a worker limits its memory itself there, and nobody else can ask for the limit"
+        )
     )]
     pub(crate) role: LockRole,
     /// What a test leaves out. Only `without` sets it, which the product does not have.
@@ -329,7 +332,8 @@ impl WorkerCommand {
 
     /// What the worker will be; a session without this. It must be the role that the worker locks
     /// itself in with ([`Lockdown::role`]): on Windows its memory is limited here
-    /// ([`LockRole::memory`]), and a worker whose limit is too high for its role does not lock.
+    /// ([`LockRole::memory`]), and a worker whose limit is too high for its role does not lock. On
+    /// Linux the worker sets the limit, and [`Worker::inspect`] refuses one that is too high.
     #[must_use]
     pub fn role(mut self, role: LockRole) -> Self {
         self.role = role;
@@ -403,8 +407,8 @@ impl Worker {
     ///   The kernel tells no other process about Landlock, and which namespaces a worker is in may
     ///   be read only by who may trace it, which a worker refuses. What is seen is the worker's own
     ///   seccomp filter (more filters than the main process has), `no_new_privs`, that nobody
-    ///   traces it, and that its memory is limited. The filter is installed last, so a worker of
-    ///   ours that has it has passed the walls;
+    ///   traces it, and that its memory is limited to what its role may take. The filter is
+    ///   installed last, so a worker of ours that has it has passed the walls;
     /// - macOS: the limit on memory, and whether a descriptor was left open;
     /// - Windows: whether what must fail was tried, and what other threads act with.
     pub fn inspect(&self) -> Result<(), InspectError> {

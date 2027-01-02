@@ -6,16 +6,38 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 
-use asya_connect_sandbox::LockPart;
+use asya_connect_sandbox::{LockPart, LockRole};
 
 use crate::attacks::{Attack, Scene};
-use crate::{Missed, NO_WALLS, Refusal, unix};
+use crate::{Aim, Missed, Mode, NO_WALLS, Refusal, assert_seen, start_changed, unix};
 
 /// What is asked of the lock on Linux besides the attacks.
-pub(crate) const CASES: &[(&str, fn())] = &[(
-    "a_filter_of_somebody_else_is_not_the_workers",
-    filter::a_filter_of_somebody_else_is_not_the_workers,
-)];
+pub(crate) const CASES: &[(&str, fn())] = &[
+    (
+        "a_filter_of_somebody_else_is_not_the_workers",
+        filter::a_filter_of_somebody_else_is_not_the_workers,
+    ),
+    (
+        "a_helper_locked_in_as_a_session_is_refused",
+        a_helper_locked_in_as_a_session_is_refused,
+    ),
+];
+
+/// It locked itself in wholly, but may take more memory than what it was started as.
+fn a_helper_locked_in_as_a_session_is_refused() {
+    let aim = Aim::new(0);
+    for role in [LockRole::VaultClient, LockRole::Import] {
+        let started = start_changed(Mode::Locked, "wait", &aim.targets, false, |command| {
+            command.role(role)
+        });
+        assert_eq!(started.word, "ready true true");
+        assert_seen(
+            &started,
+            Some("its memory may grow beyond what its role may take"),
+            &format!("{role:?}"),
+        );
+    }
+}
 
 /// A busy worker is not ended with the main process: only its channel tells it.
 pub(crate) const ENDS_WHEN_BUSY: bool = false;

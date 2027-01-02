@@ -38,6 +38,7 @@ mod emulator;
 mod guard;
 pub mod input;
 pub mod limits;
+mod scrollback;
 mod search;
 mod snapshot;
 

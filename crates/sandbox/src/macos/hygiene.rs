@@ -34,11 +34,16 @@ const TOP: u64 = 1 << 62;
 /// The size includes the system's shared libraries, which are gigabytes, and the kernel takes no
 /// limit below it (`vm_map_set_size_limit`). What `task_info` tells can be less than the size that
 /// counts, as it leaves out what the system reserved (`vm_map_adjusted_size`). So the kernel itself
-/// is asked: the smallest limit that it takes is the size. The process must have one thread.
+/// is asked: the smallest limit that it takes is the size. Another thread could take memory in the
+/// middle of the search, so with more than one it is an error.
+///
+/// It is an error too where the user has set a hard limit for all programs that is lower than what
+/// comes out: the worker would end in the middle of its work, as if it had crashed.
 ///
 /// **Rests on M1**: that a worker finds room in it for its work, whatever Apple's memory allocator
 /// reserves later.
 pub(crate) fn m1_limit_memory(room: u64) -> io::Result<()> {
+    only_thread(raw::thread_count()?)?;
     let hard = getrlimit(Resource::As).maximum;
     let top = hard.unwrap_or(TOP).min(TOP);
     let taken = |most| {
@@ -51,16 +56,42 @@ pub(crate) fn m1_limit_memory(room: u64) -> io::Result<()> {
         )
         .is_ok()
     };
-    let size = smallest(top, taken)
-        .ok_or_else(|| io::Error::other("the system takes no limit on the address space"))?;
-    limit(Resource::As, size.saturating_add(room).min(top))
+    let size = smallest(top, taken).map_err(io::Error::other)?;
+    limit(Resource::As, with_room(size, room, top)?)
+}
+
+fn only_thread(count: i32) -> io::Result<()> {
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "the process has {count} threads, and its size can only be found while it has one"
+        )))
+    }
+}
+
+/// `size` and `room`, if the user's own limit, or [`TOP`], lets a program have that much.
+fn with_room(size: u64, room: u64, top: u64) -> io::Result<u64> {
+    let needed = size.saturating_add(room);
+    if needed <= top {
+        return Ok(needed);
+    }
+    Err(io::Error::other(format!(
+        "programs may take {} MiB of address space here (`ulimit -v`), and this one needs {} MiB; \
+         set a higher limit, or none",
+        top >> 20,
+        needed.div_ceil(1 << 20)
+    )))
 }
 
 /// The smallest number that is `taken`, [`STEP`] too much at most, if every larger one up to `top`
 /// is taken as well.
-fn smallest(top: u64, taken: impl Fn(u64) -> bool) -> Option<u64> {
+///
+/// No process is as small as [`STEP`]. A system that takes even that one takes every number, so it
+/// does not look at them, and there would be no limit.
+fn smallest(top: u64, taken: impl Fn(u64) -> bool) -> Result<u64, &'static str> {
     if !taken(top) {
-        return None;
+        return Err("the system takes no limit on the address space");
     }
     let (mut refused, mut found) = (0, top);
     while found - refused > STEP {
@@ -71,7 +102,10 @@ fn smallest(top: u64, taken: impl Fn(u64) -> bool) -> Option<u64> {
             refused = middle;
         }
     }
-    Some(found)
+    if found <= STEP {
+        return Err("the system takes every limit on the address space, so it enforces none");
+    }
+    Ok(found)
 }
 
 /// Sets both the limit and how far it could be raised again.
@@ -93,14 +127,44 @@ mod tests {
 
     proptest! {
         #[test]
-        fn the_smallest_limit_is_found(size in 1..TOP) {
+        fn the_smallest_limit_is_found(size in STEP + 1..TOP) {
             let found = smallest(TOP, |limit| limit >= size).unwrap();
             prop_assert!(found >= size && found - size <= STEP);
         }
     }
 
     #[test]
-    fn a_system_that_takes_no_limit_gives_none() {
-        assert_eq!(smallest(TOP, |_| false), None);
+    fn a_system_that_takes_no_limit_or_every_one_is_an_error() {
+        let none = smallest(TOP, |_| false).unwrap_err();
+        assert!(none.contains("takes no limit"), "{none}");
+        // It looks at none of them.
+        for top in [TOP, 4 << 30, STEP] {
+            let every = smallest(top, |_| true).unwrap_err();
+            assert!(every.contains("takes every limit"), "{every}");
+        }
+    }
+
+    #[test]
+    fn the_size_is_looked_for_with_one_thread_only() {
+        only_thread(1).unwrap();
+        for count in [0, 2, 17] {
+            assert!(only_thread(count).is_err());
+        }
+        // This test runs on a thread of its own beside the first one, so nothing is limited.
+        assert!(raw::thread_count().unwrap() >= 2);
+        let error = m1_limit_memory(1 << 30).unwrap_err().to_string();
+        assert!(error.contains("threads"), "{error}");
+    }
+
+    #[test]
+    fn a_limit_of_the_users_own_that_is_too_low_is_an_error() {
+        assert_eq!(with_room(5, 10, 15).unwrap(), 15);
+        assert_eq!(with_room(5, 10, TOP).unwrap(), 15);
+        let error = with_room(1, 4 << 30, 2 << 30).unwrap_err().to_string();
+        assert!(
+            error.contains("2048 MiB") && error.contains("4097 MiB"),
+            "{error}"
+        );
+        assert!(with_room(u64::MAX, 1, TOP).is_err());
     }
 }

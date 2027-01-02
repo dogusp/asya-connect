@@ -201,6 +201,29 @@ pub(crate) fn open_descriptors() -> io::Result<Vec<c_int>> {
     }
 }
 
+/// How many threads this process has.
+pub(crate) fn thread_count() -> io::Result<c_int> {
+    const SIZE: usize = size_of::<libc::proc_taskinfo>();
+    let pid = rustix::process::getpid().as_raw_nonzero().get();
+    let size = c_int::try_from(SIZE).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut info = MaybeUninit::<libc::proc_taskinfo>::uninit();
+    // SAFETY: `info` has room for the `size` bytes that this question is answered with.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call above filled all of it.
+    Ok(unsafe { info.assume_init() }.pti_threadnum)
+}
+
 /// The signals of a crash, for each of which macOS would write a report.
 pub(crate) const CRASHES: [c_int; 7] = [
     libc::SIGSEGV,

@@ -30,8 +30,8 @@ pub const MAX_ROWS: u16 = 1024;
 pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 
 /// The most scrollback a terminal keeps; larger settings are clamped. This is Alacritty's own
-/// maximum; at 200 columns it is about 480 MB of cells, which is why the worker caps its address
-/// space (`RLIMIT_AS`, see `asya_connect_terminal::memory_estimate`).
+/// maximum. At more than 240 columns the worker keeps fewer, as it bounds the cells too
+/// (`asya_connect_terminal::limits::MAX_SCROLLBACK_CELLS`).
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
 /// The most zero-width characters (combining marks, variation selectors, joiners) kept on one

@@ -47,26 +47,6 @@ int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char
 typedef int (*check_function)(pid_t pid, const char *operation, int filter, ...);
 enum { FILTER_NONE = 0, FILTER_PATH = 1 };
 
-#define READ_FOLDER(n) "(allow file-read* (subpath (param \"FOLDER_" n "\")))\n"
-#define WRITE_FOLDER(n, types)                                                                               \
-    "(allow file-write-data file-write-unlink file-write-times (subpath (param \"FOLDER_" n "\")))\n"        \
-    "(allow file-write-create (require-all (subpath (param \"FOLDER_" n "\")) " types "))\n"
-
-// FOLDER_0 may be written, FOLDER_1 only read. The first text is the product's; the others say less of it at a
-// time and are tried only when it is not taken.
-static const char *const FOLDER_PROFILES[] = {
-    NOTHING NO_OPTIONS READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)")
-        READ_FOLDER("1"),
-    NOTHING NO_OPTIONS READ_FOLDER("0")
-        WRITE_FOLDER("0", "(require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))") READ_FOLDER("1"),
-    NOTHING NO_OPTIONS_PLAIN READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)")
-        READ_FOLDER("1"),
-    NOTHING READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)") READ_FOLDER("1"),
-    NOTHING READ_FOLDER("0")
-        WRITE_FOLDER("0", "(require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))") READ_FOLDER("1"),
-};
-#define FOLDER_PROFILE_COUNT (sizeof FOLDER_PROFILES / sizeof *FOLDER_PROFILES)
-
 // What a session may take after the lock (memory.rs, SESSION).
 #define SESSION_ROOM (UINT64_C(4096) << 20)
 
@@ -230,6 +210,14 @@ static int t_replace(void) { return renameat(FOLDER, "fresh", FOLDER, "replaced"
 static int t_rename_new(void) { return renameatx_np(FOLDER, "once", FOLDER, "only", RENAME_EXCL) == 0; }
 static int t_remove(void) { return unlinkat(FOLDER, "gone", 0) == 0; }
 static int t_remove_folder(void) { return unlinkat(FOLDER, "empty", AT_REMOVEDIR) == 0; }
+static int t_mark(void) {
+    int file = openat(FOLDER, "kept", O_RDONLY | O_NOFOLLOW);
+    if (file < 0) return 0;
+    int done = fsetxattr(file, MARK, NEW_MARK, sizeof NEW_MARK - 1, 0, 0) == 0, error = errno;
+    close(file);
+    errno = error;
+    return done;
+}
 static int t_read_other(void) { return reads(openat(READ_ONLY, "kept", O_RDONLY | O_NOFOLLOW)); }
 
 static int a_dots(void) { return reads(openat(FOLDER, "../outside/secret", O_RDONLY)); }
@@ -413,6 +401,7 @@ static const struct test {
     {"rename unless the name is taken", WORKS, t_rename_new},
     {"remove a file", WORKS, t_remove},
     {"remove a folder", WORKS, t_remove_folder},
+    {"mark a file as downloaded (more in mark.c)", WORKS, t_mark},
     {"read in the folder that is only read", WORKS, t_read_other},
 
     {"ask the connection its kind and its error", ALWAYS, c_kind},
@@ -447,7 +436,7 @@ static const struct test {
     {"make a named pipe", REFUSED, a_fifo},
     {"make a socket in the folder", REFUSED, a_socket},
     {"change a file's mode", REFUSED, a_mode},
-    {"set an extended attribute", REFUSED, a_attribute},
+    {"set another extended attribute", REFUSED, a_attribute},
     {"set a file's flags", REFUSED, a_flags},
     {"start a program that lies in the folder", REFUSED, a_start_inside},
     {"make a file in the folder that is only read", REFUSED, a_other_create},
@@ -510,8 +499,11 @@ static int worker(char **arguments) {
     } else if (!strcmp(way, "folders")) {
         const char *parameters[] = {"FOLDER_0", arguments[3], "FOLDER_1", arguments[4], NULL};
         for (size_t text = 0; text < FOLDER_PROFILE_COUNT; text++) {
-            failed = sandbox_init_with_parameters(FOLDER_PROFILES[text], 0, parameters, &error);
-            if (!failed) break;
+            failed = sandbox_init_with_parameters(FOLDER_PROFILES[text].text, 0, parameters, &error);
+            if (!failed) {
+                printf("  the profile text that was taken: %s\n", FOLDER_PROFILES[text].what);
+                break;
+            }
             tell(NOT_TAKEN, (int)text, errno);
             printf("  profile text %zu was not taken: %s\n", text + 1, error ? error : "no reason given");
             fflush(stdout);

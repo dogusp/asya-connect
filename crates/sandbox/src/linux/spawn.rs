@@ -55,6 +55,7 @@ pub struct WorkerCommand {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     fds: BTreeMap<RawFd, OwnedFd>,
+    memory: u64,
     invalid_target: Option<RawFd>,
     cloexec_failure: Option<rustix::io::Errno>,
 }
@@ -73,6 +74,7 @@ impl WorkerCommand {
             args: Vec::new(),
             env: Vec::new(),
             fds: BTreeMap::new(),
+            memory: crate::memory::HELPER,
             invalid_target: None,
             cloexec_failure: None,
         }
@@ -119,16 +121,27 @@ impl WorkerCommand {
         self
     }
 
+    /// Says how many bytes of memory the worker may take after it locked itself in, which
+    /// [`Worker::inspect`] compares its limit with. It must be what the worker's policy says
+    /// ([`Policy::memory`](crate::linux::Policy::memory)), and without it is what a policy has
+    /// without that: 1 GiB, a helper's.
+    pub fn memory(&mut self, bytes: u64) -> &mut Self {
+        self.memory = bytes;
+        self
+    }
+
     /// Starts the worker and returns once it executed the program (or failed to).
     ///
     /// It blocks for as long as creating a process and executing a program takes: call it from a
     /// blocking context (`spawn_blocking`), not on an async runtime thread.
     pub fn spawn(self) -> Result<Worker, SpawnError> {
+        let memory = self.memory;
         let mut plan = Plan::new(self)?;
         let started = start(&mut plan)?;
         Ok(Worker {
             pid: started.pid,
             pidfd: started.pidfd,
+            memory,
             exit: None,
         })
     }
@@ -514,6 +527,8 @@ unsafe fn child(plan: &mut Plan, status: RawFd) -> ! {
 pub struct Worker {
     pid: Pid,
     pidfd: OwnedFd,
+    /// What it may take after the lock, in bytes.
+    memory: u64,
     exit: Option<WorkerExit>,
 }
 
@@ -617,7 +632,7 @@ impl SystemWorker for Worker {
         if self.exit.is_some() {
             return Err(InspectError::Ended);
         }
-        inspect(self.pid(), self.pidfd())
+        inspect(self.pid(), self.pidfd(), self.memory)
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<WorkerExit>> {

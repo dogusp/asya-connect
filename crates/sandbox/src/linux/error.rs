@@ -37,6 +37,21 @@ pub enum Error {
         fd: i32,
     },
 
+    /// The user's own limit on the memory of every program is lower than what this process may need
+    /// in its role. It would end in the middle of its work.
+    #[error(
+        "programs may take {} MiB of address space here (`ulimit -v`), and this one needs {} MiB; \
+         set a higher limit, or none",
+        allowed >> 20,
+        needed.div_ceil(1 << 20)
+    )]
+    MemoryLimitTooLow {
+        /// The hard limit (`RLIMIT_AS`) in bytes.
+        allowed: u64,
+        /// The process's size and its role's room, in bytes.
+        needed: u64,
+    },
+
     /// The file system or the network is not walled off (by Landlock, or by the namespace wall),
     /// and the policy did not accept reduced isolation.
     #[error(

@@ -1,5 +1,8 @@
 #!/bin/bash
-# Builds the three probes and tries every way. Run on a Mac, in this folder; needs Apple's command line tools.
+# Builds the four probes and tries every way. Run on a Mac, in this folder; needs Apple's command line tools.
+# Two things need more than this script has, and are left out with a word about it unless they are given:
+#   SHARE=/Volumes/…   an empty folder on an SMB share that you mounted, for the mark of a download there
+#   ASK=1              opens two small scripts in Terminal and asks you whether macOS asked first
 # What it says also goes to results/raw/macos-lock.txt, without the names of the user and the computer.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -11,10 +14,24 @@ made=$(mktemp -d /tmp/asya-connect-lock.XXXXXX)
 users=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)asya-connect-lock.XXXXXX")
 # Below the home folder too: that is where the folders of real users are.
 here=$(mktemp -d "$program/folder.XXXXXX")
-trap 'rm -rf "$made" "$users" "$here"' EXIT
+disk=
+shared=
+clean() {
+  if [ -n "$disk" ]; then hdiutil detach -quiet "$disk" || hdiutil detach -quiet -force "$disk" || true; fi
+  rm -rf "$made" "$users" "$here"
+  if [ -n "$shared" ]; then rm -rf "$shared"; fi
+}
+trap clean EXIT
+if [ -n "${SHARE:-}" ]; then shared=$(mktemp -d "$SHARE/asya-connect-lock.XXXXXX"); fi
+# A disk image of its own, which needs no rights.
+mkdir "$here/exfat"
+if hdiutil create -quiet -size 20m -fs ExFAT -volname ASYC "$made/exfat.dmg" &&
+  hdiutil attach -quiet -nobrowse -mountpoint "$here/exfat" "$made/exfat.dmg"; then
+  disk=$here/exfat
+fi
 
 hide() {
-  LC_ALL=C sed -e "s|$HOME|~|g" -e "s|$(id -un)|USER|g" -e "s|$(hostname)|HOST|g" \
+  LC_ALL=C sed -e "s|${SHARE:-no share}|SHARE|g" -e "s|$HOME|~|g" -e "s|$(id -un)|USER|g" -e "s|$(hostname)|HOST|g" \
     -e "s|$(hostname -s)|HOST|g"
 }
 
@@ -25,6 +42,34 @@ folder_probe() {
   runs=$((runs + 1))
   mkdir "$2/$runs"
   "$1" "$2/$runs" "$3" "$4" || { echo "  the main process ended with $?"; unanswered=$((unanswered + 1)); }
+}
+
+# mark_probe <place>
+mark_probe() {
+  runs=$((runs + 1))
+  mkdir "$1/$runs"
+  "$program/mark-$name" "$1/$runs" || { echo "  it ended with $?"; unanswered=$((unanswered + 1)); }
+}
+
+# opens <script> <what it is>
+opens() {
+  open "$1" || echo "  open failed with $?"
+  printf 'Did macOS ask or warn before %s ran (or instead of running it)? y or n, when the windows are closed: ' "$2" > /dev/tty
+  read -r answer < /dev/tty
+  echo "  macOS asked before $2 ran: $answer"
+}
+
+# Whether macOS asks is something only a person sees. The file was made and marked inside the lock.
+asks() {
+  marked=$(find "$made/$runs" -name 'marked.command' -path '*/locked/*' | head -n 1)
+  if [ -z "$marked" ]; then echo "  there is no marked file"; unanswered=$((unanswered + 1)); return; fi
+  echo "  the mark as other programs see it: $(xattr -p com.apple.quarantine "$marked" || echo none)"
+  if [ "${ASK:-}" != 1 ]; then echo "  NOT TRIED, whether macOS asks: run it with ASK=1"; return; fi
+  plain=$made/$runs/plain.command
+  printf '#!/bin/sh\necho It ran.\n' > "$plain"
+  chmod 700 "$plain"
+  opens "$plain" "a script without the mark"
+  opens "$marked" "the script with the mark"
 }
 
 everything() {
@@ -39,6 +84,7 @@ everything() {
     clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" probe.c -o "$program/probe-$name"
     clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" folder.c -o "$program/folder-$name"
     clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" room.c -o "$program/room-$name"
+    clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" mark.c -o "$program/mark-$name"
     for way in none pure own parameters exec; do
       echo "== $name, $way"
       "$program/probe-$name" "$way" || echo "  the main process ended with $?"
@@ -65,6 +111,14 @@ everything() {
   echo "== $name, folder below the home folder, folders"
   folder_probe "$program/folder-$name" "$here" folders 0
 
+  echo "== $name, the mark of a download, on the system's disk"
+  mark_probe "$made"
+  asks
+  echo "== $name, the mark of a download, on exFAT"
+  if [ -n "$disk" ]; then mark_probe "$disk"; else echo "  NOT TRIED: no disk image"; unanswered=$((unanswered + 1)); fi
+  echo "== $name, the mark of a download, on an SMB share"
+  if [ -n "$shared" ]; then mark_probe "$shared"; else echo "  NOT TRIED: give it with SHARE=/Volumes/…"; fi
+
   # A bundle as it will be shipped: ad-hoc signature, hardened runtime, no entitlements (PORT.md 5.6).
   bundle="$here/Probe.app"
   mkdir -p "$bundle/Contents/MacOS"
@@ -76,7 +130,7 @@ everything() {
     echo "== $name, signed bundle with the hardened runtime, $way"
     folder_probe "$bundle/Contents/MacOS/folder" "$made" "$way" 0
   done
-  echo "== $runs runs of the folder probe and those about memory; not answered in full: $unanswered"
+  echo "== $runs runs of the folder and mark probes, and those about memory; not answered in full: $unanswered"
   [ "$unanswered" -eq 0 ]
 }
 

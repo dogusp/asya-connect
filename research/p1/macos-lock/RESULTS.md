@@ -65,6 +65,20 @@ its own. The worker gets one folder it may write, one it may only read, and a co
 | What does it say about a file without a path, when there is a folder? | | Only written down: the product does not ask this of a worker with folders |
 | Do `process-exec` and `socket-option-set` get a clear 1? | | If yes, `m1_inspect` can ask for them too |
 
+### The mark of a download
+
+`mark.c`, on the system's disk, on an exFAT image that the script makes itself, and on an SMB share if it is
+given one (`SHARE=/Volumes/…`). `ASK=1` opens a script with the mark and one without, for a person to see.
+
+| Question | System's disk | exFAT | SMB share | What it means for the product |
+| --- | --- | --- | --- | --- |
+| Is `(xattr "com.apple.quarantine")` taken? If not, is `xattr-prefix`? | | | | Neither: no session with a folder starts, and the rule goes, with the mark. Only the prefix: `m1_profile` gets it, and longer names are let in too |
+| Is every other name refused, a longer and a shorter one too? | | | | A hole: the rule says less than it seems to, and PORT.md 5.1 has to say what |
+| Can a file be marked from inside the lock, before it has content? | | | | If not, `mark_macos.rs` marks nothing: the main process would have to |
+| Where the disk keeps no attributes, which error comes, and is there a `._name`? | | | | Another error than `ENOTSUP`: `mark` refuses every file there. `EPERM` for the second file: the same |
+| Can it be taken off, or say that the user approved it? | | | | Expected, as setting and removing are one operation. Only written down |
+| Does macOS ask before the marked script runs, and not before the other? | | | | If it does not, the mark is no protection, and PORT.md section 10 must not say it is |
+
 ### The limit on memory
 
 | Role | Found at, in how many questions and milliseconds | Small, large and threads | How far `malloc` and `mmap` go |
@@ -76,7 +90,8 @@ its own. The worker gets one folder it may write, one it may only read, and a co
 - **Less than 2,816 MiB (session) or 700 (helper)**: an honest worker would end for want of memory. `SESSION`
   or `HELPER` in `memory.rs` grows by what the allocator keeps for itself.
 - **More than the limit**: it does not hold, and PORT.md section 10 has to say so.
-- **The limit is not taken**: `m1_limit_memory` fails and no session starts; there is no second way yet.
+- **The limit is not taken**, or every one is, even 1 MiB (`ENOTSUP`): `m1_limit_memory` fails and no session
+  starts; there is no second way yet. `EBUSY`: there was more than one thread, and that is the same.
 
 Written down without a right answer: a hard link to a file outside, mapping a file of the folder as code, the
 folder renamed meanwhile, `sandbox_check` of an unknown operation and of a worker that ended, and a worker that lists

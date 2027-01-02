@@ -212,6 +212,7 @@ mod helper {
                 std::process::exit(0)
             }
             "threads" => threads(),
+            "low_memory_limit" => low_memory_limit(),
             "kept_directory" => kept_directory(),
             "exit" => std::process::exit(args[0].parse().unwrap()),
             "sleep" => {
@@ -910,6 +911,30 @@ mod helper {
         match confine(&Policy::new()) {
             Err(asya_connect_sandbox::Error::NotSingleThreaded { threads }) => {
                 println!("threads={threads}");
+                std::process::exit(3)
+            }
+            other => {
+                println!("unexpected={other:?}");
+                std::process::exit(1)
+            }
+        }
+    }
+
+    /// The user's shell limits every program to less than a helper may need.
+    fn low_memory_limit() -> ! {
+        let hard = Some(1 << 30);
+        rustix::process::setrlimit(
+            rustix::process::Resource::As,
+            rustix::process::Rlimit {
+                current: hard,
+                maximum: hard,
+            },
+        )
+        .unwrap();
+        match confine(&Policy::new()) {
+            Err(asya_connect_sandbox::Error::MemoryLimitTooLow { allowed, needed }) => {
+                println!("allowed={allowed}");
+                println!("needed={needed}");
                 std::process::exit(3)
             }
             other => {
@@ -1922,6 +1947,14 @@ mod parent {
         assert_eq!(run.get("threads"), "2");
     }
 
+    fn low_memory_limit() {
+        let run = run("low_memory_limit", Walls::Both, &[], Vec::new());
+        assert_eq!(run.exit, WorkerExit::Exited(3), "{}", run.output);
+        assert_eq!(run.get("allowed"), (1u64 << 30).to_string());
+        // The same 1 GiB, and what the program had.
+        assert!(run.get("needed").parse::<u64>().unwrap() > 1 << 30);
+    }
+
     fn kept_directory() {
         let folder = tempfile::tempdir().unwrap();
         let run = run(
@@ -2600,6 +2633,10 @@ mod parent {
             ("spawn_errors".into(), Box::new(spawn_errors)),
             ("exit_and_kill".into(), Box::new(exit_and_kill)),
             ("threads_are_refused".into(), Box::new(threads)),
+            (
+                "a_limit_on_memory_that_is_too_low_is_refused".into(),
+                Box::new(low_memory_limit),
+            ),
             (
                 "a_denied_call_is_named_with_the_test_switch".into(),
                 Box::new(a_denied_call_is_named_with_the_test_switch),

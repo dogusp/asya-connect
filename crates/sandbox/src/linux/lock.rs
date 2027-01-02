@@ -116,6 +116,7 @@ fn forecast(kernel: KernelSupport) -> Support {
 /// See [`WorkerCommand::spawn`](crate::WorkerCommand::spawn), which checked the numbers.
 pub(crate) fn start(command: crate::WorkerCommand) -> Result<Worker, SpawnError> {
     let mut inner = WorkerCommand::with_program(&command.program);
+    inner.memory(command.role.memory());
     for arg in command.args {
         inner.arg(arg);
     }

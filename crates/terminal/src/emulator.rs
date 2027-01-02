@@ -21,12 +21,13 @@ use crate::input::{
     wheel_action,
 };
 use crate::limits::{
-    DEFAULT_SCROLLBACK_LINES, EVENT_INTERVAL, FEED_STEP_BYTES, MAX_COPY_BYTES,
+    DEFAULT_SCROLLBACK_LINES, EVENT_INTERVAL, FEED_STEP_BYTES, MAX_COLUMNS, MAX_COPY_BYTES,
     MAX_FRAMES_IN_FLIGHT, MAX_HYPERLINK_ID_BYTES, MAX_HYPERLINK_URI_BYTES, MAX_OSC_BYTES,
-    MAX_PENDING_REPLY_BYTES, MAX_ROWS, MAX_SCROLL_LINES, MAX_SCROLLBACK_LINES, MAX_SURFACE_PIXELS,
-    MAX_TEXT_CHUNK_BYTES, MAX_TITLE_BYTES,
+    MAX_PENDING_REPLY_BYTES, MAX_ROWS, MAX_SCROLL_LINES, MAX_SCROLLBACK_CELLS,
+    MAX_SCROLLBACK_LINES, MAX_SURFACE_PIXELS, MAX_TEXT_CHUNK_BYTES, MAX_TITLE_BYTES,
 };
 use crate::palette::Palette;
+use crate::scrollback::{self, history_lines};
 use crate::search::{self, ActiveSearch, Step};
 use crate::snapshot::{Chunker, encode_row, hides_text, table_color};
 use crate::text::plain;
@@ -164,9 +165,9 @@ impl EventListener for Listener {
 }
 
 /// `Term`'s view of the grid size.
-struct Dims {
-    columns: usize,
-    rows: usize,
+pub(crate) struct Dims {
+    pub(crate) columns: usize,
+    pub(crate) rows: usize,
 }
 
 impl Dimensions for Dims {
@@ -186,7 +187,8 @@ impl Dimensions for Dims {
 pub struct TerminalConfig {
     /// The terminal area; sides are clamped into the limits.
     pub size: TerminalSize,
-    /// Scrollback lines kept, clamped to [`MAX_SCROLLBACK_LINES`].
+    /// Scrollback lines kept, clamped to [`MAX_SCROLLBACK_LINES`], and in a wide terminal to what
+    /// [`MAX_SCROLLBACK_CELLS`] hold.
     pub scrollback_lines: u32,
     /// The colours.
     pub palette: Palette,
@@ -241,18 +243,29 @@ pub struct MemoryEstimate {
     /// kept for comparison, `vte`'s synchronised-update buffer, a full title stack and a search:
     /// what a terminal takes with ordinary output, whatever the server sends.
     pub typical: u64,
-    /// The same with every cell also holding [`crate::limits::MAX_COMBINING_MARKS`] marks and a
+    /// What it takes for a moment while the width changes, from any width to any other.
+    pub resizing: u64,
+    /// That one with every cell also holding [`crate::limits::MAX_COMBINING_MARKS`] marks and a
     /// hyperlink of its own of the longest length. A server reaches it only by sending about as
     /// many bytes (a mark or a link per cell), so memory grows with what it sent, not faster;
     /// an address-space limit below it ends such a session rather than the machine's memory.
     pub worst: u64,
 }
 
-/// What a terminal of `size` with `scrollback_lines` may take in memory. The worker sets its
-/// address-space limit (`RLIMIT_AS`) from this, plus its protocol's own needs.
+/// What a terminal of `size` with `scrollback_lines` may take in memory. The limit of a session
+/// (`asya-connect-sandbox`, `memory.rs`) is above it, with room for the protocol's own needs.
 pub fn memory_estimate(size: GridSize, scrollback_lines: u32) -> MemoryEstimate {
     /// `alacritty_terminal`'s `Cell`.
     const CELL: u64 = 24;
+    /// Its `Row`, 32 bytes, in a `Vec` that takes up to twice what it needs.
+    const ROW: u64 = 64;
+    /// Lines that `alacritty_terminal` makes before they are needed (`MAX_CACHE_SIZE`).
+    const SPARE_LINES: u64 = 1000;
+    /// How many times its cells the primary screen and its scrollback take while the width changes
+    /// ([`crate::scrollback::resize`]). Wider, a buffer that grows takes twice what it needs. Narrower
+    /// by a quarter at most, a line of `n` cells takes 2.7 `n` at most, all its parts together: that
+    /// is with characters two columns wide, for each of which a part grows by one cell more.
+    const RESIZING: u64 = 3;
     /// A row of the last frame: a span per cell at most, with its text.
     const SENT_CELL: u64 = 32;
     /// Four lazy DFAs of a search (forward and backward, for both ends of a match), each with
@@ -267,12 +280,26 @@ pub fn memory_estimate(size: GridSize, scrollback_lines: u32) -> MemoryEstimate 
         64 + 16 * 4 + 32 + 64 + MAX_HYPERLINK_URI_BYTES as u64 + MAX_HYPERLINK_ID_BYTES as u64;
     let columns = u64::from(size.columns);
     let rows = u64::from(size.rows);
-    let cells = (2 * rows + u64::from(scrollback_lines.min(MAX_SCROLLBACK_LINES))) * columns;
-    let typical =
-        cells * CELL + rows * columns * SENT_CELL + VTE_SYNC_BUFFER_BYTES + TITLE_STACK + SEARCH;
+    let history = history_lines(scrollback_lines, usize::from(size.columns)) as u64;
+    let lines = rows + history;
+    // The alternate screen's buffers grow as the others do, and nothing makes them smaller again.
+    let alternate = rows * 2 * u64::from(MAX_COLUMNS) * CELL;
+    let other = alternate
+        + (lines + SPARE_LINES) * ROW
+        + rows * columns * SENT_CELL
+        + VTE_SYNC_BUFFER_BYTES
+        + TITLE_STACK
+        + SEARCH;
+    let typical = (lines + SPARE_LINES) * columns * CELL + other;
+    // The screen and the scrollback of whatever size it was, or becomes.
+    let widest = (u64::from(scrollback_lines.min(MAX_SCROLLBACK_LINES)) * u64::from(MAX_COLUMNS))
+        .min(MAX_SCROLLBACK_CELLS as u64)
+        + u64::from(MAX_ROWS) * u64::from(MAX_COLUMNS);
+    let resizing = typical.max(widest * CELL * RESIZING + other);
     MemoryEstimate {
         typical,
-        worst: typical + cells * EXTRA,
+        resizing,
+        worst: resizing + (lines + rows) * columns * EXTRA,
     }
 }
 
@@ -293,7 +320,9 @@ pub struct Terminal {
     cell_width: u16,
     cell_height: u16,
     search_budget: Duration,
-    /// The scrollback limit `Term` was configured with.
+    /// The scrollback it was configured with, in lines.
+    scrollback_lines: u32,
+    /// The scrollback limit `Term` has at this width.
     max_history: usize,
     scratch: Vec<u8>,
     replies: Vec<u8>,
@@ -330,7 +359,7 @@ impl Terminal {
     pub fn new(config: TerminalConfig) -> Self {
         let size = GridSize::clamped(config.size.columns, config.size.rows);
         let term_config = Config {
-            scrolling_history: config.scrollback_lines.min(MAX_SCROLLBACK_LINES) as usize,
+            scrolling_history: history_lines(config.scrollback_lines, usize::from(size.columns)),
             // Not announced: this crate does not encode keys for it (`crate::input`).
             kitty_keyboard: false,
             osc52: Osc52::Disabled,
@@ -359,6 +388,7 @@ impl Terminal {
             cell_width,
             cell_height,
             search_budget: config.search_budget,
+            scrollback_lines: config.scrollback_lines,
             max_history,
             scratch: Vec::with_capacity(FEED_STEP_BYTES + MAX_OSC_BYTES + 1),
             replies: Vec::new(),
@@ -698,7 +728,8 @@ impl Terminal {
     }
 
     /// Changes the size; sides outside the limits are clamped, and cell sizes to what keeps
-    /// the surface within [`MAX_SURFACE_PIXELS`]. Every call counts as one resize in the
+    /// the surface within [`MAX_SURFACE_PIXELS`]. A terminal that becomes wider than 240 columns may
+    /// lose its oldest lines ([`MAX_SCROLLBACK_CELLS`]). Every call counts as one resize in the
     /// frames ([`crate::wire::FrameEnd::resizes`]), whether the size changed or not.
     pub fn resize(&mut self, size: TerminalSize) {
         let grid = GridSize::clamped(size.columns, size.rows);
@@ -706,10 +737,12 @@ impl Terminal {
         self.resizes += 1;
         self.dirty = true;
         if grid != self.size() {
-            self.term.resize(Dims {
-                columns: usize::from(grid.columns),
-                rows: usize::from(grid.rows),
-            });
+            self.max_history = scrollback::resize(
+                &mut self.term,
+                usize::from(grid.columns),
+                usize::from(grid.rows),
+                self.scrollback_lines,
+            );
             self.filter
                 .set_screen(usize::from(grid.columns), usize::from(grid.rows));
             // Reflow moves text: the focused match no longer marks the same cells.

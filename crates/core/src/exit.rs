@@ -62,6 +62,10 @@ const ENDED_BY_US: [i64; 2] = [9, 0xE0A5_7A00];
 /// What the sandbox says on macOS when somebody else collected the worker.
 const COLLECTED_ELSEWHERE: i64 = 0;
 
+/// `SIGABRT` on Linux and macOS: what Rust does when memory it asked for is refused. A panic exits with a
+/// status of its own instead.
+const ABORTED: i64 = 6;
+
 /// From here on a code is an exception of Windows'.
 const EXCEPTIONS: i64 = 0x8000_0000;
 
@@ -76,6 +80,11 @@ impl fmt::Display for WorkerExit {
             Self::Crashed { code } if *code >= EXCEPTIONS => {
                 write!(f, "the session's worker crashed (exception {code:#010X})")
             }
+            Self::Crashed { code: ABORTED } => write!(
+                f,
+                "the session's worker stopped itself (signal {ABORTED}); it may have needed more memory \
+                 than a session may take"
+            ),
             Self::Crashed { code } => {
                 write!(f, "the session's worker crashed (signal {code})")
             }
@@ -138,6 +147,11 @@ mod tests {
     fn a_crash_is_named_as_its_system_names_it() {
         let text = |code| WorkerExit::Crashed { code }.to_string();
         assert!(text(SIGSEGV).ends_with("(signal 11)"));
+        assert_eq!(
+            text(ABORTED),
+            "the session's worker stopped itself (signal 6); it may have needed more memory than a \
+             session may take"
+        );
         assert!(text(ACCESS_VIOLATION).ends_with("(exception 0xC0000005)"));
     }
 
