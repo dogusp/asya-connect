@@ -2,27 +2,35 @@
 //!
 //! The interface only draws and reports input. What it shows is decided in [`view`]; the
 //! QObjects in [`bridge`] copy that into properties and turn input into calls on it;
-//! [`desktop`] connects the running program to the desktop (single instance, light or dark).
+//! [`desktop`] connects the running program to the desktop (single instance, light or dark). What
+//! Linux, Windows and macOS do each in their own way is in files of their own: `process`, `desktop`,
+//! [`system`], `console` and `raw` here, and `cpp/platform_*.cpp`.
 
 pub mod bridge;
 pub mod cli;
+mod console;
 pub mod desktop;
 pub mod library;
 pub mod process;
+mod raw;
+pub mod system;
 pub mod view;
 
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine};
 
 use crate::bridge::qtglue;
-use asya_connect_platform::instance::ActivationRequest;
+use asya_connect_platform::instance::{ActivationRequest, PlatformData, Request};
 
 pub use asya_connect_platform::APP_ID;
 
 /// The name people and screen readers see, and the window's title.
 pub const DISPLAY_NAME: &str = "Asya Connect";
+
+type Library = Arc<Mutex<Option<library::Library>>>;
 
 /// How long, at exit, giving the single-instance name up and the core's tasks may take.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -30,30 +38,30 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// How long, at exit, the sources' tasks may take to finish deleted items and to bring back
 /// those whose Undo was asked for (`library::Library::shutdown`). Longer than the rest: a
 /// source on a network share answers at its server's pace, and an Undo must not be lost to a
-/// short timer. A local folder takes milliseconds.
+/// short timer. A local folder takes milliseconds. When the user signs out of Windows, it ends the
+/// process after about as long.
 const LIBRARY_GRACE: Duration = Duration::from_secs(5);
 
 /// Runs the program with the process's command line; returns its exit status.
 pub fn run() -> ExitCode {
     // Before anything else, with one thread: nothing may attach to the process or dump it
     // from here on (ARCHITECTURE section 2.1).
-    if let Err(error) = process::harden() {
-        let _ = print(&mut std::io::stderr(), &format!("asya-connect: {error}\n"));
-        return ExitCode::FAILURE;
-    }
+    let unprotected = match process::harden() {
+        Ok(missing) => missing,
+        Err(error) => {
+            console::fail(&error.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
 
     let options = match cli::parse(std::env::args_os().skip(1)) {
         Ok(cli::Command::Run(options)) => options,
-        Ok(cli::Command::Help) => return print(&mut std::io::stdout(), cli::USAGE),
+        Ok(cli::Command::Help) => return console::answer(cli::USAGE),
         Ok(cli::Command::Version) => {
-            let version = format!("{DISPLAY_NAME} {}\n", env!("CARGO_PKG_VERSION"));
-            return print(&mut std::io::stdout(), &version);
+            return console::answer(concat!("Asya Connect ", env!("CARGO_PKG_VERSION"), "\n"));
         }
         Err(error) => {
-            let _ = print(
-                &mut std::io::stderr(),
-                &format!("asya-connect: {error}\n\n{}", cli::USAGE),
-            );
+            console::fail(&format!("{error}\n\n{}", cli::USAGE));
             return ExitCode::from(2);
         }
     };
@@ -61,7 +69,10 @@ pub fn run() -> ExitCode {
     // Still with one thread: it changes the environment Qt reads when the application object
     // is created, and takes the launcher's tokens out of it, so they are read here first.
     // Nothing writes the environment after this.
-    let request = ActivationRequest::activate_from_environment();
+    let mut request = ActivationRequest::activate_from_environment();
+    if !options.links.is_empty() {
+        request.request = Request::Open(options.links);
+    }
     qtglue::ffi::prepare_platform();
 
     // The only subscriber of the process; if one were set already, that one keeps logging.
@@ -70,9 +81,15 @@ pub fn run() -> ExitCode {
         .with_target(false)
         .try_init();
 
-    match process::raise_open_files_limit() {
-        Ok(limit) => tracing::debug!(?limit, "open files limit"),
-        Err(error) => tracing::warn!("Asya Connect could not raise its open files limit: {error}"),
+    for missing in unprotected {
+        tracing::warn!("{missing}");
+    }
+    // Every watched source may hold files open, and every session does.
+    if let Err(error) = asya_connect_core::raise_open_files_limit() {
+        tracing::warn!("Asya Connect could not raise its open files limit: {error}");
+    }
+    if let Err(error) = desktop::identify() {
+        tracing::warn!("the taskbar and notifications may not know Asya Connect: {error}");
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -84,16 +101,17 @@ pub fn run() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            tracing::error!("Asya Connect cannot start its core: {error}");
+            console::fail(&format!("Asya Connect cannot start its core: {error}"));
             return ExitCode::FAILURE;
         }
     };
 
-    // From here on SIGTERM and SIGINT close Asya Connect the way its Close button does.
+    // From here on SIGTERM and SIGINT (on Windows: the console) close Asya Connect the way its Close
+    // button does.
     let termination = match desktop::Termination::install(runtime.handle()) {
         Ok(termination) => Some(termination),
         Err(error) => {
-            tracing::warn!("Asya Connect cannot close cleanly on SIGTERM or SIGINT: {error}");
+            tracing::warn!("Asya Connect cannot close cleanly when it is told to end: {error}");
             None
         }
     };
@@ -113,35 +131,33 @@ pub fn run() -> ExitCode {
         Ok(None | Some(desktop::Start::Forwarded)) => return ExitCode::SUCCESS,
         Ok(Some(desktop::Start::Run(desktop))) => desktop,
         Err(error) => {
-            tracing::error!("{error}");
+            console::fail(&error.to_string());
             return ExitCode::FAILURE;
         }
     };
-    bridge::shell::set_startup_look(bridge::shell::StartupLook {
-        desktop: desktop.theme,
-        forced: options.color_scheme,
-    });
 
     let (code, following) = if termination
         .as_ref()
         .is_some_and(desktop::Termination::requested)
     {
         // Asked to quit before there was a window: there is nothing to show.
-        (
-            ExitCode::SUCCESS,
-            Some(desktop.follow(runtime.handle(), |_| false, |_| false)),
-        )
+        let following = desktop.follow(runtime.handle(), Arc::new(desktop::NoWindow), || None);
+        (ExitCode::SUCCESS, Some(following))
     } else {
-        run_window(desktop, &request, &runtime, termination.as_ref())
+        run_window(
+            desktop,
+            &request,
+            options.color_scheme,
+            &runtime,
+            termination.as_ref(),
+        )
     };
     if let Some(following) = following
         && runtime
             .block_on(async { tokio::time::timeout(SHUTDOWN_GRACE, following.stop()).await })
             .is_err()
     {
-        tracing::warn!(
-            "Asya Connect did not give its bus name up in time; it goes with the connection"
-        );
+        tracing::warn!("Asya Connect did not give its name up in time; it goes with the process");
     }
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     code
@@ -151,11 +167,22 @@ pub fn run() -> ExitCode {
 fn run_window(
     desktop: desktop::Desktop,
     request: &ActivationRequest,
+    color_scheme: Option<view::appearance::Theme>,
     runtime: &tokio::runtime::Runtime,
     termination: Option<&desktop::Termination>,
 ) -> (ExitCode, Option<desktop::Following>) {
     let mut app = QGuiApplication::new();
     qtglue::ffi::set_identity(APP_ID, DISPLAY_NAME);
+    qtglue::ffi::watch_application();
+    // Where the desktop's look comes through Qt, it is known now: before the window is made, so that
+    // its first frame is right.
+    if let Some(feed) = desktop.look_feed() {
+        bridge::native::follow_look(feed);
+    }
+    bridge::shell::set_startup_look(bridge::shell::StartupLook {
+        desktop: desktop.look(),
+        forced: color_scheme,
+    });
     if !qtglue::ffi::qt_private_api_matches() {
         // The dynamic linker refuses another minor version's private symbols, so this is a
         // second line only: the activation code checks it again and then leaves the token out.
@@ -169,19 +196,19 @@ fn run_window(
     if !failed.is_empty() {
         // The bundled fonts are compiled in; if they do not load, the build is broken, and
         // drawing with whatever the system has would hide that.
-        tracing::error!("the bundled fonts did not load: {failed}");
+        console::fail(&format!("the bundled fonts did not load: {failed}"));
         return (ExitCode::FAILURE, None);
     }
 
     let mut engine = QQmlApplicationEngine::new();
     let loaded = engine.as_mut().is_some_and(qtglue::ffi::load_main_window);
     let Some(shell) = bridge::shell::shell_thread().filter(|_| loaded) else {
-        tracing::error!("the window did not load (Qt's messages above say why)");
+        console::fail("the window did not load (Qt's messages say why)");
         return (ExitCode::FAILURE, None);
     };
 
     // The sources are read from now on; the tree shows their sections while they are.
-    let library = start_library(runtime.handle());
+    let library: Library = Arc::new(Mutex::new(start_library(runtime.handle())));
 
     // The first size comes from the screen the window will open on; then it is shown, with
     // the launcher's startup ID set first on X11.
@@ -210,47 +237,73 @@ fn run_window(
         tracing::warn!("the window went away before it was shown");
     }
 
-    let following = desktop.follow(
-        runtime.handle(),
-        {
-            let shell = shell.clone();
-            move |theme| {
-                shell
-                    .queue(move |shell| shell.set_desktop_theme(theme))
-                    .is_ok()
-            }
-        },
-        {
-            let shell = shell.clone();
-            move |request| {
-                shell
-                    .queue(move |shell| shell.handle_request(&request))
-                    .is_ok()
-            }
-        },
-    );
+    let window = Arc::new(bridge::shell::ShellWindow::new(shell.clone()));
+    let mut following = desktop.follow(runtime.handle(), window, bridge::shell::parent_window);
+    bridge::shell::set_desktop(&following);
+    if let Some(feed) = following.take_window_feed() {
+        let shell = shell.clone();
+        bridge::native::follow_window(
+            feed,
+            Box::new(move |heard| {
+                let _ = shell.queue(move |shell| shell.set_session_lock_heard(heard));
+            }),
+        );
+    }
+    bridge::native::on_link({
+        let shell = shell.clone();
+        Box::new(move |link| {
+            let request = ActivationRequest {
+                request: Request::Open(vec![link]),
+                platform_data: PlatformData::default(),
+            };
+            desktop::log_request(&request.request);
+            let _ = shell.queue(move |shell| shell.handle_request(&request));
+        })
+    });
     // Closing the window (its button, the window manager, a signal) gives the name up at once.
     let quitter = following.quitter();
-    bridge::shell::set_quit_hook(Box::new(move || quitter.quit()));
+    bridge::shell::set_quit_hook(Box::new({
+        let quitter = quitter.clone();
+        move || quitter.quit()
+    }));
     if let Some(termination) = termination {
         termination.on_close(move || shell.queue(|_| qtglue::ffi::close_main_window()).is_ok());
     }
+    // As the event loop ends, not after it: when the user signs out of Windows, Qt comes this far and
+    // the process may then be ended before `exec` returns.
+    bridge::native::on_quitting({
+        let library = Arc::clone(&library);
+        let runtime = runtime.handle().clone();
+        Box::new(move || {
+            quitter.quit();
+            end_library(&library, &runtime);
+        })
+    });
 
     let code = app.as_mut().map_or(1, QGuiApplication::exec);
     // The window goes before the application object it belongs to.
     drop(engine);
     drop(app);
-    // Deleted items whose Undo was still offered are removed for good; those whose Undo was
-    // asked for are brought back, or kept to be brought back at the next start.
+    // Done already, unless the event loop never began.
+    end_library(&library, runtime.handle());
+    (
+        ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Some(following),
+    )
+}
+
+/// Ends the sources' tasks, once: deleted items whose Undo was still offered are removed for good;
+/// those whose Undo was asked for are brought back, or kept to be brought back at the next start.
+fn end_library(library: &Library, runtime: &tokio::runtime::Handle) {
+    let library = library
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(library) = library
         && !runtime.block_on(library.shutdown(LIBRARY_GRACE))
     {
         tracing::warn!("a source did not finish in time; its deleted items are swept later");
     }
-    (
-        ExitCode::from(u8::try_from(code).unwrap_or(1)),
-        Some(following),
-    )
 }
 
 /// Starts reading the sources (for now the default one) and hands the tree its requests
@@ -267,7 +320,7 @@ fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
     };
     let sources = vec![library::SourceConfig {
         name: library::DEFAULT_SOURCE_NAME.to_owned(),
-        root: root.clone(),
+        root,
         default: true,
     }];
     let shown = sources
@@ -287,11 +340,8 @@ fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
         let tree = tree.clone();
         std::sync::Arc::new(move |event| tree.queue(move |tree| tree.handle_event(event)).is_ok())
     };
-    // Undos that could not be done at the last closing, kept in Asya Connect's private data folder
-    // (`<data>/asya-connect`, the default source's parent).
-    let kept = root
-        .parent()
-        .map(|app_dir| library::Kept::new(app_dir.join(library::KEPT_FILE_NAME)));
+    // Undos that could not be done at the last closing, kept in Asya Connect's private data folder.
+    let kept = asya_connect_fs::Folders::of_user().map(|folders| library::Kept::new(folders.data));
     let library = library::Library::start(runtime, sources, kept, sink);
     let client = library.client();
     // Nothing the tree sends before this needs the tasks: they are reading.
@@ -302,16 +352,4 @@ fn start_library(runtime: &tokio::runtime::Handle) -> Option<library::Library> {
 /// Window sizes are small; one past `i32::MAX` cannot happen, and would show as the maximum.
 fn to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-/// Writes `text` to a standard stream. A closed stream is not an error worth more than the
-/// exit status.
-fn print(stream: &mut impl std::io::Write, text: &str) -> ExitCode {
-    match stream
-        .write_all(text.as_bytes())
-        .and_then(|()| stream.flush())
-    {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
 }

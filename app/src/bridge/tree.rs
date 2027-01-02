@@ -414,6 +414,18 @@ impl qobject::Tree {
                         .delete_ended(source, &path);
                     self.show_message(Message::plain(message, true));
                 }
+                Outcome::DeleteNotKnown {
+                    ticket,
+                    name,
+                    path,
+                    message,
+                } => {
+                    let tree = self.as_mut().rust_mut().get_mut();
+                    tree.state.delete_ended(source, &path);
+                    let effects = tree.messages.delete_not_known(&name, message, ticket);
+                    self.as_mut().carry_out(effects);
+                    self.sync();
+                }
                 Outcome::Failed { message } => {
                     self.show_message(Message::plain(message, true));
                 }

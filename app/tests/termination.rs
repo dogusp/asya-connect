@@ -1,7 +1,7 @@
-//! SIGTERM and SIGINT close the window (`asya_connect::desktop::Termination`), and a second one
+//! Being asked to end closes the window (`asya_connect::desktop::Termination`), and being asked again
 //! while quitting ends the process at once. The handlers stay installed for the rest of a process,
-//! so each case that sends more than one signal runs in a child process of its own: this test
-//! executable again, with `ASYA_CONNECT_TERMINATION_CHILD` naming the test to run there.
+//! so each case runs in a child process of its own: this test executable again, with
+//! `ASYA_CONNECT_TERMINATION_CHILD` naming the test to run there.
 
 #![allow(
     clippy::expect_used,
@@ -10,13 +10,16 @@
     reason = "a test stops at the line that failed; a child process reports on stdout"
 )]
 
+#[cfg_attr(unix, path = "termination/unix.rs")]
+#[cfg_attr(windows, path = "termination/windows.rs")]
+mod sys;
+
 use std::io::{BufRead, BufReader, Lines};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use asya_connect::desktop::Termination;
-use rustix::process::{Pid, Signal, getpid, kill_process};
 
 /// Names the test a child process runs.
 const CHILD: &str = "ASYA_CONNECT_TERMINATION_CHILD";
@@ -29,14 +32,15 @@ fn is_child_for(test: &str) -> bool {
 
 /// Runs `test` again in a child process; its stdout comes back line by line.
 fn spawn_child(test: &str) -> (Child, Lines<BufReader<ChildStdout>>) {
-    let mut child = Command::new(std::env::current_exe().expect("the test executable"))
+    let mut command = Command::new(std::env::current_exe().expect("the test executable"));
+    command
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD, test)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the child process");
+        .stderr(Stdio::null());
+    sys::prepare(&mut command);
+    let mut child = command.spawn().expect("the child process");
     let lines = BufReader::new(child.stdout.take().expect("its stdout")).lines();
     (child, lines)
 }
@@ -63,16 +67,18 @@ fn runtime() -> tokio::runtime::Runtime {
 fn until_requested(termination: &Termination) {
     let deadline = Instant::now() + PROMPTLY;
     while !termination.requested() {
-        assert!(Instant::now() < deadline, "the signal was not noticed");
+        assert!(Instant::now() < deadline, "the request was not noticed");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[test]
-fn sigterm_before_the_window_closes_it_once_it_is_there() {
-    const TEST: &str = "sigterm_before_the_window_closes_it_once_it_is_there";
+fn asked_before_there_is_a_window_it_closes_once_it_is_there() {
+    const TEST: &str = "asked_before_there_is_a_window_it_closes_once_it_is_there";
     if !is_child_for(TEST) {
-        let (mut child, _lines) = spawn_child(TEST);
+        let (mut child, mut lines) = spawn_child(TEST);
+        wait_for(&mut lines, "ready");
+        sys::ask(&child, sys::WAYS[0]);
         let status = child.wait().expect("the child's status");
         assert!(status.success(), "{status}");
         return;
@@ -80,56 +86,59 @@ fn sigterm_before_the_window_closes_it_once_it_is_there() {
     let runtime = runtime();
     let termination = Termination::install(runtime.handle()).expect("installing the handlers");
     assert!(!termination.requested());
-    kill_process(getpid(), Signal::TERM).expect("signalling ourselves");
+    println!("ready");
     until_requested(&termination);
 
     let (closes, closed) = mpsc::channel();
     termination.on_close(move || closes.send(()).is_ok());
     closed
         .recv_timeout(PROMPTLY)
-        .expect("the earlier SIGTERM closes the window once it is there");
-    // Still running: the signal was handled, not fatal.
+        .expect("the earlier request closes the window once it is there");
+    // Still running: the request was handled, not fatal.
 }
 
 #[test]
-fn sigint_closes_the_window() {
-    const TEST: &str = "sigint_closes_the_window";
+fn every_way_of_asking_closes_the_window() {
+    const TEST: &str = "every_way_of_asking_closes_the_window";
     if !is_child_for(TEST) {
-        let (mut child, _lines) = spawn_child(TEST);
-        let status = child.wait().expect("the child's status");
-        assert!(status.success(), "{status}");
+        for way in sys::WAYS {
+            let (mut child, mut lines) = spawn_child(TEST);
+            wait_for(&mut lines, "ready");
+            sys::ask(&child, way);
+            let status = child.wait().expect("the child's status");
+            assert!(status.success(), "{status}");
+        }
         return;
     }
     let runtime = runtime();
     let termination = Termination::install(runtime.handle()).expect("installing the handlers");
     let (closes, closed) = mpsc::channel();
     termination.on_close(move || closes.send(()).is_ok());
-    kill_process(getpid(), Signal::INT).expect("signalling ourselves");
+    println!("ready");
     closed
         .recv_timeout(PROMPTLY)
-        .expect("SIGINT closes the window");
+        .expect("the request closes the window");
 }
 
 #[test]
-fn a_second_signal_while_quitting_ends_the_process_at_once() {
-    const TEST: &str = "a_second_signal_while_quitting_ends_the_process_at_once";
+fn asked_again_while_quitting_the_process_ends_at_once() {
+    const TEST: &str = "asked_again_while_quitting_the_process_ends_at_once";
     if !is_child_for(TEST) {
         let (mut child, mut lines) = spawn_child(TEST);
-        let pid = Pid::from_child(&child);
         wait_for(&mut lines, "ready");
-        kill_process(pid, Signal::TERM).expect("the first SIGTERM");
+        sys::ask(&child, sys::WAYS[0]);
         wait_for(&mut lines, "quitting");
-        kill_process(pid, Signal::TERM).expect("the second SIGTERM");
+        sys::ask(&child, sys::WAYS[0]);
         let status = child.wait().expect("the child's status");
-        assert_eq!(status.code(), Some(128 + 15), "{status}");
+        assert_eq!(status.code(), Some(sys::ENDED_AT_ONCE), "{status}");
         return;
     }
-    // Quits so slowly that only the second signal can end it.
+    // Quits so slowly that only the second request can end it.
     let runtime = runtime();
     let termination = Termination::install(runtime.handle()).expect("installing the handlers");
     println!("ready");
     until_requested(&termination);
     println!("quitting");
     std::thread::sleep(Duration::from_secs(30));
-    panic!("the second signal did not end the process");
+    panic!("the second request did not end the process");
 }

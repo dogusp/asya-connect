@@ -1,32 +1,74 @@
 //! Asya Connect on the desktop, through `asya_connect_platform`: one instance per session, the
-//! desktop's light or dark preference, requests from later starts, and the signals that end the
-//! program.
+//! desktop's light or dark and its contrast, requests from later starts, notifications, file dialogs,
+//! the lock of the screen, and being asked to end.
 //!
 //! Everything here runs on the core's Tokio runtime. What reaches the window goes through the
-//! sinks [`Desktop::follow`] is given (the program queues it to the Qt thread), so this module
-//! knows nothing of Qt and is tested on a private bus.
+//! [`Window`] that [`Desktop::follow`] is given (the program queues it to the Qt thread), so this module
+//! knows nothing of Qt and is tested without it. What a system does in its own way is in
+//! `desktop/{linux,windows,macos}.rs`:
+//!
+//! | | Linux | Windows | macOS |
+//! | --- | --- | --- | --- |
+//! | Light, dark, contrast | the Settings portal, through the portal helper | Qt ([`Desktop::look_feed`]) | Qt |
+//! | File dialogs, links | the portals, through the portal helper | the dialogs program | this process |
+//! | Notifications | the portal, through the portal helper | toasts of this process | this process |
+//! | The lock of the screen | the buses | messages to our window ([`WindowFeed`]) | the system's notices |
+//! | Without the single instance | runs alone, if there is no session bus | runs alone | does not start |
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
-use asya_connect_platform::appearance::{AppearanceWatch, Theme};
+use asya_connect_platform::PlatformContext;
+use asya_connect_platform::appearance::{Appearance, AppearanceFeed, Theme};
+use asya_connect_platform::desktop::{
+    DesktopError, DesktopFailure, DesktopParts, DesktopServices, NotificationClick,
+};
 use asya_connect_platform::instance::{
     self, ActivationRequest, Claim, ClaimOptions, InstanceError, InstanceEvent, Primary, Request,
-    StopAccepting,
+    StopAccepting, UntrustedLink,
 };
-use asya_connect_platform::{BusAddress, SessionBus};
-use tokio::sync::Notify;
+use asya_connect_platform::session_lock::{SessionLockError, SessionLockEvent, SessionLockWatch};
+use asya_connect_platform::values::ParentWindow;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 
-/// How long the first frame waits for the Settings portal before drawing with the default
-/// theme (the portal may be being started by the bus).
+mod dialog;
+mod notifications;
+mod services;
+mod termination;
+#[cfg(not(target_os = "linux"))]
+mod toolkit;
+#[cfg(not(target_os = "linux"))]
+mod user;
+
+#[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
+#[cfg_attr(windows, path = "desktop/windows.rs")]
+mod sys;
+
+pub use dialog::{Choice, FileDialogs};
+pub use notifications::Notifications;
+pub use services::Services;
+pub use sys::Place;
+pub use termination::Termination;
+
+/// How long the first frame waits for the desktop to say whether it is light or dark before drawing
+/// with the default theme (on Linux the portal may be being started by the bus).
 pub const APPEARANCE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What the settings say while nothing tells Asya Connect that the screen was locked.
+pub const LOCK_NOT_HEARD: &str = "This computer does not tell Asya Connect when its screen is \
+                                  locked. The vault locks only after its own time without use.";
+
+/// Why something below did not work, as its maker says it.
+type Cause = Box<dyn std::error::Error + Send + Sync>;
 
 /// Where and how [`start`] looks for the desktop.
 #[derive(Debug, Clone)]
 pub struct StartOptions {
-    /// The session bus: the user's, or a private one in tests.
-    pub bus: BusAddress,
-    /// How long to wait for the Settings portal.
+    /// The user's desktop, or what stands for it in tests.
+    pub place: Place,
+    /// How long to wait for the desktop's look.
     pub appearance_timeout: Duration,
     /// How the single-instance claim behaves.
     pub claim: ClaimOptions,
@@ -35,11 +77,24 @@ pub struct StartOptions {
 impl Default for StartOptions {
     fn default() -> Self {
         Self {
-            bus: BusAddress::Session,
+            place: Place::default(),
             appearance_timeout: APPEARANCE_TIMEOUT,
             claim: ClaimOptions::default(),
         }
     }
+}
+
+/// Why Asya Connect does not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// Another Asya Connect runs but could not take the request (it hangs, is busy, refused it, or the
+    /// name belongs to another program).
+    #[error(transparent)]
+    Instance(#[from] InstanceError),
+    /// There is no telling whether another one runs. Not on Linux, where a system without a session
+    /// bus has nowhere to ask.
+    #[error("Asya Connect cannot find out whether it is running already: {0}")]
+    NoContext(#[source] Cause),
 }
 
 /// The outcome of starting on the desktop.
@@ -54,75 +109,91 @@ pub enum Start {
 /// What the running Asya Connect keeps of the desktop.
 #[derive(Debug)]
 pub struct Desktop {
-    /// The desktop's theme now, or the default when it could not be asked.
-    pub theme: Theme,
     primary: Option<Primary>,
-    watch: Option<AppearanceWatch>,
     /// Keeps the connection (and with it the single-instance name) for the whole run.
-    bus: Option<SessionBus>,
+    context: Option<PlatformContext>,
+    look: sys::Look,
 }
 
 impl Desktop {
-    /// Whether this Asya Connect holds the single-instance name (false when it runs without a
-    /// session bus).
+    /// Whether this Asya Connect holds the single-instance name (false when it runs alone without
+    /// one).
     #[must_use]
     pub fn is_instance(&self) -> bool {
         self.primary.is_some()
     }
+
+    /// The desktop's look now, or the default when it could not be asked.
+    #[must_use]
+    pub fn look(&self) -> Appearance {
+        self.look.current()
+    }
+
+    /// The desktop's theme now, or the default.
+    #[must_use]
+    pub fn theme(&self) -> Theme {
+        self.look().theme()
+    }
+
+    /// On Windows and macOS: where the look is to be put, now and at every change, as only the toolkit
+    /// hears of it there.
+    #[must_use]
+    pub fn look_feed(&self) -> Option<AppearanceFeed> {
+        self.look.feed()
+    }
 }
 
-/// Connects to the session bus, settles which process is Asya Connect and reads the desktop's
-/// theme. Without a session bus or a portal Asya Connect runs alone with the default look, and the
-/// log says why.
+/// Tells the system which application this process is, where that is not read from a file (Windows).
+/// Before its first window.
 ///
 /// # Errors
 ///
-/// [`InstanceError`] when another Asya Connect runs but could not take the request (it hangs, is
-/// busy, refused it, or the name belongs to another program): the user is told and this
-/// start fails.
+/// The system's; its taskbar and its notifications then may not know Asya Connect.
+pub fn identify() -> std::io::Result<()> {
+    sys::identify()
+}
+
+/// Finds the desktop, settles which process is Asya Connect and reads the desktop's look. What is
+/// missing is in the log, and the look is then the default.
+///
+/// # Errors
+///
+/// [`StartError`]: the user is told and this start fails.
 pub async fn start(
     request: &ActivationRequest,
     options: &StartOptions,
-) -> Result<Start, InstanceError> {
-    let bus = match SessionBus::connect(&options.bus).await {
-        Ok(bus) => Some(bus),
-        Err(error) => {
+) -> Result<Start, StartError> {
+    let context = match sys::context(&options.place).await {
+        Ok(context) => Some(context),
+        Err(error) if sys::MAY_LACK_CONTEXT => {
             tracing::warn!("{error}; running alone with the default look");
             None
         }
+        Err(error) => return Err(StartError::NoContext(error)),
     };
 
     let mut primary = None;
-    if let Some(bus) = &bus {
-        match instance::claim(bus, request, &options.claim).await? {
-            Claim::Forwarded => return Ok(Start::Forwarded),
-            Claim::Primary(p) => primary = Some(p),
+    if let Some(context) = &context {
+        match instance::claim(context, request, &options.claim).await {
+            Ok(Claim::Forwarded) => return Ok(Start::Forwarded),
+            Ok(Claim::Primary(claimed)) => primary = Some(claimed),
+            Err(error) if error.may_run_alone() => tracing::warn!(
+                "{error}; running without it: a later start opens a window of its own"
+            ),
+            Err(error) => return Err(error.into()),
         }
     }
 
-    let mut theme = Theme::DEFAULT;
-    let mut watch = None;
-    if let Some(bus) = &bus {
-        match AppearanceWatch::start(bus, options.appearance_timeout).await {
-            Ok(w) => {
-                theme = w.current().theme();
-                if !w.color_scheme_offered() {
-                    tracing::info!(
-                        "the desktop's Settings portal has no light or dark setting; using the default"
-                    );
-                }
-                watch = Some(w);
-            }
-            // The error says what Asya Connect does instead.
-            Err(error) => tracing::warn!("{error}"),
-        }
-    }
-
+    let look = sys::Look::start(
+        &options.place,
+        context.is_some(),
+        options.appearance_timeout,
+    )
+    .await;
     Ok(Start::Run(Desktop {
-        theme,
         primary,
-        watch,
-        bus,
+        context,
+        look,
     }))
 }
 
@@ -136,7 +207,7 @@ pub async fn start_unless(
     request: &ActivationRequest,
     options: &StartOptions,
     quit: impl Future<Output = ()>,
-) -> Result<Option<Start>, InstanceError> {
+) -> Result<Option<Start>, StartError> {
     tokio::select! {
         biased;
         () = quit => Ok(None),
@@ -144,45 +215,227 @@ pub async fn start_unless(
     }
 }
 
+/// What the window hears. Called on the core's threads; each returns false once the window is gone,
+/// which ends what calls it.
+pub trait Window: Send + Sync + 'static {
+    /// The desktop changed its theme or its contrast.
+    fn look_changed(&self, look: Appearance) -> bool;
+    /// A later start, or the desktop, asks for something.
+    fn requested(&self, request: ActivationRequest) -> bool;
+    /// The user clicked a notification of ours. To be shown, and nothing more.
+    fn notification_clicked(&self, click: NotificationClick) -> bool;
+    /// The screen was locked: the vault locks. May come more than once.
+    fn session_locked(&self) -> bool;
+    /// Whether anything tells that the screen was locked ([`LOCK_NOT_HEARD`]).
+    fn session_lock_heard(&self, heard: bool) -> bool;
+    /// Whether a file dialog is open, which the window then says.
+    fn dialog_open(&self, open: bool) -> bool;
+    /// Why notifications do not work, or `None`.
+    fn notification_problem(&self, problem: Option<String>) -> bool;
+}
+
+/// No window: whatever comes ends there. For a start that ends before it has one.
+#[derive(Debug)]
+pub struct NoWindow;
+
+impl Window for NoWindow {
+    fn look_changed(&self, _look: Appearance) -> bool {
+        false
+    }
+
+    fn requested(&self, _request: ActivationRequest) -> bool {
+        false
+    }
+
+    fn notification_clicked(&self, _click: NotificationClick) -> bool {
+        false
+    }
+
+    fn session_locked(&self) -> bool {
+        false
+    }
+
+    fn session_lock_heard(&self, _heard: bool) -> bool {
+        false
+    }
+
+    fn dialog_open(&self, _open: bool) -> bool {
+        false
+    }
+
+    fn notification_problem(&self, _problem: Option<String>) -> bool {
+        false
+    }
+}
+
+/// What the window tells back, on Windows, where the lock of the screen comes as a message to it.
+/// Elsewhere these do nothing.
+#[derive(Debug)]
+pub struct WindowFeed(sys::WindowFeed);
+
+impl WindowFeed {
+    /// A native message to the window: its number and its `wParam`.
+    pub fn message(&self, number: u32, parameter: usize) {
+        self.0.message(number, parameter);
+    }
+
+    /// The toolkit made the native window anew.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionLockError`]: for now nothing tells when the screen is locked ([`LOCK_NOT_HEARD`]).
+    pub fn window_changed(&self, window: Option<&ParentWindow>) -> Result<(), SessionLockError> {
+        self.0.window_changed(window)
+    }
+}
+
 impl Desktop {
-    /// From now on, on `runtime`: the desktop's theme changes go to `on_theme`, and later
-    /// starts' requests to `on_request`. Each returns false once the window is gone, which ends
-    /// its delivery. [`Following::quitter`] and [`Following::stop`] give the single-instance name
-    /// up.
+    /// From now on, on `runtime`, what comes from the desktop goes to `window`, and the desktop's
+    /// services start. `native` gives the window as the desktop knows it, where there is one; it is
+    /// asked only on a system that needs it. To be called on the thread of the window, once it is shown.
+    ///
+    /// [`Following::quitter`] and [`Following::stop`] give the single-instance name up.
     pub fn follow(
         self,
         runtime: &tokio::runtime::Handle,
-        mut on_theme: impl FnMut(Theme) -> bool + Send + 'static,
-        on_request: impl FnMut(ActivationRequest) -> bool + Send + 'static,
+        window: Arc<dyn Window>,
+        native: fn() -> Option<ParentWindow>,
     ) -> Following {
         let Self {
             primary,
-            watch,
-            bus,
-            ..
+            context,
+            look,
         } = self;
-        if let Some(mut watch) = watch {
-            // The watch reads the portal's signals in its own task; this one only waits for
-            // the latest value.
-            runtime.spawn(async move {
-                while let Some(appearance) = watch.next_change().await {
-                    if !on_theme(appearance.theme()) {
-                        break;
-                    }
-                }
-            });
+        let services = Services::default();
+        let dialogs = FileDialogs::new(services.clone());
+        let notifications = Notifications::new(services.clone());
+        // The dialogs' and notifications' news, whatever becomes of the desktop below.
+        let mut tasks = vec![
+            runtime.spawn(pass_on(dialogs.open(), {
+                let window = Arc::clone(&window);
+                move |open| window.dialog_open(open)
+            })),
+            runtime.spawn(pass_on(notifications.problem(), {
+                let window = Arc::clone(&window);
+                move |problem| window.notification_problem(problem)
+            })),
+        ];
+
+        let mut feed = WindowFeed(sys::WindowFeed::default());
+        if let Some(context) = &context {
+            tasks.push(runtime.spawn(serve_desktop(
+                context.clone(),
+                look.parts(),
+                services.clone(),
+                Arc::clone(&window),
+            )));
+            let (window_feed, lock) = sys::lock_watch(context.clone(), native);
+            feed = WindowFeed(window_feed);
+            tasks.push(runtime.spawn(follow_lock(lock, Arc::clone(&window))));
+        } else {
+            services.settle(Err(DesktopFailure::Missing.into()));
+            window.session_lock_heard(false);
         }
+        // After its parts were taken: the services go on with what the look keeps running.
+        tasks.push(runtime.spawn(follow_look(look, Arc::clone(&window))));
+
         let quit = Arc::new(Notify::new());
         let stop_accepting = primary.as_ref().map(Primary::stop_accepting_handle);
         let instance = primary.map(|primary| {
-            runtime.spawn(serve_instance(primary, on_request, Arc::clone(&quit), bus))
+            runtime.spawn(serve_instance(primary, window, Arc::clone(&quit), context))
         });
         Following {
             quit,
             stop_accepting,
             instance,
+            tasks,
+            services,
+            dialogs,
+            notifications,
+            feed: Some(feed),
         }
     }
+}
+
+/// Tells each value of `news` that is not the one it began with.
+async fn pass_on<T: Clone>(mut news: watch::Receiver<T>, tell: impl Fn(T) -> bool) {
+    while news.changed().await.is_ok() {
+        let value = news.borrow_and_update().clone();
+        if !tell(value) {
+            break;
+        }
+    }
+}
+
+/// The look's own task. It lives as long as the program where the look keeps something running that
+/// others use (the portal helper on Linux), also when no more changes come.
+async fn follow_look(mut look: sys::Look, window: Arc<dyn Window>) {
+    while let Some(appearance) = look.next().await {
+        if !window.look_changed(appearance) {
+            break;
+        }
+    }
+    std::future::pending::<()>().await;
+    drop(look);
+}
+
+/// Starts the services, then passes on the clicks on notifications.
+async fn serve_desktop(
+    context: PlatformContext,
+    parts: impl Future<Output = Result<DesktopParts, DesktopError>>,
+    services: Services,
+    window: Arc<dyn Window>,
+) {
+    let started = match parts.await {
+        Ok(parts) => DesktopServices::start(&context, parts).await,
+        Err(error) => Err(error),
+    };
+    let mut clicks = match started {
+        Ok((started, clicks)) => {
+            services.settle(Ok(started));
+            clicks
+        }
+        Err(error) => {
+            tracing::warn!(
+                detail = error.detail,
+                "no file dialogs and no notifications: {error}"
+            );
+            services.settle(Err(error));
+            return;
+        }
+    };
+    while let Some(click) = clicks.next().await {
+        if !window.notification_clicked(click) {
+            break;
+        }
+    }
+}
+
+async fn follow_lock(
+    watch: impl Future<Output = Result<SessionLockWatch, SessionLockError>>,
+    window: Arc<dyn Window>,
+) {
+    let mut watch = match watch.await {
+        Ok(watch) => watch,
+        Err(error) => {
+            tracing::warn!("{error}: only the vault's own time limit locks it");
+            window.session_lock_heard(false);
+            return;
+        }
+    };
+    while let Some(event) = watch.next().await {
+        match event {
+            SessionLockEvent::Locked => {
+                if !window.session_locked() {
+                    return;
+                }
+            }
+            // The vault stays locked; the user opens it.
+            SessionLockEvent::Unlocked => {}
+        }
+    }
+    tracing::warn!("nothing tells any more when the screen is locked");
+    window.session_lock_heard(false);
 }
 
 /// The running desktop side, until Asya Connect quits.
@@ -190,7 +443,12 @@ impl Desktop {
 pub struct Following {
     quit: Arc<Notify>,
     stop_accepting: Option<StopAccepting>,
-    instance: Option<tokio::task::JoinHandle<()>>,
+    instance: Option<JoinHandle<()>>,
+    tasks: Vec<JoinHandle<()>>,
+    services: Services,
+    dialogs: FileDialogs,
+    notifications: Notifications,
+    feed: Option<WindowFeed>,
 }
 
 /// Starts giving the single-instance name up; cheap to clone, callable from any thread.
@@ -224,12 +482,39 @@ impl Following {
         }
     }
 
-    /// Quits (if that has not started) and waits until the name is given up.
+    /// The links the program opens in a browser.
+    #[must_use]
+    pub fn services(&self) -> Services {
+        self.services.clone()
+    }
+
+    /// The file dialogs.
+    #[must_use]
+    pub fn dialogs(&self) -> FileDialogs {
+        self.dialogs.clone()
+    }
+
+    /// The notifications.
+    #[must_use]
+    pub fn notifications(&self) -> Notifications {
+        self.notifications.clone()
+    }
+
+    /// Where the window's native messages go; once.
+    pub fn take_window_feed(&mut self) -> Option<WindowFeed> {
+        self.feed.take()
+    }
+
+    /// Quits (if that has not started) and waits until the name is given up and the services ended.
     pub async fn stop(self) {
         self.quitter().quit();
         if let Some(instance) = self.instance {
             // A panic in the task has been reported by the runtime already.
             let _ = instance.await;
+        }
+        self.services.stop().await;
+        for task in self.tasks {
+            task.abort();
         }
     }
 }
@@ -238,12 +523,12 @@ impl Following {
 /// up.
 async fn serve_instance(
     mut primary: Primary,
-    mut on_request: impl FnMut(ActivationRequest) -> bool + Send,
+    window: Arc<dyn Window>,
     quit: Arc<Notify>,
-    bus: Option<SessionBus>,
+    context: Option<PlatformContext>,
 ) {
     // The connection lives as long as the instance serves requests.
-    let _bus = bus;
+    let _context = context;
     loop {
         tokio::select! {
             // Quitting wins over a request that is ready at the same time: that one is
@@ -253,13 +538,13 @@ async fn serve_instance(
             event = primary.next_event() => match event {
                 Some(InstanceEvent::Request(request)) => {
                     log_request(&request.request);
-                    if !on_request(request) {
+                    if !window.requested(request) {
                         break;
                     }
                 }
                 Some(InstanceEvent::NameLost) => tracing::warn!(
-                    "Asya Connect lost its name on the session bus: a later start will open a \
-                     second window"
+                    "Asya Connect is not known as the running one any more: a later start will open \
+                     a second window"
                 ),
                 None => return,
             },
@@ -277,166 +562,62 @@ async fn serve_instance(
     }
 }
 
-/// What `SIGTERM` and `SIGINT` do: they ask Asya Connect to quit the way the window's Close button
-/// does. Installed as soon as the core's runtime exists, so a signal that comes before the
-/// window does is kept and acted on once the window is there (or the window is never opened).
-#[derive(Clone)]
-pub struct Termination {
-    state: Arc<Mutex<TerminationState>>,
-    requested: Arc<Notify>,
-}
-
-#[derive(Default)]
-struct TerminationState {
-    requested: bool,
-    close: Option<Box<dyn FnMut() -> bool + Send>>,
-}
-
-impl std::fmt::Debug for Termination {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Termination")
-            .field("requested", &self.requested())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Termination {
-    /// Installs the handlers on `runtime`; from now on the signals no longer end the process
-    /// at once.
-    ///
-    /// # Errors
-    ///
-    /// The error of installing a handler.
-    pub fn install(runtime: &tokio::runtime::Handle) -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _context = runtime.enter();
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let termination = Self {
-            state: Arc::new(Mutex::new(TerminationState::default())),
-            requested: Arc::new(Notify::new()),
-        };
-        let handler = termination.clone();
-        runtime.spawn(async move {
-            loop {
-                let (name, number) = tokio::select! {
-                    Some(()) = terminate.recv() => ("SIGTERM", libc::SIGTERM),
-                    Some(()) = interrupt.recv() => ("SIGINT", libc::SIGINT),
-                    else => break,
-                };
-                if handler.requested() {
-                    // Asked again while quitting (a quit that hangs, Ctrl+C twice): the user
-                    // means it, so the process ends now, as the signal would have ended it.
-                    tracing::warn!("{name} again: Asya Connect ends at once");
-                    exit_at_once(128 + number);
-                }
-                tracing::info!("{name}: Asya Connect is quitting");
-                handler.request();
-            }
-        });
-        Ok(termination)
-    }
-
-    /// Waits until a signal asks Asya Connect to quit; at once if one has already.
-    pub async fn wait(&self) {
-        let notified = self.requested.notified();
-        if self.requested() {
-            return;
-        }
-        notified.await;
-    }
-
-    /// Whether a signal has asked Asya Connect to quit.
-    #[must_use]
-    pub fn requested(&self) -> bool {
-        self.lock().requested
-    }
-
-    /// From now on a signal calls `close` (which closes the window, and returns false once
-    /// the window is gone); called at once if a signal came already.
-    pub fn on_close(&self, close: impl FnMut() -> bool + Send + 'static) {
-        let mut state = self.lock();
-        state.close = Some(Box::new(close));
-        if state.requested {
-            Self::run_close(&mut state);
-        }
-    }
-
-    fn request(&self) {
-        let mut state = self.lock();
-        state.requested = true;
-        Self::run_close(&mut state);
-        drop(state);
-        self.requested.notify_waiters();
-    }
-
-    fn run_close(state: &mut TerminationState) {
-        if let Some(close) = state.close.as_mut()
-            && !close()
-        {
-            state.close = None;
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, TerminationState> {
-        // The state stays valid whatever panicked while holding it: two plain fields.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Ends the process now with `status`: no destructors, no atexit handlers, nothing that could
-/// wait on the Qt thread, which may be the part that hangs.
-fn exit_at_once(status: i32) -> ! {
-    // SAFETY: `_exit` takes no pointers and never returns; it is async-signal-safe and does
-    // not touch any state of this process that another thread could be using.
-    unsafe { libc::_exit(status) }
-}
-
 /// What the window does for a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response {
     /// Bring the window to the front.
     pub raise: bool,
+    /// Links for the connect dialog to fill itself in with. They never connect by themselves.
+    pub links: Vec<UntrustedLink>,
 }
 
-/// Decides what a request does. Starting Asya Connect again brings the window forward. Links
-/// (`ssh://`, `rdp://`, `vnc://`) and actions have nothing to do until M7: they never connect
-/// by themselves, and until their dialog exists they are ignored (and logged).
+/// Decides what a request does. Starting Asya Connect again brings the window forward; a link does too,
+/// and goes to the connect dialog.
 #[must_use]
 pub fn respond(request: &Request) -> Response {
     match request {
-        Request::Activate => Response { raise: true },
-        Request::Open(_) | Request::Action(_) => Response { raise: false },
-    }
-}
-
-/// How much of a link the log shows.
-const LOGGED_LINK_CHARS: usize = 80;
-
-/// Logs a request. Links come from outside (a browser, another program): the log gets how
-/// many there were and the first one, escaped and cut short, never the request as it came.
-fn log_request(request: &Request) {
-    match request {
-        Request::Activate => tracing::info!("a later start asked for the window"),
-        Request::Open(links) => {
-            let first = links
-                .first()
-                .map(|link| shorten(&link.to_string(), LOGGED_LINK_CHARS));
-            tracing::info!(
-                count = links.len(),
-                first = first.as_deref().unwrap_or(""),
-                "ignored links: opening links comes in a later version"
-            );
-        }
+        Request::Activate => Response {
+            raise: true,
+            links: Vec::new(),
+        },
+        Request::Open(links) => Response {
+            raise: true,
+            links: links.clone(),
+        },
         Request::Action(action) => match *action {},
     }
 }
 
-/// `text` cut to at most `max` characters, with an ellipsis when it was longer.
-fn shorten(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
+/// The longest scheme the log shows.
+const LOGGED_SCHEME_CHARS: usize = 16;
+
+/// Logs a request. Links come from outside (a browser, another program) and may hold a password
+/// (`ssh://user:password@host`): the log gets how many there were and what kind the first one is.
+pub(crate) fn log_request(request: &Request) {
+    match request {
+        Request::Activate => tracing::info!("a later start asked for the window"),
+        Request::Open(links) => tracing::info!(
+            count = links.len(),
+            scheme = links
+                .first()
+                .map(|link| scheme(&link.to_string()))
+                .unwrap_or_default(),
+            "links for the connect dialog"
+        ),
+        Request::Action(action) => match *action {},
+    }
+}
+
+/// What kind of link `link` is; empty when it does not begin as one.
+fn scheme(link: &str) -> String {
+    match link.split_once(':') {
+        Some((scheme, _))
+            if scheme.len() <= LOGGED_SCHEME_CHARS
+                && scheme.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            scheme.to_owned()
+        }
+        _ => String::new(),
     }
 }
 
@@ -458,32 +639,38 @@ pub fn startup_remove_message(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_platform::instance::UntrustedLink;
-
     use super::*;
 
     #[test]
     fn activation_raises_the_window() {
-        assert_eq!(respond(&Request::Activate), Response { raise: true });
-    }
-
-    #[test]
-    fn links_do_nothing_yet() {
-        let link = UntrustedLink::new("ssh://example.test").unwrap();
         assert_eq!(
-            respond(&Request::Open(vec![link])),
-            Response { raise: false }
+            respond(&Request::Activate),
+            Response {
+                raise: true,
+                links: Vec::new()
+            }
         );
     }
 
+    /// The links come out as they went in, and nothing in the answer could connect.
     #[test]
-    fn long_links_are_cut_for_the_log() {
-        assert_eq!(shorten("ssh://a", 80), "ssh://a");
-        let long = format!("ssh://{}", "a".repeat(200));
-        let short = shorten(&long, 80);
-        assert_eq!(short.chars().count(), 81);
-        assert!(short.ends_with('…'));
-        assert_eq!(shorten("ğüşıöç", 3), "ğüş…");
+    fn links_go_to_the_dialog_and_nowhere_else() {
+        let links = vec![UntrustedLink::new("ssh://example.test").unwrap()];
+        let Response {
+            raise,
+            links: shown,
+        } = respond(&Request::Open(links.clone()));
+        assert!(raise);
+        assert_eq!(shown, links);
+    }
+
+    /// What the log gets is never more than `ssh`, whatever else a link holds.
+    #[test]
+    fn nothing_of_a_link_but_its_kind_is_logged() {
+        assert_eq!(scheme("ssh://user:secret@host.example"), "ssh");
+        assert_eq!(scheme("user@secret:22"), "");
+        assert_eq!(scheme("secret"), "");
+        assert_eq!(scheme(&format!("{}:x", "a".repeat(200))), "");
     }
 
     #[test]

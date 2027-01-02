@@ -9,10 +9,11 @@ use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
 use asya_connect_sources::{ItemPath, Source};
 use tokio::sync::mpsc;
 
+use super::rights::{read_only, unreadable};
 use super::*;
 use crate::view::snapshot::Availability;
 
-/// Long enough for inotify and a refresh on a busy machine; the tests wait for events, never
+/// Long enough for a notice of the system and a refresh on a busy machine; the tests wait for events, never
 /// for this long when things work.
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -40,7 +41,7 @@ impl Harness {
                 root: root.to_path_buf(),
                 default,
             }],
-            Some(Kept::new(state.path().join(KEPT_FILE_NAME))),
+            Some(Kept::new(state.path().to_owned())),
             sink,
         );
         Self {
@@ -521,8 +522,6 @@ async fn a_failed_undo_keeps_the_item_until_it_can_be_done() {
 /// is brought back at closing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_never_makes_an_undo_asked_for_final() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("src");
     std::fs::create_dir(&root).unwrap();
@@ -536,7 +535,7 @@ async fn closing_never_makes_an_undo_asked_for_final() {
     let Outcome::Deleted { ticket, .. } = harness.outcome().await else {
         panic!("deleted");
     };
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = read_only(&root);
     assert!(harness.client().send(0, Request::Refresh));
     harness
         .snapshot_where(|s| s.availability == Availability::ReadOnly)
@@ -557,7 +556,7 @@ async fn closing_never_makes_an_undo_asked_for_final() {
     assert_eq!(hidden_entries(&root).len(), 1);
 
     // Writable again: the next start brings it back and forgets it.
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(denied);
     let mut harness = Harness::start_keeping(&root, false, state);
     harness.snapshot_where(|s| names(s) == ["web-01"]).await;
     let state = harness.shutdown_keeping().await;
@@ -574,7 +573,8 @@ async fn a_folder_is_deleted_only_as_it_was_shown() {
     let mut other = Source::open(&root);
     let folder = other
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     add_connection(&root, folder.as_str(), "web-01");
     let mut harness = Harness::start(&root, false);
     let shown = harness.snapshot_where(|s| s.connections.len() == 1).await;
@@ -624,7 +624,8 @@ async fn a_folder_with_unshown_files_is_not_deleted() {
     let mut other = Source::open(&root);
     let folder = other
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     std::fs::write(root.join(folder.as_str()).join("README"), "notes").unwrap();
     let mut harness = Harness::start(&root, false);
     let shown = harness.snapshot_where(|s| s.folders.len() == 1).await;
@@ -643,8 +644,8 @@ async fn a_folder_with_unshown_files_is_not_deleted() {
     };
     assert_eq!(
         message,
-        "\u{2068}Web\u{2069} was not deleted: it holds 1 file Asya Connect does not show. Remove \
-         them in a file manager first."
+        "\u{2068}Web\u{2069} was not deleted: it holds 1 file Asya Connect does not show or cannot \
+         read. Look at it in a file manager first."
     );
     harness.shutdown().await;
 }
@@ -682,35 +683,35 @@ async fn a_second_delete_of_the_same_item_deletes_nothing() {
 }
 
 #[test]
-fn the_polling_fallback_sticks_and_inotify_is_tried_again_rarely() {
+fn the_polling_fallback_sticks_and_the_system_is_asked_again_rarely() {
     let start = Instant::now();
     let (first, warn) = Fallback::failed(None, start);
     assert!(warn, "the first failure is worth a warning");
-    assert_eq!(first.retry_after, INOTIFY_RETRY);
+    assert_eq!(first.retry_after, WATCH_RETRY);
     let poll = WatchMethod::Poll(POLL_INTERVAL);
     assert_eq!(
-        Fallback::method(Some(first), WatchMethod::Inotify, start),
+        Fallback::method(Some(first), WatchMethod::System, start),
         poll
     );
     assert_eq!(
         Fallback::method(
             Some(first),
-            WatchMethod::Inotify,
-            start + INOTIFY_RETRY - Duration::from_secs(1)
+            WatchMethod::System,
+            start + WATCH_RETRY - Duration::from_secs(1)
         ),
         poll,
         "polled until the retry"
     );
     assert_eq!(
-        Fallback::method(Some(first), WatchMethod::Inotify, start + INOTIFY_RETRY),
-        WatchMethod::Inotify,
-        "inotify is tried again"
+        Fallback::method(Some(first), WatchMethod::System, start + WATCH_RETRY),
+        WatchMethod::System,
+        "the system is asked again"
     );
     // A file system that is polled anyway stays polled.
     assert_eq!(Fallback::method(Some(first), poll, start), poll);
     assert_eq!(
-        Fallback::method(None, WatchMethod::Inotify, start),
-        WatchMethod::Inotify
+        Fallback::method(None, WatchMethod::System, start),
+        WatchMethod::System
     );
 
     // Failing again doubles the wait, up to the longest, without another warning.
@@ -721,15 +722,13 @@ fn the_polling_fallback_sticks_and_inotify_is_tried_again_rarely() {
         assert!(next.retry_after >= fallback.retry_after);
         fallback = next;
     }
-    assert_eq!(fallback.retry_after, INOTIFY_RETRY_MAX);
+    assert_eq!(fallback.retry_after, WATCH_RETRY_MAX);
 }
 
 /// A deleted item that cannot be removed for good now (the folder became read-only) stays
 /// hidden in its folder, for a later sweep; nothing else changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finish_that_fails_leaves_the_item_hidden() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("src");
     std::fs::create_dir(&root).unwrap();
@@ -744,7 +743,7 @@ async fn a_finish_that_fails_leaves_the_item_hidden() {
     let Outcome::Deleted { ticket, .. } = harness.outcome().await else {
         panic!("deleted");
     };
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = read_only(&root);
     assert!(harness.client().send(0, Request::Finish(ticket.number)));
     assert!(harness.client().send(0, Request::Refresh));
     let snapshot = harness
@@ -752,7 +751,7 @@ async fn a_finish_that_fails_leaves_the_item_hidden() {
         .await;
     assert_eq!(snapshot.connections.len(), 1);
     harness.shutdown().await;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(denied);
     assert_eq!(hidden_entries(&root).len(), 1, "kept hidden for the sweep");
 }
 
@@ -774,8 +773,6 @@ fn activations_in_a_row_read_a_source_once() {
 /// it meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undo_asked_for_survives_a_crash() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("src");
     std::fs::create_dir(&root).unwrap();
@@ -788,7 +785,7 @@ async fn an_undo_asked_for_survives_a_crash() {
     let Outcome::Deleted { ticket, .. } = harness.outcome().await else {
         panic!("deleted");
     };
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = read_only(&root);
     assert!(harness.client().send(0, Request::Refresh));
     harness
         .snapshot_where(|s| s.availability == Availability::ReadOnly)
@@ -805,7 +802,7 @@ async fn an_undo_asked_for_survives_a_crash() {
     );
     assert_eq!(hidden_entries(&root).len(), 1);
 
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(denied);
     let mut harness = Harness::start_keeping(&root, false, state);
     harness.snapshot_where(|s| names(s) == ["web-01"]).await;
     let state = harness.shutdown_keeping().await;
@@ -847,7 +844,8 @@ async fn a_folder_deleted_after_an_item_in_it_comes_back_with_it() {
     let mut other = Source::open(&root);
     let folder = other
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     add_connection(&root, folder.as_str(), "web-01");
     add_connection(&root, folder.as_str(), "web-02");
     let mut harness = Harness::start(&root, false);
@@ -902,7 +900,8 @@ async fn an_items_undo_brings_back_the_folder_deleted_after_it() {
     let mut other = Source::open(&root);
     let folder = other
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     add_connection(&root, folder.as_str(), "web-01");
     let mut harness = Harness::start(&root, false);
     let shown = harness.snapshot_where(|s| s.connections.len() == 1).await;
@@ -947,7 +946,8 @@ async fn an_undo_finds_its_item_after_its_folder_was_renamed() {
     let mut other = Source::open(&root);
     let folder = other
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     add_connection(&root, folder.as_str(), "web-01");
     let mut harness = Harness::start(&root, false);
     let shown = harness.snapshot_where(|s| s.connections.len() == 1).await;
@@ -972,8 +972,6 @@ async fn an_undo_finds_its_item_after_its_folder_was_renamed() {
 /// file is not rewritten when an Undo is asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_file_of_kept_undos_stops_the_sweep() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("src");
     std::fs::create_dir(&root).unwrap();
@@ -985,7 +983,7 @@ async fn an_unreadable_file_of_kept_undos_stops_the_sweep() {
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join(KEPT_FILE_NAME);
     std::fs::write(&file, "kept\n").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = unreadable(&file);
     add_connection(&root, "", "web-02");
 
     let mut harness = Harness::start_keeping(&root, false, state);
@@ -1000,7 +998,7 @@ async fn an_unreadable_file_of_kept_undos_stops_the_sweep() {
     assert!(matches!(harness.outcome().await, Outcome::Restored { .. }));
     let state = harness.shutdown_keeping().await;
     assert_eq!(hidden_entries(&root), [leftover], "not swept");
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(denied);
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "kept\n",
@@ -1059,15 +1057,14 @@ async fn an_item_made_again_identically_is_deleted_again() {
 /// start brings back the folder, then the item in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_and_an_item_in_it_both_waiting_come_back_at_the_next_start() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("src");
     std::fs::create_dir(&root).unwrap();
     let mut other = Source::open(&root);
     let folder = other
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     add_connection(&root, folder.as_str(), "web-01");
     let mut harness = Harness::start(&root, false);
     let shown = harness.snapshot_where(|s| s.connections.len() == 1).await;
@@ -1091,7 +1088,7 @@ async fn a_folder_and_an_item_in_it_both_waiting_come_back_at_the_next_start() {
     let Outcome::Deleted { ticket: second, .. } = harness.outcome().await else {
         panic!("the folder is deleted");
     };
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let denied = read_only(&root);
     assert!(harness.client().send(0, Request::Refresh));
     harness
         .snapshot_where(|s| s.availability == Availability::ReadOnly)
@@ -1105,7 +1102,7 @@ async fn a_folder_and_an_item_in_it_both_waiting_come_back_at_the_next_start() {
     }
     let state = harness.shutdown_keeping().await;
 
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(denied);
     let mut harness = Harness::start_keeping(&root, false, state);
     harness
         .snapshot_where(|s| names(s) == ["Web/", "web-01"])
@@ -1114,4 +1111,58 @@ async fn a_folder_and_an_item_in_it_both_waiting_come_back_at_the_next_start() {
     assert!(hidden_entries(&root).is_empty());
     assert!(hidden_entries(&root.join(folder.as_str())).is_empty());
     assert!(!state.path().join(KEPT_FILE_NAME).exists());
+}
+
+/// A server that stopped answering may have done it: the message does not say that it was not done,
+/// and one that was refused does.
+#[test]
+fn what_nobody_knows_is_not_called_undone() {
+    let lost = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let text = not_done("web-01", "renamed", &WriteError::NotKnown(lost()));
+    assert!(text.starts_with("It is not known whether \u{2068}web-01\u{2069} was renamed:"));
+    assert!(!text.contains("not renamed"), "{text}");
+    let text = not_done("web-01", "renamed", &WriteError::TwoNames(lost()));
+    assert!(text.contains("may be there twice"), "{text}");
+    let text = not_done("web-01", "renamed", &WriteError::NotFound);
+    assert!(
+        text.starts_with("\u{2068}web-01\u{2069} was not renamed."),
+        "{text}"
+    );
+}
+
+/// A folder whose settings another program holds is not renamed over them, and the message does not
+/// speak of a mistake in the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_that_cannot_be_read_now_is_not_renamed() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().to_path_buf();
+    let folder = Source::open(&root)
+        .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
+        .unwrap()
+        .path;
+    let file = root.join(folder.as_str()).join("folder.toml");
+    let before = std::fs::read(&file).unwrap();
+    let denied = unreadable(&file);
+    let mut harness = Harness::start(&root, false);
+    let shown = harness.snapshot_where(|s| s.folders.len() == 1).await;
+    harness.client().send(
+        0,
+        Request::Rename(RenameRequest {
+            source: 0,
+            path: folder.clone(),
+            name: Name::new("Frontend").unwrap(),
+            old_name: shown.folders[0].name.clone(),
+            target: RenameTarget::Folder {
+                folder: None,
+                revision: None,
+            },
+        }),
+    );
+    let Outcome::Failed { message } = harness.outcome().await else {
+        panic!("not renamed");
+    };
+    assert!(message.contains("cannot be read now"), "{message}");
+    harness.shutdown().await;
+    drop(denied);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
 }

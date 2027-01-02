@@ -1,19 +1,52 @@
 //! The plain C++ side (`cpp/qtglue.cpp`): what the window needs from Qt that cxx-qt-lib does
-//! not wrap. The one use of Qt's private API is behind it, in `cpp/qtprivate.cpp`.
+//! not wrap, and what Qt tells us that QML cannot. What a system does in its own way is in
+//! `cpp/platform_{linux,windows,macos}.cpp`; the one use of Qt's private API is behind it, in
+//! `cpp/qtprivate*.cpp`.
 
 /// The C++ functions. cxx declares them `pub` inside this crate-private module, which the
 /// `unreachable_pub` lint flags; they are reachable from this crate only.
 #[allow(unreachable_pub)]
 #[cxx::bridge(namespace = "asyaconnect")]
 pub(crate) mod ffi {
+    /// The look as Qt knows it from the system.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SystemLook {
+        /// Whether the system says light or dark at all.
+        pub known: bool,
+        /// Whether it says dark.
+        pub dark: bool,
+        /// Whether the user asked for more contrast, a contrast theme of Windows included.
+        pub high_contrast: bool,
+    }
+
+    // Called by Qt on its thread. What they do is in `bridge/native.rs`.
+    extern "Rust" {
+        /// The system changed its look (Windows, macOS).
+        fn look_changed(look: SystemLook);
+
+        /// A message to the main window of the kind that says whether the screen is locked
+        /// (Windows).
+        fn window_message(number: u32, parameter: usize);
+
+        /// Qt made the main window's native window, at first or anew (Windows).
+        fn native_window_made(id: isize);
+
+        /// The system wants a link opened (macOS). Untrusted.
+        fn link_opened(link: &str);
+
+        /// The event loop is ending. On Windows, when the user signs out, this is the last thing
+        /// that is sure to run.
+        fn quitting();
+    }
+
     unsafe extern "C++" {
         include!("asya-connect/cpp/qtglue.h");
         /// Qt's QML engine that owns the window.
         #[namespace = ""]
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
 
-        /// Chooses the platform pieces (no desktop theme, text-input-v3, an alpha channel for
-        /// the rounded window) and removes the launcher's activation token and startup ID
+        /// Chooses the platform pieces. On Linux: no desktop theme, text-input-v3, an alpha channel
+        /// for the rounded window; and it removes the launcher's activation token and startup ID
         /// from the environment. Before the application object exists, with one thread, after
         /// the tokens were read.
         fn prepare_platform();
@@ -21,6 +54,20 @@ pub(crate) mod ffi {
         /// Sets the application ID and the name people see. After the application object
         /// exists, before any window.
         fn set_identity(app_id: &str, display_name: &str);
+
+        /// From now on Qt tells of links and of the end of the event loop. Once, after the
+        /// application object exists.
+        fn watch_application();
+
+        /// From now on [`look_changed`] is called at every change, and once now. Once, after the
+        /// application object exists. On Linux it does nothing: Qt is told there not to look at the
+        /// desktop.
+        fn follow_look();
+
+        /// The main window as the desktop's dialogs take it: `x11:<hex>`, `wayland:<handle>`,
+        /// `windows:<number>` or `macos:main`; empty when it has no such name (yet). On the Qt
+        /// thread.
+        fn main_window_id() -> String;
 
         /// Registers the bundled fonts; returns an empty string or what failed.
         fn load_fonts() -> String;
@@ -42,8 +89,9 @@ pub(crate) mod ffi {
         /// so the window manager can give it the focus.
         fn show_main_window(width: i32, height: i32, startup_id: &str);
 
-        /// Brings the main window to the front with the launcher's activation token (Wayland)
-        /// or startup ID (X11), and ends the startup notification with `startup_remove`. Empty
+        /// Brings the main window to the front, out of the taskbar too, with the launcher's
+        /// activation token (Wayland) or startup ID (X11), and ends the startup notification with
+        /// `startup_remove`. Empty
         /// strings when there is none. Returns why the token could not be used, or an empty
         /// string. On the Qt thread.
         fn activate_main_window(
@@ -55,7 +103,7 @@ pub(crate) mod ffi {
         /// Closes the main window the way its Close button does. On the Qt thread.
         fn close_main_window();
 
-        /// Whether the Qt running now is the minor version `cpp/qtprivate.cpp` was written
+        /// Whether the Qt running now is the minor version `cpp/qtprivate*.cpp` were written
         /// and built for (its private API is not stable across minor versions).
         fn qt_private_api_matches() -> bool;
 
@@ -68,11 +116,13 @@ pub(crate) mod ffi {
     }
 }
 
+use super::native::{link_opened, look_changed, native_window_made, quitting, window_message};
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn the_private_qt_api_is_the_running_qts() {
-        // The build pins Qt's minor version (build.rs, cpp/qtprivate.cpp) and the dynamic
+        // The build pins Qt's minor version (build.rs, cpp/qtprivate*.cpp) and the dynamic
         // linker refuses another one's private symbols; this checks the Qt actually loaded.
         assert!(super::ffi::qt_private_api_matches());
     }

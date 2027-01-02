@@ -45,6 +45,8 @@ pub enum Kind {
     Deleted(Vec<String>),
     /// Undo could not bring these back yet; their names.
     UndoFailed(Vec<String>),
+    /// It is not known whether this was deleted; its name.
+    DeleteNotKnown(String),
 }
 
 /// One message.
@@ -125,8 +127,10 @@ impl Messages {
         {
             if carry {
                 let mut carried = old.carried;
-                if let Kind::Deleted(names) | Kind::UndoFailed(names) = old.kind {
-                    carried.extend(names);
+                match old.kind {
+                    Kind::Deleted(names) | Kind::UndoFailed(names) => carried.extend(names),
+                    Kind::DeleteNotKnown(name) => carried.push(name),
+                    Kind::Other => {}
                 }
                 let mut undo = old.undo;
                 undo.append(&mut message.undo);
@@ -187,6 +191,18 @@ impl Messages {
             undo: vec![ticket],
             failure: true,
             kind: Kind::UndoFailed(names),
+            carried: Vec::new(),
+        })
+    }
+
+    /// The disk stopped answering while an item was being deleted: `text` says that nobody knows
+    /// whether it was, and Undo is offered in case it was.
+    pub fn delete_not_known(&mut self, name: &str, text: String, ticket: Ticket) -> Effects {
+        self.show(Message {
+            text,
+            undo: vec![ticket],
+            failure: true,
+            kind: Kind::DeleteNotKnown(name.to_owned()),
             carried: Vec::new(),
         })
     }
@@ -287,6 +303,20 @@ mod tests {
 
     fn ticket(number: u64) -> Ticket {
         Ticket { source: 0, number }
+    }
+
+    /// Undo stays offered for as long as the message is there, and goes on to the next one.
+    #[test]
+    fn a_delete_nobody_knows_the_end_of_keeps_its_undo() {
+        let mut messages = Messages::new();
+        let effects = messages.delete_not_known("web-02", "Nobody knows.".to_owned(), ticket(1));
+        assert_eq!(effects, Effects::default());
+        assert_eq!(messages.shown().unwrap().text, "Nobody knows.");
+        let effects = messages.deleted("web-03", ticket(2));
+        assert!(effects.finish.is_empty());
+        let shown = messages.shown().unwrap();
+        assert_eq!(shown.carried, ["web-02"]);
+        assert_eq!(messages.take_undo(), [ticket(2), ticket(1)]);
     }
 
     #[test]

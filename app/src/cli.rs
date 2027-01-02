@@ -1,15 +1,21 @@
 //! The command line.
 //!
 //! ```text
-//! asya-connect [--color-scheme light|dark]
+//! asya-connect [--color-scheme light|dark] [--] [LINK...]
 //! asya-connect --help | --version
 //! ```
+//!
+//! A link (`ssh://…`) comes from a browser or another program, through the desktop: it is untrusted. It
+//! opens the connect dialog filled in and never connects by itself. What the desktop starts us with has
+//! `--` before the links, so that no link can be taken for an option.
 //!
 //! Qt's own command-line options (`-platform`, `-style`…) are not accepted: the window looks
 //! the same everywhere, and the platform is chosen by Qt from the session (`QT_QPA_PLATFORM`
 //! still works for testing).
 
 use std::ffi::OsString;
+
+use asya_connect_platform::instance::{MAX_URIS, UntrustedLink};
 
 use crate::view::appearance::Theme;
 
@@ -29,6 +35,8 @@ pub enum Command {
 pub struct Options {
     /// Draw with this scheme instead of following the desktop.
     pub color_scheme: Option<Theme>,
+    /// What to open in the connect dialog.
+    pub links: Vec<UntrustedLink>,
 }
 
 /// A command line that cannot be run.
@@ -53,15 +61,26 @@ pub enum CliError {
     /// The same option twice.
     #[error("{0} is given more than once")]
     Repeated(&'static str),
-    /// An argument that is not UTF-8 text (shown with the bytes that are not replaced).
-    #[error("{0:?} is not UTF-8 text")]
-    NotUnicode(String),
+    /// An argument that is no link. It is not repeated: what was meant as one may hold a password, and
+    /// this goes to the desktop's log when a browser started us.
+    #[error(
+        "an argument is not a link: one starts with a name and a colon, as ssh://, and has no spaces"
+    )]
+    NotALink,
+    /// More links than a running Asya Connect takes at once.
+    #[error("at most {MAX_URIS} links can be opened at once")]
+    TooManyLinks,
+    /// An argument that is not UTF-8 text; not repeated either.
+    #[error("an argument is not UTF-8 text")]
+    NotUnicode,
 }
 
 /// The usage text for `--help` and after an error.
 pub const USAGE: &str = "\
-Usage: asya-connect [--color-scheme light|dark]
+Usage: asya-connect [--color-scheme light|dark] [--] [LINK...]
        asya-connect --help | --version
+
+A link (ssh://, rdp://, vnc://) fills in the connect dialog. Nothing connects by itself.
 
 Options:
   --color-scheme light|dark  Draw light or dark instead of following the desktop
@@ -76,20 +95,26 @@ const COLOR_SCHEME: &str = "--color-scheme";
 /// # Errors
 ///
 /// [`CliError`] for an argument that is not UTF-8, an unknown option, a missing or wrong
-/// value, or a repeated option.
+/// value, a repeated option, something that is no link, or too many links.
 pub fn parse<I, S>(args: I) -> Result<Command, CliError>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
     let mut options = Options::default();
-    let mut args = args.into_iter().map(|arg| {
-        arg.into()
-            .into_string()
-            .map_err(|arg| CliError::NotUnicode(arg.to_string_lossy().into_owned()))
-    });
+    let mut args = args
+        .into_iter()
+        .map(|arg| arg.into().into_string().map_err(|_| CliError::NotUnicode));
+    let mut only_links = false;
     while let Some(arg) = args.next() {
         let arg = arg?;
+        if only_links || !arg.starts_with('-') {
+            options.links.push(link(&arg)?);
+            if options.links.len() > MAX_URIS {
+                return Err(CliError::TooManyLinks);
+            }
+            continue;
+        }
         let (name, inline) = match arg.split_once('=') {
             Some((name, value)) if name.starts_with("--") => {
                 (name.to_owned(), Some(value.to_owned()))
@@ -119,19 +144,40 @@ where
                     }
                 });
             }
+            "--" if inline.is_none() => only_links = true,
             _ => return Err(CliError::UnknownOption(arg)),
         }
     }
     Ok(Command::Run(options))
 }
 
+/// `arg` as a link: text with a scheme (RFC 3986). Which schemes Asya Connect knows is the connect
+/// dialog's to say.
+fn link(arg: &str) -> Result<UntrustedLink, CliError> {
+    let scheme = arg.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    });
+    match UntrustedLink::new(arg) {
+        Ok(link) if scheme => Ok(link),
+        _ => Err(CliError::NotALink),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg_attr(unix, path = "unix.rs")]
+    #[cfg_attr(windows, path = "windows.rs")]
+    mod sys;
+
     fn run(scheme: Option<Theme>) -> Result<Command, CliError> {
         Ok(Command::Run(Options {
             color_scheme: scheme,
+            links: Vec::new(),
         }))
     }
 
@@ -183,10 +229,54 @@ mod tests {
             parse(["-platform", "xcb"]),
             Err(CliError::UnknownOption("-platform".to_owned()))
         );
+    }
+
+    fn links(text: &[&str]) -> Vec<UntrustedLink> {
+        text.iter()
+            .map(|link| UntrustedLink::new(*link).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn links_are_taken_with_and_without_the_mark_before_them() {
+        let two = ["ssh://host.example", "rdp://192.0.2.7:3390"];
+        let Ok(Command::Run(options)) = parse(two) else {
+            panic!("two links");
+        };
+        assert_eq!(options.links, links(&two));
+        let Ok(Command::Run(options)) = parse(["--color-scheme=dark", "--", two[0]]) else {
+            panic!("a link after the mark");
+        };
+        assert_eq!(options.color_scheme, Some(Theme::Dark));
+        assert_eq!(options.links, links(&two[..1]));
+    }
+
+    /// What a page puts into a link must not become an option of ours.
+    #[test]
+    fn nothing_after_the_mark_is_an_option() {
+        for arg in ["--version", "--color-scheme=dark", "-platform", "--"] {
+            assert_eq!(parse(["--", arg]), Err(CliError::NotALink), "{arg}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_link_is_refused() {
+        for arg in [
+            "host",
+            "",
+            "://host",
+            "1ssh://host",
+            "ssh://a b",
+            "ssh://host\n",
+            "ssh://h\u{f6}st",
+        ] {
+            assert_eq!(parse(["--", arg]), Err(CliError::NotALink), "{arg:?}");
+        }
         assert_eq!(
-            parse(["ssh://host"]),
-            Err(CliError::UnknownOption("ssh://host".to_owned()))
+            parse(vec!["ssh://host"; MAX_URIS + 1]),
+            Err(CliError::TooManyLinks)
         );
+        assert!(parse(vec!["ssh://host"; MAX_URIS]).is_ok());
     }
 
     #[test]
@@ -204,15 +294,11 @@ mod tests {
 
     #[test]
     fn arguments_that_are_not_utf8_are_refused_not_a_panic() {
-        use std::os::unix::ffi::OsStringExt;
-        let bad = OsString::from_vec(vec![b'-', b'-', 0xff, b'x']);
-        assert_eq!(
-            parse([bad.clone()]),
-            Err(CliError::NotUnicode("--\u{fffd}x".to_owned()))
-        );
+        let bad = sys::bad_option();
+        assert_eq!(parse([bad.clone()]), Err(CliError::NotUnicode));
         assert_eq!(
             parse([OsString::from("--color-scheme"), bad]),
-            Err(CliError::NotUnicode("--\u{fffd}x".to_owned()))
+            Err(CliError::NotUnicode)
         );
     }
 }

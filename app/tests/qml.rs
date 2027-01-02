@@ -15,7 +15,7 @@ use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use asya_connect::library::{KEPT_FILE_NAME, Kept, Library, Sink, SourceConfig};
+use asya_connect::library::{Kept, Library, Sink, SourceConfig};
 use asya_connect::view::appearance::Theme;
 use asya_connect::view::snapshot::{Availability, SourceSnapshot};
 use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
@@ -139,7 +139,7 @@ pub extern "C" fn asya_connect_test_sources_reset() -> bool {
         let tree = tree.clone();
         Arc::new(move |event| tree.queue(move |tree| tree.handle_event(event)).is_ok())
     };
-    let kept = Kept::new(dir.path().join(KEPT_FILE_NAME));
+    let kept = Kept::new(dir.path().to_owned());
     let library = Library::start(runtime.handle(), configs, Some(kept), sink);
     let client = library.client();
     if tree.queue(move |tree| tree.attach(client)).is_err() {

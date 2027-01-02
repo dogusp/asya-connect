@@ -1,66 +1,54 @@
 //! The process's own protection, set first thing in `main`: before anything secret is read
-//! and before any thread exists, so nothing that runs later can undo or race it.
+//! and before any thread exists, so nothing that runs later can undo or race it. The main process
+//! holds the opened vault, so other programs of the same user must not reach into it (ARCHITECTURE
+//! section 2.1).
+//!
+//! | | What [`harden`] does |
+//! | --- | --- |
+//! | Linux (`process/linux.rs`) | not dumpable, no core dumps |
+//! | Windows (`process/windows.rs`) | libraries from safe folders only, an access list of its own, no crash reports |
+//! | macOS (`process/macos.rs`) | no debugger, no core dumps; the rest is the package's signature |
+//!
+//! Administrators are not kept out on any system.
 
-use rustix::process::{
-    DumpableBehavior, Resource, Rlimit, getrlimit, set_dumpable_behavior, setrlimit,
-};
+use std::io;
 
-/// Why the process could not protect itself.
+#[cfg_attr(target_os = "linux", path = "process/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "process/macos.rs")]
+#[cfg_attr(windows, path = "process/windows.rs")]
+mod sys;
+
+/// Why the process could not protect itself. Asya Connect then does not start.
 #[derive(Debug, thiserror::Error)]
-pub enum HardenError {
-    /// `prctl(PR_SET_DUMPABLE, 0)` failed.
-    #[error("Asya Connect could not stop other programs from reading its memory: {0}")]
-    NotDumpable(#[source] rustix::io::Errno),
-    /// `setrlimit(RLIMIT_CORE, 0)` failed.
-    #[error("Asya Connect could not turn its core dumps off: {0}")]
-    NoCoreDumps(#[source] rustix::io::Errno),
+#[error("Asya Connect could not {step}: {source}")]
+pub struct HardenError {
+    /// What failed, as the rest of a sentence.
+    step: &'static str,
+    source: io::Error,
 }
 
-/// Keeps the main process's memory, which holds the opened vault, to itself:
-///
-/// - not dumpable: other processes of the same user cannot attach to it with `ptrace` or read
-///   `/proc/<pid>/mem`, and `/proc/<pid>` belongs to root (ARCHITECTURE section 2). Set before
-///   any thread starts, because an attach made while the process was still dumpable survives
-///   the change;
-/// - no core dumps (`RLIMIT_CORE` 0, soft and hard): a crash writes no copy of the memory to
-///   disk, and the limit cannot be raised again.
-///
-/// Neither is ever turned back on.
-///
-/// # Errors
-///
-/// [`HardenError`] when the kernel refuses either; Asya Connect then does not start.
-pub fn harden() -> Result<(), HardenError> {
-    set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(HardenError::NotDumpable)?;
-    setrlimit(
-        Resource::Core,
-        Rlimit {
-            current: Some(0),
-            maximum: Some(0),
-        },
-    )
-    .map_err(HardenError::NoCoreDumps)
+/// For `map_err`: what was being done.
+fn step(step: &'static str) -> impl Fn(io::Error) -> HardenError {
+    move |source| HardenError { step, source }
 }
 
-/// Raises the soft limit of open files to the hard limit, as far as the kernel allows: every
-/// watched source holds directory descriptors, and the default soft limit (1024 on most
-/// distributions) is a number from the days of `select`, which Asya Connect does not use. Returns
-/// the limit now in force.
-///
-/// # Errors
-///
-/// The kernel's error when it refuses; the old limit then stays.
-pub fn raise_open_files_limit() -> rustix::io::Result<Option<u64>> {
-    let limit = getrlimit(Resource::Nofile);
-    if limit.current == limit.maximum {
-        return Ok(limit.current);
+/// A protection that is missing and that Asya Connect starts without, in words for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing(String);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    setrlimit(
-        Resource::Nofile,
-        Rlimit {
-            current: limit.maximum,
-            maximum: limit.maximum,
-        },
-    )?;
-    Ok(limit.maximum)
+}
+
+/// Keeps the main process's memory, which holds the opened vault, to itself, as the system's file
+/// beside this one says. Nothing of it is ever taken back. Returns what is missing all the same, to
+/// be logged once there is a log.
+///
+/// # Errors
+///
+/// [`HardenError`] when the system refuses; Asya Connect then does not start.
+pub fn harden() -> Result<Vec<Missing>, HardenError> {
+    sys::harden()
 }

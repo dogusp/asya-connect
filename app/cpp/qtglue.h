@@ -19,6 +19,16 @@ void prepare_platform();
 // X11 WM_CLASS class, the .desktop file name) and the name people and screen readers see.
 void set_identity(rust::Str app_id, rust::Str display_name);
 
+// From now on Qt tells of links (macOS), of messages about the lock of the screen (Windows) and of
+// the end of the event loop (src/bridge/native.rs). Once, after QGuiApplication exists.
+void watch_application();
+
+// From now on the system's look is told at every change, and once now (Windows, macOS).
+void follow_look();
+
+// The main window as the desktop's dialogs take it, or an empty string.
+rust::String main_window_id();
+
 // Registers every bundled font from the Qt resources and makes Ubuntu Sans the default.
 // Returns an empty string, or what failed in words.
 rust::String load_fonts();
@@ -45,7 +55,7 @@ rust::String activate_main_window(rust::Str activation_token, rust::Str startup_
 // Closes the main window as its Close button does.
 void close_main_window();
 
-// Whether the running Qt is the minor version cpp/qtprivate.cpp was built for.
+// Whether the running Qt is the minor version cpp/qtprivate*.cpp were built for.
 bool qt_private_api_matches();
 
 // Makes screen readers get the connection tree's levels (cpp/qtprivate.cpp). Once, after the

@@ -1,16 +1,22 @@
 //! The program on the desktop (`asya_connect::desktop`) against a private session bus: settling
 //! which start is Asya Connect, delivering later starts' requests and the desktop's theme to the
-//! window, and giving the name up when the window closes or goes away.
+//! window, and giving the name up when the window closes or goes away. Linux; on the other systems
+//! `tests/desktop_apart.rs`.
+
+#![cfg(target_os = "linux")]
 
 mod common;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use asya_connect::desktop::{self, Start, StartOptions};
+use asya_connect::desktop::{self, NoWindow, Place, Start, StartOptions};
 use asya_connect_platform::BusAddress;
 use asya_connect_platform::appearance::Theme;
 use asya_connect_platform::instance::{ActivationRequest, ClaimOptions, PlatformData, Request};
+use common::window::follow;
 use common::{PrivateBus, TestResult};
 use tokio::sync::mpsc;
 use zbus::object_server::SignalEmitter;
@@ -21,9 +27,17 @@ const PROMPTLY: Duration = Duration::from_secs(10);
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// Without the worker's program, and so without the portal helper, which most of this is not about.
 fn options(bus: &PrivateBus) -> StartOptions {
+    options_with(
+        bus,
+        Path::new("/nonexistent/asya-connect-worker").to_owned(),
+    )
+}
+
+fn options_with(bus: &PrivateBus, worker: PathBuf) -> StartOptions {
     StartOptions {
-        bus: BusAddress::Address(bus.address().to_owned()),
+        place: Place::on_bus(BusAddress::Address(bus.address().to_owned()), Some(worker)),
         appearance_timeout: PROMPTLY,
         claim: ClaimOptions::default(),
     }
@@ -46,22 +60,21 @@ async fn run(bus: &PrivateBus) -> AnyResult<desktop::Desktop> {
     }
 }
 
-/// Follows the desktop with sinks that report into channels, as the window's would.
-fn follow(
-    desktop: desktop::Desktop,
-) -> (
-    desktop::Following,
-    mpsc::UnboundedReceiver<Theme>,
-    mpsc::UnboundedReceiver<ActivationRequest>,
-) {
-    let (themes, theme_rx) = mpsc::unbounded_channel();
-    let (requests, request_rx) = mpsc::unbounded_channel();
-    let following = desktop.follow(
-        &tokio::runtime::Handle::current(),
-        move |theme| themes.send(theme).is_ok(),
-        move |request| requests.send(request).is_ok(),
-    );
-    (following, theme_rx, request_rx)
+/// The worker's program, which the portal helper is: Cargo puts it beside Asya Connect's.
+fn worker() -> AnyResult<PathBuf> {
+    let worker =
+        Path::new(env!("CARGO_BIN_EXE_asya-connect")).with_file_name("asya-connect-worker");
+    if !worker.is_file() {
+        return Err("build the worker first: cargo build -p asya-connect-worker".into());
+    }
+    Ok(worker)
+}
+
+async fn run_with_helper(bus: &PrivateBus) -> AnyResult<desktop::Desktop> {
+    match desktop::start(&activate(None), &options_with(bus, worker()?)).await? {
+        Start::Run(desktop) => Ok(desktop),
+        Start::Forwarded => Err("the start did not become Asya Connect".into()),
+    }
 }
 
 async fn received<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> AnyResult<T> {
@@ -75,7 +88,7 @@ async fn a_later_start_reaches_the_window_with_its_token() -> TestResult {
     let bus = PrivateBus::start()?;
     let first = run(&bus).await?;
     assert!(first.is_instance());
-    let (following, _themes, mut requests) = follow(first);
+    let (following, _looks, mut requests) = follow(first);
 
     let second = desktop::start(&activate(Some("token-1")), &options(&bus)).await?;
     assert!(matches!(second, Start::Forwarded));
@@ -95,7 +108,7 @@ async fn a_later_start_reaches_the_window_with_its_token() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn closing_the_window_hands_the_name_to_the_next_start() -> TestResult {
     let bus = PrivateBus::start()?;
-    let (following, _themes, mut requests) = follow(run(&bus).await?);
+    let (following, _looks, mut requests) = follow(run(&bus).await?);
 
     // The window accepted its close: from now on a start waits and becomes Asya Connect itself.
     following.quitter().quit();
@@ -117,7 +130,7 @@ async fn closing_the_window_hands_the_name_to_the_next_start() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_after_the_window_closed_gives_the_name_up() -> TestResult {
     let bus = PrivateBus::start()?;
-    let (following, _themes, _requests) = follow(run(&bus).await?);
+    let (following, _looks, _requests) = follow(run(&bus).await?);
     tokio::time::timeout(PROMPTLY, following.stop()).await?;
     assert!(run(&bus).await?.is_instance());
     Ok(())
@@ -127,8 +140,9 @@ async fn stopping_after_the_window_closed_gives_the_name_up() -> TestResult {
 async fn a_window_that_is_gone_ends_the_instance() -> TestResult {
     let bus = PrivateBus::start()?;
     let first = run(&bus).await?;
-    // The window's sink refuses: it has gone.
-    let following = first.follow(&tokio::runtime::Handle::current(), |_| true, |_| false);
+    // The window takes nothing: it has gone.
+    let runtime = tokio::runtime::Handle::current();
+    let following = first.follow(&runtime, Arc::new(NoWindow), || None);
     // Handed over, then the instance gives the name up instead of serving a dead window.
     let second = desktop::start(&activate(None), &options(&bus)).await?;
     assert!(matches!(second, Start::Forwarded));
@@ -140,7 +154,7 @@ async fn a_window_that_is_gone_ends_the_instance() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signal_during_the_start_sends_nothing_to_the_running_asya_connect() -> TestResult {
     let bus = PrivateBus::start()?;
-    let (following, _themes, mut requests) = follow(run(&bus).await?);
+    let (following, _looks, mut requests) = follow(run(&bus).await?);
 
     let quit_first =
         desktop::start_unless(&activate(None), &options(&bus), std::future::ready(())).await?;
@@ -163,15 +177,18 @@ async fn a_signal_during_the_start_sends_nothing_to_the_running_asya_connect() -
 async fn without_a_session_bus_asya_connect_runs_alone_with_the_default_look() -> TestResult {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let options = StartOptions {
-        bus: BusAddress::Address(format!("unix:path={}", dir.path().join("none").display())),
+        place: Place::on_bus(
+            BusAddress::Address(format!("unix:path={}", dir.path().join("none").display())),
+            None,
+        ),
         ..StartOptions::default()
     };
     let Start::Run(desktop) = desktop::start(&activate(None), &options).await? else {
         return Err("a start without a bus cannot be forwarded".into());
     };
     assert!(!desktop.is_instance());
-    assert_eq!(desktop.theme, Theme::DEFAULT);
-    let (following, _themes, _requests) = follow(desktop);
+    assert_eq!(desktop.theme(), Theme::DEFAULT);
+    let (following, _looks, _requests) = follow(desktop);
     tokio::time::timeout(PROMPTLY, following.stop()).await?;
     Ok(())
 }
@@ -179,8 +196,8 @@ async fn without_a_session_bus_asya_connect_runs_alone_with_the_default_look() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_portal_the_look_is_the_default() -> TestResult {
     let bus = PrivateBus::start()?;
-    let desktop = run(&bus).await?;
-    assert_eq!(desktop.theme, Theme::DEFAULT);
+    let desktop = run_with_helper(&bus).await?;
+    assert_eq!(desktop.theme(), Theme::DEFAULT);
     Ok(())
 }
 
@@ -249,9 +266,9 @@ async fn fake_portal(bus: &PrivateBus, color_scheme: u32) -> zbus::Result<zbus::
 async fn the_desktops_theme_reaches_the_window_when_it_changes() -> TestResult {
     let bus = PrivateBus::start()?;
     let portal = fake_portal(&bus, 2).await?;
-    let desktop = run(&bus).await?;
-    assert_eq!(desktop.theme, Theme::Light);
-    let (following, mut themes, _requests) = follow(desktop);
+    let desktop = run_with_helper(&bus).await?;
+    assert_eq!(desktop.theme(), Theme::Light);
+    let (following, mut looks, _requests) = follow(desktop);
 
     let settings = portal
         .object_server()
@@ -264,7 +281,7 @@ async fn the_desktops_theme_reaches_the_window_when_it_changes() -> TestResult {
         Variant::from(1_u32),
     )
     .await?;
-    assert_eq!(received(&mut themes).await?, Theme::Dark);
+    assert_eq!(received(&mut looks).await?.theme(), Theme::Dark);
 
     tokio::time::timeout(PROMPTLY, following.stop()).await?;
     Ok(())

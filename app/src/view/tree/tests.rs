@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use asya_connect_model::{ConnectionId, Folder, FolderDefaults, FolderId, Name, Protocol};
-use asya_connect_sources::{FsKind, ItemPath, OfflineReason, Revision};
+use asya_connect_sources::{ItemPath, OfflineReason, Revision, VolumeKind};
 
 use super::*;
 use crate::view::rowdiff::ModelOp;
@@ -41,7 +41,7 @@ fn drawn() -> Vec<SourceSnapshot> {
     vec![
         SourceSnapshot {
             name: "My connections".to_owned(),
-            kind: FsKind::Local,
+            kind: VolumeKind::Local,
             availability: Availability::Writable,
             folders: vec![folder("home-lab", "Home lab")],
             connections: vec![
@@ -56,7 +56,7 @@ fn drawn() -> Vec<SourceSnapshot> {
         },
         SourceSnapshot {
             name: "Team".to_owned(),
-            kind: FsKind::Nfs,
+            kind: VolumeKind::Nfs,
             availability: Availability::Writable,
             folders: vec![
                 folder("staging", "Staging"),
@@ -111,7 +111,7 @@ fn drawn() -> Vec<SourceSnapshot> {
         },
         SourceSnapshot {
             name: "Customer A".to_owned(),
-            kind: FsKind::Smb,
+            kind: VolumeKind::Smb,
             availability: Availability::Offline(OfflineReason::Missing),
             folders: vec![],
             connections: vec![
@@ -521,7 +521,7 @@ fn equal_names_are_ordered_by_id() {
     second.id = ConnectionId::parse("0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0d").unwrap();
     tree.set_sources(vec![SourceSnapshot {
         name: "My connections".to_owned(),
-        kind: FsKind::Local,
+        kind: VolumeKind::Local,
         availability: Availability::Writable,
         folders: vec![],
         connections: vec![first, second],
@@ -694,7 +694,7 @@ fn a_large_tree_expands_and_filters() {
     let mut tree = TreeState::new();
     tree.set_sources(vec![SourceSnapshot {
         name: "My connections".to_owned(),
-        kind: FsKind::Local,
+        kind: VolumeKind::Local,
         availability: Availability::Writable,
         folders,
         connections,

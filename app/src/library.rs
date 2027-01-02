@@ -2,7 +2,8 @@
 //! section 3.1).
 //!
 //! Each source has one task on the core's runtime that owns its [`Source`]: it reads the folder,
-//! watches it ([`Watcher`]: inotify on a local file system, a timer on a network one), and does
+//! watches it ([`Watcher`]: the system tells of changes on a local disk, a timer does on a network
+//! one), and does
 //! the writes the tree asks for (delete with Undo, rename, duplicate), one at a time, each on a
 //! blocking thread, since a source on a network share can block for as long as its server takes.
 //! After every read and write the task hands a [`SourceSnapshot`] to the interface, which never
@@ -20,10 +21,10 @@
 //! ([`Kept`]), and the source is not swept until it is done. Both are done at the next start,
 //! as soon as the source may be written.
 //!
-//! Watching falls back to polling when inotify fails (no watches left, no `/proc`); the
-//! fallback sticks, and inotify is tried again only after [`INOTIFY_RETRY`], twice as long after
-//! each failure up to [`INOTIFY_RETRY_MAX`], so a source never uses up the user's watches in a
-//! loop.
+//! Watching falls back to polling when the system cannot watch a folder (on Linux: no inotify
+//! watches left); the fallback sticks, and the system is asked again only after [`WATCH_RETRY`],
+//! twice as long after each failure up to [`WATCH_RETRY_MAX`], so a source never uses up what the
+//! user has of it in a loop.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,7 +33,8 @@ use std::time::Duration;
 
 use asya_connect_model::{ConnectionId, Folder, copy_name};
 use asya_connect_sources::{
-    Conflict, Deleted, Item, ItemPath, POLL_INTERVAL, Source, WatchMethod, Watcher, WriteError,
+    Conflict, Deleted, Item, ItemPath, POLL_INTERVAL, Source, Synced, WatchMethod, Watcher,
+    WriteError,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -41,15 +43,17 @@ use tokio::time::Instant;
 use crate::view::message::{Ticket, isolate};
 
 mod kept;
+#[cfg(test)]
+pub(crate) mod rights;
 use crate::view::snapshot::SourceSnapshot;
 use crate::view::tree::{DeleteRequest, DuplicateRequest, RenameRequest, RenameTarget};
-pub use kept::{FILE_NAME as KEPT_FILE_NAME, Kept};
+pub use kept::{FILE_NAME as KEPT_FILE_NAME, Kept, KeptError};
 
-/// How long after inotify failed a source is polled before inotify is tried again.
-pub const INOTIFY_RETRY: Duration = Duration::from_secs(5 * 60);
+/// How long a source is polled after the system could not watch it, before it is asked again.
+pub const WATCH_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// The longest wait between tries of inotify, after it failed again and again.
-pub const INOTIFY_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+/// The longest wait between two tries, after it failed again and again.
+pub const WATCH_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// An activation of the window within this time of the last read of a source does not read it
 /// again (the window coming to the front several times in a row reads a network share once).
@@ -58,9 +62,10 @@ pub const REFRESH_COALESCE: Duration = Duration::from_secs(2);
 /// The name of the default source in the tree (DESIGN `main.png`).
 pub const DEFAULT_SOURCE_NAME: &str = "My connections";
 
-/// What the tree says when there is no folder for the default source.
-pub const NO_DATA_FOLDER: &str = "Asya Connect cannot find a folder for its connections: set HOME \
-                                  (or XDG_DATA_HOME) to a full path and start it again.";
+/// What the tree says when there is no folder for the default source: the system does not say where
+/// the user's home folder is.
+pub const NO_DATA_FOLDER: &str = "Asya Connect cannot find your home folder, so it has no place for \
+                                  your connections. Sign out and in again, then start it again.";
 
 /// A source to read.
 #[derive(Clone, Debug)]
@@ -114,6 +119,18 @@ pub enum Outcome {
     /// A delete was not done; the message says why.
     NotDeleted {
         /// What was to be deleted.
+        path: ItemPath,
+        /// What happened and what to do.
+        message: String,
+    },
+    /// The disk or its server stopped answering while the item was being deleted: nobody knows
+    /// whether it was. It is held like a deleted one, and Undo brings it back if it was.
+    DeleteNotKnown {
+        /// What Undo undoes.
+        ticket: Ticket,
+        /// Its name, for the message.
+        name: String,
+        /// Where it was, or still is.
         path: ItemPath,
         /// What happened and what to do.
         message: String,
@@ -285,7 +302,7 @@ struct Task {
     /// The file of kept Undos could not be read (said once; nothing is swept meanwhile).
     kept_unreadable: bool,
     watcher: Option<Watcher>,
-    /// Since when inotify failed and the source is polled instead.
+    /// Since when the system cannot watch the source and it is polled instead.
     fallback: Option<Fallback>,
     /// Deleted items while their Undo is offered, by ticket number.
     pending: HashMap<u64, Pending>,
@@ -298,68 +315,72 @@ struct Task {
     closed: bool,
 }
 
+/// What a delete was asked over: a connection's version, or a folder's contents.
+type Shown = (
+    Option<asya_connect_sources::Revision>,
+    crate::view::snapshot::Contents,
+);
+
 /// A deleted item held while its Undo is offered.
 struct Pending {
     deleted: Deleted,
     /// Its name, for the messages.
     name: String,
     /// The version (a connection's) or the contents (a folder's) the delete was asked over.
-    shown: (
-        Option<asya_connect_sources::Revision>,
-        crate::view::snapshot::Contents,
-    ),
+    shown: Shown,
     /// Undo was asked for: it is brought back, never made final.
     undo_wanted: bool,
+    /// Nobody knows whether it was deleted at all.
+    not_known: bool,
     /// The Undo as kept on this computer, once it was asked for and written there.
     kept: Option<kept::Entry>,
 }
 
 /// Why an Undo was not done.
 enum UndoError {
+    /// It was not known whether the item was deleted, and no deleted item is there; its name.
+    NeverDeleted(String),
     /// The item is not there any more (someone else removed it); its name.
     Gone(String),
     /// Not now (the source is offline or read-only…); why, in words. It is tried again.
     NotNow(String),
 }
 
-/// Polling in place of inotify, after inotify failed.
+/// Polling in place of the system's own way, after that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fallback {
-    /// When inotify failed last.
+    /// When it failed last.
     since: Instant,
     /// How long after that it is tried again.
     retry_after: Duration,
 }
 
 impl Fallback {
-    /// Inotify failed at `now`. Returns the fallback after it, and whether this is the first
+    /// The system could not watch at `now`. Returns the fallback after it, and whether this is the first
     /// failure (which is worth a warning; the others are not).
     fn failed(previous: Option<Self>, now: Instant) -> (Self, bool) {
         match previous {
             None => (
                 Self {
                     since: now,
-                    retry_after: INOTIFY_RETRY,
+                    retry_after: WATCH_RETRY,
                 },
                 true,
             ),
             Some(previous) => (
                 Self {
                     since: now,
-                    retry_after: previous
-                        .retry_after
-                        .saturating_mul(2)
-                        .min(INOTIFY_RETRY_MAX),
+                    retry_after: previous.retry_after.saturating_mul(2).min(WATCH_RETRY_MAX),
                 },
                 false,
             ),
         }
     }
 
-    /// How the source is watched at `now`, given how its file system is best watched.
+    /// How the source is watched at `now`, given how its disk is best watched.
     fn method(fallback: Option<Self>, wanted: WatchMethod, now: Instant) -> WatchMethod {
         match (wanted, fallback) {
-            (WatchMethod::Inotify, Some(fallback))
+            (WatchMethod::System, Some(fallback))
                 if now.saturating_duration_since(fallback.since) < fallback.retry_after =>
             {
                 WatchMethod::Poll(POLL_INTERVAL)
@@ -416,9 +437,16 @@ async fn run(
     while !task.closed {
         // `Watcher::changed` is cancel-safe: a request that comes in while a burst of changes
         // is gathered loses none of them.
+        let again = task.looks_again();
         let message = if let Some(watcher) = task.watcher.as_mut() {
             tokio::select! {
                 message = receiver.recv() => message,
+                // Another program held a file when it was to be read, and no system says when it
+                // lets go of it.
+                () = tokio::time::sleep(POLL_INTERVAL), if again => {
+                    task.refresh().await;
+                    continue;
+                }
                 notice = watcher.changed() => {
                     match notice {
                         Ok(notice) => tracing::trace!(?notice, "a source changed"),
@@ -497,6 +525,16 @@ impl Task {
         });
     }
 
+    /// Whether the source is to be read again after a while although nothing changed
+    /// ([`Source::looks_again`]). One that is polled is read again anyway.
+    fn looks_again(&self) -> bool {
+        self.source.as_ref().is_some_and(Source::looks_again)
+            && self
+                .watcher
+                .as_ref()
+                .is_some_and(|watcher| watcher.method() == WatchMethod::System)
+    }
+
     async fn refresh(&mut self) {
         self.last_refresh = Some(Instant::now());
         let _ = self.blocking(Source::refresh).await;
@@ -505,18 +543,18 @@ impl Task {
         self.rewatch().await;
     }
 
-    /// Inotify failed: the source is polled, and inotify is tried again later.
+    /// The system cannot watch: the source is polled, and the system is asked again later.
     fn watch_failed(&mut self, error: &dyn std::fmt::Display) {
         let (fallback, first) = Fallback::failed(self.fallback, Instant::now());
         self.fallback = Some(fallback);
         if first {
             tracing::warn!(
-                "a source cannot be watched, it is polled instead (inotify is tried again in \
-                 {} minutes): {error}",
+                "a source cannot be watched, it is polled instead (the next try is in {} \
+                 minutes): {error}",
                 fallback.retry_after.as_secs() / 60
             );
         } else {
-            tracing::debug!("inotify failed again for a source, it stays polled: {error}");
+            tracing::debug!("a source still cannot be watched, it stays polled: {error}");
         }
         self.watcher = poll_watcher(&self.config.root);
     }
@@ -529,7 +567,7 @@ impl Task {
         };
         let method = Fallback::method(
             self.fallback,
-            source.filesystem().watch_method(),
+            WatchMethod::of(source.volume()),
             Instant::now(),
         );
         let dirs = source.directories().to_vec();
@@ -547,8 +585,8 @@ impl Task {
         };
         match watcher.watch(&dirs) {
             Ok(added) => {
-                if method == WatchMethod::Inotify && self.fallback.take().is_some() {
-                    tracing::info!("a source is watched with inotify again");
+                if method == WatchMethod::System && self.fallback.take().is_some() {
+                    tracing::info!("a source is watched by the system again");
                 }
                 if added {
                     let _ = self.blocking(Source::refresh).await;
@@ -621,27 +659,27 @@ impl Task {
             .await;
         match result {
             Some(Ok(deleted)) => {
-                let number = self.next_ticket;
-                self.next_ticket += 1;
-                self.pending.insert(
-                    number,
-                    Pending {
-                        deleted,
-                        name: request.name.clone(),
-                        shown,
-                        undo_wanted: false,
-                        kept: None,
-                    },
-                );
+                self.note_synced(deleted.synced());
+                let ticket = self.hold(deleted, request.name.clone(), shown, false);
                 self.outcome(Outcome::Deleted {
-                    ticket: Ticket {
-                        source: self.index,
-                        number,
-                    },
+                    ticket,
                     name: request.name,
                     path: request.path,
                 });
                 self.publish();
+            }
+            Some(Err(error @ WriteError::DeletedNotKnown { .. })) => {
+                let message = not_done(&request.name, "deleted", &error);
+                if let WriteError::DeletedNotKnown { deleted, .. } = error {
+                    let ticket = self.hold(*deleted, request.name.clone(), shown, true);
+                    self.outcome(Outcome::DeleteNotKnown {
+                        ticket,
+                        name: request.name,
+                        path: request.path,
+                        message,
+                    });
+                }
+                self.refresh().await;
             }
             Some(Err(error)) => {
                 let message = not_done(&request.name, "deleted", &error);
@@ -655,6 +693,27 @@ impl Task {
                 path: request.path,
                 message: went_wrong(&request.name, "deleted"),
             }),
+        }
+    }
+
+    /// Holds a deleted item while its Undo is offered.
+    fn hold(&mut self, deleted: Deleted, name: String, shown: Shown, not_known: bool) -> Ticket {
+        let number = self.next_ticket;
+        self.next_ticket += 1;
+        self.pending.insert(
+            number,
+            Pending {
+                deleted,
+                name,
+                shown,
+                undo_wanted: false,
+                not_known,
+                kept: None,
+            },
+        );
+        Ticket {
+            source: self.index,
+            number,
         }
     }
 
@@ -678,6 +737,15 @@ impl Task {
         for number in chain {
             match self.try_undo(number).await {
                 Ok(()) => {}
+                Err(UndoError::NeverDeleted(name)) => {
+                    self.outcome(Outcome::Failed {
+                        message: format!(
+                            "There is nothing to bring back: {} was not deleted, or someone else \
+                             removed it meanwhile. The list shows what is there now.",
+                            isolate(&name)
+                        ),
+                    });
+                }
                 Err(UndoError::Gone(name)) => {
                     self.outcome(Outcome::Failed {
                         message: format!(
@@ -780,7 +848,9 @@ impl Task {
             .blocking(move |source| source.undo_delete(&deleted))
             .await
         {
-            Some(Ok(path)) => {
+            Some(Ok(placed)) => {
+                self.note_synced(placed.synced);
+                let path = placed.path;
                 if let Some(pending) = self.pending.remove(&number) {
                     self.forget_kept(pending.kept).await;
                 }
@@ -794,7 +864,11 @@ impl Task {
                     return Ok(());
                 };
                 self.forget_kept(pending.kept).await;
-                Err(UndoError::Gone(pending.name))
+                Err(if pending.not_known {
+                    UndoError::NeverDeleted(pending.name)
+                } else {
+                    UndoError::Gone(pending.name)
+                })
             }
             Some(Err(error)) => Err(UndoError::NotNow(error.to_string())),
             None => Err(UndoError::NotNow(
@@ -907,8 +981,8 @@ impl Task {
     /// such file (tests without one) or the call did not come back.
     async fn kept_call<T: Send + 'static>(
         &self,
-        call: impl FnOnce(&Kept) -> std::io::Result<T> + Send + 'static,
-    ) -> Option<std::io::Result<T>> {
+        call: impl FnOnce(&Kept) -> Result<T, KeptError> + Send + 'static,
+    ) -> Option<Result<T, KeptError>> {
         let kept = self.kept.clone()?;
         match tokio::task::spawn_blocking(move || call(&kept)).await {
             Ok(result) => Some(result),
@@ -926,6 +1000,16 @@ impl Task {
         };
         if let Some(Err(error)) = self.kept_call(move |kept| kept.remove(&entry)).await {
             tracing::warn!("an Undo done is still listed for later: {error}");
+        }
+    }
+
+    /// A change that is made but, as far as the disk said, not kept through a power cut yet: in the
+    /// log, as there is nothing the user could do. That a system has no way to ask is no news.
+    fn note_synced(&self, synced: Synced) {
+        if synced == Synced::Failed {
+            tracing::warn!(
+                "a change to a source is made, but its disk did not confirm that it is stored"
+            );
         }
     }
 
@@ -1097,12 +1181,13 @@ impl Task {
                 copy.name = name;
                 source
                     .create_connection(&parent, &copy)
-                    .map(|saved| saved.path)
+                    .map(|saved| (saved.path, saved.synced))
                     .map_err(|error| Refused::Write(shown, error))
             })
             .await;
         match result {
-            Some(Ok(path)) => {
+            Some(Ok((path, synced))) => {
+                self.note_synced(synced);
                 self.outcome(Outcome::Duplicated { path });
                 self.publish();
             }
@@ -1140,7 +1225,7 @@ impl Task {
                     connection.name = name;
                     source
                         .save_connection(&path, &revision, &connection)
-                        .map(|saved| saved.path)
+                        .map(|saved| (saved.path, saved.synced))
                         .map_err(|error| Refused::Write(old, error))
                 }
                 RenameTarget::Folder { folder, revision } => {
@@ -1150,7 +1235,11 @@ impl Task {
                     // What it says for its connections is not known, and a new `folder.toml`
                     // would take its place.
                     if item.unreadable {
-                        return Err(Refused::Unreadable(old));
+                        return Err(if source.is_readable_now(&path) {
+                            Refused::Unreadable(old)
+                        } else {
+                            Refused::NotNow(old)
+                        });
                     }
                     let folder = match folder {
                         Some(mut folder) => {
@@ -1161,12 +1250,14 @@ impl Task {
                     };
                     source
                         .save_folder(&path, revision.as_ref(), &folder)
+                        .map(|placed| (placed.path, placed.synced))
                         .map_err(|error| Refused::Write(old, error))
                 }
             })
             .await;
         match result {
-            Some(Ok(path)) => {
+            Some(Ok((path, synced))) => {
+                self.note_synced(synced);
                 self.outcome(Outcome::Renamed { path });
                 self.publish();
             }
@@ -1188,7 +1279,7 @@ fn read_on_activation(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= REFRESH_COALESCE)
 }
 
-/// A timer in place of inotify.
+/// A timer in place of the system's own way.
 fn poll_watcher(root: &std::path::Path) -> Option<Watcher> {
     match Watcher::new(root, WatchMethod::Poll(POLL_INTERVAL)) {
         Ok(watcher) => Some(watcher),
@@ -1209,6 +1300,8 @@ enum Refused {
     NoName(String),
     /// The folder's `folder.toml` is there and could not be used; the folder's name.
     Unreadable(String),
+    /// The folder's `folder.toml` is there and cannot be read for the moment; the folder's name.
+    NotNow(String),
     /// The source refused; the item's name.
     Write(String, WriteError),
 }
@@ -1226,6 +1319,11 @@ impl Refused {
             Self::Unreadable(name) => format!(
                 "{} was not {done}: its folder.toml has a mistake in it, or the id of another \
                  folder. Mend that file first.",
+                isolate(name)
+            ),
+            Self::NotNow(name) => format!(
+                "{} was not {done}: its folder.toml cannot be read now. Another program may be using \
+                 it, or you may have no right to read it. Try again in a moment.",
                 isolate(name)
             ),
             Self::Write(name, error) => not_done(name, done, error),
@@ -1258,8 +1356,22 @@ fn changed_meanwhile(name: &str, done: &str) -> String {
 }
 
 /// What happened, and what to do, when `name` was not `done` (DESIGN principle 5).
+///
+/// When the disk or its server stopped answering half-way, nobody knows whether it was done, and the
+/// message says so: "was not done" would be a guess.
 fn not_done(name: &str, done: &str, error: &WriteError) -> String {
     match error {
+        WriteError::TwoNames(_) => format!(
+            "It is not known whether {} was {done}: its folder stopped answering in the middle, and \
+             it may be there twice. The list shows what is there now. Look at both before you delete \
+             one.",
+            isolate(name)
+        ),
+        error if error.may_have_happened() => format!(
+            "It is not known whether {} was {done}: its folder stopped answering in the middle. The \
+             list shows what is there now, or as soon as the folder answers again.",
+            isolate(name)
+        ),
         WriteError::Conflict(Conflict::Deleted) => gone_meanwhile(name, done),
         WriteError::Conflict(Conflict::Changed { .. } | Conflict::FolderChanged { .. }) => {
             changed_meanwhile(name, done)
@@ -1271,10 +1383,14 @@ fn not_done(name: &str, done: &str, error: &WriteError) -> String {
         ),
         WriteError::Conflict(Conflict::UnshownEntries(unshown)) => {
             let count = unshown.entries().len() + unshown.more();
-            let files = if count == 1 { "file" } else { "files" };
+            let (files, them) = if count == 1 {
+                ("file", "it")
+            } else {
+                ("files", "them")
+            };
             format!(
-                "{} was not {done}: it holds {count} {files} Asya Connect does not show. Remove \
-                 them in a file manager first.",
+                "{} was not {done}: it holds {count} {files} Asya Connect does not show or cannot \
+                 read. Look at {them} in a file manager first.",
                 isolate(name)
             )
         }

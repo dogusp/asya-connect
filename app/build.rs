@@ -1,6 +1,6 @@
 //! Builds the QML module `AsyaConnect` (the QML files, the Rust QObjects, the C++ glue and the
 //! bundled fonts, all compiled into the executable) and, for the QML tests only, the Qt Quick Test
-//! entry.
+//! entry. What a system needs of its own is in [`System`]; the rest is the same on all of them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,16 +50,114 @@ const FONTS: &[&str] = &[
     "UbuntuSansMono-Medium.ttf",
 ];
 
-/// The Qt minor version whose private API `cpp/qtprivate.cpp` was written and checked against.
+/// What is built for one system only.
+struct System {
+    /// Beside the C++ that is built everywhere.
+    cpp_files: &'static [&'static str],
+    qt_modules: &'static [&'static str],
+    /// What uses Qt's private API, and whose private headers it sees.
+    private_cpp: &'static [&'static str],
+    private_modules: &'static [&'static str],
+}
+
+/// The tree's levels for screen readers ([`build_private_api`]).
+const PRIVATE_CPP: &str = "cpp/qtprivate.cpp";
+
+const LINUX: System = System {
+    cpp_files: &["cpp/platform_linux.cpp"],
+    qt_modules: &["WaylandClient"],
+    // The activation token and the window's name for the portals.
+    private_cpp: &[PRIVATE_CPP, "cpp/qtprivate_wayland.cpp"],
+    private_modules: &[
+        "QtCore",
+        "QtGui",
+        "QtQml",
+        "QtQuick",
+        "QtWaylandGlobal",
+        "QtWaylandClient",
+    ],
+};
+
+const WINDOWS: System = System {
+    cpp_files: &["cpp/platform_windows.cpp", "cpp/systemlook.cpp"],
+    qt_modules: &[],
+    private_cpp: &[PRIVATE_CPP],
+    private_modules: &["QtCore", "QtGui", "QtQml", "QtQuick"],
+};
+
+const MACOS: System = System {
+    cpp_files: &["cpp/platform_macos.cpp", "cpp/systemlook.cpp"],
+    ..WINDOWS
+};
+
+/// The system the program is built for, which need not be the one it is built on.
+fn system() -> System {
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => LINUX,
+        Ok("windows") => WINDOWS,
+        Ok("macos") => MACOS,
+        other => fail(&format!(
+            "Asya Connect is for Linux, Windows and macOS, not for {}",
+            other.unwrap_or("an unnamed system")
+        )),
+    }
+}
+
+/// Where this Qt's headers are. On macOS each module is a framework with its own.
+struct Headers {
+    folder: PathBuf,
+    /// Where the frameworks are, if Qt is made of them.
+    frameworks: Option<PathBuf>,
+    version: String,
+}
+
+impl Headers {
+    fn find() -> Self {
+        let libs = PathBuf::from(qmake_query("QT_INSTALL_LIBS"));
+        Self {
+            folder: PathBuf::from(qmake_query("QT_INSTALL_HEADERS")),
+            frameworks: libs.join("QtCore.framework").is_dir().then_some(libs),
+            version: qmake_query("QT_VERSION"),
+        }
+    }
+
+    /// The folder with `module`'s own headers.
+    fn of(&self, module: &str) -> PathBuf {
+        match &self.frameworks {
+            Some(libs) => libs.join(format!("{module}.framework")).join("Headers"),
+            None => self.folder.join(module),
+        }
+    }
+
+    /// Gives `build` the headers of `module`: as `<QtGui/QWindow>` and as `<QWindow>`.
+    fn give(&self, build: &mut cc::Build, module: &str) {
+        build.include(self.of(module));
+    }
+
+    /// Gives `build` what every module needs.
+    fn give_common(&self, build: &mut cc::Build) {
+        build.cpp(true).std("c++17").include(&self.folder);
+        if let Some(libs) = &self.frameworks {
+            build.flag(format!("-F{}", libs.display()));
+        }
+        if build.get_compiler().is_like_msvc() {
+            // Qt's headers refuse a compiler that hides which C++ it speaks.
+            build.flag("/Zc:__cplusplus").flag("/permissive-");
+        }
+    }
+}
+
+/// The Qt minor version whose private API `cpp/qtprivate*.cpp` were written and checked against.
 const QT_PRIVATE_API_MINOR: &str = "6.12";
 
 fn main() {
-    let headers = PathBuf::from(qmake_query("QT_INSTALL_HEADERS"));
-    let version = qmake_query("QT_VERSION");
+    let system = system();
+    let headers = Headers::find();
+    let version = &headers.version;
     if !version.starts_with(&format!("{QT_PRIVATE_API_MINOR}.")) {
         fail(&format!(
             "Asya Connect is built against Qt {QT_PRIVATE_API_MINOR}, this is Qt {version}: \
-             cpp/qtprivate.cpp uses Qt's private API, check it for this version first"
+             cpp/qtprivate*.cpp use Qt's private API, check them for this version first"
         ));
     }
     // For the tests that check the pin (tests/private_api.rs).
@@ -77,12 +175,10 @@ fn main() {
         .prefix("/asya-connect")
         .files(FONTS.iter().map(|font| format!("resources/fonts/{font}")));
 
-    let builder = CxxQtBuilder::new_qml_module(module)
+    let mut builder = CxxQtBuilder::new_qml_module(module)
         .qt_module("Gui")
         .qt_module("Qml")
         .qt_module("Quick")
-        // The Wayland activation token (cpp/qtprivate.cpp).
-        .qt_module("WaylandClient")
         .files([
             "src/bridge/shell.rs",
             "src/bridge/tree.rs",
@@ -94,6 +190,15 @@ fn main() {
         .cpp_file("cpp/treerow.h")
         .cpp_file("cpp/treerow.cpp")
         .qrc_resources(QResources::new().resource(fonts));
+    for module in system.qt_modules {
+        builder = builder.qt_module(module);
+    }
+    for file in system.cpp_files {
+        builder = builder.cpp_file(file);
+    }
+    for header in ["cpp/platform.h", "cpp/systemlook.h"] {
+        println!("cargo::rerun-if-changed={header}");
+    }
     // SAFETY: cxx-qt marks this unsafe because the cc::Build is its own state; only an include
     // directory is added. Qt's type registrar includes `treerow.h` by its bare name in the code it
     // generates for the QML module.
@@ -104,10 +209,10 @@ fn main() {
     };
     builder.build();
 
-    build_private_api(&headers, &version);
+    build_private_api(&system, &headers);
 
-    // The X11 startup notification (cpp/qtglue.cpp) is sent on Qt's own XCB connection, when
-    // this Qt has X11 support at all.
+    // The X11 startup notification (cpp/platform_linux.cpp) is sent on Qt's own XCB connection, when
+    // this Qt has X11 support at all. No other system's Qt has it.
     if qt_gui_has_feature(&headers, "xcb") {
         println!("cargo::rustc-link-lib=xcb");
     }
@@ -115,48 +220,43 @@ fn main() {
     build_quick_test_entry(&headers);
 }
 
-/// Compiles `cpp/qtprivate.cpp`, the one file that uses Qt's private API, on its own: only it
-/// sees Qt's private headers (QtWaylandClient's and QtQuick's, and those they include from
-/// QtWaylandGlobal, QtQml, QtGui and QtCore). Linked into the library like the other C++ files.
-fn build_private_api(headers: &Path, version: &str) {
-    println!("cargo::rerun-if-changed=cpp/qtprivate.cpp");
-    println!("cargo::rerun-if-changed=cpp/qtprivate.h");
-    println!("cargo::rerun-if-changed=cpp/treerow.h");
+/// Compiles the files that use Qt's private API on their own: only they see Qt's private headers
+/// (QtQuick's for `QAccessibleQuickItem`, on Linux QtWaylandClient's, and those they include from other
+/// modules). Linked into the library like the other C++ files.
+fn build_private_api(system: &System, headers: &Headers) {
+    for file in [
+        "cpp/qtprivate.h",
+        "cpp/qtprivate_wayland.h",
+        "cpp/treerow.h",
+    ]
+    .iter()
+    .chain(system.private_cpp)
+    {
+        println!("cargo::rerun-if-changed={file}");
+    }
     let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++17")
-        .file("cpp/qtprivate.cpp")
-        .include(headers);
-    // QtQml and QtQuick for QAccessibleQuickItem (the tree's levels for screen readers).
-    for module in [
-        "QtCore",
-        "QtGui",
-        "QtQml",
-        "QtQuick",
-        "QtWaylandGlobal",
-        "QtWaylandClient",
-    ] {
-        let private = headers.join(module).join(version);
+    headers.give_common(&mut build);
+    build.files(system.private_cpp);
+    for module in system.private_modules {
+        let private = headers.of(module).join(&headers.version);
         if !private.join(module).join("private").is_dir() {
             fail(&format!(
                 "Qt's private headers for {module} are missing ({}); install Qt's private \
                  development files (Fedora: qt6-qtbase-private-devel for QtCore's, QtGui's \
-                 and QtWaylandClient's, qt6-qtdeclarative-devel for QtQml's and QtQuick's)",
+                 and QtWaylandClient's, qt6-qtdeclarative-devel for QtQml's and QtQuick's; Qt's own \
+                 installer has them with Qt itself)",
                 private.display()
             ));
         }
-        build
-            .include(headers.join(module))
-            .include(private.join(module))
-            .include(private);
+        headers.give(&mut build, module);
+        build.include(private.join(module)).include(private);
     }
     build.compile("asya_connect_qtprivate");
 }
 
 /// Whether Qt Gui was built with `feature` (its `qtgui-config.h`).
-fn qt_gui_has_feature(headers: &Path, feature: &str) -> bool {
-    let config = headers.join("QtGui").join("qtgui-config.h");
+fn qt_gui_has_feature(headers: &Headers, feature: &str) -> bool {
+    let config = headers.of("QtGui").join("qtgui-config.h");
     println!("cargo::rerun-if-changed={}", config.display());
     std::fs::read_to_string(&config).is_ok_and(|text| {
         text.lines()
@@ -166,7 +266,7 @@ fn qt_gui_has_feature(headers: &Path, feature: &str) -> bool {
 
 /// The Qt Quick Test entry (`cpp/quicktest.cpp`) is linked into the test executables only, so
 /// the program itself never loads Qt's test libraries.
-fn build_quick_test_entry(headers: &Path) {
+fn build_quick_test_entry(headers: &Headers) {
     println!("cargo::rerun-if-changed=cpp/quicktest.cpp");
     println!("cargo::rerun-if-env-changed=QMAKE");
     let libs = qmake_query("QT_INSTALL_LIBS");
@@ -174,8 +274,15 @@ fn build_quick_test_entry(headers: &Path) {
         fail("Cargo did not set OUT_DIR");
     };
 
-    // The test entry has QObjects of its own (the setup and the hooks the tests call).
-    let moc = PathBuf::from(qmake_query("QT_INSTALL_LIBEXECS")).join("moc");
+    // The test entry has QObjects of its own (the setup and the hooks the tests call). Where `moc` is
+    // differs: Windows' Qt has its programs beside each other.
+    let moc = ["QT_INSTALL_LIBEXECS", "QT_INSTALL_BINS"]
+        .into_iter()
+        .map(|place| {
+            PathBuf::from(qmake_query(place)).join(format!("moc{}", std::env::consts::EXE_SUFFIX))
+        })
+        .find(|moc| moc.is_file())
+        .unwrap_or_else(|| fail("Qt's moc is not where qmake says Qt's programs are"));
     let moc_output = Path::new(&out).join("quicktest.moc");
     match Command::new(&moc)
         .arg("cpp/quicktest.cpp")
@@ -192,20 +299,39 @@ fn build_quick_test_entry(headers: &Path) {
     }
 
     let mut build = cc::Build::new();
+    headers.give_common(&mut build);
     build
-        .cpp(true)
-        .std("c++17")
         .file("cpp/quicktest.cpp")
-        .include(headers)
         .include(&out)
         .cargo_metadata(false);
     for module in ["QtCore", "QtGui", "QtQml", "QtQuickTest"] {
-        build.include(headers.join(module));
+        headers.give(&mut build, module);
     }
+    let msvc = build.get_compiler().is_like_msvc();
     build.compile("asya_connect_quicktest");
-    println!("cargo::rustc-link-arg-tests={out}/libasya_connect_quicktest.a");
-    println!("cargo::rustc-link-arg-tests=-L{libs}");
-    println!("cargo::rustc-link-arg-tests=-lQt6QuickTest");
+    let arguments = if msvc {
+        vec![
+            format!("{out}\\asya_connect_quicktest.lib"),
+            format!("/LIBPATH:{libs}"),
+            "Qt6QuickTest.lib".to_owned(),
+        ]
+    } else if headers.frameworks.is_some() {
+        vec![
+            format!("{out}/libasya_connect_quicktest.a"),
+            format!("-F{libs}"),
+            "-framework".to_owned(),
+            "QtQuickTest".to_owned(),
+        ]
+    } else {
+        vec![
+            format!("{out}/libasya_connect_quicktest.a"),
+            format!("-L{libs}"),
+            "-lQt6QuickTest".to_owned(),
+        ]
+    };
+    for argument in arguments {
+        println!("cargo::rustc-link-arg-tests={argument}");
+    }
 }
 
 /// Asks Qt's qmake where Qt is, as cxx-qt-build does (`QMAKE` names it when several are

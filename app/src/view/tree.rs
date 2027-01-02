@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use asya_connect_model::{Folder, Name, Protocol, natural_cmp};
-use asya_connect_sources::{ItemPath, Revision};
+use asya_connect_sources::{ItemPath, Revision, describe_volume};
 
 use super::rowdiff::{self, ModelOp};
 use super::snapshot::{Availability, ConnectionNode, Contents, FolderNode, SourceSnapshot};
@@ -1257,11 +1257,11 @@ fn section_row(index: SourceIndex, snapshot: &SourceSnapshot) -> Row {
     let (detail, description, warning, locked) = match &snapshot.availability {
         Availability::Reading => (String::new(), String::new(), false, false),
         Availability::Writable => {
-            let kind = snapshot.kind.describe();
+            let kind = describe_volume(snapshot.kind);
             (kind.to_owned(), kind.to_owned(), false, false)
         }
         Availability::ReadOnly => {
-            let kind = snapshot.kind.describe();
+            let kind = describe_volume(snapshot.kind);
             (
                 format!("{kind} \u{b7} read-only"),
                 format!("{kind}, read-only"),

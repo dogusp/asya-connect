@@ -29,25 +29,50 @@ harness = false
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml"] }
-# `_exit` for a second SIGTERM or SIGINT while quitting (src/desktop.rs).
-libc.workspace = true
+# The worker's and the dialogs' programs, the portal helper, the open files limit.
+asya-connect-core = { path = "../crates/core" }
+# The user's folders, and the file of Undos kept for the next start (src/library/kept.rs).
+asya-connect-fs = { path = "../crates/fs" }
 # Connections and their source folders: the connection tree (src/view/tree.rs, src/library.rs).
 asya-connect-model = { path = "../crates/model" }
 asya-connect-platform = { path = "../crates/platform" }
+# The programs handed to the portal helper and to the dialogs, opened and checked once.
+asya-connect-sandbox = { path = "../crates/sandbox" }
 asya-connect-sources = { path = "../crates/sources" }
-# Not dumpable, no core dumps, the open files limit (src/process.rs).
-rustix = { workspace = true, features = ["process", "std"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+# `_exit` for a second SIGTERM or SIGINT while quitting, `ptrace` on macOS (src/raw/).
+libc.workspace = true
+# Not dumpable, no core dumps (src/process/).
+rustix = { workspace = true, features = ["process", "std"] }
+
+# The process's own protection and the words before there is a window (src/raw/windows.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 # The row diff's property tests (src/view/rowdiff.rs).
 proptest = { workspace = true, features = ["std"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
+
 # A fake Settings portal on the tests' private bus (tests/desktop.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 
 [build-dependencies]

@@ -3,7 +3,9 @@
 //! (`crate::library`) and handed to the interface thread, which never touches the files.
 
 use asya_connect_model::{ConnectionId, Folder, Protocol};
-use asya_connect_sources::{FsKind, Item, ItemPath, OfflineReason, Revision, Source, SourceState};
+use asya_connect_sources::{
+    Item, ItemPath, OfflineReason, Revision, Source, SourceState, VolumeKind,
+};
 
 /// Whether a source can be used and written, as the tree shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +70,7 @@ pub struct SourceSnapshot {
     /// The source's name ("My connections").
     pub name: String,
     /// The kind of file system it is on.
-    pub kind: FsKind,
+    pub kind: VolumeKind,
     /// Whether it can be used and written.
     pub availability: Availability,
     /// Every folder, in no particular order.
@@ -83,7 +85,7 @@ impl SourceSnapshot {
     pub fn empty(name: impl Into<String>, availability: Availability) -> Self {
         Self {
             name: name.into(),
-            kind: FsKind::Local,
+            kind: VolumeKind::Local,
             availability,
             folders: Vec::new(),
             connections: Vec::new(),
@@ -143,7 +145,7 @@ impl SourceSnapshot {
         }
         Self {
             name: name.into(),
-            kind: source.filesystem(),
+            kind: source.volume(),
             availability,
             folders,
             connections,

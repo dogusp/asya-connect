@@ -1,10 +1,14 @@
-//! The program's use of Qt's private API is exactly what `cpp/qtprivate.cpp` declares, pinned
+//! The program's use of Qt's private API is exactly what `cpp/qtprivate*.cpp` declare, pinned
 //! to the Qt minor version it was written for. A new Qt, or a new private call, fails here
-//! until the file has been checked again (ARCHITECTURE section 5).
+//! until the files have been checked again (ARCHITECTURE section 5).
 //!
 //! The QML compiled ahead of time by Qt's `qmlcachegen` calls Qt's private `QQmlPrivate` API as
 //! well; that is Qt's own generated code, and it pins the program to the same minor version.
+//!
+//! On Linux, where a symbol says that it is private. Elsewhere the same source is checked by `build.rs`
+//! and by `runtimeMatches()`.
 
+#![cfg(target_os = "linux")]
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -79,7 +83,7 @@ fn the_program_uses_only_the_pinned_private_qt_symbols() {
     for symbol in &used {
         assert!(
             symbol.ends_with(&format!("@{tag}")),
-            "{symbol} is not from Qt {}: check cpp/qtprivate.cpp",
+            "{symbol} is not from Qt {}: check cpp/qtprivate*.cpp",
             minor.join(".")
         );
     }
@@ -103,6 +107,6 @@ fn the_program_uses_only_the_pinned_private_qt_symbols() {
     expected.sort();
     assert_eq!(
         ours, expected,
-        "the private Qt symbols changed: check cpp/qtprivate.cpp and ARCHITECTURE section 5"
+        "the private Qt symbols changed: check cpp/qtprivate*.cpp and ARCHITECTURE section 5"
     );
 }

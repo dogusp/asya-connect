@@ -4,22 +4,23 @@
 //! loss in between loses nothing: the next start does what is left. While a source has one
 //! here, or while the file cannot be read, nothing is swept in that source.
 //!
-//! One file in Asya Connect's private data folder (`<data>/asya-connect/undo-later`), one line per
-//! item: the source's folder, the folder the item is in and its hidden name, each as hexadecimal
-//! bytes (a path may hold any byte but NUL, a newline too). It holds paths only, never a secret.
-//! It is written whole, atomically (a temporary file, then a rename), so a crash leaves the old
-//! version or the new one.
+//! One file in Asya Connect's private data folder (`undo-later` in `asya_connect_fs::Folders::data`),
+//! one line per item: the source's folder, the folder the item is in and its hidden name, each in
+//! hexadecimal, as a path may hold anything, a newline too. How the source's folder is written is the
+//! system's own (`kept/unix.rs`, `kept/windows.rs`). It holds paths only, never a secret. It is read
+//! and written through `asya_connect_fs`: for the user alone, never through a link, and whole, so that
+//! a crash leaves the old version or the new one.
 
 use std::fmt::Write as _;
-use std::io::{self, Read as _, Write as _};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::OpenOptionsExt as _;
-// `O_NOFOLLOW` below: the file is never read or written through a symbolic link put in its
-// place.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use asya_connect_fs::{FileName, Folder, FsError, Replace, Synced};
 use asya_connect_sources::ItemPath;
+
+#[cfg_attr(unix, path = "kept/unix.rs")]
+#[cfg_attr(windows, path = "kept/windows.rs")]
+mod sys;
 
 /// The file's name in Asya Connect's data folder.
 pub const FILE_NAME: &str = "undo-later";
@@ -39,19 +40,30 @@ pub struct Entry {
     pub hidden: String,
 }
 
+/// Why the kept Undos could not be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum KeptError {
+    /// The file or its folder, as the system says it.
+    #[error(transparent)]
+    File(#[from] FsError),
+    /// There are more than Asya Connect keeps.
+    #[error("too many Undos are kept already")]
+    TooMany,
+}
+
 /// The file, shared by the sources' tasks (they write it one at a time).
 #[derive(Clone, Debug)]
 pub struct Kept {
-    path: PathBuf,
+    folder: PathBuf,
     lock: Arc<Mutex<()>>,
 }
 
 impl Kept {
-    /// The file at `path` (it need not exist).
+    /// The file called [`FILE_NAME`] in `folder`, Asya Connect's own data folder. Neither need exist.
     #[must_use]
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(folder: PathBuf) -> Self {
         Self {
-            path,
+            folder,
             lock: Arc::new(Mutex::new(())),
         }
     }
@@ -59,9 +71,9 @@ impl Kept {
     /// The Undos kept for the source at `root`. A line that cannot be read is skipped (and
     /// kept in the file). A file that cannot be read is an error: then nothing may be swept,
     /// as an Undo kept there may name an item the sweep would remove.
-    pub fn for_source(&self, root: &Path) -> io::Result<Vec<Entry>> {
+    pub fn for_source(&self, root: &Path) -> Result<Vec<Entry>, KeptError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(read(&self.path)?
+        Ok(read(&self.folder)?
             .entries
             .into_iter()
             .filter(|entry| entry.root == root)
@@ -70,27 +82,27 @@ impl Kept {
 
     /// Keeps `entry`. If the file cannot be read, it is left as it is (never rewritten with
     /// only this entry) and the error says why.
-    pub fn add(&self, entry: Entry) -> io::Result<()> {
+    pub fn add(&self, entry: Entry) -> Result<(), KeptError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut file = read(&self.path)?;
+        let mut file = read(&self.folder)?;
         if file.entries.contains(&entry) {
             return Ok(());
         }
         file.entries.push(entry);
-        write(&self.path, &file)
+        write(&self.folder, &file)
     }
 
     /// Forgets `entry` (done, or its item is gone). If the file cannot be read, it is left as
     /// it is.
-    pub fn remove(&self, entry: &Entry) -> io::Result<()> {
+    pub fn remove(&self, entry: &Entry) -> Result<(), KeptError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut file = read(&self.path)?;
+        let mut file = read(&self.folder)?;
         let before = file.entries.len();
         file.entries.retain(|kept| kept != entry);
         if file.entries.len() == before {
             return Ok(());
         }
-        write(&self.path, &file)
+        write(&self.folder, &file)
     }
 }
 
@@ -102,22 +114,20 @@ struct File {
     other: Vec<Vec<u8>>,
 }
 
-fn read(path: &Path) -> io::Result<File> {
-    let mut bytes = Vec::new();
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path);
-    match opened.and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes)) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(File::default()),
-        Err(error) => return Err(error),
+fn name() -> Result<FileName, KeptError> {
+    FileName::new(FILE_NAME).map_err(|problem| FsError::from(problem).into())
+}
+
+fn read(folder: &Path) -> Result<File, KeptError> {
+    // No folder yet is no Undo yet, and reading makes none.
+    match std::fs::symlink_metadata(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
+        // Anything else is said by opening it.
+        _ => {}
     }
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other(
-            "the file is larger than Asya Connect ever writes it",
-        ));
-    }
+    let Some((bytes, _)) = Folder::claim(folder)?.read(&name()?, MAX_BYTES)? else {
+        return Ok(File::default());
+    };
     let mut file = File::default();
     for line in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
         match parse_line(line) {
@@ -134,7 +144,7 @@ fn read(path: &Path) -> io::Result<File> {
 fn parse_line(line: &[u8]) -> Option<Entry> {
     let text = std::str::from_utf8(line).ok()?;
     let mut fields = text.split(' ');
-    let root = PathBuf::from(std::ffi::OsString::from_vec(unhex(fields.next()?)?));
+    let root = PathBuf::from(sys::from_bytes(unhex(fields.next()?)?)?);
     let parent = ItemPath::parse(&String::from_utf8(unhex(fields.next()?)?).ok()?)?;
     let hidden = String::from_utf8(unhex(fields.next()?)?).ok()?;
     if fields.next().is_some() || !root.is_absolute() || hidden.is_empty() || hidden.contains('/') {
@@ -147,54 +157,34 @@ fn parse_line(line: &[u8]) -> Option<Entry> {
     })
 }
 
-fn write(path: &Path, file: &File) -> io::Result<()> {
-    let entries = &file.entries;
-    let Some(dir) = path.parent() else {
-        return Err(io::Error::other("the file has no folder"));
-    };
-    if entries.is_empty() && file.other.is_empty() {
-        return match std::fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
+fn write(folder: &Path, file: &File) -> Result<(), KeptError> {
+    let folder = Folder::claim(folder)?;
+    if file.entries.is_empty() && file.other.is_empty() {
+        folder.remove_file(&name()?)?;
+        return Ok(());
     }
     let mut bytes: Vec<u8> = Vec::new();
     for line in &file.other {
         bytes.extend_from_slice(line);
         bytes.push(b'\n');
     }
-    for entry in entries {
+    for entry in &file.entries {
         let line = format!(
             "{} {} {}\n",
-            hex(entry.root.as_os_str().as_bytes()),
+            hex(&sys::to_bytes(entry.root.as_os_str())),
             hex(entry.parent.as_str().as_bytes()),
             hex(entry.hidden.as_bytes())
         );
         bytes.extend_from_slice(line.as_bytes());
     }
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other("too many Undos are kept already"));
+        return Err(KeptError::TooMany);
     }
-    // The tasks write one at a time (the lock), and one Asya Connect runs per user: the name is
-    // free unless a crash left it, which is replaced.
-    let temp = dir.join(format!(".{FILE_NAME}.tmp"));
-    let _ = std::fs::remove_file(&temp);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    let written = folder.write(&name()?, &bytes, Replace::Existing)?;
+    if written.folder == Synced::Failed {
+        tracing::warn!("the Undos kept for later are written, but the disk did not confirm it");
     }
-    written?;
-    std::fs::File::open(dir)?.sync_all()
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -218,79 +208,103 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use asya_connect_fs::{Others, Privacy};
 
-    fn entry(root: &str, parent: &str, hidden: &str) -> Entry {
+    use super::*;
+    use crate::library::rights::unreadable;
+
+    #[cfg_attr(unix, path = "unix.rs")]
+    #[cfg_attr(windows, path = "windows.rs")]
+    mod sys;
+
+    fn entry(root: &Path, parent: &str, hidden: &str) -> Entry {
         Entry {
-            root: PathBuf::from(root),
+            root: root.to_owned(),
             parent: ItemPath::parse(parent).unwrap(),
             hidden: hidden.to_owned(),
         }
     }
 
+    fn root_hex(root: &Path) -> String {
+        hex(&super::sys::to_bytes(root.as_os_str()))
+    }
+
     #[test]
     fn entries_are_kept_per_source_and_forgotten() {
         let dir = tempfile::tempdir().unwrap();
-        let kept = Kept::new(dir.path().join(FILE_NAME));
-        let a = entry(
-            "/srv/a b\nc",
-            "team/web",
-            ".asya-connect-deleted.x.web-01.toml",
-        );
-        let b = entry("/srv/other", "", ".asya-connect-deleted.y.db");
+        let kept = Kept::new(dir.path().to_owned());
+        let (first, second) = (dir.path().join("a b"), dir.path().join("other"));
+        let a = entry(&first, "team/web", ".asya-connect-deleted.x.web-01.toml");
+        let b = entry(&second, "", ".asya-connect-deleted.y.db");
         kept.add(a.clone()).unwrap();
         kept.add(a.clone()).unwrap();
         kept.add(b.clone()).unwrap();
-        assert_eq!(
-            kept.for_source(Path::new("/srv/a b\nc")).unwrap(),
-            std::slice::from_ref(&a)
-        );
-        assert_eq!(
-            kept.for_source(Path::new("/srv/other")).unwrap(),
-            std::slice::from_ref(&b)
-        );
-        let mode = std::fs::metadata(dir.path().join(FILE_NAME))
-            .unwrap()
-            .permissions();
-        assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
-            0o600
-        );
+        assert_eq!(kept.for_source(&first).unwrap(), std::slice::from_ref(&a));
+        assert_eq!(kept.for_source(&second).unwrap(), std::slice::from_ref(&b));
+        // For the user alone.
+        let folder = Folder::open(dir.path(), Privacy::Private).unwrap();
+        let others = folder.others(&FileName::new(FILE_NAME).unwrap()).unwrap();
+        assert_eq!(others, Some(Others::Nothing));
         kept.remove(&a).unwrap();
-        assert!(
-            kept.for_source(Path::new("/srv/a b\nc"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(kept.for_source(&first).unwrap().is_empty());
         kept.remove(&b).unwrap();
         assert!(!dir.path().join(FILE_NAME).exists(), "no file once empty");
+    }
+
+    #[test]
+    fn every_path_of_this_system_comes_back_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = Kept::new(dir.path().to_owned());
+        for odd in sys::odd_roots() {
+            let odd = entry(&odd, "", ".asya-connect-deleted.x.web");
+            kept.add(odd.clone()).unwrap();
+            assert_eq!(kept.for_source(&odd.root).unwrap(), [odd]);
+        }
+    }
+
+    /// Before the first start there is no data folder, and asking makes none.
+    #[test]
+    fn without_a_folder_there_is_nothing_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("not yet");
+        let kept = Kept::new(folder.clone());
+        assert!(kept.for_source(dir.path()).unwrap().is_empty());
+        assert!(!folder.exists());
+        kept.add(entry(dir.path(), "", "x")).unwrap();
+        assert_eq!(kept.for_source(dir.path()).unwrap().len(), 1);
     }
 
     #[test]
     fn a_damaged_line_is_skipped_and_the_rest_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let good = entry("/srv/a", "", ".asya-connect-deleted.x.web");
+        let source = dir.path().join("a");
+        let root = root_hex(&source);
+        let good = entry(&source, "", ".asya-connect-deleted.x.web");
         let line = format!(
-            "{} {} {}\n",
-            hex(b"/srv/a"),
+            "{root} {} {}\n",
             hex(b""),
             hex(b".asya-connect-deleted.x.web")
         );
         let bad = [
             "zz 00 00\n".to_owned(),
-            format!("{} {}\n", hex(b"/srv/a"), hex(b"")),
-            format!("{} {} {}\n", hex(b"relative"), hex(b""), hex(b"x")),
-            format!("{} {} {}\n", hex(b"/srv/a"), hex(b"../up"), hex(b"x")),
-            format!("{} {} {}\n", hex(b"/srv/a"), hex(b""), hex(b"a/b")),
+            format!("{root} {}\n", hex(b"")),
+            format!(
+                "{} {} {}\n",
+                root_hex(Path::new("relative")),
+                hex(b""),
+                hex(b"x")
+            ),
+            format!("{root} {} {}\n", hex(b"../up"), hex(b"x")),
+            format!("{root} {} {}\n", hex(b""), hex(b"a/b")),
             // A sign is not a hexadecimal digit.
-            format!("{} {} +f\n", hex(b"/srv/a"), hex(b"")),
+            format!("{root} {} +f\n", hex(b"")),
         ]
         .concat();
         std::fs::write(&path, format!("{bad}{line}")).unwrap();
-        let kept = Kept::new(path.clone());
+        let kept = Kept::new(dir.path().to_owned());
         assert_eq!(
-            kept.for_source(Path::new("/srv/a")).unwrap(),
+            kept.for_source(&source).unwrap(),
             std::slice::from_ref(&good)
         );
         // Forgetting an entry keeps the lines it could not read, as they were.
@@ -300,26 +314,25 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_read_is_an_error_and_never_rewritten() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let kept = Kept::new(path.clone());
-        let old = entry("/srv/a", "", ".asya-connect-deleted.x.web");
+        let kept = Kept::new(dir.path().to_owned());
+        let source = dir.path().join("a");
+        let old = entry(&source, "", ".asya-connect-deleted.x.web");
         kept.add(old.clone()).unwrap();
         let before = std::fs::read(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(kept.for_source(Path::new("/srv/a")).is_err());
+        let denied = unreadable(&path);
+        assert!(kept.for_source(&source).is_err());
         assert!(
-            kept.add(entry("/srv/a", "", ".asya-connect-deleted.y.db"))
+            kept.add(entry(&source, "", ".asya-connect-deleted.y.db"))
                 .is_err()
         );
         assert!(kept.remove(&old).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(denied);
         assert_eq!(std::fs::read(&path).unwrap(), before, "untouched");
 
         // Larger than Asya Connect ever writes it: an error too.
         std::fs::write(&path, vec![b'a'; usize::try_from(MAX_BYTES).unwrap() + 1]).unwrap();
-        assert!(kept.for_source(Path::new("/srv/a")).is_err());
+        assert!(kept.for_source(&source).is_err());
     }
 }

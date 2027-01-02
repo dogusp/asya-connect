@@ -40,11 +40,11 @@ port; each part's own section gains its Windows and macOS side when that part is
 | Confining a worker | Landlock, seccomp, namespaces | AppContainer without capabilities, a restricted token that is allowed nothing, a job and the mitigations | Seatbelt, by a profile of our own |
 | Starting it, its messages and the server's connection | `clone3`, `SOCK_SEQPACKET`, `SCM_RIGHTS` | `CreateProcessAsUserW`, a pair of pipes, a relay in the main process | `posix_spawn`, a stream socket with our framing, `SCM_RIGHTS` |
 | Screens | sealed `memfd` | a section of the page file | POSIX shared memory, its name removed at once |
-| Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | to be designed | to be designed |
+| Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | an access list of its own, safe library folders, no crash reports with its heap | `PT_DENY_ATTACH`, no core dumps, the package's hardened runtime |
 | The vault's key and the Vault token | Secret Service | Credential Manager | Keychain |
 | SSH agent | the socket of `SSH_AUTH_SOCK` | OpenSSH's named pipe | the socket of `SSH_AUTH_SOCK` |
 | File chooser, notifications, light and dark, links | portals, through the portal helper | the system's own | the system's own |
-| One Asya Connect | the name on the session bus | to be designed | to be designed |
+| One Asya Connect | the name on the session bus | the first pipe of a name made of user and session | a locked file and a socket in our own folder |
 | Folders and private files | XDG, modes | `%LOCALAPPDATA%`, access lists | `~/Library`, modes |
 | Changes in a source | inotify, polling where it doesn't work | `ReadDirectoryChangesW`, polling where it doesn't work | File System Events, polling where it doesn't work |
 
@@ -95,8 +95,12 @@ secret, and never turns them back on**: a tracer that attached while a process w
 `/proc/<pid>/mem` descriptor opened then, keeps its access after dumpable is cleared (shown by the
 review of `crates/sandbox`). It keeps secrets in zeroising types (`zeroize`, `secrecy`).
 
-The first thing `main` does (`app/src/process.rs`), before any thread starts or any argument is
-read: `PR_SET_DUMPABLE` 0 and `RLIMIT_CORE` 0/0 (Asya Connect does not start if either fails). The
+The first thing `main` does (`app/src/process/`, one file per system), before any thread starts or any argument is
+read: `PR_SET_DUMPABLE` 0 and `RLIMIT_CORE` 0/0 (Asya Connect does not start if either fails). On
+Windows it restricts where libraries come from, gives the process its own access list and keeps its
+heap out of crash reports; on macOS it refuses debuggers and core dumps. There too it does not start
+if one of these fails, except for Windows' list of programs without crash reports, which is only a
+warning. The
 launcher's activation token (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`) is read and removed
 from the environment while the process still has one thread, and the environment is never
 written after that. Before the runtime starts, the soft `RLIMIT_NOFILE` is raised to the hard
@@ -1553,11 +1557,13 @@ five. **Qt Quick stays**, and it would have stayed on an idle machine too:
 
 The price of Qt, and how it is kept small:
 
-- Private Qt API lives in one file, `app/cpp/qtprivate.cpp`, pinned to Qt 6.12. Today it
+- Private Qt API lives in
+`app/cpp/qtprivate.cpp` and, on Linux only, `app/cpp/qtprivate_wayland.cpp`, pinned to Qt 6.12. Today it
   holds two `QtWaylandClient::QWaylandWindow` calls, `setXdgActivationToken(const QString &)`
   and `shellSurface() const`, and the type information of `QPlatformWindow` and
   `QWaylandWindow` for a checked `dynamic_cast`, to hand the launcher's xdg-activation token to the window without
-  writing the environment while threads run. It also derives two accessibility classes from
+  writing the environment while threads run, and `QWaylandShellSurface::externWindowHandle()`, virtual
+  and so without a symbol of its own, which names our window for the portals' dialogs. It also derives two accessibility classes from
   Qt Quick's private `QAccessibleQuickItem` (`qaccessiblequickitem_p.h`), installed through
   the public `QAccessible::installFactory`: `AccessibleTreeRow` adds each connection-tree row's
   level (AT-SPI "level"), and `AccessibleTreeList` gives the tree's rows in the order shown,
@@ -1817,18 +1823,18 @@ nothing in `crates/` depends on the interface toolkit).
   | `tracing` | 0.1 | MIT | broker (later all) | structured logs with the redaction layer of section 7 |
   | `tracing-subscriber` | 0.3 | MIT | app | the log output on stderr (the redaction layer of section 7 goes on it) |
   | `cxx`, `cxx-qt`, `cxx-qt-lib`, `cxx-qt-build` | 1.0, 0.10 | MIT/Apache-2.0 | app | Qt Quick from Rust (section 5), one cxx-qt version for all three |
-  | `cc` | 1 | MIT/Apache-2.0 | app (tests only) | builds the Qt Quick Test entry point |
+  | `cc` | 1 | MIT/Apache-2.0 | app (build) | builds our C++ files per system and the Qt Quick Test entry point |
   | `futures-util` | 0.3 | MIT/Apache-2.0 | platform, broker | stream combinators on D-Bus signal streams |
   | `tempfile` | 3 | MIT/Apache-2.0 | tests only | private folders for test buses |
-  | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox, fs, sources, ssh-config | the syscall layer: safe wrappers, no libc needed |
+  | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox, fs, sources, ssh-config, app | the syscall layer: safe wrappers, no libc needed |
   | `postcard` | 1.2 | MIT/Apache-2.0 | ipc | compact serde encoding, no allocation when decoding from a slice |
   | `serde` | 1 | MIT/Apache-2.0 | ipc, hashivault, import | message types; Vault's answers; the bounded visitor of the JSON import (no derive there) |
   | `proptest` | 1.12 | MIT/Apache-2.0 | tests only | property tests |
   | `libfuzzer-sys` | 0.4 | MIT/Apache-2.0/NCSA | `fuzz/` only | cargo-fuzz targets |
   | `landlock` | 0.4.8 | MIT/Apache-2.0 | sandbox | Landlock rulesets, by the Landlock maintainers |
   | `seccompiler` | 0.5 | Apache-2.0/BSD-3-Clause | sandbox | Firecracker's seccomp-bpf compiler; only libc underneath |
-  | `libc` | 0.2 | MIT/Apache-2.0 | sandbox, broker, worker, ssh-config, ipc, fs, vault (macOS) | the calls `rustix` lacks (`clone3`, `close_range`, signal masks, `execve`, `getaddrinfo`, `getpwuid_r`, `_exit` in the worker's panic hook), each justified in a comment |
-  | `windows-sys` | 0.61 | MIT/Apache-2.0 | fs, ipc, sandbox, vault, sources, ssh-config (Windows) | Microsoft's own declarations, no code; 0.61 because `mio` and `socket2` have it |
+  | `libc` | 0.2 | MIT/Apache-2.0 | sandbox, broker, worker, ssh-config, ipc, fs, vault (macOS), app | the calls `rustix` lacks (`clone3`, `close_range`, signal masks, `execve`, `getaddrinfo`, `getpwuid_r`, `_exit` in the worker's panic hook), each justified in a comment |
+  | `windows-sys` | 0.61 | MIT/Apache-2.0 | fs, ipc, sandbox, vault, sources, ssh-config, app (Windows) | Microsoft's own declarations, no code; 0.61 because `mio` and `socket2` have it |
   | `toml_edit` | 0.25 | MIT/Apache-2.0 | sources | connection files: keeps unknown keys, comments and formatting on rewrite; nesting limited (no `unbounded` feature) |
   | `uuid` | 1.29 | MIT/Apache-2.0 | model, sources | ids (UUIDv7 for new items, temporary and deleted file names) |
   | `blake2` | 0.11 | MIT/Apache-2.0 | model, sources, vault | BLAKE2b-256: revisions of connection files for conflict checks (a hash a writer cannot forge), the digest of a connection's powers, the vault's checksum |
@@ -2006,6 +2012,8 @@ nothing in `crates/` depends on the interface toolkit).
   forgotten host key is trusted again. The interface says so after such a change.
 - **Two programs that save one vault in the same moment**: the vault file is compared right before it
   is replaced, but no system replaces a file only if it has certain contents.
+- A link another program opens is on the command line of the start that hands it over, where the
+  user's other programs can read it. Asya Connect writes only its kind to the log.
 - On Linux a click on a notification does nothing after Asya Connect has quit, nor, outside a Flatpak
   with a portal older than 1.20, when it was not started from the desktop's menu.
 - **Files of a session, Windows.** When a worker is done with a file, the main process looks whether it
