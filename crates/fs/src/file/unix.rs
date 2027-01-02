@@ -2,7 +2,8 @@
 //! time, with `O_NOFOLLOW`.
 //!
 //! Files are opened `O_NONBLOCK`, so a pipe put in a file's place cannot make us wait, and checked
-//! to be ordinary files on the descriptor itself.
+//! to be ordinary files on the descriptor itself. A call that a signal interrupts (on FUSE and some
+//! network disks) is made again.
 
 use std::fs::File;
 use std::io;
@@ -12,9 +13,10 @@ use std::path::Path;
 
 use rustix::fs::{
     Access, AtFlags, CWD, FileType, Mode, OFlags, Stat, StatVfsMountFlags, accessat, fchmod, fstat,
-    fstatvfs, mkdirat, openat, statat, unlinkat,
+    fstatvfs, mkdirat, openat, stat, statat, unlinkat,
 };
-use rustix::io::Errno;
+use rustix::io::{Errno, retry_on_intr};
+use rustix::process::geteuid;
 
 use super::{Doing, Links, read_to_end};
 use crate::Privacy;
@@ -33,6 +35,11 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
 
+/// What opening a socket, or a device that nothing drives, is refused with: the disk is there, and
+/// what has the name is no file. The same numbers can also mean that the disk is gone, so whoever
+/// gets one looks at the name.
+const NOT_TO_BE_OPENED: [Errno; 4] = [Errno::NXIO, Errno::NODEV, Errno::NOTSUP, Errno::OPNOTSUPP];
+
 /// An open folder.
 #[derive(Debug)]
 pub(crate) struct Dir {
@@ -46,21 +53,42 @@ impl Dir {
             Links::Followed => DIR_FLAGS,
             Links::Refused => DIR_FLAGS | OFlags::NOFOLLOW,
         };
-        let fd = openat(CWD, path, flags, Mode::empty()).map_err(from_errno)?;
+        let fd = retry_on_intr(|| openat(CWD, path, flags, Mode::empty())).map_err(from_errno)?;
         Ok(Self { fd })
+    }
+
+    /// The same open folder, to keep.
+    pub(crate) fn try_clone(&self) -> Result<Self, FsError> {
+        let fd = self.fd.try_clone().map_err(from_io)?;
+        Ok(Self { fd })
+    }
+
+    /// Opens, and with `O_CREAT` makes, what is called `name`.
+    fn open_entry(&self, name: &FileName, flags: OFlags, mode: Mode) -> Result<OwnedFd, FsError> {
+        let errno = match retry_on_intr(|| openat(&self.fd, name.as_os_str(), flags, mode)) {
+            Ok(fd) => return Ok(fd),
+            Err(errno) => errno,
+        };
+        if NOT_TO_BE_OPENED.contains(&errno)
+            && let Some(found) = self.look(name)?
+            && found.kind == EntryKind::Other
+        {
+            return Err(FsError::NotAFile);
+        }
+        Err(from_errno(errno))
     }
 
     /// Opens the folder `name` in this one.
     pub(crate) fn sub(&self, name: &FileName) -> Result<Self, FsError> {
         let flags = DIR_FLAGS | OFlags::NOFOLLOW;
-        match openat(&self.fd, name.as_os_str(), flags, Mode::empty()) {
+        match self.open_entry(name, flags, Mode::empty()) {
             Ok(fd) => Ok(Self { fd }),
             // A link is "not a folder" to Linux and "a loop" to macOS.
-            Err(Errno::NOTDIR) => match self.look(name)? {
+            Err(FsError::NotAFolder | FsError::NotAFile) => match self.look(name)? {
                 Some(entry) if entry.kind == EntryKind::Link => Err(FsError::Link),
                 _ => Err(FsError::NotAFolder),
             },
-            Err(errno) => Err(from_errno(errno)),
+            Err(error) => Err(error),
         }
     }
 
@@ -69,7 +97,7 @@ impl Dir {
     }
 
     pub(crate) fn stat(&self) -> Result<Stat, FsError> {
-        fstat(&self.fd).map_err(from_errno)
+        retry_on_intr(|| fstat(&self.fd)).map_err(from_errno)
     }
 
     /// Which folder this is.
@@ -79,7 +107,8 @@ impl Dir {
 
     /// `fstatat` of a name, a link itself and not what it points to.
     pub(crate) fn stat_at(&self, name: &FileName) -> Result<Option<Stat>, FsError> {
-        match statat(&self.fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        let found = retry_on_intr(|| statat(&self.fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW));
+        match found {
             Ok(stat) => Ok(Some(stat)),
             Err(Errno::NOENT) => Ok(None),
             Err(errno) => Err(from_errno(errno)),
@@ -98,11 +127,10 @@ impl Dir {
         name: &FileName,
         max: u64,
     ) -> Result<Option<(Vec<u8>, Signature)>, FsError> {
-        let flags = FILE_FLAGS | OFlags::RDONLY;
-        let file = match openat(&self.fd, name.as_os_str(), flags, Mode::empty()) {
-            Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => return Ok(None),
-            Err(errno) => return Err(from_errno(errno)),
+        let file = match self.open_to_read(name) {
+            Ok(file) => file,
+            Err(FsError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
         };
         let found = entry_of(&file)?;
         if found.kind != EntryKind::File {
@@ -110,6 +138,12 @@ impl Dir {
         }
         let bytes = read_to_end(&file, found.signature.len, max)?;
         Ok(Some((bytes, found.signature)))
+    }
+
+    /// Opens `name` to read it, or what belongs to it; whatever it is, but not through a link.
+    pub(crate) fn open_to_read(&self, name: &FileName) -> Result<File, FsError> {
+        let flags = FILE_FLAGS | OFlags::RDONLY;
+        self.open_entry(name, flags, Mode::empty()).map(File::from)
     }
 
     /// Makes the file `name` to write to. It is never one that is there already, nor one a link
@@ -121,13 +155,13 @@ impl Dir {
             // The umask takes away what the user does not share.
             Privacy::AsTheFolder => Mode::from_raw_mode(0o666),
         };
-        let fd = openat(&self.fd, name.as_os_str(), flags, mode).map_err(from_errno)?;
+        let fd = self.open_entry(name, flags, mode)?;
         if privacy == Privacy::Private {
             // A umask may have taken the user's own rights away too. Only then: a FAT disk takes
             // no change of the mode, and gives the user these rights anyway.
-            let stat = fstat(&fd).map_err(from_errno)?;
+            let stat = retry_on_intr(|| fstat(&fd)).map_err(from_errno)?;
             if stat.st_mode & 0o600 != 0o600 {
-                fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(from_errno)?;
+                retry_on_intr(|| fchmod(&fd, Mode::from_raw_mode(0o600))).map_err(from_errno)?;
             }
         }
         Ok(File::from(fd))
@@ -137,7 +171,13 @@ impl Dir {
     pub(crate) fn open_lock(&self, name: &FileName) -> Result<File, FsError> {
         let flags = OFlags::RDWR | OFlags::CREATE | FILE_FLAGS;
         let mode = Mode::from_raw_mode(0o600);
-        let fd = openat(&self.fd, name.as_os_str(), flags, mode).map_err(from_errno)?;
+        let fd = self.open_entry(name, flags, mode)?;
+        // A folder that is not ours alone can have given it an access list (macOS), which counts
+        // more than the mode. Somebody else's file is not ours to change.
+        let stat = retry_on_intr(|| fstat(&fd)).map_err(from_errno)?;
+        if stat.st_uid == geteuid().as_raw() {
+            trust::clear_list(fd.as_fd())?;
+        }
         Ok(File::from(fd))
     }
 
@@ -147,7 +187,7 @@ impl Dir {
             Privacy::Private => Mode::from_raw_mode(0o700),
             Privacy::AsTheFolder => Mode::from_raw_mode(0o777),
         };
-        mkdirat(&self.fd, name.as_os_str(), mode).map_err(from_errno)?;
+        retry_on_intr(|| mkdirat(&self.fd, name.as_os_str(), mode)).map_err(from_errno)?;
         if privacy == Privacy::Private {
             // On macOS a folder can get an access list from the one above it, which counts more
             // than the mode. The folder is empty and ours: nobody can have put anything in it
@@ -176,7 +216,7 @@ impl Dir {
 
     /// Removes `name`, which is not a folder; a link itself, not what it points to.
     pub(crate) fn unlink(&self, name: &FileName) -> Result<(), FsError> {
-        match unlinkat(&self.fd, name.as_os_str(), AtFlags::empty()) {
+        match retry_on_intr(|| unlinkat(&self.fd, name.as_os_str(), AtFlags::empty())) {
             Ok(()) => Ok(()),
             // POSIX lets a system refuse a folder with EPERM, which macOS does.
             Err(errno @ (Errno::PERM | Errno::ISDIR)) => match self.look(name)? {
@@ -189,17 +229,18 @@ impl Dir {
 
     /// Removes the empty folder `name`.
     pub(crate) fn unlink_folder(&self, name: &FileName) -> Result<(), FsError> {
-        unlinkat(&self.fd, name.as_os_str(), AtFlags::REMOVEDIR).map_err(from_errno)
+        retry_on_intr(|| unlinkat(&self.fd, name.as_os_str(), AtFlags::REMOVEDIR))
+            .map_err(from_errno)
     }
 
     /// Whether the user may make files here, as far as the system says before it is tried.
     pub(crate) fn is_writable(&self) -> Result<bool, FsError> {
-        let mount = fstatvfs(&self.fd).map_err(from_errno)?;
+        let mount = retry_on_intr(|| fstatvfs(&self.fd)).map_err(from_errno)?;
         if mount.f_flag.contains(StatVfsMountFlags::RDONLY) {
             return Ok(false);
         }
         let access = Access::WRITE_OK | Access::EXEC_OK;
-        match accessat(&self.fd, ".", access, AtFlags::empty()) {
+        match retry_on_intr(|| accessat(&self.fd, ".", access, AtFlags::empty())) {
             Ok(()) => Ok(true),
             Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
             Err(errno) => Err(from_errno(errno)),
@@ -209,15 +250,22 @@ impl Dir {
 
 /// What an open file is.
 pub(crate) fn entry_of(file: &File) -> Result<Entry, FsError> {
-    Ok(entry(&fstat(file).map_err(from_errno)?))
+    Ok(entry(&retry_on_intr(|| fstat(file)).map_err(from_errno)?))
 }
 
 /// Opens the file at a path to read it, through any links; `None` when there is none.
 pub(crate) fn open_file(path: &Path) -> Result<Option<File>, FsError> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    match openat(CWD, path, flags, Mode::empty()) {
+    match retry_on_intr(|| openat(CWD, path, flags, Mode::empty())) {
         Ok(fd) => Ok(Some(File::from(fd))),
         Err(Errno::NOENT) => Ok(None),
+        Err(errno) if NOT_TO_BE_OPENED.contains(&errno) => {
+            let found = retry_on_intr(|| stat(path)).map_err(from_errno)?;
+            Err(match entry(&found).kind {
+                EntryKind::Other => FsError::NotAFile,
+                _ => from_errno(errno),
+            })
+        }
         Err(errno) => Err(from_errno(errno)),
     }
 }

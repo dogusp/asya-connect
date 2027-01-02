@@ -102,6 +102,88 @@ fn a_pipe_is_no_file_and_nobody_waits_for_it() {
     assert!(matches!(read_file(&pipe, MAX), Err(FsError::NotAFile)));
 }
 
+/// Opening a socket fails with the number that also means "the disk is gone". One name that anybody
+/// can put in a shared folder must not make the whole folder look out of reach.
+#[test]
+fn a_socket_is_no_file_and_not_a_disk_that_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("socket");
+    let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let folder = private(root.path());
+    let socket = name("socket");
+    assert_eq!(
+        folder.look(&socket).unwrap().unwrap().kind,
+        EntryKind::Other
+    );
+    assert!(matches!(folder.read(&socket, MAX), Err(FsError::NotAFile)));
+    assert!(matches!(folder.sub(&socket), Err(FsError::NotAFolder)));
+    assert!(matches!(folder.lock(&socket), Err(FsError::NotAFile)));
+    assert!(matches!(read_file(&path, MAX), Err(FsError::NotAFile)));
+    assert!(matches!(check_program(&path), Err(FsError::NotAFile)));
+}
+
+/// A file with an access list: its group bits are the most the list gives, and not what its group may
+/// do. The list goes along.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_file_keeps_its_access_list_when_it_is_replaced() {
+    use rustix::fs::{XattrFlags, fgetxattr, fgetxattr_query, fsetxattr};
+
+    const LIST: &str = "system.posix_acl_access";
+    /// `posix_acl_xattr_entry` of `linux/posix_acl_xattr.h`: what it is for, rights, who.
+    const ENTRIES: [(u16, u16, u32); 5] = [
+        (0x01, 6, u32::MAX), // the owner
+        (0x02, 6, 1),        // the user with number 1
+        (0x04, 0, u32::MAX), // the file's group: nothing
+        (0x10, 6, u32::MAX), // the mask, which the mode shows
+        (0x20, 0, u32::MAX), // everybody else
+    ];
+    let mut list = 2_u32.to_le_bytes().to_vec();
+    for (what, rights, who) in ENTRIES {
+        list.extend(what.to_le_bytes());
+        list.extend(rights.to_le_bytes());
+        list.extend(who.to_le_bytes());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    let folder = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let old = fs::File::create(&path).unwrap();
+    fsetxattr(&old, LIST, &list, XattrFlags::empty()).unwrap();
+    assert_eq!(mode(&path), 0o660);
+    let _ = folder
+        .write(&name("file"), b"new", Replace::Existing)
+        .unwrap();
+    let new = fs::File::open(&path).unwrap();
+    let mut found = vec![0; fgetxattr_query(&new, LIST).unwrap()];
+    fgetxattr(&new, LIST, found.as_mut_slice()).unwrap();
+    assert_eq!(found, list);
+    assert_eq!(mode(&path), 0o660);
+}
+
+/// Everybody may add to the folder for temporary files, and nobody may touch what others have there:
+/// as with `C:\` on Windows that is no reason against a program further down.
+#[test]
+fn a_program_is_judged_by_its_own_folder_and_less_by_those_above() {
+    let root = tempfile::tempdir().unwrap();
+    let above = root.path().join("above");
+    let own = above.join("own");
+    fs::create_dir_all(&own).unwrap();
+    let program = own.join("program");
+    fs::write(&program, b"").unwrap();
+    set_mode(&program, 0o755);
+    for (above_mode, own_mode, fine) in [
+        (0o755, 0o755, true),
+        (0o1777, 0o755, true),
+        (0o777, 0o755, false),
+        (0o755, 0o1777, false),
+    ] {
+        set_mode(&above, above_mode);
+        set_mode(&own, own_mode);
+        let result = check_program(&program);
+        assert_eq!(result.is_ok(), fine, "{above_mode:o} {own_mode:o}");
+    }
+}
+
 #[test]
 fn what_is_private_has_private_modes() {
     let root = tempfile::tempdir().unwrap();

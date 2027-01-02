@@ -105,20 +105,50 @@ fn a_new_private_folder_has_no_list_from_above() {
     assert!(list(&path).is_empty());
 }
 
+/// What a file got from its folder before that was ours alone must not keep it from being used for
+/// ever.
 #[test]
-fn a_file_with_a_list_is_not_secure() {
+fn securing_takes_the_list_of_a_file_off() {
     let root = tempfile::tempdir().unwrap();
-    let folder = private(root.path());
-    let _ = folder.write(&name("file"), b"", Replace::New).unwrap();
+    let path = root.path().join("folder");
+    Folder::create(&path, Privacy::Private).unwrap();
+    allow(
+        &path,
+        "everyone allow read,write,list,search,file_inherit,directory_inherit",
+    );
+    std::fs::write(path.join("file"), b"").unwrap();
+    assert!(!list(&path.join("file")).is_empty());
+    let folder = Folder::claim(&path).unwrap();
     assert!(folder.secure(&name("file")).unwrap());
-    allow(&root.path().join("file"), "everyone allow read");
-    assert!(matches!(
-        folder.secure(&name("file")),
-        Err(FsError::Unsafe(Unsafe {
-            why: UnsafeWhy::AccessList,
-            ..
-        }))
-    ));
+    assert!(list(&path.join("file")).is_empty());
+}
+
+#[test]
+fn a_lock_file_gets_no_list_from_a_shared_folder() {
+    let root = tempfile::tempdir().unwrap();
+    allow(
+        root.path(),
+        "everyone allow read,write,list,search,file_inherit",
+    );
+    let shared = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let _lock = shared.lock(&name("lock")).unwrap();
+    assert!(list(&root.path().join("lock")).is_empty());
+}
+
+#[test]
+fn a_shared_file_keeps_its_own_list_when_it_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    std::fs::write(&path, b"old").unwrap();
+    allow(&path, "everyone deny append");
+    allow(&path, "everyone allow read");
+    let before = list(&path);
+    assert_eq!(before.len(), 2);
+    let shared = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let _ = shared
+        .write(&name("file"), b"new", Replace::Existing)
+        .unwrap();
+    assert_eq!(list(&path), before);
 }
 
 #[test]

@@ -313,6 +313,35 @@ fn a_lock_goes_up_and_down() {
     }
 }
 
+/// Two programs that each hold the lock on another file of the same name would both go on.
+#[test]
+fn a_lock_on_a_file_that_was_replaced_is_none() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = private(root.path());
+    let lock = folder.lock(&name("lock")).unwrap();
+    assert!(lock.try_shared().unwrap());
+    lock.release().unwrap();
+    std::fs::remove_file(root.path().join("lock")).unwrap();
+    let is_gone = |result: Result<(), FsError>| matches!(result, Err(FsError::NotFound));
+    assert!(is_gone(lock.try_exclusive().map(drop)));
+    // Another program makes a new one, and has the lock on that.
+    std::fs::write(root.path().join("lock"), b"").unwrap();
+    assert!(is_gone(lock.try_shared().map(drop)));
+    assert!(is_gone(lock.exclusive()));
+    assert_eq!(lock.held(), None);
+    let new = folder.lock(&name("lock")).unwrap();
+    assert!(new.try_exclusive().unwrap());
+}
+
+#[test]
+fn a_file_is_only_made_private_in_a_private_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let _ = shared.write(&name("file"), b"", Replace::New).unwrap();
+    assert!(shared.secure(&name("file")).is_err());
+    assert!(private(root.path()).secure(&name("file")).unwrap());
+}
+
 #[test]
 fn a_path_leads_to_a_folder_and_a_name() {
     let root = tempfile::tempdir().unwrap();

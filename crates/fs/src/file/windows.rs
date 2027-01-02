@@ -94,6 +94,12 @@ impl Dir {
         }
     }
 
+    /// The same open folder, to keep.
+    pub(crate) fn try_clone(&self) -> Result<Self, FsError> {
+        let handle = self.handle.try_clone().map_err(from_io)?;
+        Ok(Self { handle })
+    }
+
     /// Opens the folder `name` in this one.
     pub(crate) fn sub(&self, name: &FileName) -> Result<Self, FsError> {
         self.use_entry(name, DIR_ACCESS, FILE_OPEN, FILE_DIRECTORY_FILE, None)

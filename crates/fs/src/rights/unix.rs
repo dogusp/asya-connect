@@ -5,9 +5,10 @@ use std::os::fd::AsFd;
 use std::path::Path;
 
 use rustix::fs::{
-    Access, AtFlags, FileType, Mode, RawMode, Stat, accessat, chmodat, fchmod, fstat, stat,
+    Access, AtFlags, FileType, Mode, RawMode, Stat, accessat, chmodat, fchmod, fchown, fstat, stat,
 };
-use rustix::process::geteuid;
+use rustix::io::retry_on_intr;
+use rustix::process::{Gid, geteuid};
 
 use super::Role;
 use crate::entry::{Entry, Rights};
@@ -35,7 +36,7 @@ pub(super) fn check(dir: &Dir, path: &Path) -> Result<(), FsError> {
 
 /// Checks a folder above it, or a program or a folder above that.
 pub(crate) fn check_path(path: &Path, role: Role) -> Result<(), FsError> {
-    let found = stat(path).map_err(failed)?;
+    let found = retry_on_intr(|| stat(path)).map_err(failed)?;
     verdict(&found, trust::list_of_path(path)?, path, role)
 }
 
@@ -82,9 +83,13 @@ pub(crate) fn tighten(dir: &Dir, path: &Path) -> Result<(), FsError> {
         return Err(Unsafe::error(path, UnsafeWhy::OtherOwner));
     }
     if stat.st_mode & OTHERS != 0 && keeps_rights(dir)? {
-        fchmod(dir.fd(), Mode::from_raw_mode(stat.st_mode & 0o700)).map_err(failed)?;
+        set_mode(dir.fd(), stat.st_mode & 0o700)?;
     }
     trust::clear_list(dir.fd())
+}
+
+fn set_mode(fd: impl AsFd, mode: RawMode) -> Result<(), FsError> {
+    retry_on_intr(|| fchmod(&fd, Mode::from_raw_mode(mode))).map_err(failed)
 }
 
 fn keeps_rights(dir: &Dir) -> Result<bool, FsError> {
@@ -99,45 +104,55 @@ pub(crate) fn secure(
     found: &Entry,
     path: &Path,
 ) -> Result<(), FsError> {
-    let Some(stat) = dir.stat_at(name)? else {
+    let Some(found_now) = dir.stat_at(name)? else {
         return Err(FsError::NotFound);
     };
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+    if FileType::from_raw_mode(found_now.st_mode) != FileType::RegularFile {
         return Err(FsError::NotAFile);
     }
-    if stat.st_uid != geteuid().as_raw() {
+    if found_now.st_uid != geteuid().as_raw() {
         return Err(Unsafe::error(path, UnsafeWhy::OtherOwner));
     }
     if found.links > 1 {
         return Err(Unsafe::error(path, UnsafeWhy::SecondName));
     }
-    if stat.st_mode & 0o777 != 0o600 && keeps_rights(dir)? {
+    if found_now.st_mode & 0o777 != 0o600 && keeps_rights(dir)? {
         // Not through a link: what is there was just seen to be a file, in a folder nobody else
         // can change.
         let mode = Mode::from_raw_mode(0o600);
-        chmodat(dir.fd(), name.as_os_str(), mode, AtFlags::empty()).map_err(failed)?;
+        retry_on_intr(|| chmodat(dir.fd(), name.as_os_str(), mode, AtFlags::empty()))
+            .map_err(failed)?;
     }
+    // A file made before the folder was ours alone can have got a list from it. As the file is not to
+    // be opened, its list is reached by the path only, which must still lead to this very file.
     if trust::list_of_path(path)?.anything {
-        return Err(Unsafe::error(path, UnsafeWhy::AccessList));
+        let there = retry_on_intr(|| stat(path)).map_err(failed)?;
+        if (there.st_dev, there.st_ino) != (found_now.st_dev, found_now.st_ino) {
+            return Err(FsError::invalid("the folder was moved"));
+        }
+        trust::clear_list_of_path(path)?;
+        if trust::list_of_path(path)?.anything {
+            return Err(Unsafe::error(path, UnsafeWhy::AccessList));
+        }
     }
     let access = Access::READ_OK | Access::WRITE_OK;
-    accessat(dir.fd(), name.as_os_str(), access, AtFlags::EACCESS).map_err(failed)
+    retry_on_intr(|| accessat(dir.fd(), name.as_os_str(), access, AtFlags::EACCESS)).map_err(failed)
 }
 
 /// An open lock file has to be the user's, and becomes theirs alone: whoever can open it can keep
 /// the user waiting.
 pub(super) fn own(file: &File, path: &Path) -> Result<(), FsError> {
-    let stat = fstat(file).map_err(failed)?;
+    let stat = retry_on_intr(|| fstat(file)).map_err(failed)?;
     if stat.st_uid != geteuid().as_raw() {
         return Err(Unsafe::error(path, UnsafeWhy::OtherOwner));
     }
     if stat.st_mode & OTHERS != 0 {
-        fchmod(file, Mode::from_raw_mode(0o600)).map_err(failed)?;
+        set_mode(file, 0o600)?;
     }
     trust::clear_list(file.as_fd())
 }
 
-/// Gives the file that will replace `name` its permission bits.
+/// Gives the file that will replace `name` its group, its access list and its permission bits.
 pub(crate) fn keep(dir: &Dir, name: &FileName, new: &File) -> Result<(), FsError> {
     let Some(old) = dir.stat_at(name)? else {
         return Ok(());
@@ -145,10 +160,32 @@ pub(crate) fn keep(dir: &Dir, name: &FileName, new: &File) -> Result<(), FsError
     if FileType::from_raw_mode(old.st_mode) != FileType::RegularFile {
         return Ok(());
     }
-    let wanted = old.st_mode & 0o777;
+    // Only its list is read. One that the user may not read can still be replaced: then it is not
+    // known whether it has a list.
+    let list = dir.open_to_read(name).ok();
+    give(&old, list.as_ref(), new)
+}
+
+/// Gives `new` the rights of `old`. Nobody gets more than they had: what the group bits stand for is
+/// the group, or the list; where neither can be given to the new file, the bits are left out.
+fn give(old: &Stat, list: Option<&File>, new: &File) -> Result<(), FsError> {
+    let made = retry_on_intr(|| fstat(new)).map_err(failed)?;
+    // The user may give a file only to a group they are in.
+    let has_group = made.st_gid == old.st_gid
+        || retry_on_intr(|| fchown(new, None, Some(Gid::from_raw(old.st_gid)))).is_ok();
+    let has_list = match list {
+        // A list also says what the file's group may do, so it does not go to another group.
+        Some(list) if has_group => trust::carry_list(list.as_fd(), new.as_fd())?,
+        _ => false,
+    };
+    let mut wanted = old.st_mode & 0o777;
+    if !has_list {
+        wanted &= !0o070;
+    }
     // Asked first, as a disk without rights refuses to change them, and they are the same there.
-    if fstat(new).map_err(failed)?.st_mode & 0o777 != wanted {
-        fchmod(new, Mode::from_raw_mode(wanted)).map_err(failed)?;
+    let now = retry_on_intr(|| fstat(new)).map_err(failed)?;
+    if now.st_mode & 0o777 != wanted {
+        set_mode(new, wanted)?;
     }
     Ok(())
 }
@@ -176,6 +213,65 @@ mod tests {
                 Some(UnsafeWhy::OtherOwner)
             );
         }
+    }
+
+    fn made(root: &Path, name: &str, mode: RawMode) -> File {
+        let file = File::create(root.join(name)).unwrap();
+        set_mode(&file, mode).unwrap();
+        file
+    }
+
+    /// A file of a group the user is not in: its bits for the group are not for the user's own.
+    #[test]
+    fn a_group_that_cannot_be_given_takes_its_rights_with_it() {
+        let root = tempfile::tempdir().unwrap();
+        let old = made(root.path(), "old", 0o664);
+        let new = made(root.path(), "new", 0o600);
+        let mut stat = fstat(&old).unwrap();
+        let mine = stat.st_gid;
+        // Root may give a file to any group, and then the bits are right.
+        let other = if geteuid().is_root() {
+            1
+        } else {
+            4_000_000_000
+        };
+        stat.st_gid = other;
+        give(&stat, Some(&old), &new).unwrap();
+        let found = fstat(&new).unwrap();
+        if geteuid().is_root() {
+            assert_eq!((found.st_gid, found.st_mode & 0o777), (other, 0o664));
+        } else {
+            assert_eq!((found.st_gid, found.st_mode & 0o777), (mine, 0o604));
+        }
+    }
+
+    #[test]
+    fn the_group_goes_along_when_the_user_is_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut groups: Vec<u32> = rustix::process::getgroups()
+            .unwrap()
+            .iter()
+            .map(|group| group.as_raw())
+            .collect();
+        groups.push(rustix::process::getegid().as_raw());
+        for group in groups {
+            let old = made(root.path(), "old", 0o660);
+            fchown(&old, None, Some(Gid::from_raw(group))).unwrap();
+            let new = made(root.path(), "new", 0o600);
+            give(&fstat(&old).unwrap(), Some(&old), &new).unwrap();
+            let found = fstat(&new).unwrap();
+            assert_eq!((found.st_gid, found.st_mode & 0o777), (group, 0o660));
+        }
+    }
+
+    /// Whether the old file has a list is not known, so its group bits are not trusted.
+    #[test]
+    fn a_file_whose_list_is_not_known_gives_its_group_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let old = made(root.path(), "old", 0o664);
+        let new = made(root.path(), "new", 0o600);
+        give(&fstat(&old).unwrap(), None, &new).unwrap();
+        assert_eq!(fstat(&new).unwrap().st_mode & 0o777, 0o604);
     }
 
     #[test]

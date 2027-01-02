@@ -171,6 +171,51 @@ fn a_program_that_ends_at_any_step_leaves_a_whole_file() {
     }
 }
 
+/// Another program writes the file between our rename and our last look at it.
+#[test]
+fn what_somebody_else_wrote_is_not_taken_for_ours() {
+    let path = |root: &tempfile::TempDir, name: &str| root.path().join(name);
+    let replaced: [&dyn Fn(&tempfile::TempDir); 2] = [
+        // Another file of the same length and time.
+        &|root| {
+            let time = std::fs::metadata(path(root, "file"))
+                .unwrap()
+                .modified()
+                .unwrap();
+            std::fs::write(path(root, "theirs"), vec![b'x'; NEW.len()]).unwrap();
+            let theirs = File::options()
+                .write(true)
+                .open(path(root, "theirs"))
+                .unwrap();
+            theirs.set_modified(time).unwrap();
+            drop(theirs);
+            std::fs::rename(path(root, "theirs"), path(root, "file")).unwrap();
+        },
+        // The same file with other contents.
+        &|root| std::fs::write(path(root, "file"), b"theirs").unwrap(),
+    ];
+    for replace in replaced {
+        let (root, folder) = prepared(Privacy::AsTheFolder);
+        let written = folder
+            .write_steps(
+                &name("temporary"),
+                &name("file"),
+                NEW,
+                Replace::Existing,
+                &mut |step| {
+                    if step == Step::SyncFolder {
+                        replace(&root);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let now = folder.look(&name("file")).unwrap().unwrap();
+        assert_ne!(written.signature, now.signature);
+        assert_eq!(written.signature.len(), NEW.len() as u64);
+    }
+}
+
 #[test]
 fn new_never_replaces_and_leaves_nothing() {
     let (root, folder) = prepared(Privacy::Private);

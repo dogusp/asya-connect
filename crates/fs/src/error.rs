@@ -66,8 +66,9 @@ pub enum FsError {
     /// is out of reach.
     #[error("the disk or its server cannot be reached: {0}")]
     Unreachable(#[source] io::Error),
-    /// A rename by hard link stopped half-way and could not be taken back: the file is complete,
-    /// under its old and its new name.
+    /// A rename by hard link stopped half-way, and what came of it could not be seen or taken back,
+    /// as when the server stopped answering: the file is complete, under its new name and, unless the
+    /// server still removes that, its old one.
     #[error("the file is now under its old and its new name ({0}); remove one of them")]
     TwoNames(#[source] io::Error),
     /// Anything else the system reports.

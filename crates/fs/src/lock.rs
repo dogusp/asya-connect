@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::entry::{EntryKind, FileId};
 use crate::error::FsError;
@@ -30,7 +30,7 @@ pub enum Mode {
 
 /// What came of turning one kind of lock into the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Changed {
+pub(crate) enum Changed {
     /// It is held the new way.
     Done,
     /// It is held the old way.
@@ -39,12 +39,61 @@ enum Changed {
     Lost,
 }
 
-/// The lock files this process has open.
-static HELD: Mutex<BTreeSet<FileId>> = Mutex::new(BTreeSet::new());
+/// What of lock files this process is at.
+///
+/// It is locked only to put something in or take it out, **never while the disk is asked**: one
+/// server that does not answer would keep every other lock from being opened or let go.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Taken {
+    /// A lock file that is open, or about to be.
+    File(FileId),
+    /// A name in a folder that a thread is opening. The file may not exist yet, so it has no number.
+    Name(FileId, FileName),
+}
 
-fn held() -> MutexGuard<'static, BTreeSet<FileId>> {
+static TAKEN: Mutex<BTreeSet<Taken>> = Mutex::new(BTreeSet::new());
+
+fn taken() -> MutexGuard<'static, BTreeSet<Taken>> {
     // Nothing panics while this is locked but a failing allocation, after which the set is whole.
-    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+    TAKEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An entry of [`TAKEN`], taken out when dropped.
+#[derive(Debug)]
+struct Reserved(Taken);
+
+impl Reserved {
+    /// [`FsError::HeldHere`] when it is there already.
+    fn file(id: FileId) -> Result<Self, FsError> {
+        if taken().insert(Taken::File(id)) {
+            Ok(Self(Taken::File(id)))
+        } else {
+            Err(FsError::HeldHere)
+        }
+    }
+
+    fn name(folder: FileId, name: &FileName) -> Result<Self, FsError> {
+        if taken().insert(Taken::Name(folder, name.clone())) {
+            Ok(Self(Taken::Name(folder, name.clone())))
+        } else {
+            Err(FsError::HeldHere)
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        taken().remove(&self.0);
+    }
+}
+
+/// How a [`LockFile`] is held, as far as this process knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Free,
+    Held(Mode),
+    /// A thread waits in [`LockFile::exclusive`]. Nothing is held.
+    Waiting,
 }
 
 /// An open lock file ([`crate::Folder::lock`]). Opening it takes no lock. Dropping it lets the lock
@@ -57,70 +106,107 @@ fn held() -> MutexGuard<'static, BTreeSet<FileId>> {
 /// NFS with a working lock service; an NFS share mounted `nolock` or `local_lock` keeps only programs
 /// of the same computer apart; some FUSE file systems do not pass locks on, and some disks refuse
 /// with [`FsError::NoLocks`]. After a server was away the lock may be lost without notice.
+///
+/// The lock is on the file, and everybody finds the file by its name. So each time a lock was got it
+/// is looked whether the name still leads to this file. If not, somebody removed or replaced it, and
+/// another program can hold the lock on the new one: the lock is let go again, and the answer is
+/// [`FsError::NotFound`]. Then drop this and open the lock file once more.
 #[derive(Debug)]
 pub struct LockFile {
-    /// Always there until dropped.
-    file: Option<File>,
+    // The order counts: the file is closed before this process may open it again.
+    file: File,
+    _reserved: Reserved,
     id: FileId,
-    mode: Mutex<Option<Mode>>,
+    dir: Dir,
+    name: FileName,
+    state: Mutex<State>,
+    /// Told when a thread has stopped waiting.
+    waited: Condvar,
 }
 
 impl LockFile {
     /// Opens the lock file, making it if it is missing.
-    ///
-    /// The list of files this process holds stays locked from the first look to the end. On NFS
-    /// closing any descriptor of a file lets go of every lock the process has on it, so a second
-    /// descriptor must never exist, not even for the moment it takes to find that out.
     pub(crate) fn open(
         dir: &Dir,
         name: &FileName,
         privacy: Privacy,
         path: &Path,
     ) -> Result<Self, FsError> {
-        let mut held = held();
-        match dir.look(name)? {
-            Some(entry) if held.contains(&entry.signature.id) => return Err(FsError::HeldHere),
-            Some(entry) if entry.kind == EntryKind::Link => return Err(FsError::Link),
-            Some(entry) if entry.kind != EntryKind::File => return Err(FsError::NotAFile),
-            _ => {}
+        Self::open_steps(dir, name, privacy, path, &mut || {})
+    }
+
+    /// `during` is called where the disk is asked, for a test.
+    ///
+    /// On NFS closing any descriptor of a file lets go of every lock the process has on it. So no
+    /// second one may ever exist, not even for the moment it takes to find that out: the file is
+    /// reserved before it is opened, and its name before that.
+    fn open_steps(
+        dir: &Dir,
+        name: &FileName,
+        privacy: Privacy,
+        path: &Path,
+        during: &mut dyn FnMut(),
+    ) -> Result<Self, FsError> {
+        let _name = Reserved::name(dir.id()?, name)?;
+        during();
+        let mut reserved = None;
+        if let Some(found) = dir.look(name)? {
+            match found.kind {
+                EntryKind::File => reserved = Some(Reserved::file(found.signature.id)?),
+                EntryKind::Link => return Err(FsError::Link),
+                EntryKind::Folder | EntryKind::Other => return Err(FsError::NotAFile),
+            }
         }
+        let kept = dir.try_clone()?;
         let file = dir.open_lock(name)?;
-        let entry = entry_of(&file)?;
-        if entry.kind != EntryKind::File {
+        let found = entry_of(&file)?;
+        if found.kind != EntryKind::File {
             return Err(FsError::NotAFile);
         }
-        let id = entry.signature.id;
-        if held.contains(&id) {
-            return Err(FsError::HeldHere);
-        }
-        if privacy == Privacy::Private {
-            rights::check_lock_file(dir, &file, entry.links, path)?;
-        }
-        held.insert(id);
-        Ok(Self {
-            file: Some(file),
+        let id = found.signature.id;
+        let reserved = match reserved {
+            Some(reserved) if reserved.0 == Taken::File(id) => reserved,
+            // It was made just now, or another one was put in its place since it was looked at.
+            _ => match Reserved::file(id) {
+                Ok(reserved) => reserved,
+                Err(error) => {
+                    // Somebody gave a lock file we have open this name too, in this very moment. Our
+                    // lock on it outweighs a descriptor that stays open until the program ends.
+                    std::mem::forget(file);
+                    return Err(error);
+                }
+            },
+        };
+        // From here on the two go together, and the file is closed first.
+        let lock = Self {
+            file,
+            _reserved: reserved,
             id,
-            mode: Mutex::new(None),
-        })
+            dir: kept,
+            name: name.clone(),
+            state: Mutex::new(State::Free),
+            waited: Condvar::new(),
+        };
+        if privacy == Privacy::Private {
+            rights::check_lock_file(dir, &lock.file, found.links, path)?;
+        }
+        Ok(lock)
     }
 
-    fn file(&self) -> Result<&File, FsError> {
-        // Only `drop` takes the file out.
-        self.file
-            .as_ref()
-            .ok_or_else(|| FsError::invalid("the lock file was closed"))
-    }
-
-    fn mode(&self) -> MutexGuard<'_, Option<Mode>> {
-        self.mode.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How the lock is held now, if it is.
     pub fn held(&self) -> Option<Mode> {
-        *self.mode()
+        match *self.state() {
+            State::Held(mode) => Some(mode),
+            State::Free | State::Waiting => None,
+        }
     }
 
-    /// Takes the lock shared, without waiting: `false` when somebody holds it exclusively.
+    /// Takes the lock shared, without waiting: `false` when somebody holds it exclusively, or when
+    /// another thread waits for it in [`LockFile::exclusive`].
     ///
     /// If this one holds it exclusively it becomes shared. On Linux and macOS somebody waiting for
     /// the lock can come in between; then it is `false`, and the lock is not held any more.
@@ -128,7 +214,8 @@ impl LockFile {
         self.try_mode(Mode::Shared)
     }
 
-    /// Takes the lock exclusively, without waiting: `false` when somebody else holds it in any way.
+    /// Takes the lock exclusively, without waiting: `false` when somebody else holds it in any way,
+    /// or when another thread waits for it in [`LockFile::exclusive`].
     ///
     /// If this one holds it shared, that is let go first (no system can turn one into the other in
     /// one step), and taken again when the exclusive one is not to be had. Somebody else can come in
@@ -139,67 +226,164 @@ impl LockFile {
     }
 
     fn try_mode(&self, wanted: Mode) -> Result<bool, FsError> {
-        let file = self.file()?;
-        let mut mode = self.mode();
-        let Some(before) = *mode else {
-            let taken = sys::take(file, wanted)?;
-            if taken {
-                *mode = Some(wanted);
-            }
-            return Ok(taken);
+        let mut state = self.state();
+        let before = match *state {
+            State::Held(mode) if mode == wanted => return Ok(true),
+            State::Waiting => return Ok(false),
+            State::Held(mode) => Some(mode),
+            State::Free => None,
         };
-        if before == wanted {
-            return Ok(true);
-        }
-        // If changing fails with an error, what is held is not known: not held is the safe answer.
-        *mode = None;
-        let changed = sys::change(file, wanted)?;
-        *mode = match changed {
-            Changed::Done => Some(wanted),
-            Changed::NotDone => Some(before),
-            Changed::Lost => None,
+        // If something fails, what is held is not known: not held is the safe answer.
+        *state = State::Free;
+        let now = match before {
+            None if sys::take(&self.file, wanted)? => Some(wanted),
+            None => None,
+            Some(before) => match sys::change(&self.file, wanted)? {
+                Changed::Done => Some(wanted),
+                Changed::NotDone => Some(before),
+                Changed::Lost => None,
+            },
         };
-        Ok(changed == Changed::Done)
+        let Some(now) = now else {
+            return Ok(false);
+        };
+        self.check_name()?;
+        *state = State::Held(now);
+        Ok(now == wanted)
+    }
+
+    /// Sees that the name still leads to the file that was just locked; if not, lets the lock go.
+    fn check_name(&self) -> Result<(), FsError> {
+        let error = match self.dir.look(&self.name) {
+            Ok(Some(found)) if found.signature.id == self.id => return Ok(()),
+            Ok(_) => FsError::NotFound,
+            Err(error) => error,
+        };
+        // That the lock is worth nothing is what counts; dropping this lets it go in any case.
+        let _ = sys::release(&self.file);
+        Err(error)
     }
 
     /// Takes the lock exclusively, waiting for as long as others hold it: **there is no end to the
     /// wait and no way to call it off**, so it belongs on a thread of its own. The system wakes the
     /// waiting program the moment the lock is free, in no promised order.
     ///
-    /// A lock this one holds shared is let go first.
+    /// A lock this one holds shared is let go first. Meanwhile [`LockFile::held`] says that nothing is
+    /// held and [`LockFile::release`] has nothing to do; a second thread that calls this waits for the
+    /// first, and then has the same lock.
     pub fn exclusive(&self) -> Result<(), FsError> {
-        let file = self.file()?;
-        let mut mode = self.mode();
-        match *mode {
-            Some(Mode::Exclusive) => return Ok(()),
-            Some(Mode::Shared) => {
-                *mode = None;
-                sys::release(file)?;
-            }
-            None => {}
+        let mut state = self.state();
+        while *state == State::Waiting {
+            state = self
+                .waited
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        sys::wait(file)?;
-        *mode = Some(Mode::Exclusive);
-        Ok(())
+        let before = *state;
+        if before == State::Held(Mode::Exclusive) {
+            return Ok(());
+        }
+        *state = State::Waiting;
+        drop(state);
+
+        let result = match before {
+            State::Held(_) => sys::release(&self.file),
+            State::Free | State::Waiting => Ok(()),
+        }
+        .and_then(|()| sys::wait(&self.file))
+        .and_then(|()| self.check_name());
+
+        *self.state() = match result {
+            Ok(()) => State::Held(Mode::Exclusive),
+            Err(_) => State::Free,
+        };
+        self.waited.notify_all();
+        result
     }
 
     /// Lets the lock go; the file stays open. Does nothing when it is not held.
     pub fn release(&self) -> Result<(), FsError> {
-        let file = self.file()?;
-        let mut mode = self.mode();
-        if mode.is_some() {
-            sys::release(file)?;
-            *mode = None;
+        let mut state = self.state();
+        if let State::Held(_) = *state {
+            sys::release(&self.file)?;
+            *state = State::Free;
         }
         Ok(())
     }
 }
 
-impl Drop for LockFile {
-    fn drop(&mut self) {
-        // The file is closed before anybody else in this process may open it again.
-        let mut held = held();
-        drop(self.file.take());
-        held.remove(&self.id);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::Links;
+
+    fn name(name: &str) -> FileName {
+        FileName::new(name).unwrap()
+    }
+
+    /// A server that does not answer while a lock file is opened must not keep another one, on a disk
+    /// that is well, from being opened, taken and let go.
+    #[test]
+    fn a_disk_that_does_not_answer_is_in_nobody_elses_way() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open(root.path(), Links::Followed).unwrap();
+        let path = root.path().join("lock");
+        let open = |name: &FileName| LockFile::open(&dir, name, Privacy::Private, &path);
+        let (told, tell) = std::sync::mpsc::channel();
+        let before = open(&name("before")).unwrap();
+        let mut before = Some(before);
+        std::thread::scope(|scope| {
+            let (go_on, hang) = std::sync::mpsc::channel::<()>();
+            let hanging = scope.spawn(|| {
+                let answer = hang;
+                LockFile::open_steps(&dir, &name("hanging"), Privacy::Private, &path, &mut || {
+                    told.send(()).unwrap();
+                    // Until the other end is dropped.
+                    let _ = answer.recv();
+                })
+                .map(drop)
+            });
+            tell.recv().unwrap();
+            // The same things on a thread of their own, so that a failure is one and no endless wait.
+            let (done, is_done) = std::sync::mpsc::channel();
+            let before = before.take();
+            let open = &open;
+            scope.spawn(move || {
+                drop(before);
+                let other = open(&name("other")).unwrap();
+                assert!(other.try_exclusive().unwrap());
+                drop(other);
+                assert!(matches!(open(&name("hanging")), Err(FsError::HeldHere)));
+                done.send(()).unwrap();
+            });
+            let in_time = is_done.recv_timeout(std::time::Duration::from_secs(20));
+            drop(go_on);
+            in_time.expect("another lock waited for the disk that does not answer");
+            hanging.join().unwrap().unwrap();
+        });
+        // Nothing stayed reserved.
+        open(&name("hanging")).unwrap();
+        open(&name("before")).unwrap();
+    }
+
+    #[test]
+    fn nothing_stays_reserved_after_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("lock")).unwrap();
+        let dir = Dir::open(root.path(), Links::Followed).unwrap();
+        let path = root.path().join("lock");
+        let open = || LockFile::open(&dir, &name("lock"), Privacy::Private, &path);
+        for _ in 0..2 {
+            assert!(matches!(open(), Err(FsError::NotAFile)));
+        }
+        std::fs::remove_dir(&path).unwrap();
+        // A file that is refused after it was opened.
+        std::fs::write(&path, b"").unwrap();
+        std::fs::hard_link(&path, root.path().join("second")).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(open(), Err(FsError::Unsafe(_))));
+        }
+        std::fs::remove_file(root.path().join("second")).unwrap();
+        open().unwrap();
     }
 }

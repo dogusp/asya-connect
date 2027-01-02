@@ -6,7 +6,7 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{Entry, EntryKind, FileId, Signature, Volume};
+use crate::entry::{Entry, EntryKind, FileId, Rights, Signature, Volume};
 use crate::error::FsError;
 use crate::file::{Dir, Doing, Links, entry_of, from_io};
 use crate::flush::{self, Synced};
@@ -40,8 +40,9 @@ pub enum Privacy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Replace {
     /// Takes its place. In a folder opened [`Privacy::AsTheFolder`] the new file gets the old one's
-    /// own rights: its permission bits, on Windows the entries of its access list that are its own.
-    /// (An access list beside the permission bits, on Linux or macOS, is not carried over.)
+    /// own rights: its group, its permission bits and its access list; on Windows the entries of its
+    /// access list that are its own. Where the user may not give the file to that group, or the list
+    /// cannot be carried over on Linux, the group gets no rights, so nobody gets more than before.
     Existing,
     /// Fails with [`FsError::AlreadyExists`].
     New,
@@ -252,19 +253,23 @@ impl Folder {
             file.write_all(contents)?;
             before(Step::Sync)?;
             file.sync()?;
-            let signature = file.signature()?;
-            before(Step::Rename)?;
-            Ok(signature)
+            file.signature()
         };
         let written = write();
-        // Closed before it is renamed: Windows settles a file's times when it is closed.
+        // Closed before it is renamed: Windows settles a file's times when it is closed. So they are
+        // asked for after that.
         drop(file);
-        let renamed = written.and_then(|signature| {
+        let renamed = written.and_then(|written| {
+            let ours = match self.look(temporary)? {
+                Some(now) if now.signature.id == written.id => now.signature,
+                _ => written,
+            };
+            before(Step::Rename)?;
             match replace {
                 Replace::Existing => self.replace(temporary, name)?,
                 Replace::New => self.rename_new(temporary, self, name)?,
             }
-            Ok(signature)
+            Ok(ours)
         });
         let ours = match renamed {
             Ok(signature) => signature,
@@ -281,19 +286,24 @@ impl Folder {
             Ok(synced) => synced,
             Err(_) => Synced::Failed,
         };
-        // Renaming changes the file's entry, so it is looked at once more. On a FAT disk it is
-        // another number too, hence the second way to know it.
+        // Renaming changes the file's entry, so it is looked at once more. Somebody may have been
+        // there meanwhile: theirs is not to be taken for ours, or it would never be noticed.
         let signature = match self.look(name) {
-            Ok(Some(now))
-                if now.signature.id == ours.id
-                    || (now.signature.len == ours.len
-                        && now.signature.modified == ours.modified) =>
-            {
-                now.signature
-            }
+            Ok(Some(now)) if self.is_still(&ours, &now.signature) => now.signature,
             _ => ours,
         };
         Ok(Written { signature, folder })
+    }
+
+    /// Whether what is there after a rename is the version that was there before it.
+    fn is_still(&self, before: &Signature, now: &Signature) -> bool {
+        now.len == before.len
+            && now.modified == before.modified
+            && (now.id == before.id
+                // On FAT a file's number is where its entry is, which is another place now.
+                || self
+                    .volume()
+                    .is_ok_and(|volume| volume.rights == Rights::NotKept))
     }
 
     /// Makes the file `name` to write to, for callers that take the steps of a write themselves.
@@ -355,8 +365,15 @@ impl Folder {
     /// On Linux and macOS the file is **not opened**: closing it would drop the locks SQLite has on it.
     ///
     /// Refused are a link and anything but an ordinary file, a file of another user, one with a second
-    /// name somewhere else, and ([`FsError::Denied`]) one the user may not read and write.
+    /// name somewhere else, and ([`FsError::Denied`]) one the user may not read and write. In a folder
+    /// opened [`Privacy::AsTheFolder`] every call is refused: somebody else could put a link in the
+    /// file's place while it is looked at.
     pub fn secure(&self, name: &FileName) -> Result<bool, FsError> {
+        if self.privacy != Privacy::Private {
+            return Err(FsError::invalid(
+                "a file is only made private in a private folder",
+            ));
+        }
         let Some(found) = self.look(name)? else {
             return Ok(false);
         };
@@ -384,7 +401,7 @@ impl Folder {
     /// belongs to another user or has a second name is refused.
     ///
     /// A process can have a lock file open once: [`FsError::HeldHere`]. Two parts of a program that
-    /// both need it share the [`LockFile`].
+    /// both need it share the [`LockFile`]. That is also the answer while another thread is opening it.
     pub fn lock(&self, name: &FileName) -> Result<LockFile, FsError> {
         let path = self.path.join(name);
         retry(Doing::Changing, || {

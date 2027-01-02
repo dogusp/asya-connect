@@ -24,9 +24,10 @@ pub(crate) enum Role {
     /// The private folder itself: nobody else changes what is in it.
     Private,
     /// A folder above a private one: nobody else can rename or remove what is in it. Others may
-    /// put files of their own there, where they cannot touch ours: `/tmp`, `C:\`.
+    /// put files of their own there, where they cannot touch ours: `/tmp`, `C:\`. Also a folder
+    /// above the one a program is in.
     Above,
-    /// A program, or a folder above it: nobody else puts anything there.
+    /// A program, or the folder it is in: nobody else puts anything there.
     Program,
 }
 

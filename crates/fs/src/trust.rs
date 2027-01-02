@@ -7,7 +7,9 @@
 #[cfg_attr(target_os = "macos", path = "trust/macos.rs")]
 mod sys;
 
-pub(crate) use sys::{clear_list, group_administers, list_of, list_of_path};
+pub(crate) use sys::{
+    carry_list, clear_list, clear_list_of_path, group_administers, list_of, list_of_path,
+};
 
 /// What an access list gives to anybody but the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

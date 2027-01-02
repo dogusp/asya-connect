@@ -130,7 +130,20 @@ fn waiting_ends_when_the_other_program_does() {
         // Long enough for a wait that does not wait to be seen.
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!has_it.load(Ordering::SeqCst));
+        // Asking does not wait with it.
+        let (done, is_done) = std::sync::mpsc::channel();
+        let lock = &lock;
+        scope.spawn(move || {
+            assert_eq!(lock.held(), None);
+            assert!(!lock.try_shared().unwrap());
+            lock.release().unwrap();
+            done.send(()).unwrap();
+        });
+        let in_time = is_done.recv_timeout(std::time::Duration::from_secs(20));
+        // A second thread that wants it gets the same lock.
+        scope.spawn(move || lock.exclusive().unwrap());
         other.finish();
+        in_time.expect("asking waited for the other program");
     });
     assert_eq!(lock.held(), Some(Mode::Exclusive));
 }

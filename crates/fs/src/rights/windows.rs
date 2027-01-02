@@ -465,6 +465,52 @@ mod tests {
         }
     }
 
+    /// The lists of `C:\` after an installation, as the security guides for Windows 11 (V-253274) and
+    /// Windows Server 2022 (V-254252) give them (Microsoft's repository PowerStig).
+    #[test]
+    fn what_windows_lets_everybody_do_in_c_is_fine_above_and_not_beside_a_program() {
+        const FULL: u32 = ALL;
+        const READ_EXECUTE: u32 = 0x0012_00A9;
+        let inherit_only = INHERIT_ONLY_ACE;
+        let administrators = Sid::new(5, &[32, 544]);
+        let authenticated = Sid::new(5, &[11]);
+        let installer = Sid::new(
+            5,
+            &[
+                80,
+                956_008_885,
+                3_418_522_649,
+                1_831_038_044,
+                1_853_292_631,
+                2_271_478_464,
+            ],
+        );
+        let common = [
+            entry(0, 0, FULL, &administrators),
+            entry(0, 0, FULL, &system()),
+            entry(0, 0, READ_EXECUTE, &users()),
+        ];
+        let of_windows_11 = [
+            entry(0, inherit_only, MODIFY, &authenticated),
+            entry(0, 0, FILE_ADD_SUBDIRECTORY, &authenticated),
+        ];
+        let of_server_2022 = [
+            entry(0, 0, FILE_ADD_SUBDIRECTORY, &users()),
+            entry(0, inherit_only, FILE_ADD_FILE, &users()),
+            entry(0, inherit_only, FULL, &Sid::creator_owner()),
+        ];
+        for own in [of_windows_11.to_vec(), of_server_2022.to_vec()] {
+            let list = security(&installer, &[common.to_vec(), own].concat());
+            assert_eq!(judge(&list, &me(), Role::Above).unwrap(), None);
+            for role in [Role::Private, Role::Program] {
+                assert_eq!(
+                    judge(&list, &me(), role).unwrap(),
+                    Some(UnsafeWhy::OthersMayWrite)
+                );
+            }
+        }
+    }
+
     #[test]
     fn private_means_nobody_else_at_all() {
         let private = |entries: &[Vec<u8>]| is_private(&security(&me(), entries), &me()).unwrap();

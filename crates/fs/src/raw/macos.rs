@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void;
     fn acl_init(count: c_int) -> *mut c_void;
     fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
+    fn acl_set_link_np(path: *const c_char, kind: c_int, acl: *mut c_void) -> c_int;
     fn acl_get_entry(acl: *mut c_void, index: c_int, entry: *mut *mut c_void) -> c_int;
     fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
     fn acl_get_permset_mask_np(entry: *mut c_void, mask: *mut u64) -> c_int;
@@ -98,10 +99,12 @@ fn entries(list: *mut c_void) -> io::Result<Vec<AclEntry>> {
     let mut entries = Vec::new();
     for index in 0..ACL_MAX_ENTRIES {
         let mut entry = ptr::null_mut();
-        // SAFETY: `list` is a valid list and `entry` a place for a pointer. An index past the last
-        // entry is refused with EINVAL.
-        if unsafe { acl_get_entry(list.0.as_ptr(), index, &raw mut entry) } != 0 {
-            break;
+        // SAFETY: `list` is a valid list and `entry` a place for a pointer.
+        let found = unsafe { acl_get_entry(list.0.as_ptr(), index, &raw mut entry) };
+        match succeeded(found) {
+            Ok(()) => {}
+            Err(error) if is_end(&error) => break,
+            Err(error) => return Err(error),
         }
         let mut tag: c_int = 0;
         let mut rights: u64 = 0;
@@ -124,10 +127,38 @@ fn entries(list: *mut c_void) -> io::Result<Vec<AclEntry>> {
     Ok(entries)
 }
 
+/// Whether an entry that could not be had is one past the last: `acl_get_entry` in Apple's Libc
+/// says EINVAL then. After anything else the list is not known, and must not pass for a shorter one.
+fn is_end(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINVAL)
+}
+
+/// A list without entries, which takes the one a file has off.
+fn no_acl() -> io::Result<Allocated> {
+    // SAFETY: makes an empty list; nothing is passed but a number.
+    Allocated::new(unsafe { acl_init(1) })
+}
+
+/// Takes the access list off the file at a path, without opening it. Refuses a link.
+pub(crate) fn remove_acl_of_path(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let empty = no_acl()?;
+    // SAFETY: `path` is a string ended by a zero byte and `empty` a valid list; both live through
+    // the call, which keeps neither.
+    succeeded(unsafe { acl_set_link_np(path.as_ptr(), ACL_TYPE_EXTENDED, empty.0.as_ptr()) })
+}
+
+/// Gives an open file the access list of another one, entry for entry.
+pub(crate) fn copy_acl(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: the descriptor is open for as long as it is borrowed; the call keeps nothing.
+    let list = Allocated::new(unsafe { acl_get_fd_np(from.as_raw_fd(), ACL_TYPE_EXTENDED) })?;
+    // SAFETY: as in `remove_acl`, with a list just read.
+    succeeded(unsafe { acl_set_fd_np(to.as_raw_fd(), list.0.as_ptr(), ACL_TYPE_EXTENDED) })
+}
+
 /// Takes the access list off an open file or folder.
 pub(crate) fn remove_acl(fd: BorrowedFd<'_>) -> io::Result<()> {
-    // SAFETY: makes an empty list; nothing is passed but a number.
-    let empty = Allocated::new(unsafe { acl_init(1) })?;
+    let empty = no_acl()?;
     // SAFETY: the descriptor is open while borrowed and `empty` is a valid list; the call keeps
     // neither.
     succeeded(unsafe { acl_set_fd_np(fd.as_raw_fd(), empty.0.as_ptr(), ACL_TYPE_EXTENDED) })
@@ -184,4 +215,17 @@ pub(crate) fn home_of_user() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_end_of_a_list_is_its_end() {
+        assert!(is_end(&io::Error::from_raw_os_error(libc::EINVAL)));
+        for other in [libc::ENOMEM, libc::EIO, libc::ENOENT, libc::EPERM] {
+            assert!(!is_end(&io::Error::from_raw_os_error(other)));
+        }
+    }
 }

@@ -77,7 +77,8 @@ pub fn read_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, FsError> {
 }
 
 /// Checks a program before it is started: it, and every folder above it, belongs to the user or to
-/// those who administer the computer, and nobody else can change it or put another in its place.
+/// those who administer the computer; nobody else can change it, put anything beside it, or put
+/// another in its place. In the folders further up others may add what is their own (`C:\`, `/tmp`).
 /// Returns its path without links, which is the one to start.
 ///
 /// On a disk that does not keep rights (FAT), or whose rights are a server's, this says what the
@@ -89,8 +90,12 @@ pub fn check_program(path: &Path) -> Result<PathBuf, FsError> {
     if entry_of(&file)?.kind != EntryKind::File {
         return Err(FsError::NotAFile);
     }
-    for part in path.ancestors() {
-        rights::check_path(part, Role::Program)?;
+    for (up, part) in path.ancestors().enumerate() {
+        // The program and its own folder, where Windows looks for libraries too, are nobody else's
+        // to put anything in. Further up it matters only who could rename or remove the way down:
+        // `C:\` lets every user make folders.
+        let role = if up < 2 { Role::Program } else { Role::Above };
+        rights::check_path(part, role)?;
     }
     Ok(path)
 }

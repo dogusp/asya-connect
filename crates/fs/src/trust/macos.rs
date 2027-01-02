@@ -35,6 +35,22 @@ pub(crate) fn clear_list(fd: BorrowedFd<'_>) -> Result<(), FsError> {
     raw::remove_acl(fd).map_err(from_io)
 }
 
+/// Takes the access list off a file that must not be opened.
+pub(crate) fn clear_list_of_path(path: &Path) -> Result<(), FsError> {
+    raw::remove_acl_of_path(path).map_err(from_io)
+}
+
+/// Gives a new file the list of the one it replaces, in place of what it got from the folder. Always
+/// `true`: if it cannot be done that is an error, as an entry that forbids something would be lost.
+pub(crate) fn carry_list(old: BorrowedFd<'_>, new: BorrowedFd<'_>) -> Result<bool, FsError> {
+    if raw::acl_of(old).map_err(from_io)?.is_empty() {
+        clear_list(new)?;
+    } else {
+        raw::copy_acl(old, new).map_err(from_io)?;
+    }
+    Ok(true)
+}
+
 fn given(list: &[AclEntry]) -> Result<Given, FsError> {
     if !list.iter().any(|entry| entry.allows) {
         // The usual case: no list, or "everyone may not delete this", which every home folder has.
