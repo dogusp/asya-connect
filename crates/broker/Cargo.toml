@@ -62,6 +62,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Pipes",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -76,6 +77,10 @@ tempfile.workspace = true
 # turns on tokio's `signal` or `process` feature does (Asya Connect's interface: `signal`; zbus's
 # `tokio` feature: `process`); the descriptor count of the handover test must hold with it.
 tokio = { workspace = true, features = ["net", "rt", "time", "macros", "test-util", "io-util", "signal"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# A folder that Windows takes for a cloud's, for a test of what OneDrive keeps.
+windows-sys = { workspace = true, features = ["Win32_Storage_CloudFilters", "Win32_System_Memory"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["std", "net", "fs", "pipe"] }

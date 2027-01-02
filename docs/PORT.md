@@ -111,8 +111,10 @@ pipes (`CreatePipe`) are not used because they cannot do overlapped I/O.
 
 **The end of a pipe.** `mio` reports a write as done before it is, its `flush` does nothing, and it closes the handle only when the event loop
 turns again. So neither side stops its runtime right after its last write: it drops the writing end, lets the loop turn until the pipe is
-closed, and only then ends. A side that only writes learns that the other is gone at its next write, not before; the relay therefore also waits for
-the worker's process to end.
+closed, and only then ends. A side that only writes learns that the other is gone at its next write, not before; the relay doesn't
+wait for the worker's process (2027-01-02). Its read on "down" ends when the worker lets go or dies. What the worker wrote before is still
+delivered: the server has 10 s from its last progress, then the socket is closed. If the server ended its side first and the worker goes on
+writing, 120 s. A browser's relay lives 10 s at most, whatever it is doing.
 
 The cost is one more copy and two more system calls per block. **[measure: W3]** the throughput; 2 Gbit/s on the
 test machine is plenty for remote screens, and anything below 500 Mbit/s has to be looked into.
@@ -200,9 +202,11 @@ and ask services, for instance to look up a name, which carries data out.
 5. `SetThreadToken(first thread, start token)`, then `ResumeThread`.
 6. The channel's handle value goes on the command line (`--channel=<decimal>`): it is a number, not a secret.
 
-The worker's executable is built with the static C runtime (`-C target-feature=+crt-static`, for this target only, in
-`crates/worker/build.rs` or `.cargo/config.toml`) and loads nothing but Windows' own libraries. It must not import
-`user32`, `gdi32`, `shell32` or `ole32`, which cannot start without win32k. A test reads its import table (section 9).
+The worker's executable is built with the static C runtime (`-C target-feature=+crt-static`, by a build call of its own, as Qt
+needs the dynamic runtime: `cargo build --release --locked -p asya-connect-worker --bin asya-connect-worker --target x86_64-pc-windows-msvc
+--config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"`, not tried yet) and loads nothing but Windows' own libraries. It must not import
+`user32`, `gdi32`, `shell32` or `ole32`, which cannot start without win32k. A test reads its import table
+(`crates/worker/tests/windows_imports.rs`); the packages' check looks for `vcruntime140.dll` and `api-ms-win-crt-*` too.
 
 **One start at a time.** While `CreateProcessAsUserW` runs, an inheritable copy of the channel exists, and any process
 started then with handle inheritance would get it. `asya_connect_sandbox::starting()` is the one lock for it.
@@ -270,10 +274,18 @@ files, as Chromium's broker does, and hands over handles; a handle's rights are 
   files of that folder, which the user shared with it anyway.
 - At most 64 open files per session and 32 requests waiting. Open files are not counted by what the worker says: the main process keeps
   a copy of each handle and asks Windows how many handles there are (`NtQueryObject`). **[measure: W7]**
-- A file the worker **makes** gets `Zone.Identifier` = 3 at once, before the worker has its handle, so there is no moment without the
-  mark, also after a crash; it stays when the file is renamed. A file that **was there** is marked when the worker has closed it, or at
-  the session's end, if its size or time changed. A disk without streams (FAT, exFAT, many shares) cannot keep the mark: the file is
-  used without it, and a debug line says so, without a name.
+- **Every file is marked before the worker has it** (`Zone.Identifier` = 3): one it makes, and one that was there and is opened to be
+  written. So a file that was opened for writing and then left alone has the mark too; it keeps its time. On a disk that can keep the
+  mark, a file that couldn't be marked is refused, and a new one is removed again. A disk without streams (FAT, exFAT, many shares)
+  can't keep it: the file is used without it, and a debug line says so, without a name.
+- What is kept elsewhere (cloud, deduplication) is opened twice: first as itself, to see what it is, then for use. If the name stands for
+  another file the second time, the answer is `InUse`.
+- The limit of 64 counts handles. A worker that maps a file and closes the handle can go on reading it, and writing if it could before.
+  No count shows that; the worker's memory limit and its life bound it.
+- The right to write is also the right to make a reparse point of the file. So nothing opens it again by following, and when the worker
+  is done with it: a cloud's tag stays, after a deduplication tag no deduplicated file is opened in this session any more, every other
+  tag is removed.
+- A listing ends with the session, and fails behind 1,000,000 entries.
 - Each session's requests are answered in order on one thread of its own.
 
 **Rejected:** giving the container rights on the user's folder. It changes the user's access lists for good (a
@@ -471,6 +483,11 @@ impl AnswerRoom {
 }
 ```
 
+`last_words` is on both endpoints, for after the lock. In the worker a protocol sees its folders as
+`Folder::{open(path, How { write, create, new }), list, look, make_folder, rename, remove}` (`worker/src/folder.rs`); `list` gives
+`FolderEntry`, `look` gives `EntryInfo`. The session's loop serves `Requests`. The command line says only `--folder=read` or
+`--folder=write`, in order, never where a folder is.
+
 `crates/ipc` has no runtime-free trait for this: a trait would have one implementation per build. The signatures above are
 the interface, and a unit test in `channel.rs` runs the same cases against whichever file was chosen.
 
@@ -575,7 +592,8 @@ user or root, and they could do anything to the main process too.
 2. Handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP`, `SIGSYS`, on a stack of their own (it is per thread: Rust gives one to its main thread and to those it starts, threads started by C code have none), that only call `_exit(128 + n)`. Otherwise
    macOS writes a report with the registers and stacks into the user's `Library/Logs`, where a part of a password may be. The main
    process reads 129 to 159 as `Crashed(n)`.
-3. The handshake. `warm_up()`. The first answer of `available_parallelism` is kept and passed on, since Rust asks the system again each time.
+3. The handshake. `warm_up()`. Rust asks the system for
+   `available_parallelism` again each time; nobody needs it yet, and a session that does asks in `warm_up` and keeps the answer.
    `RLIMIT_AS`: the size it has and what its role may take, while there is one thread. **[measure: M1]**
 4. **The end of the main process.** The channel's end is the first sign, as on Linux. Beside it a thread waits in `kevent` for
    `EVFILT_PROC`/`NOTE_EXIT` of the parent, and calls `_exit`: a worker in the middle of a long computation would not
@@ -594,11 +612,11 @@ It also asks for `file-write-data`, `file-write-create`, `process-fork` and `mac
 
 ### 5.4 Watching and ending a worker
 
-`core/src/process/macos.rs`: a `kqueue` with `EVFILT_PROC`, `NOTE_EXIT` for the worker, inside tokio's `AsyncFd` (a `kqueue` can itself be waited for). **It replaces
+`core/src/process/unix.rs`, shared with Linux: on macOS a `kqueue` with `EVFILT_PROC`, `NOTE_EXIT` for the worker, inside tokio's `AsyncFd` (a `kqueue` can itself be waited for). **It replaces
 `pidfd`.** When it fires: `waitpid(pid, WNOHANG)`, and again, with a bound, while it says that nothing is there yet: the kernel first makes the process
 unfindable, then sends `NOTE_EXIT`, and only then lets it be collected. Killing (`kill(pid, SIGKILL)`) and collecting happen under one lock, and nobody
 else in the program may call `waitpid(-1)`, so the number stays ours. If the worker ended before it was registered, `kevent` says `ESRCH`, and then it is collected the same way.
-`ECHILD` means that somebody else collected it: it counts as ended, as `Crashed(0)`, and its number is never used again.
+`ECHILD` means that somebody else collected it: it counts as ended, as `WorkerExit::Untold`, and its number is never used again.
 **[measure: M2]**
 
 ### 5.5 Helpers on macOS
@@ -632,9 +650,9 @@ they do not shorten the connect's own retries.
 **Names (D9).** The resolver helper protects the main process from a fault in code that reads DNS replies. On Linux that code is glibc's, in the process that asks. On Windows the
 DNS Client service reads them, and on macOS `mDNSResponder`; the asking process gets a checked answer from a service of the system. A helper would only guard that last
 step, and on Windows it would need a lock with a door to that service. So: Windows `GetAddrInfoExW` with an `OVERLAPPED` event and `GetAddrInfoExCancel` at the deadline; macOS `getaddrinfo`; both on
-threads of their own (not Tokio's, whose end would wait for a hanging name server), at most 16 at a time, whose answer is thrown away when it is late. It is the seam that exists (`trait Resolve`). What remains: on Windows a name service provider that other software installed is loaded into our process (section 10).
+threads of their own (not Tokio's, whose end would wait for a hanging name server), at most 16 at a time that somebody waits for, and no more than 4 threads for a session and 64 in all, whose answer is thrown away when it is late. `DNSServiceGetAddrInfo` was not chosen: it asks past the system's own order of sources. It is the seam that exists (`trait Resolve`). What remains: on Windows a name service provider that other software installed is loaded into our process (section 10).
 
-**Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). For OIDC at most 16 at a time, each until the helper's `StreamDone` and for 10 s at most, and 256 in one sign-in (on Windows the relay gets the same 10 s); and 128 for a session's tunnels. Linux's worker loses `accept4` (`SyscallGroup::AcceptConnections`), and `ListeningSocket` goes.
+**Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). For OIDC at most 16 at a time, each until the helper's `StreamDone` and for 10 s at most, and 256 in one sign-in (on Windows the relay gets the same 10 s); and 256 relays for a session, its tunnels included. `listen_loopback(host, port, Limits { at_once, in_all })`; `accept()` gives the socket and its `Place`, which is kept until the connection has ended; a tunnel has `in_all: None`. Linux's worker loses `accept4` (`SyscallGroup::AcceptConnections`), and `ListeningSocket` goes.
 
 ```rust
 // broker/src/sys/{linux,macos,windows}.rs
@@ -648,7 +666,8 @@ impl Resolve for SystemResolver { /* the trait as it is */ }
 // broker/src/handover.rs with handover/{unix,windows}.rs
 pub struct Handover { pub handles: StreamHandles, pub relay: Option<Relay> }
 pub fn hand_over(socket: BrokeredSocket) -> io::Result<Handover>;
-impl Relay { pub async fn run(self, ended: impl FnOnce(StreamEnd)) ; }     // windows only; relay.rs is pure tokio
+impl Relay { pub async fn run<E, F>(self, ended: E) where E: FnOnce(StreamEnd) -> F, F: Future<Output = ()>; }
+impl Relays { /* start, start_for(limit, …), living, end(grace) */ }         // on every system; relay.rs is pure tokio
 ```
 
 `relay.rs` works on anything that is `AsyncRead + AsyncWrite`, so it is tested on every system.
@@ -840,8 +859,8 @@ pub enum ParentWindow { None, Wayland(String), X11(u32), Windows(isize), MacosMa
 | `sandbox` | everything below `linux/`, `macos/`, `windows/` | `lib.rs`: the interface below |
 | `ipc` | `channel`, `stream/{unix,windows}`, `memory` | messages, endpoints, frames, framed, secret, bounded, wiped, vault, helper |
 | `broker` | `sys`, `resolve`, `handover/{unix,windows}`, `folder/windows` | eyeballs, target, config, broker, listen, relay |
-| `worker` | `hygiene`, `folder/{unix,windows}`, `panic_exit/{unix,windows}`; roles `resolver`, `portal`: Linux only | roles, launch contract, loop |
-| `core` | `process`, `vault/roots`, `locate/{unix,windows}` | session, exit, isolation, vault, portal → `desktop` |
+| `worker` | `worker/system/{unix,windows}`, `worker/helpers/{linux,other}` (roles `resolver`, `portal`: Linux only), `folder/{unix,windows}`, `test_worker/system/*` | roles, launch contract, loop, panic, vault client |
+| `core` | `process/{unix,windows}`, `locate/{unix,windows}`, `session/resolver_{linux,other}`, `vault/roots`; `desktop`: Linux only | session, exit, isolation, vault |
 | `platform` | `secrets`, `instance`, `desktop`, `agent/{unix,windows}`, `session_lock`; `bus`, `peer`, `portal`: Linux only | request types, limits, texts |
 | `sources` | `watch`, `raw` | all else, on `fs` |
 | `state`, `vault`, `hostkeys` | `vault/src/memory` (`available_memory`: `GlobalMemoryStatusEx`; `host_statistics64`) | all else, on `fs` |
@@ -965,6 +984,12 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - A worker's memory is limited by what it has committed. Whether sections of the page file that it makes itself count is not known (W1).
 - Every worker keeps its port to csrss, a process of the system, unless W1 shows that it can be closed.
 - Other programs of the user can wait for a worker, ask who it is, end it, and perhaps wake a waiting thread. They cannot read it or change what it does.
+- A worker can learn a file's full path, the user's name in it, from a handle it was given.
+- It can lock parts of a file it has open, and so get in the way of other programs.
+- `desktop.ini` and `.url` files can be written into a shared folder; only the mark protects there.
+- A file it has mapped stays usable for it after it was closed.
+- It may be able to give a file it can write a cloud's or deduplication's tag. Such a file leads to no other place, but it can be unreadable afterwards.
+- It can make this computer fetch the cloud files of a folder that was shared with it.
 
 **macOS**
 - The lock rests on a function that Apple calls deprecated, and two that Apple does not document. If one goes away, no session starts, and nothing starts unlocked.
@@ -991,14 +1016,14 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 | **W3** `windows-relay` | Server, relay and a locked worker with two pipes through tokio; 10 GB each way, 64 KiB blocks; then half closes | Throughput, processor time, latency of one byte; that a one-way pipe works with `mio`, which begins to read at once | A3 |
 | **W5** `windows-main-list` | A small Qt window with the access list of 6.9; Narrator, NVDA, on-screen keyboard, a Turkish and a Japanese input method; `MiniDumpWriteDump` and `ReadProcessMemory` from outside | Does accessibility live with it, and is the memory closed? | C1 |
 | **W6** `windows-agent` | Opens the pipes of OpenSSH's agent, Pageant and KeePassXC, asks for the keys, prints the owner. Also: whether Windows leaves `\\.\pipe\` through `..`; pipes with the user as owner when elevated; the messages for lock, disconnect and sign-out, and again after Qt made the window anew; the dialogs helper killed, and hung, with a dialog open; its start by the resolved path and the check of its image; what `WTSQuerySessionInformationW` says while the screen is locked, unlocked, disconnected and over ssh | Pageant's pipe name by our own calculation (taken from the crate `pageant` 0.2.5), and since which version it exists; who owns these pipes | B5 |
-| **W7** `windows-folder` | A locked worker with files from the main process: closes them, is killed, writes through a mapping; on NTFS, FAT, an SMB share and in OneDrive | Is the number of handles right after a close and a kill? Can a stream be opened relative to a file's handle, on SMB too? Does the time change after writing through a mapping? Does each thread see placeholders after `RtlSetThreadPlaceholderCompatibilityMode`? | A5 |
+| **W7** `windows-folder` | A locked worker with files from the main process: closes them, is killed, writes through a mapping; on NTFS, FAT, an SMB share and in OneDrive | Is the number of handles right after a close and a kill? Can a stream be opened relative to a file's handle, on SMB too? Does the cloud's driver open its file although `OBJ_DONT_REPARSE` is set? Which tags can a worker set through a handle it was given: a symbolic link's, a cloud's, deduplication's, an unknown one? Can it make a hard link through that handle? Is the mark there before the worker has the file, and does the file keep its time? Does each thread see placeholders after `RtlSetThreadPlaceholderCompatibilityMode`? | A5 |
 | **M1** `macos-lock` (extended) | The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after, also with the four newer operation names, and the name for `process-exec`; whether the rule on socket options is taken and refuses `SO_LINGER` and `TCP_NODELAY`; whether the memory allocator finds room under `RLIMIT_AS`. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
 | **M2** `macos-process` | `kevent` and a tokio runtime with the received socket inside the lock; `aws-lc-rs` after `warm_up`; `AsyncFd` over a `kqueue` outside; 1,000 workers started and killed; the main process killed while a worker computes | 5.3 and 5.4 | A2, B1 |
 | **M3** `macos-channel` | Framed messages with 0 to 4 descriptors, the sender closing its own at once, memory pressure, 1 million frames; 300 descriptors against 4; a look (`MSG_PEEK`) with an 8-byte control room at 0, 1 and 254 descriptors, with and without bytes; closing a socket with `SO_LINGER` and untaken data | No descriptor lost, none leaked; speed. Does a descriptor ever enter the process through the look? | A3 |
 | **M4** `macos-memory` | `task_for_pid` and `lldb` by the same user against the signed bundle, with and without the hardened runtime | What the ad-hoc signature is worth | section 10 |
 | **M5** `macos-keychain` | Two versions of a signed bundle, one entry; also with the keychain locked. Also: the access list of a new entry names only this ad-hoc signed program; listing the attributes of foreign entries asks nothing; an entry prepared with `-A` is never written to and goes away without a question; whether `SecItemDelete` takes one entry or all; partition lists; the output form of `security dump-keychain -a`, also for an empty account; whether an empty account means "any" to `SecItemDelete` and `SecKeychainFindGenericPassword`; that adding an account that exists changes nothing (`errSecDuplicateItem`); that questions can be switched off in a row of reads | What the user is asked, and when | B5 |
 | **M6** `macos-desktop` | A signed bundle that sends a notification, listens for the lock of the screen by both ways, shows an open panel and looks which process draws it, and prints `SSH_AUTH_SOCK` when started from the Finder. Also: the lock's notice with another program in front and on the lock screen; whether the main queue runs while a panel or sheet is open | 6.10, 5.5, 6.7 | B5 |
-| **N1** `silent-peer` | A connection whose packets are dropped (firewall rule), idle and while sending, with the options of 6.1 | The time until it ends, on both systems | A5 |
+| **N1** `silent-peer` | A connection whose packets are dropped (firewall rule), idle and while sending, and a server with a closed window that still answers probes, with the options of 6.1 | The time until it ends, on both systems | A5 |
 
 (There is no W4: it was about fetching handles out of a worker, and D5 made it unnecessary.)
 

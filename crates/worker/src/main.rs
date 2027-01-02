@@ -1,30 +1,30 @@
-//! `asya-connect-worker`: one confined process per session (ARCHITECTURE section 2.2), the broker's
-//! resolver helper (ARCHITECTURE section 2.3) and the portal helper (ARCHITECTURE section 6).
+//! `asya-connect-worker`: one locked-in process per session (ARCHITECTURE section 2.2), the vault-client
+//! helper (ARCHITECTURE section 4.5), and on Linux the broker's resolver helper (section 2.3) and the
+//! portal helper (section 6).
 //!
 //! The main process starts it through `asya_connect_sandbox::WorkerCommand` with the command line
-//! of [`asya_connect_worker::Invocation`], no environment, and its channel on
-//! [`asya_connect_worker::CHANNEL_FD`]. Started by `asya_connect_sandbox::confine` with
-//! `asya_connect_sandbox::MAP_WRITER_ROLE` as its first argument, it is the sandbox's map writer
-//! and does nothing else (`asya_connect_sandbox::run_map_writer`). Otherwise, in order, the worker:
+//! of [`asya_connect_worker::Invocation`], no environment, and its channel where
+//! `asya_connect_ipc::ChannelStart` says. In order, the worker:
 //!
-//! 1. reads its role, makes itself non-dumpable with no core dumps (the portal helper: no core
-//!    dumps only), then installs its panic hook
-//!    (`worker::panic`): from then on a panic reports where it happened on the channel (never
-//!    what it said) and ends the process at once, so it can never hang;
-//! 2. a command line that names no role ends it with
-//!    [`asya_connect_worker::exit_code::USAGE`] before it touches the channel;
-//! 3. as the resolver, hands the channel to `asya_connect_broker::run_resolver_helper`, which does
-//!    one lookup and returns; as the portal helper, hands it to
+//! 1. on Linux, started by the sandbox with `asya_connect_sandbox::linux::MAP_WRITER_ROLE` as its first
+//!    argument, writes the sandbox's ID maps and does nothing else;
+//! 2. reads its role and protects itself from other programs of the user and from memory dumps
+//!    (`asya_connect_sandbox::hygiene`; the portal helper only from the dumps), then installs its
+//!    panic hook (`worker::panic`): from then on a panic ends the process at once, so it can never
+//!    hang, and once it is locked in it also reports where it happened (never what it said);
+//! 3. a command line that names no role, or no channel, ends it with
+//!    [`asya_connect_worker::exit_code::USAGE`] before it speaks on the channel;
+//! 4. as the resolver, hands the channel to `asya_connect_broker::run_resolver_helper`, which does
+//!    one lookup and returns; as the portal helper, to
 //!    `asya_connect_platform::portal::run_portal_helper`, which serves the portal calls until the
-//!    main process lets it go (it stays dumpable, step 1 only turns its core dumps off);
-//! 4. as a session worker: takes the channel and does the blocking version handshake; confines
-//!    itself with `asya_connect_sandbox::confine` before it reads anything a server could have
-//!    written, on its only thread; reports `Ready` with what the sandbox enforced, or `Fatal` if it
-//!    could not confine itself; then runs the session on a current-thread Tokio runtime and exits
-//!    when the main process asks, or when the channel closes (there is no `PR_SET_PDEATHSIG`: the
-//!    closed channel is the signal).
+//!    main process lets it go;
+//! 5. as a session worker or the vault-client helper: does the version handshake; asks the system what
+//!    some libraries ask for once; locks itself in with `asya_connect_sandbox::lock` before it reads
+//!    anything a server could have written, on its only thread; reports `Ready` with the facts of the
+//!    lock, or `Fatal` if it could not lock itself in; then serves on a current-thread Tokio runtime
+//!    and exits when the main process asks, or when the channel closes.
 //!
-//! The runtime is current-thread: confinement needs a single thread, a session's work is I/O
+//! The runtime is current-thread: the lock needs a single thread, a session's work is I/O
 //! that one thread serves, and fewer threads mean less to reason about inside the sandbox. A
 //! session kind with CPU-heavy decoding (RDP codecs, M5) revisits this.
 //!

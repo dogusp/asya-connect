@@ -36,6 +36,9 @@ pub(crate) fn main(binary: &str, scenarios: &[Scenario]) -> ExitCode {
         std::process::exit(1);
     });
     let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if let Ok(None) = open_handles() {
+        eprintln!("{binary}: NOT TESTED on this system: whether handles are left open");
+    }
     let (mut ran, mut failed) = (0, 0);
     for (name, scenario) in scenarios {
         if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {

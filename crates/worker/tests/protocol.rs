@@ -10,36 +10,46 @@ mod common;
 
 use std::time::Duration;
 
-use asya_connect_ipc::{AsyncMainEndpoint, Channel, FatalKind, SocketId, WorkerEvent};
-use asya_connect_sandbox::{Worker, WorkerCommand, WorkerExit};
-use asya_connect_worker::{CHANNEL_FD, exit_code};
-use common::worker_program;
+use asya_connect_broker::{Broker, BrokerConfig, Relays, SessionId, Target, hand_over};
+use asya_connect_ipc::{
+    AsyncMainEndpoint, Channel, Error, FatalKind, PeerProcess, SocketId, WorkerEvent,
+};
+use asya_connect_sandbox::{LockRole, Worker, WorkerCommand, WorkerExit, WorkerProgram};
+use asya_connect_worker::exit_code;
+use common::{fast_timeouts, manager, worker_program};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
 /// Starts the worker with `args`; returns it and the main side's channel.
 async fn spawn(args: &[&str]) -> (Worker, Channel) {
-    let (main, worker_end) = Channel::pair().expect("a channel");
-    let mut command = WorkerCommand::new(worker_program());
+    let (mut main, worker_end) = Channel::pair().expect("a channel");
+    let program = WorkerProgram::open(worker_program()).expect("the worker program opens");
+    let mut command = WorkerCommand::new(&program)
+        .role(LockRole::Session)
+        .channel(worker_end.into_raw());
     for arg in args {
-        command.arg(arg);
+        command = command.arg(arg);
     }
-    command.fd(CHANNEL_FD, worker_end.into_fd());
     let worker = tokio::task::spawn_blocking(move || command.spawn())
         .await
         .expect("the spawn task")
         .expect("the worker starts");
+    let peer = worker.peer().expect("the worker's process");
+    main.bind_peer(PeerProcess::from_raw(peer))
+        .expect("the channel knows whom it reaches");
     (worker, main)
 }
 
-/// Waits for the worker to end, on the blocking pool, at most [`DEADLINE`].
+/// Waits for the worker to end, at most [`DEADLINE`].
 async fn exit_of(mut worker: Worker) -> WorkerExit {
-    let waited =
-        tokio::time::timeout(DEADLINE, tokio::task::spawn_blocking(move || worker.wait())).await;
-    waited
-        .expect("the worker exits in time")
-        .expect("the wait task")
-        .expect("the wait")
+    let by = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        if let Some(exit) = worker.try_wait().expect("the wait") {
+            return exit;
+        }
+        assert!(tokio::time::Instant::now() < by, "the worker exits in time");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn ready(channel: Channel) -> AsyncMainEndpoint {
@@ -47,7 +57,7 @@ async fn ready(channel: Channel) -> AsyncMainEndpoint {
         .await
         .expect("the handshake");
     match endpoint.recv().await.expect("the first event") {
-        WorkerEvent::Ready(report) => assert!(report.seccomp),
+        WorkerEvent::Ready(_) => {}
         other => panic!("expected Ready, got {other:?}"),
     }
     endpoint
@@ -65,10 +75,7 @@ async fn pings_are_answered_and_shutdown_exits_zero() {
         }
     }
     endpoint.shutdown().expect("shutdown");
-    assert!(matches!(
-        endpoint.recv().await,
-        Err(asya_connect_ipc::Error::Closed)
-    ));
+    assert!(matches!(endpoint.recv().await, Err(Error::Closed)));
     assert_eq!(exit_of(worker).await, WorkerExit::Exited(0));
 }
 
@@ -92,12 +99,30 @@ async fn a_connected_socket_is_refused_without_a_protocol() {
     let (worker, channel) = spawn(&["session"]).await;
     let mut endpoint = ready(channel).await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
-    let client = std::net::TcpStream::connect(listener.local_addr().expect("its address"))
+    let port = listener.local_addr().expect("its address").port();
+    let manager = manager(fast_timeouts());
+    let broker = Broker::new(BrokerConfig::default(), manager.resolver())
+        .expect("a valid broker configuration");
+    let target = Target::parse("127.0.0.1", port).expect("a valid target");
+    let made = broker
+        .open(SessionId(1), &target)
+        .await
         .expect("a TCP connection");
+    let handover = hand_over(made.into_socket()).expect("it can be handed over");
     endpoint
-        .send_socket(SocketId(1), &client)
-        .expect("the socket is sent");
-    match endpoint.recv().await.expect("an answer") {
+        .send_stream(SocketId(1), handover.handles)
+        .expect("the connection is sent");
+    let mut relays = Relays::default();
+    if let Some(relay) = handover.relay {
+        relays.start(relay, |_| async {}).expect("there is room");
+    }
+    let mut answer = endpoint.recv().await.expect("an answer");
+    // It says first that it has the connection.
+    if let WorkerEvent::Took { id } = answer {
+        assert_eq!(id, SocketId(1));
+        answer = endpoint.recv().await.expect("another answer");
+    }
+    match answer {
         WorkerEvent::Fatal(report) => {
             assert_eq!(report.kind, FatalKind::Protocol);
             assert!(
@@ -117,12 +142,11 @@ async fn a_connected_socket_is_refused_without_a_protocol() {
 }
 
 /// Runs the worker with `args` and its channel, expects the usage status, and checks it never
-/// wrote on the channel: the main side reads the end of the stream, not a single packet.
+/// wrote on the channel: the main side reads the end of it, and not even an answer to its hello.
 ///
-/// The end of the stream comes when every copy of the worker's end is closed, not when the
-/// worker is reaped: a worker another test starts at the same moment holds a copy from its
-/// `clone3` until its `execve` (every descriptor is close-on-exec there). So the read waits, at
-/// most [`DEADLINE`]; whatever the worker wrote is still read before the end.
+/// On Linux the end comes when every copy of the worker's end is closed, not when the worker is
+/// collected: a worker another test starts at the same moment holds a copy from its `clone3` until its
+/// `execve`. So the read waits, at most [`DEADLINE`].
 async fn refused_without_a_word(args: &[&str]) {
     let (worker, channel) = spawn(args).await;
     assert_eq!(
@@ -130,20 +154,8 @@ async fn refused_without_a_word(args: &[&str]) {
         WorkerExit::Exited(i32::from(exit_code::USAGE)),
         "{args:?}"
     );
-    let read = tokio::task::spawn_blocking(move || {
-        rustix::net::sockopt::set_socket_timeout(
-            &channel,
-            rustix::net::sockopt::Timeout::Recv,
-            Some(DEADLINE),
-        )?;
-        let mut buffer = [0u8; 64];
-        rustix::net::recv(&channel, &mut buffer, rustix::net::RecvFlags::empty())
-            .map(|(read, _)| read)
-    })
-    .await
-    .expect("the read task")
-    .expect("the worker's end is closed in time");
-    assert_eq!(read, 0, "{args:?}: the worker wrote on the channel");
+    let heard = AsyncMainEndpoint::handshake(channel, DEADLINE).await;
+    assert!(matches!(heard, Err(Error::Closed)), "{args:?}: {heard:?}");
 }
 
 #[tokio::test]
@@ -151,6 +163,7 @@ async fn an_unknown_role_exits_without_speaking() {
     refused_without_a_word(&["helper"]).await;
     refused_without_a_word(&[]).await;
     refused_without_a_word(&["session", "--extra"]).await;
+    refused_without_a_word(&["vault-client", "--folder=read"]).await;
 }
 
 #[tokio::test]
@@ -159,19 +172,13 @@ async fn the_resolver_with_bad_arguments_exits_without_speaking() {
     refused_without_a_word(&["resolver", "localhost"]).await;
 }
 
-#[tokio::test]
-async fn a_worker_without_its_channel_exits_with_a_usage_error() {
-    let command = {
-        let mut command = WorkerCommand::new(worker_program());
-        command.arg("session");
-        command
-    };
-    let worker = tokio::task::spawn_blocking(move || command.spawn())
-        .await
-        .expect("the spawn task")
+/// The sandbox starts none without a channel, so this is anybody who starts the program by hand.
+#[test]
+fn a_worker_without_its_channel_exits_with_a_usage_error() {
+    let status = std::process::Command::new(worker_program())
+        .arg("session")
+        .env_clear()
+        .status()
         .expect("the worker starts");
-    assert_eq!(
-        exit_of(worker).await,
-        WorkerExit::Exited(i32::from(exit_code::USAGE))
-    );
+    assert_eq!(status.code(), Some(i32::from(exit_code::USAGE)));
 }

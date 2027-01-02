@@ -21,6 +21,12 @@
 //! - **When the worker lets go of the connection**, or ends, nobody reads "down" any more. The
 //!   relay sees that at once, stops reading from the server, still delivers what the worker wrote
 //!   before, and closes the socket, as a kernel does for a program that closed it.
+//! - **A server that takes nothing holds nobody up for ever.** One whose window is closed, and which
+//!   still answers the probes, never fails by itself (RFC 9293 section 3.8.6.1). While the worker uses
+//!   the connection that is its business. Once one side is over, the server must go on taking what is
+//!   left ([`GONE_WORKER`], [`GONE_SERVER`]), or the connection is closed.
+//! - **Nobody is without an owner.** [`Relays`] holds those of one session, so many and no more, and
+//!   ends them with it.
 
 use std::future::Future;
 use std::io;
@@ -30,6 +36,7 @@ use std::time::Duration;
 use asya_connect_ipc::StreamEnd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::sys;
 
@@ -39,6 +46,107 @@ const BLOCK_BYTES: usize = 64 * 1024;
 /// How long a connection that broke while writing may go on being silent until it is given up. What
 /// the server sent before is there already, and so is the error that a read gets after it.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// How long a server may go without taking a single byte of what a worker wrote before it let go of the
+/// connection. Nobody waits for it any more, so this is only the grace of the last bytes.
+const GONE_WORKER: Duration = Duration::from_secs(10);
+
+/// The same while the worker still has the connection and the server ended its own side: as long as a
+/// peer may leave data unanswered ([`KeepAlive::user_timeout`](crate::KeepAlive::user_timeout)).
+const GONE_SERVER: Duration = Duration::from_secs(120);
+
+/// The most connections one session may have at once where each needs a relay.
+///
+/// Only a browser behind a tunnel opens many at once, and Chromium opens at most 256 to all servers
+/// together. Each costs up to 256 KiB when both its ends are slow (a block and a pipe each way), so a
+/// session that was taken over can make this process keep 64 MiB, and its server no more sockets than
+/// these.
+pub const MAX_RELAYS: usize = 256;
+
+/// A session has [`MAX_RELAYS`] connections already. The new one is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the session has {} connections open already", MAX_RELAYS)]
+pub struct TooManyRelays;
+
+/// The relays of one session, or of one helper. Dropping it ends them all at once.
+#[derive(Debug, Default)]
+pub struct Relays {
+    running: JoinSet<()>,
+}
+
+impl Relays {
+    /// Starts a relay ([`Relay::run`]), on this runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`TooManyRelays`]; the connection is closed then.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    pub fn start<E, F>(&mut self, relay: Relay, ended: E) -> Result<(), TooManyRelays>
+    where
+        E: FnOnce(StreamEnd) -> F + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn(relay.run(ended))
+    }
+
+    /// Starts a relay that is closed when `limit` has passed, whatever it is doing then: for a browser's
+    /// connection to a sign-in, which may live for `asya_connect_ipc::vault::BROWSER_STREAM_LIMIT`. Not
+    /// ended before because the helper is done with it: the page's last bytes may still be on their
+    /// way. The worker sees only that it ended.
+    ///
+    /// # Errors
+    ///
+    /// [`TooManyRelays`]; the connection is closed then.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    pub fn start_for<E, F>(
+        &mut self,
+        limit: Duration,
+        relay: Relay,
+        ended: E,
+    ) -> Result<(), TooManyRelays>
+    where
+        E: FnOnce(StreamEnd) -> F + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn(async move {
+            // Dropping the relay closes everything it has.
+            let _ = tokio::time::timeout(limit, relay.run(ended)).await;
+        })
+    }
+
+    fn spawn(
+        &mut self,
+        running: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), TooManyRelays> {
+        // Those that are over make room.
+        if self.living() >= MAX_RELAYS {
+            return Err(TooManyRelays);
+        }
+        self.running.spawn(running);
+        Ok(())
+    }
+
+    /// How many are not over yet.
+    pub fn living(&mut self) -> usize {
+        while self.running.try_join_next().is_some() {}
+        self.running.len()
+    }
+
+    /// Ends them, once the worker has ended: what it wrote last gets `grace` in all to be taken, and then
+    /// every connection is closed, whatever its server does.
+    pub async fn end(mut self, grace: Duration) {
+        let all = async { while self.running.join_next().await.is_some() {} };
+        if tokio::time::timeout(grace, all).await.is_err() {
+            self.running.shutdown().await;
+        }
+    }
+}
 
 /// Something that can be read and written.
 trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -91,9 +199,10 @@ impl Relay {
         let (mut from_server, to_server) = split(server);
         let (mut nobody, mut to_worker) = split(down);
         let (broken, breaks) = watch::channel(false);
+        let (patience, limit) = watch::channel(None);
         let mut ended = Some(ended);
 
-        let mut upward = pin!(send(up, to_server));
+        let mut upward = pin!(send(up, to_server, limit));
         let mut upward_runs = true;
         let over = {
             let mut downward = pin!(receive(&mut from_server, &mut to_worker, breaks));
@@ -117,16 +226,17 @@ impl Relay {
                 }
             }
         };
-        let server_lives = match over {
+        let (server_lives, wait) = match over {
             Over::Server(why) => {
                 tell(&mut ended, why).await;
                 // Its own side is over; ours goes on only if it ended in order.
-                why == StreamEnd::Closed
+                (why == StreamEnd::Closed, GONE_SERVER)
             }
-            Over::NobodyReads => true,
+            Over::NobodyReads => (true, GONE_WORKER),
         };
         windows_relay_end_of_down(nobody, to_worker);
         if server_lives && upward_runs {
+            patience.send_replace(Some(wait));
             // Ends when the worker closes "up", which the end of its process does too, or when the
             // server takes nothing any more. Nobody is left to be told how.
             let _ = upward.await;
@@ -167,24 +277,73 @@ struct Broken<U> {
     up: U,
 }
 
-/// Copies from the worker to the server, and ends that side when the worker did.
+/// Copies from the worker to the server, and ends that side when the worker did. `limit` is how long the
+/// server may take for its next byte, if that matters by now.
 async fn send<U: AsyncRead + Unpin>(
     mut up: U,
     mut to_server: impl AsyncWrite + Unpin,
+    mut limit: watch::Receiver<Option<Duration>>,
 ) -> Result<(), Broken<U>> {
     let mut block = vec![0; BLOCK_BYTES];
     // An error is a pipe's way to say that its other end is closed.
     while let Ok(count @ 1..) = up.read(&mut block).await {
-        if let Err(error) = write(&mut to_server, &block[..count]).await {
+        if let Err(error) = write_within(&mut limit, &mut to_server, &block[..count]).await {
             let why = sys::silent_peer_end(&error);
             return Err(Broken { why, up });
         }
     }
     // Fails when the connection is gone, which the other way notices by itself.
-    let _ = to_server.shutdown().await;
+    let _ = within(&mut limit, to_server.shutdown()).await;
     Ok(())
 }
 
+/// Writes all of `bytes`; each part that is taken starts the limit anew.
+async fn write_within(
+    limit: &mut watch::Receiver<Option<Duration>>,
+    to: &mut (impl AsyncWrite + Unpin),
+    mut bytes: &[u8],
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let count = within(limit, to.write(bytes)).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[count..];
+    }
+    within(limit, to.flush()).await
+}
+
+/// Waits for `step` as long as `limit` allows, which may be set while it waits.
+async fn within<T>(
+    limit: &mut watch::Receiver<Option<Duration>>,
+    step: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::select! {
+        biased;
+        done = step => done,
+        () = used_up(limit) => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// Returns once the limit has passed; never while there is none.
+async fn used_up(limit: &mut watch::Receiver<Option<Duration>>) {
+    loop {
+        let now = *limit.borrow_and_update();
+        let changed = match now {
+            None => limit.changed().await,
+            Some(wait) => match tokio::time::timeout(wait, limit.changed()).await {
+                Ok(changed) => changed,
+                Err(_) => return,
+            },
+        };
+        if changed.is_err() {
+            // The relay itself is being dropped.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Writes all of `bytes`, for however long it takes: to a worker, whose end is noticed elsewhere.
 async fn write(to: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     to.write_all(bytes).await?;
     to.flush().await

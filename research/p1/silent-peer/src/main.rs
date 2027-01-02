@@ -1,9 +1,11 @@
 //! N1 of docs/PORT.md: the other side of a connection goes silent. After how long does the connection end,
-//! with the options of section 6.1, and without them?
+//! with the options of section 6.1, and without them? And one whose other side is alive, answers the system's
+//! probes, and never reads (a closed window, RFC 9293 section 3.8.6.1)?
 //!
 //!   silent-peer                      a server within this program; what arrives is dropped by a filter
 //!   silent-peer --peer=ADDRESS:PORT  a server on another computer, started there with the next line
-//!   silent-peer serve PORT           says back what it hears, until it is ended
+//!   silent-peer serve PORT           says back what it hears, until it is ended; on the port after it
+//!                                    it takes connections and never reads
 //!   silent-peer cleanup              takes away what a run that was killed left behind (macOS)
 //!
 //! Switch: --limit=SECONDS, how long a connection is waited for (300).
@@ -119,6 +121,17 @@ fn main() -> ExitCode {
             return match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
                 Ok(listener) => {
                     println!("listening: {:?}", listener.local_addr());
+                    let next = listener.local_addr().map(|address| address.port() + 1);
+                    match next.and_then(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))) {
+                        Ok(deaf) => {
+                            println!("never reading: {:?}", deaf.local_addr());
+                            std::thread::spawn(move || hold(&deaf));
+                        }
+                        Err(error) => {
+                            println!("not listening on the next port: {error}");
+                            return ExitCode::from(2);
+                        }
+                    }
                     serve(&listener);
                     ExitCode::SUCCESS
                 }
@@ -183,6 +196,63 @@ fn serve(listener: &TcpListener) {
     }
 }
 
+/// Takes connections and never reads from them, so their windows close. The system behind it goes on
+/// answering.
+fn hold(listener: &TcpListener) {
+    let mut held = Vec::new();
+    for connection in listener.incoming().flatten() {
+        held.push(connection);
+    }
+}
+
+/// Writes until nothing more is taken, and then waits for the end of the connection.
+fn closed_window(
+    name: &str,
+    settings: &[Setting],
+    to: SocketAddrV4,
+    limit: Duration,
+) -> Result<String, String> {
+    let text = |error: std::io::Error| format!("{name}: {}", error_text(&error));
+    let mut stream =
+        TcpStream::connect_timeout(&to.into(), Duration::from_secs(10)).map_err(text)?;
+    for setting in settings {
+        system::set(&stream, *setting).map_err(text)?;
+    }
+    stream.set_nonblocking(true).map_err(text)?;
+    let block = vec![b'c'; 64 * 1024];
+    let (mut sent, mut last) = (0, Instant::now());
+    // Full when nothing was taken for three seconds: the buffers of both sides grow for a while.
+    while last.elapsed() < Duration::from_secs(3) {
+        match stream.write(&block) {
+            Ok(count) => {
+                sent += count;
+                last = Instant::now();
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(text(error)),
+        }
+    }
+    // What nobody reads stays unsent, so only an error can come.
+    let ended = loop {
+        if last.elapsed() > limit {
+            break "STILL OPEN at the limit".to_owned();
+        }
+        match stream.write(&block) {
+            Ok(_) => return Err(format!("{name}: the other side reads after all")),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => break error_text(&error),
+        }
+    };
+    Ok(format!(
+        "        | {name} | {:.1} s after {sent} bytes were taken: {ended}",
+        last.elapsed().as_secs_f64()
+    ))
+}
+
 fn error_text(error: &std::io::Error) -> String {
     format!(
         "code {}: {error}",
@@ -237,9 +307,13 @@ fn prepare(case: Case, to: SocketAddrV4) -> Result<Ready, String> {
 }
 
 fn measure(peer: Option<SocketAddrV4>, limit: Duration) -> Result<bool, String> {
-    let to = match peer {
-        Some(peer) => peer,
+    let (to, deaf) = match peer {
+        Some(peer) => (peer, SocketAddrV4::new(*peer.ip(), peer.port() + 1)),
         None => {
+            let deaf =
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+            let deaf_port = deaf.local_addr().map_err(|error| error.to_string())?.port();
+            std::thread::spawn(move || hold(&deaf));
             let listener =
                 TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
             let port = listener
@@ -247,7 +321,10 @@ fn measure(peer: Option<SocketAddrV4>, limit: Duration) -> Result<bool, String> 
                 .map_err(|error| error.to_string())?
                 .port();
             std::thread::spawn(move || serve(&listener));
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+            (
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, deaf_port),
+            )
         }
     };
     println!(
@@ -311,7 +388,23 @@ fn measure(peer: Option<SocketAddrV4>, limit: Duration) -> Result<bool, String> 
 
     println!("== waiting, at most {} s", limit.as_secs());
     let (say, heard) = mpsc::channel();
-    let count = ready.len();
+    // The filter leaves this port alone: the other side answers. No way of ending is right or wrong here;
+    // the relay has a limit of its own (crates/broker/src/relay.rs), and this says whether it needs it.
+    let all: Vec<Setting> = KEEP_ALIVE.into_iter().chain(UNANSWERED).collect();
+    let windows = [
+        ("as designed, closed window", all),
+        ("no options, closed window", Vec::new()),
+    ];
+    let count = ready.len() + windows.len();
+    for (name, settings) in windows {
+        let say = say.clone();
+        std::thread::spawn(move || {
+            let _ = say.send(match closed_window(name, &settings, deaf, limit) {
+                Ok(line) => (line, true),
+                Err(error) => (format!("  WRONG | {error}"), false),
+            });
+        });
+    }
     for one in ready {
         let say = say.clone();
         std::thread::spawn(move || {

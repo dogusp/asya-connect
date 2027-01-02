@@ -113,8 +113,8 @@ async fn the_worker_ends_its_side_first_and_still_hears_the_server() {
 
 // --- The worker lets go --------------------------------------------------------------------------
 
-/// A worker that ends, or closes the connection, leaves nothing behind, though the server is silent
-/// and would never notice; what it wrote last still arrives.
+/// A worker that ends, or closes the connection, ends the relay although the server says nothing. What
+/// it wrote last still arrives, and the server sees the end.
 #[tokio::test]
 async fn a_worker_that_is_gone_ends_the_connection_of_a_silent_server() {
     let (relays, mut server) = duplex(PIPE);
@@ -127,12 +127,252 @@ async fn a_worker_that_is_gone_ends_the_connection_of_a_silent_server() {
     up.write_all(b"last words").await.unwrap();
     drop((down, up));
     soon(relay).await.unwrap();
+    // Only read now: the relay did not wait for it.
     assert_eq!(read_all(&mut server).await, b"last words");
     assert!(server.write_all(b"x").await.is_err(), "still connected");
     assert!(told.lock().unwrap().is_empty());
 }
 
-/// The same while the relay is stuck in a write, as the worker had stopped reading.
+/// A server that takes `takes` bytes and then no more, and neither says anything nor ends, as one with
+/// a closed window that still answers the probes.
+struct Full {
+    takes: usize,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for Full {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl AsyncRead for Full {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Full {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.takes == 0 {
+            return Poll::Pending;
+        }
+        let count = bytes.len().min(self.takes);
+        self.takes -= count;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn full(takes: usize) -> (Full, Arc<AtomicBool>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let server = Full {
+        takes,
+        dropped: Arc::clone(&dropped),
+    };
+    (server, dropped)
+}
+
+/// Nobody is left on either side: the connection is closed after [`GONE_WORKER`], and not before.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_takes_nothing_does_not_keep_a_connection_whose_worker_is_gone() {
+    for takes in [0, 3] {
+        let (server, dropped) = full(takes);
+        let Worker {
+            down,
+            mut up,
+            relay,
+            told,
+        } = start(server);
+        up.write_all(b"last words").await.unwrap();
+        // Until the relay has them and is stuck.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!relay.is_finished(), "a worker that lives is waited for");
+        let gone = tokio::time::Instant::now();
+        drop((down, up));
+        tokio::time::sleep(GONE_WORKER / 2).await;
+        assert!(!dropped.load(Ordering::SeqCst), "given up too early");
+        relay.await.unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(gone.elapsed() <= GONE_WORKER + Duration::from_secs(1));
+        assert!(told.lock().unwrap().is_empty());
+    }
+}
+
+/// A server that is slow is not one that takes nothing: each byte it takes starts the time anew.
+#[tokio::test(start_paused = true)]
+async fn a_slow_server_gets_everything_after_the_worker_is_gone() {
+    // Room for one byte at a time.
+    let (relays, mut server) = duplex(1);
+    let Worker {
+        down,
+        mut up,
+        relay,
+        ..
+    } = start(relays);
+    up.write_all(b"slowly").await.unwrap();
+    drop((down, up));
+    let mut heard = Vec::new();
+    loop {
+        tokio::time::sleep(GONE_WORKER * 2 / 3).await;
+        let mut byte = [0; 1];
+        if server.read(&mut byte).await.unwrap() == 0 {
+            break;
+        }
+        heard.push(byte[0]);
+    }
+    assert_eq!(heard, b"slowly");
+    relay.await.unwrap();
+}
+
+/// The server ended its side and takes nothing, while the worker holds on.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ended_its_side_and_takes_nothing_is_given_up() {
+    /// Ends its side at once, and is otherwise [`Full`].
+    struct Ended(Full);
+    impl AsyncRead for Ended {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for Ended {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let (server, dropped) = full(0);
+    let mut worker = start(Ended(server));
+    assert!(read_all(&mut worker.down).await.is_empty());
+    // A worker that is silent is not hurried.
+    tokio::time::sleep(GONE_SERVER * 3).await;
+    assert!(!worker.relay.is_finished());
+    let start = tokio::time::Instant::now();
+    worker.up.write_all(b"x").await.unwrap();
+    worker.relay.await.unwrap();
+    assert!(start.elapsed() >= GONE_SERVER);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(worker.up.write_all(b"x").await.is_err());
+}
+
+// --- All of a session's --------------------------------------------------------------------------
+
+/// A relay whose server takes nothing, and the worker's two ends of it.
+fn stuck() -> (Relay, DuplexStream, DuplexStream, Arc<AtomicBool>) {
+    let (down, relays_down) = duplex(PIPE);
+    let (up, relays_up) = duplex(PIPE);
+    let (server, dropped) = full(0);
+    let relay = Relay::between(server, relays_up, relays_down);
+    (relay, down, up, dropped)
+}
+
+/// The session's end is the end of its relays, whoever is at their other ends.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ends_ends_its_relays() {
+    for dropped_at_once in [false, true] {
+        let mut relays = Relays::default();
+        let (relay, _down, mut up, dropped) = stuck();
+        relays.start(relay, |_| async {}).unwrap();
+        up.write_all(b"never taken").await.unwrap();
+        assert_eq!(relays.living(), 1);
+        let started = tokio::time::Instant::now();
+        if dropped_at_once {
+            drop(relays);
+            // The runtime drops a task that was ended when it gets to it.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        } else {
+            relays.end(Duration::from_secs(2)).await;
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+/// What a worker wrote before its session ended is still delivered to a server that takes it.
+#[tokio::test]
+async fn the_last_words_of_a_session_arrive() {
+    let (relay_server, mut server) = duplex(PIPE);
+    let (down, relays_down) = duplex(PIPE);
+    let (mut up, relays_up) = duplex(PIPE);
+    let mut relays = Relays::default();
+    let relay = Relay::between(relay_server, relays_up, relays_down);
+    relays.start(relay, |_| async {}).unwrap();
+    up.write_all(b"goodbye").await.unwrap();
+    drop((down, up));
+    relays.end(Duration::from_secs(10)).await;
+    assert_eq!(read_all(&mut server).await, b"goodbye");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_browser_s_connection_ends_at_its_limit() {
+    const LIMIT: Duration = Duration::from_secs(10);
+    let (relay, mut down, _up, dropped) = stuck();
+    let mut relays = Relays::default();
+    relays.start_for(LIMIT, relay, |_| async {}).unwrap();
+    tokio::time::sleep(LIMIT - Duration::from_millis(10)).await;
+    assert_eq!(relays.living(), 1);
+    assert!(!dropped.load(Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(relays.living(), 0);
+    assert!(dropped.load(Ordering::SeqCst), "the socket is closed");
+    assert_eq!(read_all(&mut down).await, b"");
+}
+
+#[tokio::test]
+async fn a_session_has_so_many_relays_and_no_more() {
+    let mut relays = Relays::default();
+    let mut ends = Vec::new();
+    for _ in 0..MAX_RELAYS {
+        let (relay, down, up, _) = stuck();
+        relays.start(relay, |_| async {}).unwrap();
+        ends.push((down, up));
+    }
+    let (relay, _down, _up, dropped) = stuck();
+    assert_eq!(relays.start(relay, |_| async {}), Err(TooManyRelays));
+    assert!(dropped.load(Ordering::SeqCst), "the connection is closed");
+    // One that is over makes room.
+    drop(ends.pop());
+    soon(async {
+        while relays.living() == MAX_RELAYS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let (relay, _down, _up, _) = stuck();
+    assert_eq!(relays.start(relay, |_| async {}), Ok(()));
+}
+
+// --- Writes that are stuck -----------------------------------------------------------------------
+
+/// A worker that is gone while the relay is stuck in a write to it, as it had stopped reading.
 #[tokio::test]
 async fn a_worker_that_is_gone_ends_a_write_to_it() {
     let (relays, mut server) = duplex(PIPE);

@@ -12,17 +12,62 @@ pub(crate) const DIRECTORY: u32 = 0x10;
 pub(crate) const DEVICE: u32 = 0x40;
 /// `FILE_ATTRIBUTE_REPARSE_POINT`.
 pub(crate) const REPARSE_POINT: u32 = 0x400;
-/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`: what is in it has to be fetched first.
-pub(crate) const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+
+/// `IO_REPARSE_TAG_CLOUD`. There are sixteen, which differ in the bits of [`CLOUD_NUMBER`].
+const CLOUD: u32 = 0x9000_001A;
+/// `IO_REPARSE_TAG_CLOUD_MASK`.
+const CLOUD_NUMBER: u32 = 0x0000_F000;
+/// `IO_REPARSE_TAG_DEDUP`.
+const DEDUP: u32 = 0x8000_0013;
 
 /// 1970 in the time of Windows, which counts 100 nanoseconds since 1601.
 const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 
-/// What kind of entry has these attributes. Every reparse point is a [`EntryKind::Link`], whatever it
-/// stands for: a symbolic link, a junction, a mounted disk, a file that is kept in a cloud.
-pub(crate) fn kind_of(attributes: u32) -> EntryKind {
-    if attributes & (REPARSE_POINT | RECALL_ON_DATA_ACCESS) != 0 {
+/// Whether the tag is one of a cloud's.
+fn is_cloud(tag: u32) -> bool {
+    tag & !CLOUD_NUMBER == CLOUD
+}
+
+/// What to do about a file that was an ordinary one when a worker got it to write, and has this tag
+/// now. The right to write into a file is also the right to make a reparse point of it, so the worker
+/// may have done it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "asked only on Windows"))]
+pub(crate) enum Became {
+    /// Nothing. The cloud's own program does this to every new file as soon as it has sent it, and a
+    /// cloud's tag names no other place.
+    Kept,
+    /// It names pieces in the disk's store, which belong to other files too. Nothing may be read
+    /// through it. Not taken away: if it was Windows' own job after all, the content would be lost.
+    Distrusted,
+    /// Anything else can name another place. It is taken away.
+    Removed,
+}
+
+#[cfg_attr(not(windows), allow(dead_code, reason = "asked only on Windows"))]
+pub(crate) fn became(tag: u32) -> Became {
+    if is_cloud(tag) {
+        Became::Kept
+    } else if tag == DEDUP {
+        Became::Distrusted
+    } else {
+        Became::Removed
+    }
+}
+
+/// Whether a reparse point with this tag is the entry itself, whose content is only kept elsewhere: in
+/// a cloud (OneDrive and others, through Windows' own driver), or in the store of Windows'
+/// deduplication. Its name leads nowhere else.
+fn is_only_kept_elsewhere(tag: u32) -> bool {
+    is_cloud(tag) || tag == DEDUP
+}
+
+/// What kind of entry has these attributes and, if it is a reparse point, this tag. A reparse point is
+/// a [`EntryKind::Link`], whatever it stands for (a symbolic link, a junction, a mounted disk, what no
+/// one knows), unless only its content is kept elsewhere: that is a file or a folder as any other.
+pub(crate) fn kind_of(attributes: u32, tag: u32) -> EntryKind {
+    if attributes & REPARSE_POINT != 0 && !is_only_kept_elsewhere(tag) {
         EntryKind::Link
     } else if attributes & DEVICE != 0 {
         EntryKind::Other
@@ -33,9 +78,16 @@ pub(crate) fn kind_of(attributes: u32) -> EntryKind {
     }
 }
 
-/// What a worker is told of an entry. `read_only`: whether its session may only read the folder.
-pub(crate) fn info_of(attributes: u32, len: i64, modified: i64, read_only: bool) -> EntryInfo {
-    let kind = kind_of(attributes);
+/// What a worker is told of an entry. `tag` is a reparse point's; `read_only`: whether its session may
+/// only read the folder. The size of a file in a cloud is the one it has there.
+pub(crate) fn info_of(
+    attributes: u32,
+    tag: u32,
+    len: i64,
+    modified: i64,
+    read_only: bool,
+) -> EntryInfo {
+    let kind = kind_of(attributes, tag);
     EntryInfo {
         kind,
         size: if kind == EntryKind::File {
@@ -81,6 +133,8 @@ fn read_entry(bytes: &[u8], read_only: bool) -> Option<(Option<FolderEntry>, usi
     const ATTRIBUTES: usize = 56;
     /// In bytes.
     const NAME_LENGTH: usize = 60;
+    /// The size of its extended attributes, or a reparse point's tag ([MS-FSCC] 2.4.14).
+    const TAG: usize = 64;
     const NAME: usize = 68;
     let u32_at = |at: usize| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let i64_at = |at: usize| Some(i64::from_ne_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
@@ -100,6 +154,7 @@ fn read_entry(bytes: &[u8], read_only: bool) -> Option<(Option<FolderEntry>, usi
         name: FolderName::new(name).ok()?,
         info: info_of(
             u32_at(ATTRIBUTES)?,
+            u32_at(TAG)?,
             i64_at(END_OF_FILE)?,
             i64_at(LAST_WRITE_TIME)?,
             read_only,
@@ -113,6 +168,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`: what is in it has to be fetched first.
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 
     /// One entry, `next` bytes long in all (0 for the last).
     fn listed(next: u32, name: &[u16], attributes: u32, len: i64, modified: i64) -> Vec<u8> {
@@ -128,8 +186,84 @@ mod tests {
         entry
     }
 
+    /// The last entry of a listing, a reparse point with `tag`.
+    fn listed_tag(name: &str, attributes: u32, tag: u32, len: i64) -> Vec<u8> {
+        let mut entry = listed(0, &utf16(name), attributes | REPARSE_POINT, len, UNIX_EPOCH);
+        entry[64..68].copy_from_slice(&tag.to_ne_bytes());
+        entry
+    }
+
+    /// `IO_REPARSE_TAG_CLOUD`, and `_1` to `_F`, as `winnt.h` has them.
+    const CLOUDS: [u32; 16] = [
+        0x9000_001A,
+        0x9000_101A,
+        0x9000_201A,
+        0x9000_301A,
+        0x9000_401A,
+        0x9000_501A,
+        0x9000_601A,
+        0x9000_701A,
+        0x9000_801A,
+        0x9000_901A,
+        0x9000_A01A,
+        0x9000_B01A,
+        0x9000_C01A,
+        0x9000_D01A,
+        0x9000_E01A,
+        0x9000_F01A,
+    ];
+
+    /// Every other tag of Microsoft's that `winnt.h` names, and some that nobody has.
+    const OTHERS: [u32; 33] = [
+        0xA000_0003, // MOUNT_POINT: a junction or a mounted disk
+        0xC000_0004, // HSM
+        0x8000_0006, // HSM2
+        0x8000_0007, // SIS
+        0x8000_0008, // WIM
+        0x8000_0009, // CSV
+        0x8000_000A, // DFS
+        0xA000_000C, // SYMLINK
+        0x8000_0012, // DFSR
+        0x8000_0014, // NFS
+        0x8000_0015, // FILE_PLACEHOLDER
+        0x8000_0017, // WOF
+        0x8000_0018, // WCI
+        0x9000_1018, // WCI_1
+        0xA000_0019, // GLOBAL_REPARSE
+        0x8000_001B, // APPEXECLINK
+        0x9000_001C, // PROJFS
+        0xA000_001D, // LX_SYMLINK
+        0x8000_001E, // STORAGE_SYNC
+        0xA000_001F, // WCI_TOMBSTONE
+        0x8000_0020, // UNHANDLED
+        0x8000_0021, // ONEDRIVE: not the cloud's, and not used any more
+        0xA000_0022, // PROJFS_TOMBSTONE
+        0x8000_0023, // AF_UNIX
+        0x8000_0024, // LX_FIFO
+        0xA000_0027, // WCI_LINK
+        0xA000_1027, // WCI_LINK_1
+        0xA000_0028, // DATALESS_CIM
+        0,
+        0x0000_1234,
+        // Close to the cloud's: a name that stands for another one, and bits that are not its number.
+        0xB000_001A,
+        0x9001_001A,
+        0x1000_001A,
+    ];
+
     fn utf16(name: &str) -> Vec<u16> {
         name.encode_utf16().collect()
+    }
+
+    #[test]
+    fn what_a_file_became_in_a_worker_s_hands() {
+        for tag in CLOUDS {
+            assert_eq!(became(tag), Became::Kept, "{tag:#x}");
+        }
+        assert_eq!(became(DEDUP), Became::Distrusted);
+        for tag in OTHERS {
+            assert_eq!(became(tag), Became::Removed, "{tag:#x}");
+        }
     }
 
     #[test]
@@ -175,21 +309,68 @@ mod tests {
 
     #[test]
     fn whatever_leads_elsewhere_is_a_link() {
-        assert_eq!(kind_of(REPARSE_POINT), EntryKind::Link);
-        assert_eq!(kind_of(REPARSE_POINT | DIRECTORY), EntryKind::Link);
-        assert_eq!(kind_of(REPARSE_POINT | DEVICE), EntryKind::Link);
-        // A cloud's placeholder whose reparse point the system hides.
-        assert_eq!(kind_of(RECALL_ON_DATA_ACCESS), EntryKind::Link);
-        assert_eq!(kind_of(DEVICE), EntryKind::Other);
-        assert_eq!(kind_of(DIRECTORY), EntryKind::Folder);
-        assert_eq!(kind_of(0), EntryKind::File);
+        for tag in OTHERS {
+            for more in [0, DIRECTORY, DEVICE, RECALL_ON_DATA_ACCESS] {
+                assert_eq!(
+                    kind_of(REPARSE_POINT | more, tag),
+                    EntryKind::Link,
+                    "{tag:#x}, {more:#x}"
+                );
+            }
+        }
+        assert_eq!(kind_of(DEVICE, 0), EntryKind::Other);
+        assert_eq!(kind_of(DIRECTORY, 0), EntryKind::Folder);
+        assert_eq!(kind_of(0, 0), EntryKind::File);
+        // Of what is no reparse point the number is the size of its extended attributes.
+        assert_eq!(kind_of(0, 0xA000_000C), EntryKind::File);
+    }
+
+    #[test]
+    fn what_is_only_kept_elsewhere_is_a_file_or_a_folder() {
+        for tag in CLOUDS.into_iter().chain([DEDUP]) {
+            let kind = |more| kind_of(REPARSE_POINT | more, tag);
+            assert_eq!(kind(0), EntryKind::File, "{tag:#x}");
+            assert_eq!(kind(RECALL_ON_DATA_ACCESS), EntryKind::File, "{tag:#x}");
+            assert_eq!(kind(DIRECTORY), EntryKind::Folder, "{tag:#x}");
+            assert_eq!(kind(DEVICE), EntryKind::Other, "{tag:#x}");
+        }
+        // A placeholder whose reparse point the system hides.
+        assert_eq!(kind_of(RECALL_ON_DATA_ACCESS, 0), EntryKind::File);
+    }
+
+    #[test]
+    fn a_listing_shows_a_placeholder_as_the_file_it_stands_for() {
+        for tag in CLOUDS.into_iter().chain([DEDUP]) {
+            let file = listed_tag("report", RECALL_ON_DATA_ACCESS | READ_ONLY, tag, 70_000);
+            let file = entries_in(&file, false).unwrap().remove(0);
+            assert_eq!(file.name.as_str(), "report");
+            assert_eq!(
+                file.info,
+                EntryInfo {
+                    kind: EntryKind::File,
+                    // What it has in the cloud, although nothing of it is on this disk.
+                    size: 70_000,
+                    modified_ms: 0,
+                    read_only: true,
+                },
+                "{tag:#x}"
+            );
+            let folder = listed_tag("Documents", DIRECTORY, tag, 0);
+            let folder = entries_in(&folder, false).unwrap().remove(0);
+            assert_eq!(folder.info.kind, EntryKind::Folder, "{tag:#x}");
+        }
+        for tag in OTHERS {
+            let entry = listed_tag("elsewhere", 0, tag, 70_000);
+            let info = entries_in(&entry, false).unwrap().remove(0).info;
+            assert_eq!((info.kind, info.size), (EntryKind::Link, 0), "{tag:#x}");
+        }
     }
 
     #[test]
     fn numbers_that_make_no_sense_stay_in_bounds() {
-        assert_eq!(info_of(0, -1, i64::MIN, false).size, 0);
-        assert!(info_of(0, 0, i64::MIN, false).modified_ms < 0);
-        assert!(info_of(0, 0, i64::MAX, false).modified_ms > 0);
+        assert_eq!(info_of(0, 0, -1, i64::MIN, false).size, 0);
+        assert!(info_of(0, 0, 0, i64::MIN, false).modified_ms < 0);
+        assert!(info_of(0, 0, 0, i64::MAX, false).modified_ms > 0);
     }
 
     #[test]

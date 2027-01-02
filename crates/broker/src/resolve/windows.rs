@@ -13,6 +13,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use super::thread::Lookups;
 use super::{LookupError, Resolve, kept};
+use crate::broker::SessionId;
 use crate::error::{Family, ResolveFailure};
 use crate::raw::{self, Stop};
 use crate::target::HostName;
@@ -27,6 +28,13 @@ impl SystemResolver {
     /// A resolver, with a limit of its own on how many lookups run at once. Its clones share it.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same, for the names of one session: what it asks counts for it.
+    pub(crate) fn for_session(&self, id: SessionId) -> Self {
+        Self {
+            lookups: self.lookups.for_session(id),
+        }
     }
 }
 

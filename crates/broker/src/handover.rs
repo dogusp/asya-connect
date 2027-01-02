@@ -24,7 +24,8 @@ pub struct Handover {
     /// through `UntakenStreams` to a helper.
     pub handles: StreamHandles,
     /// What must run here for as long as the connection lives, where the worker does not get the
-    /// socket itself. Start it once the handles were sent; drop it if they could not be.
+    /// socket itself. Start it among the session's [`Relays`](crate::Relays) once the handles were
+    /// sent; drop it if they could not be.
     pub relay: Option<Relay>,
 }
 
@@ -35,6 +36,7 @@ pub struct Handover {
 /// # async fn example(
 /// #     socket: asya_connect_broker::BrokeredSocket,
 /// #     endpoint: &mut asya_connect_ipc::AsyncMainEndpoint,
+/// #     relays: &mut asya_connect_broker::Relays,
 /// #     ends: tokio::sync::mpsc::Sender<(asya_connect_ipc::SocketId, asya_connect_ipc::StreamEnd, tokio::sync::oneshot::Sender<()>)>,
 /// # ) -> Result<(), Box<dyn std::error::Error>> {
 /// use asya_connect_broker::hand_over;
@@ -43,13 +45,14 @@ pub struct Handover {
 /// let handover = hand_over(socket)?;
 /// endpoint.send_stream(id, handover.handles)?;
 /// if let Some(relay) = handover.relay {
-///     tokio::spawn(relay.run(move |why| async move {
+///     // The session's own: they end with it.
+///     relays.start(relay, move |why| async move {
 ///         // To the task that has the endpoint: it calls `stream_ended(id, why)`, then answers.
 ///         let (said, was_said) = tokio::sync::oneshot::channel();
 ///         if ends.send((id, why, said)).await.is_ok() {
 ///             let _ = was_said.await;
 ///         }
-///     }));
+///     })?;
 /// }
 /// # Ok(()) }
 /// ```

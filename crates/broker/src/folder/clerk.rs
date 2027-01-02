@@ -1,6 +1,7 @@
 //! Answers the requests of one session, one after the other: what is the same whatever the disk.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -23,6 +24,10 @@ const LAST_HOLD: Duration = Duration::from_secs(10);
 
 /// How many listings that are not at their end are kept. One more begins at the front again.
 const MAX_LISTINGS: usize = 4;
+
+/// How many entries of one folder are read. Far more than any folder a person uses; but a share's server
+/// can go on for ever.
+const MAX_LISTED: usize = 1_000_000;
 
 /// The first pause before something another program is in the way of is tried again; each is twice
 /// the one before. All of them together are about a third of a second: a virus scanner opens what was
@@ -63,6 +68,8 @@ pub(super) trait Disk {
 /// A listing of which the worker has not asked for everything.
 struct Progress<L> {
     place: Place,
+    /// How many entries were read, a part without any counted as one.
+    read: usize,
     /// How many entries were given.
     given: u32,
     /// Those read and not given.
@@ -77,15 +84,18 @@ pub(super) struct Clerk<D: Disk> {
     grants: Vec<Grant>,
     files: Vec<D::File>,
     listings: VecDeque<Progress<D::Listing>>,
+    /// Set when the session is over, by others.
+    over: Arc<AtomicBool>,
 }
 
 impl<D: Disk> Clerk<D> {
-    pub(super) fn new(disk: D, grants: Vec<Grant>) -> Self {
+    pub(super) fn new(disk: D, grants: Vec<Grant>, over: Arc<AtomicBool>) -> Self {
         Self {
             disk,
             grants,
             files: Vec::new(),
             listings: VecDeque::new(),
+            over,
         }
     }
 
@@ -153,6 +163,7 @@ impl<D: Disk> Clerk<D> {
                 let listing = self.disk.list(&place)?;
                 let mut progress = Progress {
                     place,
+                    read: 0,
                     given: 0,
                     ready: VecDeque::new(),
                     listing: Some(listing),
@@ -183,7 +194,9 @@ impl<D: Disk> Clerk<D> {
         })
     }
 
-    /// Reads on until `count` entries are ready; `false` if there are not as many.
+    /// Reads on until `count` entries are ready; `false` if there are not as many. Fails when the
+    /// session is over, which nobody is told any more, and behind [`MAX_LISTED`] entries: a folder is
+    /// never shown as if it ended there.
     fn fill(
         &self,
         progress: &mut Progress<D::Listing>,
@@ -193,8 +206,14 @@ impl<D: Disk> Clerk<D> {
             let Some(listing) = &mut progress.listing else {
                 return Ok(false);
             };
+            if self.over.load(Ordering::Acquire) || progress.read >= MAX_LISTED {
+                return Err(FolderProblem::Other);
+            }
             match self.disk.more(listing)? {
-                Some(entries) => progress.ready.extend(entries),
+                Some(entries) => {
+                    progress.read += entries.len().max(1);
+                    progress.ready.extend(entries);
+                }
                 None => progress.listing = None,
             }
         }
@@ -248,7 +267,6 @@ pub(super) fn serve<D: Disk>(
     mut clerk: Clerk<D>,
     questions: &Receiver<FolderRequest>,
     replies: &UnboundedSender<FolderReply>,
-    over: &AtomicBool,
 ) {
     loop {
         let next = if clerk.is_idle() {
@@ -256,7 +274,7 @@ pub(super) fn serve<D: Disk>(
         } else {
             questions.recv_timeout(TICK)
         };
-        if over.load(Ordering::Acquire) {
+        if clerk.over.load(Ordering::Acquire) {
             break;
         }
         match next {

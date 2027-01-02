@@ -1,48 +1,57 @@
-//! The session role after confinement: the lifecycle every session kind shares.
+//! The session role after the lock: the lifecycle every session kind shares.
 //!
-//! No protocol runs here yet (SSH arrives in M3, RDP in M5, VNC in M6). What runs is the real
-//! skeleton they will be added to: answer liveness checks, end when asked, end when the channel
-//! closes. A session cannot be started without a protocol, so the one message that starts one, a
-//! connected socket from the broker, is answered with a fatal "no protocol" report and the worker
-//! ends; it never pretends to run a session.
+//! No protocol runs here yet (SSH arrives in M3, RDP in M5, VNC in M6). What runs is what they will
+//! be added to: answer liveness checks, pass the questions for the session's folders on, end when asked,
+//! end when the channel closes. A session cannot be started without a protocol, so what starts one, a
+//! connection from the broker, is answered with a fatal "no protocol" report and the worker ends; it
+//! never pretends to run a session.
 
 use asya_connect_ipc::{BoundedString, Error, FatalKind, FatalReport, MainCommand, WorkerEndpoint};
 use asya_connect_worker::exit_code;
+use asya_connect_worker::folder::{Folder, Requests};
 
 use super::Hooks;
 use super::report;
 
-/// The report for a connected socket that no protocol can use.
+/// The report for a connection that no protocol can use.
 pub(crate) const NO_PROTOCOL: &str = "no protocol for this session kind: this build of the worker \
-     runs no session protocol, so it cannot use the connected socket it was given";
+     runs no session protocol, so it cannot use the connection it was given";
 
 /// What a session's commands lead to.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Step {
     /// Answer a liveness check.
     Pong(u64),
+    /// An answer for the session's folders.
+    Folder(
+        asya_connect_ipc::FolderAnswer,
+        Option<asya_connect_ipc::OwnedRaw>,
+    ),
     /// End normally.
     End,
     /// Report this and end.
     Fatal(FatalReport),
 }
 
-/// Decides what to do with a received command, or a receive error.
+fn broken(detail: &str) -> Step {
+    Step::Fatal(FatalReport {
+        kind: FatalKind::Protocol,
+        detail: BoundedString::truncating(detail),
+    })
+}
+
+/// Decides what to do with a command, or a receive error.
 pub(crate) fn step(received: Result<MainCommand, Error>) -> Step {
     match received {
         Ok(MainCommand::Ping { nonce }) => Step::Pong(nonce),
         Ok(MainCommand::Shutdown) | Err(Error::Closed) => Step::End,
-        // Dropped with the command: the socket closes here and now.
-        Ok(MainCommand::ConnectedSocket { .. }) => Step::Fatal(FatalReport {
-            kind: FatalKind::Protocol,
-            detail: BoundedString::truncating(NO_PROTOCOL),
-        }),
-        Ok(MainCommand::BufferReleased { .. }) => Step::Fatal(FatalReport {
-            kind: FatalKind::Protocol,
-            detail: BoundedString::truncating(
-                "a framebuffer was released, but this session has no screen",
-            ),
-        }),
+        Ok(MainCommand::FolderAnswer { answer, file }) => Step::Folder(answer, file),
+        // Dropped with the command: the connection closes here and now. One whose server was gone
+        // before it arrived was to start a session all the same.
+        Ok(MainCommand::Stream { .. } | MainCommand::StreamEnded { .. }) => broken(NO_PROTOCOL),
+        Ok(MainCommand::BufferReleased { .. } | MainCommand::BufferArrived { .. }) => {
+            broken("a framebuffer came, but this session has no screen")
+        }
         Err(error) => Step::Fatal(FatalReport {
             kind: FatalKind::Protocol,
             detail: report::detail(&error),
@@ -59,76 +68,128 @@ pub(crate) fn exit_after_send_error(error: &Error) -> u8 {
     }
 }
 
-/// Serves the session until it ends; returns the exit status. The panic hook stops reporting on
-/// the channel before the channel closes.
-pub(crate) async fn serve(endpoint: WorkerEndpoint, hooks: &impl Hooks) -> u8 {
-    // `into_async` closes the channel if it fails, so the panic hook lets go of it first and
-    // takes it again once the async endpoint holds it (the same descriptor, CHANNEL_FD).
+/// Serves the session until it ends; returns the exit status.
+pub(crate) async fn serve(
+    endpoint: WorkerEndpoint,
+    hooks: &impl Hooks,
+    folders: &[Folder],
+    mut requests: Requests,
+) -> u8 {
     // Inside `block_on` the only failure (no runtime) cannot happen; the endpoint is gone with
     // it, so the exit status is the report.
-    super::panic::stop_reporting();
     let Ok(mut endpoint) = endpoint.into_async() else {
         return exit_code::FATAL;
     };
-    super::panic::report_to(asya_connect_worker::CHANNEL_FD);
-    let code = loop {
-        match step(endpoint.recv().await) {
+    if let Err(error) = hooks.draw(&mut endpoint).await {
+        return exit_after_send_error(&error);
+    }
+    let mut work = std::pin::pin!(hooks.work(folders));
+    let mut working = true;
+    loop {
+        let received = tokio::select! {
+            received = endpoint.recv() => received,
+            request = requests.next() => {
+                if let Err(error) = endpoint.request_folder(request).await {
+                    return exit_after_send_error(&error);
+                }
+                continue;
+            }
+            () = &mut work, if working => {
+                working = false;
+                continue;
+            }
+        };
+        let left = match received {
+            Ok(command) => match hooks.take(command) {
+                Some(command) => Ok(command),
+                None => {
+                    if let Err(error) = hooks.draw(&mut endpoint).await {
+                        return exit_after_send_error(&error);
+                    }
+                    continue;
+                }
+            },
+            Err(error) => Err(error),
+        };
+        match step(left) {
             Step::Pong(nonce) => {
                 hooks.on_ping();
                 if let Err(error) = endpoint.pong(nonce).await {
-                    break exit_after_send_error(&error);
+                    return exit_after_send_error(&error);
                 }
             }
-            Step::End => break exit_code::SUCCESS,
+            Step::Folder(answer, file) => {
+                if let Err(error) = requests.answered(answer, file) {
+                    let _ = endpoint
+                        .fatal(FatalReport {
+                            kind: FatalKind::Protocol,
+                            detail: report::detail(&error),
+                        })
+                        .await;
+                    return exit_code::FATAL;
+                }
+            }
+            Step::End => return exit_code::SUCCESS,
             Step::Fatal(report) => {
                 let _ = endpoint.fatal(report).await;
-                break exit_code::FATAL;
+                return exit_code::FATAL;
             }
         }
-    };
-    super::panic::stop_reporting();
-    code
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use asya_connect_ipc::{BufferId, SocketId, StreamEnd};
+
     use super::*;
+
+    fn reason(step: Step) -> String {
+        match step {
+            Step::Fatal(report) => {
+                assert_eq!(report.kind, FatalKind::Protocol);
+                report.detail.as_str().to_owned()
+            }
+            other => panic!("this must end the session: {other:?}"),
+        }
+    }
 
     #[test]
     fn pings_are_answered_and_shutdown_or_close_ends() {
-        assert_eq!(step(Ok(MainCommand::Ping { nonce: 7 })), Step::Pong(7));
-        assert_eq!(step(Ok(MainCommand::Shutdown)), Step::End);
-        assert_eq!(step(Err(Error::Closed)), Step::End);
+        assert!(matches!(
+            step(Ok(MainCommand::Ping { nonce: 7 })),
+            Step::Pong(7)
+        ));
+        assert!(matches!(step(Ok(MainCommand::Shutdown)), Step::End));
+        assert!(matches!(step(Err(Error::Closed)), Step::End));
     }
 
     #[test]
     fn channel_errors_are_fatal_protocol_reports() {
-        let Step::Fatal(report) = step(Err(Error::EmptyPacket)) else {
-            panic!("an empty packet must end the session");
-        };
-        assert_eq!(report.kind, FatalKind::Protocol);
-        assert_eq!(report.detail.as_str(), "an empty packet arrived");
+        assert_eq!(
+            reason(step(Err(Error::EmptyPacket))),
+            "an empty packet arrived"
+        );
+    }
+
+    /// A connection that arrived is refused in `tests/protocol.rs`, where there is one.
+    #[test]
+    fn a_connection_without_a_protocol_is_refused_plainly() {
+        let text = reason(step(Ok(MainCommand::StreamEnded {
+            id: SocketId(1),
+            why: StreamEnd::Reset,
+        })));
+        assert!(text.starts_with("no protocol for this session kind"));
     }
 
     #[test]
-    fn a_connected_socket_without_a_protocol_is_refused_plainly()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // The broker hands over connected TCP sockets; a loopback pair stands in for one.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let client = std::net::TcpStream::connect(listener.local_addr()?)?;
-        let socket = asya_connect_ipc::ConnectedSocket::from_fd(client.into())?;
-        let Step::Fatal(report) = step(Ok(MainCommand::ConnectedSocket {
-            id: asya_connect_ipc::SocketId(1),
-            socket,
-        })) else {
-            panic!("a connected socket must be refused");
-        };
-        assert_eq!(report.kind, FatalKind::Protocol);
-        assert!(
-            report
-                .detail
-                .starts_with("no protocol for this session kind")
-        );
-        Ok(())
+    fn a_screen_without_a_protocol_is_refused() {
+        let buffer = BufferId::new(0).unwrap();
+        for command in [
+            MainCommand::BufferArrived { buffer },
+            MainCommand::BufferReleased { buffer },
+        ] {
+            assert!(reason(step(Ok(command))).contains("no screen"));
+        }
     }
 }

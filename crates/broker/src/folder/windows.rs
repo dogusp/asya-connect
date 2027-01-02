@@ -4,22 +4,34 @@
 //! - **One name at a time**, each in the folder opened before it ([`files::open_at`]), so a folder that
 //!   is exchanged for a link between two steps changes nothing: what is open stays what it was, and
 //!   the link is seen at the next step.
-//! - **Every reparse point is refused**, on the way and at the end: links, junctions, mounted disks, and
-//!   what OneDrive and others keep in a cloud. Each is opened itself, without following it, and then
-//!   asked what it is. Looking at one says that it is a link; that is all that can be done with it.
+//! - **A reparse point is refused**, on the way and at the end: links, junctions, mounted disks, and
+//!   every kind nobody here knows. Each is opened itself, without following it, and then asked what it
+//!   is. Looking at one says that it is a link; that is all that can be done with it.
+//! - **But for what is only kept elsewhere**: the cloud's files and folders (OneDrive, where Windows 11
+//!   keeps Documents and Desktop for many people) and deduplicated files. They name no other place.
+//!   Opened as themselves they would give a file without its content, so once it is known what one is,
+//!   it is opened a second time for use ([`for_use`]), and Windows fetches what is missing when it is
+//!   read. So a worker can make this computer fetch the files of a folder that was shared with it.
 //! - **A handle's rights are fixed when it is made**: [`READ`], and for writing [`WRITE`] too. No
 //!   right to remove or rename the file, to run it, to change whose it is, who may use it or its
 //!   times. A worker cannot ask for more through it, as its token is allowed no file.
 //! - **How many files are open** is not taken from the worker. A copy of each handle stays here, and the
-//!   system says how many there are ([`worker_still_has_it`]).
+//!   system says how many there are ([`worker_still_has_it`]). What is counted is handles: a worker that
+//!   maps a file into its memory and closes the handle can go on reading it, and writing if it could
+//!   before, and no count of the system's tells that from a file nobody uses. So nothing that matters
+//!   waits for a file to be closed.
 //! - **Files are marked as downloaded** (`Zone.Identifier` with `ZoneId=3`, as browsers do; Windows then
-//!   warns before it runs one). A file the worker makes is marked as soon as it is made, before the
-//!   worker has it, so there is no moment without the mark, whatever becomes of the session. One that
-//!   was there before is marked when the worker has closed it, if it was changed: a server's program
-//!   that opens the user's document to read and write, and writes nothing, leaves it as it was. The
-//!   mark stays when the file is renamed. **A disk without streams** (FAT, exFAT, many network shares)
-//!   cannot keep it: the file is then used as any other, without the mark. That is logged, and no
-//!   reason to refuse the file.
+//!   warns before it runs one), all of them before the worker has them: one that is made, and one that
+//!   was there and is opened to be written. So there is no moment without the mark, whatever becomes of
+//!   the session, and a file that a worker opened to write and left alone has it too: what it wrote, and
+//!   when, is its own business. The mark stays when the file is renamed. **A disk without streams** (FAT,
+//!   exFAT, many network shares) cannot keep it: the file is then used as any other, without the mark,
+//!   which is logged. On a disk that can keep it, a file that could not be marked is not handed over, as
+//!   a worker could bring that about (by filling the disk).
+//! - **The right to write is the right to make a reparse point** of the file (`FSCTL_SET_REPARSE_POINT`).
+//!   So nothing here opens a file a second time without `FILE_OPEN_REPARSE_POINT` after a worker had it
+//!   to write, but for a cloud's; and one that became a reparse point in its hands is an ordinary file
+//!   again when it is done with it ([`Became`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -37,24 +49,24 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE_IF,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED,
-    STATUS_CANNOT_DELETE, STATUS_DELETE_PENDING, STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_LOCK_CONFLICT, STATUS_IO_REPARSE_TAG_NOT_HANDLED,
-    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_PRIVILEGE_NOT_HELD, STATUS_QUOTA_EXCEEDED,
-    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION, STATUS_STOPPED_ON_SYMLINK,
-    STATUS_USER_MAPPED_FILE,
+    ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL,
+    ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DELETE_PENDING,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_FILE_LOCK_CONFLICT, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_MEDIA_WRITE_PROTECTED,
+    STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_PRIVILEGE_NOT_HELD, STATUS_QUOTA_EXCEEDED, STATUS_REPARSE_POINT_ENCOUNTERED,
+    STATUS_SHARING_VIOLATION, STATUS_STOPPED_ON_SYMLINK, STATUS_USER_MAPPED_FILE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
-    SYNCHRONIZE,
+    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SECURITY_IDENTIFICATION, SYNCHRONIZE,
 };
 
 use super::check::{Entry, Grant, How, Make, Name, Place};
 use super::clerk::{Clerk, Disk, Opened, serve};
-use super::listing::{entries_in, info_of, kind_of};
+use super::listing::{Became, DIRECTORY, REPARSE_POINT, became, entries_in, info_of, kind_of};
 use super::{FolderError, Line, SharedFolder};
 use crate::raw::files::{self, Facts, NtStatus};
 
@@ -102,7 +114,11 @@ pub(super) async fn open(
                     read_only: folder.read_only,
                 })
                 .collect();
-            serve(Clerk::new(Folders { roots }, grants), &asked, &reply, &over);
+            serve(
+                Clerk::new(Folders::new(roots), grants, over),
+                &asked,
+                &reply,
+            );
         })
         .map_err(FolderError::Thread)?;
     is_open
@@ -136,7 +152,7 @@ fn open_root(path: &Path) -> Result<OwnedHandle, FolderProblem> {
     let handle = OwnedHandle::from(folder);
     match files::facts(handle.as_handle()).map_err(|error| of_io(&error))? {
         // Not what kind of entry it is: the user's own folder in OneDrive is a reparse point too.
-        Some(facts) if facts.attributes & super::listing::DIRECTORY != 0 => Ok(handle),
+        Some(facts) if facts.attributes & DIRECTORY != 0 => Ok(handle),
         _ => Err(FolderProblem::NotAFolder),
     }
 }
@@ -147,9 +163,16 @@ struct Root {
     read_only: bool,
 }
 
+/// Which file of which disk.
+type Id = (u32, u64);
+
 /// The folders of a session.
 struct Folders {
     roots: Vec<Root>,
+    /// The ordinary files the worker has to write, once for each opening.
+    plain: Vec<Id>,
+    /// One of them turned into a deduplicated one. None is opened any more in this session.
+    no_deduplicated: bool,
 }
 
 /// A file a worker has or had.
@@ -157,8 +180,8 @@ struct Kept {
     /// The same opening of the file as the worker's: nothing but [`worker_still_has_it`] and
     /// [`files::reopen`] is asked of it, as any other call would wait for the worker's own.
     handle: OwnedHandle,
-    /// What it was, if it is to be marked when it changed.
-    before: Option<Facts>,
+    /// Which it is, if it was an ordinary file and may be written.
+    plain: Option<Id>,
 }
 
 /// A listing under way.
@@ -168,6 +191,23 @@ struct Listing {
 }
 
 impl Folders {
+    fn new(roots: Vec<Root>) -> Self {
+        Self {
+            roots,
+            plain: Vec::new(),
+            no_deduplicated: false,
+        }
+    }
+
+    /// Whether what is opened may be used, by what it is now and what the worker had of it.
+    fn is_trusted(&mut self, facts: &Facts) -> bool {
+        if facts.attributes & REPARSE_POINT == 0 || became(facts.tag) != Became::Distrusted {
+            return true;
+        }
+        self.no_deduplicated |= self.plain.contains(&facts.id);
+        !self.no_deduplicated
+    }
+
     fn root(&self, place: &Place) -> Result<&Root, FolderProblem> {
         self.roots
             .get(place.folder)
@@ -186,13 +226,44 @@ impl Folders {
     }
 }
 
-/// Opens a folder again.
+/// Opens a folder again, for use: a cloud's folder is listed with what is not on this disk yet.
 fn again(folder: BorrowedHandle<'_>, access: u32) -> Result<OwnedHandle, FolderProblem> {
-    // The folder itself also when it is the user's OneDrive, which is a reparse point.
-    let options = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
-    files::open_at(folder, "", access, FILE_OPEN, options)
+    files::open_at(folder, "", access, FILE_OPEN, FILE_DIRECTORY_FILE)
         .map(|(handle, _)| handle)
         .map_err(problem)
+}
+
+/// What an entry is.
+fn kind(facts: &Facts) -> EntryKind {
+    kind_of(facts.attributes, facts.tag)
+}
+
+/// Gives what was opened as the entry itself, and turned out to be allowed, as it is to be used. If its
+/// content is kept elsewhere that is a second opening of the same name, without
+/// `FILE_OPEN_REPARSE_POINT`, so that the driver whose tag it is does its part. A link that took the
+/// name meanwhile is still not followed (`OBJ_DONT_REPARSE`), and another file is noticed.
+///
+/// To be measured (`windows-folder`, W7): that the cloud's driver opens its files so although
+/// `OBJ_DONT_REPARSE` is set, as `asya_connect_fs` expects it to.
+fn for_use(
+    parent: BorrowedHandle<'_>,
+    name: &Name,
+    access: u32,
+    options: u32,
+    (itself, facts): (OwnedHandle, Facts),
+) -> Result<(OwnedHandle, Facts), FolderProblem> {
+    if facts.attributes & (REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0 {
+        return Ok((itself, facts));
+    }
+    let (used, _) =
+        files::open_at(parent, name.as_str(), access, FILE_OPEN, options).map_err(problem)?;
+    let now = self::facts(used.as_handle())?;
+    // `itself` is still open, so its number is nobody else's.
+    if now.id != facts.id || kind(&now) != kind(&facts) {
+        return Err(FolderProblem::InUse);
+    }
+    drop(itself);
+    Ok((used, now))
 }
 
 /// Opens the folder `name` in the open folder `parent`; never what stands for another one.
@@ -200,8 +271,10 @@ fn step(parent: BorrowedHandle<'_>, name: &Name) -> Result<OwnedHandle, FolderPr
     let options = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
     let (folder, _) =
         files::open_at(parent, name.as_str(), PASS, FILE_OPEN, options).map_err(problem)?;
-    match kind_of(facts(folder.as_handle())?.attributes) {
-        EntryKind::Folder => Ok(folder),
+    let facts = facts(folder.as_handle())?;
+    match kind(&facts) {
+        EntryKind::Folder => for_use(parent, name, PASS, FILE_DIRECTORY_FILE, (folder, facts))
+            .map(|(folder, _)| folder),
         EntryKind::Link => Err(FolderProblem::NotAllowed),
         EntryKind::File | EntryKind::Other => Err(FolderProblem::NotAFolder),
     }
@@ -220,10 +293,11 @@ fn entry(
     Ok((handle, facts))
 }
 
-/// Opens an entry to rename or remove it: a file or a folder, and no link.
+/// Opens an entry to rename or remove it: a file or a folder, and no link. One whose content is kept
+/// elsewhere is opened as itself, so nothing is fetched for it.
 fn entry_to_change(parent: BorrowedHandle<'_>, name: &Name) -> Result<OwnedHandle, FolderProblem> {
     let (handle, facts) = entry(parent, name, DELETE)?;
-    match kind_of(facts.attributes) {
+    match kind(&facts) {
         EntryKind::File | EntryKind::Folder => Ok(handle),
         EntryKind::Link | EntryKind::Other => Err(FolderProblem::NotAllowed),
     }
@@ -236,11 +310,13 @@ fn facts(handle: BorrowedHandle<'_>) -> Result<Facts, FolderProblem> {
         .ok_or(FolderProblem::NotAllowed)
 }
 
-/// Opens or makes a file for a worker, and says whether it was made.
+/// Opens or makes a file for a worker, and says whether it was made. `is_trusted` is asked before what is
+/// kept elsewhere is fetched.
 fn open_file(
     parent: BorrowedHandle<'_>,
     name: &Name,
     how: How,
+    is_trusted: impl FnOnce(&Facts) -> bool,
 ) -> Result<(OwnedHandle, Facts, bool), FolderProblem> {
     let access = if how.write { READ | WRITE } else { READ };
     let disposition = match how.make {
@@ -253,8 +329,13 @@ fn open_file(
     let (handle, is_new) =
         files::open_at(parent, name.as_str(), access, disposition, options).map_err(problem)?;
     let facts = facts(handle.as_handle())?;
-    match kind_of(facts.attributes) {
-        EntryKind::File => Ok((handle, facts, is_new)),
+    match kind(&facts) {
+        EntryKind::File if !is_trusted(&facts) => Err(FolderProblem::NotAllowed),
+        EntryKind::File => {
+            let options = FILE_NON_DIRECTORY_FILE;
+            for_use(parent, name, access, options, (handle, facts))
+                .map(|(handle, facts)| (handle, facts, is_new))
+        }
         EntryKind::Folder => Err(FolderProblem::IsAFolder),
         EntryKind::Link | EntryKind::Other => Err(FolderProblem::NotAllowed),
     }
@@ -266,9 +347,16 @@ impl Disk for Folders {
 
     fn open(&mut self, file: &Entry, how: How) -> Result<Opened<Kept>, FolderProblem> {
         let parent = self.enter(&file.parent)?;
-        let (handle, facts, is_new) = open_file(parent.as_handle(), &file.name, how)?;
-        if is_new {
-            mark(handle.as_handle());
+        let (handle, facts, is_new) = open_file(parent.as_handle(), &file.name, how, |facts| {
+            self.is_trusted(facts)
+        })?;
+        if (how.write || is_new)
+            && let Err(problem) = mark(handle.as_handle())
+        {
+            if is_new {
+                take_back(handle.as_handle());
+            }
+            return Err(problem);
         }
         // The same rights, and not inherited either.
         let handed = handle.try_clone().map_err(|error| of_io(&error))?;
@@ -278,11 +366,10 @@ impl Disk for Folders {
         if rights & !allowed != 0 {
             return Err(FolderProblem::Other);
         }
+        let plain = (how.write && facts.attributes & REPARSE_POINT == 0).then_some(facts.id);
+        self.plain.extend(plain);
         Ok(Opened {
-            kept: Kept {
-                handle,
-                before: (how.write && !is_new).then_some(facts),
-            },
+            kept: Kept { handle, plain },
             handed,
         })
     }
@@ -292,20 +379,25 @@ impl Disk for Folders {
     }
 
     fn let_go(&mut self, file: Kept) {
-        let Kept { handle, before } = file;
-        let Some(before) = before else {
+        let Some(id) = file.plain else {
             return;
         };
-        // By a handle of its own, as the system settles the size and the time only when the last
-        // one of the worker's opening is closed. It goes to the same file under any name. It fails
-        // when the file was removed meanwhile; then there is nothing to mark.
-        let Ok(file) = files::reopen(handle.as_handle(), LOOK) else {
-            return;
-        };
-        drop(handle);
-        // What cannot be told is taken for changed.
-        if is_changed_by_worker(&before, files::facts(file.as_handle()).ok().flatten()) {
-            mark(file.as_handle());
+        if let Some(at) = self.plain.iter().position(|plain| *plain == id) {
+            self.plain.swap_remove(at);
+        }
+        // Before anything else is done with it: what it is now.
+        match what_it_became(file.handle.as_handle()) {
+            Ok(None | Some(Became::Kept)) => {}
+            Ok(Some(Became::Distrusted)) => {
+                self.no_deduplicated = true;
+                tracing::warn!("a session's file turned into a deduplicated one: none is read now");
+            }
+            Ok(Some(Became::Removed)) => {
+                tracing::warn!("a session made a file stand for something else: taken back");
+            }
+            // It can have been removed meanwhile. If it is still there and stands for something else,
+            // it is refused here as every such file.
+            Err(error) => tracing::debug!(%error, "a session's file was not looked at again"),
         }
     }
 
@@ -333,8 +425,15 @@ impl Disk for Folders {
 
     fn look(&self, place: &Place) -> Result<EntryInfo, FolderProblem> {
         let root = self.root(place)?;
-        let info =
-            |facts: Facts| info_of(facts.attributes, facts.len, facts.modified, root.read_only);
+        let info = |facts: Facts| {
+            info_of(
+                facts.attributes,
+                facts.tag,
+                facts.len,
+                facts.modified,
+                root.read_only,
+            )
+        };
         let Some((name, parents)) = place.names.split_last() else {
             // The user's choice, whatever it is made of.
             return Ok(EntryInfo {
@@ -371,7 +470,7 @@ impl Disk for Folders {
             // Only a file's place is taken. What changes after this look is replaced itself, in this
             // folder; nothing is followed.
             match entry(to_parent.as_handle(), &to.name, 0) {
-                Ok((_, there)) => match kind_of(there.attributes) {
+                Ok((_, there)) => match kind(&there) {
                     EntryKind::File => {}
                     // A folder whose name only changes its case is itself what is there.
                     EntryKind::Folder => {
@@ -413,40 +512,77 @@ fn worker_still_has_it(kept: BorrowedHandle<'_>) -> bool {
     files::object(kept).map_or(true, |object| object.handles > 1)
 }
 
-/// Whether the worker wrote into a file that was there before. To be measured (`windows-folder`, W7):
-/// that the time changes also when it was written through a mapping, and on a share.
-fn is_changed_by_worker(before: &Facts, now: Option<Facts>) -> bool {
-    now.is_none_or(|now| (now.len, now.modified) != (before.len, before.modified))
+/// Looks at a file that was an ordinary one when the worker got it to write, and makes it that again if
+/// it could lead elsewhere. By a handle of its own, as another call on the worker's opening can wait for
+/// one of the worker's. `None` if it is still what it was. To be measured (`windows-folder`, W7): which
+/// tags a worker can set through its handle at all.
+fn what_it_became(file: BorrowedHandle<'_>) -> io::Result<Option<Became>> {
+    let itself = files::reopen(file, LOOK)?;
+    let Some(facts) = files::facts(itself.as_handle())? else {
+        return Ok(None);
+    };
+    if facts.attributes & REPARSE_POINT == 0 {
+        return Ok(None);
+    }
+    let became = became(facts.tag);
+    if became == Became::Removed {
+        let itself = files::reopen(file, LOOK | FILE_WRITE_ATTRIBUTES)?;
+        files::remove_reparse_point(itself.as_handle())?;
+    }
+    Ok(Some(became))
 }
 
-/// Marks a file as downloaded, if its disk can keep that.
-fn mark(file: BorrowedHandle<'_>) {
-    match files::has_streams(file) {
-        Ok(false) => {
-            tracing::debug!("a file is not marked as downloaded: its disk cannot keep the mark");
-            return;
-        }
-        // A share that does not say is asked by trying.
-        Ok(true) | Err(_) => {}
+/// Removes a file that was just made and never handed over.
+fn take_back(file: BorrowedHandle<'_>) {
+    let removed = files::reopen(file, DELETE | LOOK)
+        .map_err(|error| of_io(&error))
+        .and_then(|file| files::remove(file.as_handle()).map_err(problem));
+    if let Err(error) = removed {
+        tracing::warn!(?error, "an empty file could not be removed again");
     }
-    // Without the name, as everywhere.
-    if let Err(error) = write_mark(file) {
-        tracing::warn!(?error, "a file could not be marked as downloaded");
+}
+
+/// Marks a file as downloaded, if its disk can keep that. An error when the disk says that it can, and
+/// the mark is not there.
+fn mark(file: BorrowedHandle<'_>) -> Result<(), FolderProblem> {
+    let has_streams = files::has_streams(file);
+    if matches!(has_streams, Ok(false)) {
+        tracing::debug!("a file is not marked as downloaded: its disk cannot keep the mark");
+        return Ok(());
+    }
+    match (write_mark(file), has_streams) {
+        (Ok(()), _) => Ok(()),
+        // Without the name, as everywhere.
+        (Err(error), Ok(_)) => {
+            tracing::warn!(?error, "a file could not be marked as downloaded");
+            Err(error)
+        }
+        // A share that does not say is asked by trying, and this is its answer.
+        (Err(error), Err(_)) => {
+            tracing::debug!(?error, "a file is not marked as downloaded");
+            Ok(())
+        }
     }
 }
 
 /// Writes the stream `Zone.Identifier` of an open file. Relative to the file itself, so it goes to this
-/// one whatever has its name by now. To be measured (`windows-folder`, W7): that NTFS and a share take
-/// a stream's name relative to a file's handle.
+/// one whatever has its name by now, and to the file itself if it stands for something else by now. To
+/// be measured (`windows-folder`, W7): that NTFS and a share take a stream's name relative to a file's
+/// handle.
 fn write_mark(file: BorrowedHandle<'_>) -> Result<(), FolderProblem> {
     let (stream, _) = files::open_at(
         file,
         ":Zone.Identifier",
-        FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
         FILE_OVERWRITE_IF,
-        FILE_NON_DIRECTORY_FILE,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
     )
     .map_err(problem)?;
+    // So that a file which is only opened keeps its time. A disk that does not do this still gets the
+    // mark.
+    if let Err(error) = files::keep_times(stream.as_handle()) {
+        tracing::debug!(%error, "a file's time changes with its mark");
+    }
     File::from(stream)
         .write_all(MARK)
         .map_err(|error| of_io(&error))
@@ -484,6 +620,7 @@ fn of_io(error: &io::Error) -> FolderProblem {
     match error.raw_os_error().map(i32::cast_unsigned) {
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => FolderProblem::NotFound,
         Some(ERROR_ACCESS_DENIED) => FolderProblem::Denied,
+        Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => FolderProblem::Full,
         _ => FolderProblem::Other,
     }
 }

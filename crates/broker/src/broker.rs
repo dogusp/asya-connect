@@ -1,7 +1,7 @@
 //! The broker: the one place in the main process that opens connections for session workers.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
 use crate::config::{BrokerConfig, ConfigError};
@@ -10,7 +10,7 @@ use crate::eyeballs::race;
 use crate::resolve::SystemResolver;
 use crate::socket::{BrokeredSocket, TcpConnector};
 use crate::sys;
-use crate::target::{HostKind, InterfaceName, Target, Zone};
+use crate::target::{HostKind, HostName, InterfaceName, Target, Zone};
 
 /// Names the session a connection is opened for. The core assigns it; the broker writes it into
 /// its log lines so a session's log (Show log) can be told apart from the others'.
@@ -98,7 +98,9 @@ impl Broker {
     /// Opens a connection to `target` for `session`: asks the system for the name
     /// (once per address family), races the addresses (Happy Eyeballs, RFC 8305) within the
     /// configured timeouts, and returns the first connection made, set up as [`BrokeredSocket`]
-    /// describes.
+    /// describes. `localhost` and the names below it are this computer's two loopback addresses, and
+    /// nobody is asked for them (RFC 6761 section 6.3): a name server, or a search domain, that
+    /// answered for them would send the session elsewhere.
     ///
     /// Cancel it by dropping the future: the lookups are given up ([`SystemResolver`]) and every
     /// socket still connecting is closed at once.
@@ -114,6 +116,9 @@ impl Broker {
     ) -> Result<Connection, ConnectError> {
         let port = target.port().get();
         let (name, literal) = match target.host().kind() {
+            HostKind::Name(name) if is_localhost(name) => {
+                return self.open_addresses(session, target, &loopback(port)).await;
+            }
             HostKind::Name(name) => (Some(name), None),
             HostKind::Ipv4(v4) => (None, Some(SocketAddr::new(IpAddr::V4(v4), port))),
             HostKind::Ipv6 { addr, zone } => {
@@ -133,7 +138,7 @@ impl Broker {
             session,
             target,
             race(
-                &self.resolver,
+                &self.resolver.for_session(session),
                 &self.connector,
                 &self.config.timeouts,
                 target,
@@ -208,6 +213,23 @@ fn finish(
     }
 }
 
+/// Whether a name is `localhost`, or ends in it as a domain does; with or without the dot of the root.
+fn is_localhost(name: &HostName) -> bool {
+    let name = name.as_str();
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.rsplit('.')
+        .next()
+        .is_some_and(|last| last.eq_ignore_ascii_case("localhost"))
+}
+
+/// What `localhost` stands for.
+fn loopback(port: u16) -> [SocketAddr; 2] {
+    [
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+    ]
+}
+
 /// The index of the interface an IPv6 zone names.
 fn interface_index(name: &InterfaceName) -> Result<u32, ConnectError> {
     match sys::interface_index(name.as_str()) {
@@ -253,6 +275,44 @@ mod tests {
             interface_index(&missing),
             Err(ConnectError::UnknownInterface { name: missing })
         );
+    }
+
+    #[test]
+    fn localhost_and_the_names_below_it() {
+        for name in [
+            "localhost",
+            "localhost.",
+            "LocalHost",
+            "printer.localhost",
+            "a.b.LOCALHOST.",
+        ] {
+            assert!(is_localhost(&HostName::new(name).unwrap()), "{name}");
+        }
+        for name in [
+            "localhost.example",
+            "notlocalhost",
+            "local.host",
+            "localhost.localdomain",
+        ] {
+            assert!(!is_localhost(&HostName::new(name).unwrap()), "{name}");
+        }
+    }
+
+    /// The system is not asked: a lookup would take a helper that gives no answer (Linux), and no
+    /// system's own resolver answers for a name below `localhost` everywhere.
+    #[tokio::test]
+    async fn localhost_is_this_computer_without_a_lookup() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let broker = Broker::new(BrokerConfig::default(), resolver()).unwrap();
+        for name in ["localhost", "a.localhost"] {
+            let target = Target::parse(name, address.port()).unwrap();
+            let connection = broker.open(SessionId(1), &target).await.unwrap();
+            assert_eq!(connection.peer(), address);
+            assert_eq!(connection.resolved_after(), None);
+        }
     }
 
     fn assert_send<T: Send>(_: &T) {}

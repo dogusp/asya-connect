@@ -187,7 +187,7 @@ impl Channel {
     }
 
     /// A way to send one last message that needs neither memory nor a runtime, for the panic
-    /// hook. Made at the start of the process.
+    /// hook. Made after the lock, which leaves nothing open but the channel.
     ///
     /// # Errors
     ///

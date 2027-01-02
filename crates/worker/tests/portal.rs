@@ -1,7 +1,7 @@
 //! The portal role: the main process's [`PortalHelper`] keeps the real `asya-connect-worker`
 //! running as the portal helper against a fake portal on a private bus, starts it again when it
-//! ends, and gives up only when there is no bus; a bus address it cannot pass on starts nothing.
-
+//! ends, and gives up only when there is no bus; a bus address it cannot pass on starts nothing. Only Linux has it.
+#![cfg(target_os = "linux")]
 // Failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
 

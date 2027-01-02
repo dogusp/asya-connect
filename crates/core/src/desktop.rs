@@ -1,16 +1,21 @@
-//! The portal helper's keeper: starts the `portal` role of the worker executable, hands its
-//! channel to a [`PortalClient`], and starts it again when it ends (ARCHITECTURE section 6).
+//! What Linux needs for the desktop's services: the portal helper's keeper. It starts the `portal` role
+//! of the worker executable, hands its channel to a [`PortalClient`], and starts it again when it
+//! ends (ARCHITECTURE section 6). Windows and macOS have no such helper, as the main process may ask
+//! the system there itself.
+//!
+//! The services themselves, the same on every system, are
+//! [`asya_connect_platform::desktop::DesktopServices`]. On Linux they are given this keeper's client
+//! through [`PortalHelper::clients`], which finds the helper that runs at the moment of each call.
 //!
 //! # Lifecycle
 //!
 //! [`PortalHelper::start`] spawns a task that, until the [`PortalHelper`] is dropped:
 //!
-//! 1. starts the helper from the pinned program ([`WorkerCommand::with_program`]): the
-//!    `portal` role ([`Invocation::portal`]), no environment, the channel on [`CHANNEL_FD`],
-//!    standard input, output and error on `/dev/null`;
+//! 1. starts the helper ([`crate::process`]) in the `portal` role ([`Invocation::portal`]), with its
+//!    channel and nothing else;
 //! 2. starts a [`PortalClient`] on the channel, which sends the bus address and waits for the
-//!    helper's report; reads the report into an [`Isolation`] and checks the kernel's view of the
-//!    process (seccomp filter, `no_new_privs`, no tracer), as for a session worker;
+//!    helper's report; and checks the report and what the system says of the process, as for a
+//!    session worker;
 //! 3. publishes the client ([`PortalHelper::client`]) and passes its appearance changes on as
 //!    [`PortalHelperEvent::AppearanceChanged`];
 //! 4. when the helper ends (it exited, hung, broke the protocol, lost the bus), collects the
@@ -46,16 +51,16 @@ use asya_connect_platform::portal::{
     AppearanceStatus, ClientStartError, ClientTimeouts, HelperEnd, HelperReady, PortalClient,
     PortalEvent, TimeoutError, bus_address_is_passable,
 };
-use asya_connect_sandbox::{WorkerCommand, WorkerProgram};
-use asya_connect_worker::{CHANNEL_FD, Invocation};
+use asya_connect_sandbox::{ReducedIsolation, WorkerProgram};
+use asya_connect_worker::Invocation;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::error::ConfigError;
+use crate::error::{ConfigError, ProcessError};
 use crate::exit::WorkerExit;
 use crate::isolation::Isolation;
-use crate::session::{Process, kernel_view};
+use crate::process::{Process, Start};
 
 /// How the portal helper is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,10 +184,24 @@ pub enum PortalHelperEvent {
     },
 }
 
+/// Gives the client of the helper that runs at the moment.
+#[derive(Debug, Clone)]
+struct Current(watch::Receiver<Option<PortalClient>>);
+
+impl Current {
+    fn client(&self) -> Option<PortalClient> {
+        self.0
+            .borrow()
+            .as_ref()
+            .filter(|client| client.is_running())
+            .cloned()
+    }
+}
+
 /// The running portal helper's keeper. Dropping it stops the helper.
 #[derive(Debug)]
 pub struct PortalHelper {
-    current: watch::Receiver<Option<PortalClient>>,
+    current: Current,
     appearance: Arc<Mutex<AppearanceStatus>>,
     _stop: mpsc::Sender<()>,
 }
@@ -222,7 +241,7 @@ impl PortalHelper {
         tokio::spawn(keeper.run());
         Ok((
             Self {
-                current,
+                current: Current(current),
                 appearance,
                 _stop: stop,
             },
@@ -233,11 +252,15 @@ impl PortalHelper {
     /// The running helper's client, `None` while none runs.
     #[must_use]
     pub fn client(&self) -> Option<PortalClient> {
-        self.current
-            .borrow()
-            .as_ref()
-            .filter(|client| client.is_running())
-            .cloned()
+        self.current.client()
+    }
+
+    /// The same as [`client`](Self::client), to be asked again and again by somebody who does not own
+    /// the keeper: `DesktopParts::portal(helper.clients())` of `asya_connect_platform::desktop`. `None`
+    /// for ever once the keeper was dropped.
+    pub fn clients(&self) -> impl Fn() -> Option<PortalClient> + Send + Sync + 'static {
+        let current = self.current.clone();
+        move || current.client()
     }
 
     /// The desktop's appearance as last known ([`Appearance::FALLBACK`] until a helper read it),
@@ -325,18 +348,24 @@ impl Keeper {
     async fn one_life(&mut self) -> Life {
         let started_at = Instant::now();
         let grace = self.config.shutdown_grace;
-        let (mut process, channel) = match self.spawn().await {
-            Ok(spawned) => spawned,
+        let start = Start {
+            invocation: Invocation::portal(),
+            // Whatever the user chose for sessions: see above.
+            reduced: ReducedIsolation::Allow,
+            folders: Vec::new(),
+        };
+        let (mut process, channel) = match Process::start(&self.worker, start).await {
+            Ok(started) => started,
             Err(error) => {
                 return Life::Ended {
                     end: None,
-                    start_error: Some(error),
+                    start_error: Some(chain(&error)),
                     exit: WorkerExit::Unknown,
                     ran: Duration::ZERO,
                 };
             }
         };
-        let pid = process.pid();
+        let pid = process.id();
         let started = tokio::select! {
             started = PortalClient::start(channel, &self.bus_address, self.config.client) => started,
             _ = self.stop.recv() => {
@@ -366,30 +395,22 @@ impl Keeper {
                 };
             }
         };
-        // The report is the helper's word; the kernel's view of the process must agree.
-        let isolation = Isolation::from_report(&client.ready().sandbox);
-        let checked = match process.pidfd() {
-            Ok(pidfd) => tokio::task::spawn_blocking(move || kernel_view(pid, &pidfd))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string())),
-            Err(error) => Err(error.to_string()),
-        };
-        let refusal = match (&isolation, checked) {
-            (None, _) => Some("it reported no seccomp filter".to_owned()),
-            (_, Err(error)) => Some(format!("its confinement could not be checked: {error}")),
-            (_, Ok(Some(what))) => Some(format!("it is not confined: {what}")),
-            (Some(_), Ok(None)) => None,
-        };
-        let Some(isolation) = isolation.filter(|_| refusal.is_none()) else {
-            client.shutdown();
-            let exit = process.end(None).await;
-            return Life::Ended {
-                end: None,
-                start_error: refusal,
-                exit,
-                ran: started_at.elapsed(),
-            };
+        // The report is the helper's word; what the system says of the process must agree.
+        let confirmed = process
+            .confirm(&client.ready().sandbox, ReducedIsolation::Allow)
+            .await;
+        let (mut process, isolation) = match confirmed {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                client.shutdown();
+                return Life::Ended {
+                    end: None,
+                    start_error: Some(chain(&error)),
+                    // It was ended because of this.
+                    exit: WorkerExit::Killed,
+                    ran: started_at.elapsed(),
+                };
+            }
         };
         let appearance = client.appearance();
         *self
@@ -454,20 +475,36 @@ impl Keeper {
             }
         }
     }
+}
 
-    async fn spawn(&self) -> Result<(Process, asya_connect_ipc::Channel), String> {
-        let (main_end, helper_end) =
-            asya_connect_ipc::Channel::pair().map_err(|e| e.to_string())?;
-        let mut command = WorkerCommand::with_program(&self.worker);
-        for arg in Invocation::portal().to_args() {
-            command.arg(arg);
-        }
-        command.fd(CHANNEL_FD, helper_end.into_fd());
-        let worker = tokio::task::spawn_blocking(move || command.spawn())
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        let process = Process::new(worker).map_err(|e| e.to_string())?;
-        Ok((process, main_end))
+/// The error and its causes, in one line.
+fn chain(error: &ProcessError) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn why_a_helper_was_not_started_is_told_to_the_end() {
+        let error = ProcessError::Watch(std::io::Error::other("the cause"));
+        assert_eq!(chain(&error), "could not watch the worker: the cause");
+    }
+
+    #[test]
+    fn whoever_asks_for_a_client_gets_none_without_a_helper() {
+        let (sender, receiver) = watch::channel(None);
+        let current = Current(receiver);
+        assert!(current.client().is_none());
+        drop(sender);
+        assert!(current.client().is_none());
     }
 }

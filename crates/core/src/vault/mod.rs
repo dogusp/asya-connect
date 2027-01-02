@@ -4,44 +4,48 @@
 //!
 //! [`VaultClient`] makes one request:
 //!
-//! 1. the broker connects to exactly [`VaultAddress::connect_target`]: an IP literal, or for
-//!    `localhost` the two loopback addresses, never handed to the system resolver (RFC 6761
-//!    section 6.3); any other name through the resolver helper (it is always `https`, so TLS
-//!    verifies the server whatever the lookup returned);
-//! 2. for an OIDC sign-in the broker opens the loopback listeners of the redirect URI
-//!    (`127.0.0.1`, and `::1` for `localhost`);
-//! 3. the helper is started (`vault-client`, no environment, the channel on descriptor 3), and
-//!    must confine itself and say so; its report is read into an [`Isolation`] and the kernel's
-//!    view of it is checked, as for a session worker;
-//! 4. the request goes with its descriptors: the socket, the listeners, the token or password in
-//!    a sealed one-shot `memfd` (the caller's copy is never in a message), the CA file the user
-//!    chose. The main process closes its copies at once;
+//! 1. for an OIDC sign-in, the redirect URI's port is opened (`127.0.0.1`, and `::1` for
+//!    `localhost`), before anything else, as another program may have it;
+//! 2. the helper is started (`vault-client`, no environment, its channel), and must lock itself in and
+//!    say so; its report is read into an [`Isolation`](crate::Isolation) and the system is asked
+//!    whether it is so, as for a session worker. It gets nothing before;
+//! 3. the broker connects to exactly [`VaultAddress::connect_target`]: an IP literal, or for
+//!    `localhost` the two loopback addresses, never handed to the system's resolver (RFC 6761
+//!    section 6.3); any other name through the resolver (it is always `https`, so TLS verifies the
+//!    server whatever the lookup returned);
+//! 4. the request goes with the token or password in one-shot memory that this process made and
+//!    overwrites at the helper's next step (the caller's copy is never in a message), the
+//!    certificate authorities to trust (the file the user chose, or on Windows and macOS those of the
+//!    system, `vault/roots.rs`), and the room for the answer. Then the connection is handed over;
 //! 5. during an OIDC sign-in, the helper may ask once to open the provider's page: the URL must
-//!    pass the library's own check for **this** sign-in's redirect URI and be a link the
-//!    portal opens, then it goes to the [`UrlOpener`] (the portal helper); and once to have a
-//!    second connection, made exactly as the first;
-//! 6. the answer comes in a sealed `memfd` of bounded size, read into wiped memory, decoded with
-//!    bounds, checked to be the answer of this operation, and turned into the library's types:
-//!    a signed certificate is decoded and checked again here (signature, key, principals,
-//!    validity, extensions, CA), and its fields must equal the helper's; text is made plain;
-//! 7. the helper exits by itself; whatever happens, it is collected, and killed if it is still
+//!    pass the library's own check for **this** sign-in's redirect URI and be a link the desktop
+//!    opens, then it goes to the [`UrlOpener`]. The browser's return, like every other connection to
+//!    the port, is accepted here and handed over, so many at once and in all; and the helper may ask
+//!    once for a second connection to the server, made exactly as the first (`vault/exchange.rs`);
+//! 6. the answer is copied out of its room once, decoded with bounds, checked to be the answer of
+//!    this operation, and turned into the library's types: a signed certificate is decoded and checked
+//!    again here (signature, key, principals, validity, extensions, CA), and its fields must equal the
+//!    helper's; text is made plain;
+//! 7. the helper exits by itself; whatever happens, it is collected, and ended if it is still
 //!    there at the end of the request's deadline.
 //!
-//! The account's side (the token in the Secret Service, renewal, sign-out) is [`VaultAccount`].
+//! The account's side (the token in the system's credential store, renewal, sign-out) is
+//! [`VaultAccount`].
 
 mod account;
+mod exchange;
+mod roots;
 
 use std::collections::BTreeMap;
-use std::os::fd::{AsFd, BorrowedFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use asya_connect_broker::{
-    Broker, BrokeredSocket, ConnectError, ListenError, LoopbackHost, LoopbackListeners, Target,
-    TargetError, listen_loopback,
+    Broker, BrokeredSocket, ConnectError, Limits, ListenError, LoopbackHost, LoopbackListeners,
+    Target, TargetError, listen_loopback,
 };
-use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri, check_auth_url};
+use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri};
 use asya_connect_hashivault::{
     ConnectTarget, KvEntry, KvMetadata, KvSecret, MAX_CALLBACK_TIMEOUT, MountPath, Name, Namespace,
     Renewed, SecretPath, SecretText, SecretValue, SignRequest, SignedIn, Timeouts, TokenLease,
@@ -49,33 +53,32 @@ use asya_connect_hashivault::{
 };
 use asya_connect_hostkeys::PublicKey;
 use asya_connect_ipc::vault::{
-    CallbackHostKind, CallbackPort, CertificateInfo, FromVaultClient, KvMetadataInfo,
-    ListenerCount, MAX_ANSWER_BYTES, OidcProblem, OidcSignIn, OidcWait, Operation,
-    PROTOCOL_VERSION, PasswordMethod, RequestTimeouts, ServerMessages, SignExtensions, SshSign,
-    ToVaultClient, TokenKind, TrustSource, VaultAnswer, VaultFailure, VaultRequest, VersionInfo,
+    AsyncVaultClient, CallbackHostKind, CallbackPort, CertificateInfo, KvMetadataInfo,
+    MAX_ANSWER_BYTES, MAX_BROWSER_STREAMS, MAX_BROWSER_STREAMS_TOTAL, MAX_CA_FILE_BYTES,
+    OidcSignIn, OidcWait, Operation, PasswordMethod, RequestTimeouts, SecretLen, ServerMessages,
+    SignExtensions, SshSign, TokenKind, TrustSource, VaultAnswer, VaultFailure, VaultRequest,
+    VersionInfo,
 };
-use asya_connect_ipc::{
-    AsyncHelperClient, BoundedString, BoundedVec, Channel, FatalReport, SecretFd,
-};
-use asya_connect_platform::portal::WebLink;
-use asya_connect_sandbox::{ReducedIsolation, WorkerCommand, WorkerProgram};
-use asya_connect_worker::{CHANNEL_FD, Invocation};
+use asya_connect_ipc::{BoundedString, BoundedVec, FatalReport, OutgoingSecret, SecretMemory};
+use asya_connect_platform::desktop::DesktopServices;
+use asya_connect_platform::values::{OpenLinkRequest, WebLink};
+use asya_connect_sandbox::{ReducedIsolation, WorkerProgram};
+use asya_connect_worker::Invocation;
 use tracing::debug;
 
-use crate::error::{ConfigError, plain};
+use self::exchange::{Carried, Ended, LAST_CHANCE, Question, SignIn, exchange, ready};
+use self::roots::{Roots, system_roots};
+use crate::error::{ConfigError, ProcessError, plain};
 use crate::exit::WorkerExit;
-use crate::isolation::{Isolation, IsolationLevel};
-use crate::session::{Process, kernel_view};
+use crate::process::{Process, Start};
 
+pub use self::roots::SystemRootsError;
 pub use account::{
     AccountEvent, KeptToken, KeptTokens, REFUSED_RETRY_EVERY, RENEWAL_FLOOR, RETRY_EVERY,
-    RenewalPace, Resumed, SecretServiceStore, TokenOrigin, TokenStore, TokenStoreError,
-    VaultAccount, VaultAccountError,
+    RenewalPace, Resumed, SystemTokenStore, TokenOrigin, TokenStore, TokenStoreError, VaultAccount,
+    VaultAccountError,
 };
-pub use asya_connect_platform::secret_service::Prompting;
-
-/// The main process's end of the helper's channel.
-type HelperClient = AsyncHelperClient<ToVaultClient, FromVaultClient>;
+pub use asya_connect_platform::secrets::Prompting;
 
 /// Which server, and whom its certificate must chain to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +105,7 @@ impl VaultServer {
 /// Whom a server's certificate must chain to.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ServerTrust {
-    /// The system's CA store, which the helper reads from its fixed paths.
+    /// The certificate authorities this system trusts (`vault/roots.rs`).
     System,
     /// Only the CAs of a file the user chose: its PEM bytes, read by the main process (at most
     /// [`asya_connect_ipc::vault::MAX_CA_FILE_BYTES`]).
@@ -193,8 +196,8 @@ impl VaultClientConfig {
 #[error("the browser could not be opened")]
 pub struct OpenLinkFailed;
 
-/// Opens a sign-in page in the user's browser: in Asya Connect the portal helper
-/// ([`crate::PortalHelper`]).
+/// Opens a sign-in page in the user's browser: in Asya Connect the desktop's services
+/// ([`DesktopServices`]).
 pub trait UrlOpener: Send + Sync {
     /// Opens `link`.
     fn open(
@@ -203,18 +206,18 @@ pub trait UrlOpener: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), OpenLinkFailed>> + Send + '_>>;
 }
 
-impl UrlOpener for crate::PortalHelper {
+impl UrlOpener for DesktopServices {
     fn open(
         &self,
         link: WebLink,
     ) -> Pin<Box<dyn Future<Output = Result<(), OpenLinkFailed>> + Send + '_>> {
-        let client = self.client();
         Box::pin(async move {
-            let client = client.ok_or(OpenLinkFailed)?;
-            client
-                .open_link(asya_connect_platform::portal::OpenLinkRequest::new(link))
+            self.open_link(OpenLinkRequest::new(link))
                 .await
-                .map_err(|_| OpenLinkFailed)
+                .map_err(|error| {
+                    debug!(%error, "the browser was not opened for a sign-in");
+                    OpenLinkFailed
+                })
         })
     }
 }
@@ -240,18 +243,23 @@ pub enum VaultClientError {
     /// The browser could not be opened for the sign-in.
     #[error("the browser could not be opened for the sign-in")]
     BrowserNotOpened,
-    /// The kernel offers neither Landlock ABI 4 nor user namespaces, and reduced isolation is
-    /// not allowed.
+    /// Something on this computer connects to the sign-in's port again and again, a program or a page
+    /// in the browser. The sign-in was ended, as the browser's own return can no longer be told from
+    /// it.
     #[error(
-        "this computer cannot isolate the Vault client fully, and reduced isolation is not allowed"
+        "something on this computer keeps connecting to port {port}, where the browser has to come \
+         back to: close other programs and browser tabs and sign in again, or use another port"
     )]
-    InsufficientIsolation {
-        /// What the kernel offers.
-        support: asya_connect_sandbox::KernelSupport,
+    PortFlooded {
+        /// The redirect URI's port.
+        port: u16,
     },
-    /// The helper could not be started or watched.
-    #[error("the Vault client could not be started: {0}")]
-    Start(String),
+    /// Whom this computer trusts is not known.
+    #[error(transparent)]
+    SystemRoots(#[from] SystemRootsError),
+    /// The helper could not be started, or is not locked in as it must be.
+    #[error(transparent)]
+    Process(#[from] ProcessError),
     /// The helper did not finish its handshake or report its confinement in time.
     #[error("the Vault client did not start in time")]
     StartTimeout,
@@ -267,22 +275,10 @@ pub enum VaultClientError {
         exit: WorkerExit,
     },
     /// The helper ended without an answer.
-    #[error("the Vault client {exit} without an answer")]
+    #[error("the Vault client ended without an answer ({exit})")]
     HelperEnded {
         /// How it ended.
         exit: WorkerExit,
-    },
-    /// The helper reported no system call filter, or the kernel contradicts its report.
-    #[error("the Vault client is not confined as it must be ({what})")]
-    NotConfined {
-        /// What is missing.
-        what: &'static str,
-    },
-    /// The helper's isolation is reduced, and reduced isolation is not allowed.
-    #[error("the Vault client's isolation is reduced, and reduced isolation is not allowed")]
-    ReducedIsolationRefused {
-        /// What it achieved.
-        isolation: Isolation,
     },
     /// The helper sent what the protocol does not allow: treated as taken over.
     #[error("the Vault client broke the protocol ({what})")]
@@ -290,15 +286,18 @@ pub enum VaultClientError {
         /// What it did, in the main process's words.
         what: String,
     },
-    /// The request did not end within its deadline; the helper was killed.
+    /// The request did not end within its deadline; the helper was ended.
     #[error("the request to the server did not end within {} s", .after.as_secs())]
     TimedOut {
         /// The deadline.
         after: Duration,
     },
-    /// A credential could not be handed over (the kernel refused the `memfd`).
+    /// The system gave no memory to hand a credential over in, or for the answer.
     #[error("the credential could not be handed to the Vault client")]
     Handover(#[source] asya_connect_ipc::Error),
+    /// The system refused something on the channel to the helper.
+    #[error("the channel to the Vault client failed")]
+    Channel(#[source] asya_connect_ipc::Error),
     /// A value is outside what the protocol to the helper carries (longer than its bound).
     #[error("the {what} cannot be sent to the Vault client: it is out of bounds")]
     OutOfBounds {
@@ -320,31 +319,11 @@ struct Extras<'a> {
     oidc: Option<OidcContext<'a>>,
 }
 
-/// The descriptors a request hands over, closed in the main process once sent.
-struct Handover {
-    socket: BrokeredSocket,
-    listeners: Option<LoopbackListeners>,
-    credential: Option<SecretFd>,
-    ca_file: Option<SecretFd>,
-}
-
-impl Handover {
-    /// Closes the main process's copies once the helper has them: the listeners above all, which
-    /// only the helper may accept on. The secrets are not wiped here, as the helper reads the
-    /// same files; a handover dropped without this, because the request never reached a helper,
-    /// wipes them ([`SecretFd`]).
-    fn sent(self) {
-        for secret in [self.credential, self.ca_file].into_iter().flatten() {
-            secret.handed_over();
-        }
-    }
-}
-
 /// An OIDC sign-in's part of a request.
 struct OidcContext<'a> {
     redirect: RedirectUri,
     opener: &'a dyn UrlOpener,
-    /// The broker's listeners for the redirect URI, opened before the helper starts.
+    /// On the redirect URI's port, opened before the helper starts.
     listeners: LoopbackListeners,
 }
 
@@ -548,7 +527,7 @@ impl VaultClient {
     /// # Errors
     ///
     /// [`VaultClientError`]; [`VaultClientError::Listen`] when the redirect URI's port is taken;
-    /// [`VaultClientError::BrowserNotOpened`].
+    /// [`VaultClientError::BrowserNotOpened`]; [`VaultClientError::PortFlooded`].
     pub async fn sign_in_oidc(
         &self,
         server: &VaultServer,
@@ -564,7 +543,11 @@ impl VaultClient {
             CallbackHost::Ipv4Loopback => (LoopbackHost::Ipv4, CallbackHostKind::Ipv4Loopback),
         };
         // The port is the user's: taken by another program, the sign-in cannot start.
-        let listeners = listen_loopback(listen_on, redirect.port())?;
+        let limits = Limits {
+            at_once: MAX_BROWSER_STREAMS,
+            in_all: Some(MAX_BROWSER_STREAMS_TOTAL),
+        };
+        let listeners = listen_loopback(listen_on, redirect.port(), limits)?;
         let operation = Operation::SignInOidc(OidcSignIn {
             mount: text(mount, "mount path")?,
             role: role.map(|role| text(role.as_str(), "role")).transpose()?,
@@ -574,12 +557,6 @@ impl VaultClient {
                     what: "callback port",
                 },
             )?,
-            listeners: u8::try_from(listeners.len())
-                .ok()
-                .and_then(ListenerCount::new)
-                .ok_or(VaultClientError::OutOfBounds {
-                    what: "listener count",
-                })?,
             wait_secs: u32::try_from(wait).ok().and_then(OidcWait::new).ok_or(
                 VaultClientError::OutOfBounds {
                     what: "sign-in wait",
@@ -714,39 +691,14 @@ impl VaultClient {
         extras: Extras<'_>,
     ) -> Result<VaultAnswer, VaultClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let ServerTrust::CaFile(pem) = &server.trust
-            && pem.len() > asya_connect_ipc::vault::MAX_CA_FILE_BYTES
-        {
-            return Err(VaultClientError::OutOfBounds { what: "CA file" });
-        }
-        let allow_reduced = self.config.reduced_isolation == ReducedIsolation::Allow;
-        if !allow_reduced {
-            let support = tokio::task::spawn_blocking(asya_connect_sandbox::probe)
-                .await
-                .map_err(|_| VaultClientError::Interrupted)?;
-            if !support.full_isolation_possible() {
-                return Err(VaultClientError::InsufficientIsolation { support });
-            }
-        }
-
-        // What the request carries, before the helper exists.
-        let socket = self.connect(id, &server.address).await?;
+        let (trust, ca_file) = trusted(&server.trust).await?;
         let credential = extras
             .credential
-            .map(SecretFd::create)
-            .transpose()
-            .map_err(VaultClientError::Handover)?;
-        let (trust, ca_file) = match &server.trust {
-            ServerTrust::System => (TrustSource::System, None),
-            ServerTrust::CaFile(pem) => (
-                TrustSource::CaFile,
-                Some(SecretFd::create(pem).map_err(VaultClientError::Handover)?),
-            ),
-        };
-        let wait = match &operation {
-            Operation::SignInOidc(sign_in) => Some(sign_in.wait_secs.get()),
-            _ => None,
-        };
+            .map(|secret| {
+                SecretLen::new(secret.len())
+                    .ok_or(VaultClientError::OutOfBounds { what: "credential" })
+            })
+            .transpose()?;
         let timeouts = self.config.timeouts.server;
         let request = VaultRequest {
             address: text(&server.address, "server address")?,
@@ -759,259 +711,130 @@ impl VaultClient {
             timeouts: RequestTimeouts::new(timeouts.handshake, timeouts.request)
                 .ok_or(VaultClientError::OutOfBounds { what: "timeouts" })?,
             operation,
-        };
-        let Extras { oidc, .. } = extras;
-        let (oidc, listeners) = match oidc {
-            Some(OidcContext {
-                redirect,
-                opener,
-                listeners,
-            }) => (Some((redirect, opener)), Some(listeners)),
-            None => (None, None),
-        };
-        let handover = Handover {
-            socket,
-            listeners,
             credential,
-            ca_file,
         };
 
-        let (mut process, client) = self.start(allow_reduced).await?;
-        let deadline = self.deadline(wait);
-        let outcome = tokio::time::timeout(
-            deadline,
-            self.exchange(id, server, &client, &request, handover, oidc),
-        )
-        .await;
+        let (mut process, client) = self.start().await?;
+        let mut carried = Carried::default();
+        let outcome = self
+            .ask(id, server, client, request, ca_file, extras, &mut carried)
+            .await;
         let grace = self.config.timeouts.shutdown_grace;
         match outcome {
-            Ok(Ok(answer)) => {
-                drop(client);
+            Ok(answer) => {
                 let exit = process.end(Some(grace)).await;
+                carried.end(grace).await;
                 debug!(request = id, %exit, answer = answer.name(), "vault request done");
                 Ok(answer)
             }
-            Ok(Err(Ended::Closed)) => {
-                let exit = process.end(Some(grace)).await;
-                Err(VaultClientError::HelperEnded { exit })
-            }
-            Ok(Err(Ended::Fatal(report))) => {
-                let exit = process.end(Some(grace)).await;
-                Err(VaultClientError::HelperFailed { report, exit })
-            }
-            Ok(Err(Ended::Failed(failure))) => {
-                drop(client);
-                process.end(Some(grace)).await;
-                Err(VaultClientError::Vault(failure))
-            }
-            Ok(Err(Ended::Error(error))) => {
-                process.end(None).await;
+            Err(ended) => {
+                // The page that says why may still be on its way to the browser.
+                let in_order = !matches!(ended, Ended::Error(_));
+                let error = ended.conclude(&mut process, grace).await;
+                if in_order {
+                    carried.end(grace).await;
+                }
                 Err(error)
             }
-            Err(_elapsed) => {
-                process.end(None).await;
-                Err(VaultClientError::TimedOut { after: deadline })
-            }
         }
     }
 
-    /// Starts the helper and checks its confinement.
-    async fn start(
-        &self,
-        allow_reduced: bool,
-    ) -> Result<(Process, HelperClient), VaultClientError> {
-        let (main_end, helper_end) =
-            Channel::pair().map_err(|e| VaultClientError::Start(e.to_string()))?;
-        let mut command = WorkerCommand::with_program(&self.worker);
-        for arg in Invocation::vault_client(allow_reduced).to_args() {
-            command.arg(arg);
-        }
-        command.fd(CHANNEL_FD, helper_end.into_fd());
-        let worker = tokio::task::spawn_blocking(move || command.spawn())
-            .await
-            .map_err(|_| VaultClientError::Interrupted)?
-            .map_err(|e| VaultClientError::Start(e.to_string()))?;
-        let mut process =
-            Process::new(worker).map_err(|e| VaultClientError::Start(e.to_string()))?;
-        let start = self.config.timeouts.start;
-        let started = tokio::time::timeout(start, async {
-            let client = HelperClient::handshake(main_end, PROTOCOL_VERSION, start).await?;
-            let first = client.recv().await?;
-            Ok::<_, asya_connect_ipc::Error>((client, first))
-        })
-        .await;
-        let (client, first) = match started {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(asya_connect_ipc::Error::Closed)) => {
-                let exit = process.end(Some(self.config.timeouts.shutdown_grace)).await;
-                return Err(VaultClientError::HelperEnded { exit });
-            }
-            Ok(Err(asya_connect_ipc::Error::VersionMismatch { .. })) => {
-                process.end(None).await;
-                return Err(VaultClientError::VersionMismatch);
-            }
-            Ok(Err(asya_connect_ipc::Error::Timeout)) | Err(_) => {
-                process.end(None).await;
-                return Err(VaultClientError::StartTimeout);
-            }
-            Ok(Err(error)) => {
-                process.end(None).await;
-                return Err(protocol(error.to_string()));
-            }
+    /// Starts a helper, which must be locked in when this returns.
+    async fn start(&self) -> Result<(Process, AsyncVaultClient), VaultClientError> {
+        let reduced = self.config.reduced_isolation;
+        let start = Start {
+            invocation: Invocation::vault_client(reduced == ReducedIsolation::Allow),
+            reduced,
+            folders: Vec::new(),
         };
-        let report = match first {
-            FromVaultClient::Ready { sandbox } => sandbox,
-            FromVaultClient::Fatal { report } => {
-                let exit = process.end(Some(self.config.timeouts.shutdown_grace)).await;
-                return Err(VaultClientError::HelperFailed { report, exit });
+        let (mut process, channel) = Process::start(&self.worker, start).await?;
+        let timeouts = &self.config.timeouts;
+        match ready(channel, timeouts.start).await {
+            Ok((client, report)) => {
+                let (process, _isolation) = process.confirm(&report, reduced).await?;
+                Ok((process, client))
             }
-            other => {
-                process.end(None).await;
-                return Err(protocol(format!(
-                    "{} before Ready",
-                    asya_connect_ipc::HelperMessage::name(&other)
-                )));
-            }
-        };
-        let Some(isolation) = Isolation::from_report(&report) else {
-            process.end(None).await;
-            return Err(VaultClientError::NotConfined {
-                what: "no seccomp filter reported",
-            });
-        };
-        if isolation.level() == IsolationLevel::Reduced && !allow_reduced {
-            process.end(None).await;
-            return Err(VaultClientError::ReducedIsolationRefused { isolation });
-        }
-        let pid = process.pid();
-        let checked = match process.pidfd() {
-            Ok(pidfd) => tokio::task::spawn_blocking(move || kernel_view(pid, &pidfd))
-                .await
-                .map_err(|_| VaultClientError::Interrupted)?,
-            Err(error) => Err(error),
-        };
-        match checked {
-            Ok(None) => Ok((process, client)),
-            Ok(Some(what)) => {
-                process.end(None).await;
-                Err(VaultClientError::NotConfined { what })
-            }
-            Err(error) => {
-                process.end(None).await;
-                Err(VaultClientError::Start(error.to_string()))
-            }
+            Err(ended) => Err(ended.conclude(&mut process, timeouts.shutdown_grace).await),
         }
     }
 
-    /// Sends the request and follows the helper until its answer.
-    async fn exchange(
+    /// Connects, and asks a helper that is locked in.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the parts of one request, used once"
+    )]
+    async fn ask(
         &self,
         id: u64,
         server: &VaultServer,
-        client: &HelperClient,
-        request: &VaultRequest,
-        handover: Handover,
-        oidc: Option<(RedirectUri, &dyn UrlOpener)>,
+        client: AsyncVaultClient,
+        request: VaultRequest,
+        ca_file: Option<OutgoingSecret>,
+        extras: Extras<'_>,
+        carried: &mut Carried,
     ) -> Result<VaultAnswer, Ended> {
-        let message = ToVaultClient::Request(Box::new(request.clone()));
-        {
-            // In the order of `VaultRequest::fd_layout`.
-            let mut fds: Vec<BorrowedFd<'_>> = vec![handover.socket.as_fd()];
-            if let Some(listeners) = &handover.listeners {
-                fds.extend(listeners.fds());
-            }
-            fds.extend(handover.credential.as_ref().map(AsFd::as_fd));
-            fds.extend(handover.ca_file.as_ref().map(AsFd::as_fd));
-            client
-                .send_with_fds(&message, &fds)
-                .map_err(channel_error)?;
-        }
-        handover.sent();
-        let mut opened = false;
-        let mut second_socket = false;
-        loop {
-            let (message, mut received) = client.recv_with_fds().await.map_err(channel_error)?;
-            match message {
-                FromVaultClient::Done => {
-                    let fd = received
-                        .pop()
-                        .ok_or_else(|| Ended::Error(protocol("no answer")))?;
-                    let bytes = SecretFd::from_fd(fd, MAX_ANSWER_BYTES)
-                        .and_then(SecretFd::read_and_wipe)
-                        .map_err(|e| Ended::Error(protocol(format!("the answer: {e}"))))?;
-                    let answer = VaultAnswer::decode(&bytes)
-                        .map_err(|e| Ended::Error(protocol(format!("the answer: {e}"))))?;
-                    if !answer.answers(&request.operation) {
-                        return Err(Ended::Error(protocol(format!(
-                            "{} answering {}",
-                            answer.name(),
-                            request.operation.name()
-                        ))));
-                    }
-                    return Ok(answer);
-                }
-                FromVaultClient::Failed { failure } => {
-                    return Err(Ended::Failed(plain_failure(failure)));
-                }
-                FromVaultClient::Fatal { report } => return Err(Ended::Fatal(report)),
-                FromVaultClient::OpenUrl { url } => {
-                    let (redirect, opener) = oidc
-                        .as_ref()
-                        .filter(|_| !opened)
-                        .ok_or_else(|| Ended::Error(protocol("OpenUrl outside a sign-in")))?;
-                    opened = true;
-                    // The library's own check, for this sign-in's redirect URI: the helper
-                    // cannot make the main process open any other page.
-                    check_auth_url(&url, redirect)
-                        .map_err(|_| Ended::Error(protocol("a sign-in URL that is not one")))?;
-                    let link = WebLink::new(url.as_str()).map_err(|_| {
-                        Ended::Error(VaultClientError::Vault(VaultFailure::Oidc(
-                            OidcProblem::BadAuthUrl,
-                        )))
-                    })?;
-                    opener
-                        .open(link)
-                        .await
-                        .map_err(|_| Ended::Error(VaultClientError::BrowserNotOpened))?;
-                }
-                FromVaultClient::NeedSocket => {
-                    if oidc.is_none() || !opened || second_socket {
-                        return Err(Ended::Error(protocol("NeedSocket out of turn")));
-                    }
-                    second_socket = true;
-                    let socket = self
-                        .connect(id, &server.address)
-                        .await
-                        .map_err(Ended::Error)?;
-                    client
-                        .send_with_fds(&ToVaultClient::Socket, &[socket.as_fd()])
-                        .map_err(channel_error)?;
-                }
-                FromVaultClient::Ready { .. } => {
-                    return Err(Ended::Error(protocol("Ready twice")));
-                }
-            }
-        }
+        let socket = self.connect(id, &server.address).await?;
+        let wait = match &request.operation {
+            Operation::SignInOidc(sign_in) => Some(sign_in.wait_secs.get()),
+            _ => None,
+        };
+        // So much memory is not made on the runtime's own thread.
+        let room = tokio::task::spawn_blocking(|| SecretMemory::empty(MAX_ANSWER_BYTES))
+            .await
+            .map_err(|_| VaultClientError::Interrupted)?
+            .map_err(VaultClientError::Handover)?;
+        let credential = extras
+            .credential
+            .map(SecretMemory::holding)
+            .transpose()
+            .map_err(VaultClientError::Handover)?;
+        let question = Question {
+            request,
+            secrets: credential.into_iter().chain(ca_file).collect(),
+            room,
+            server: socket,
+            sign_in: extras.oidc.map(|oidc| SignIn {
+                redirect: oidc.redirect,
+                opener: oidc.opener,
+                listeners: oidc.listeners,
+                again: Box::pin(self.connect(id, &server.address)),
+                last_chance: LAST_CHANCE,
+            }),
+        };
+        let after = self.deadline(wait);
+        tokio::time::timeout(after, exchange(client, question, carried))
+            .await
+            .unwrap_or(Err(Ended::Error(VaultClientError::TimedOut { after })))
     }
 }
 
-/// How the exchange with a helper ended without an answer.
-enum Ended {
-    /// The channel closed.
-    Closed,
-    /// The helper reported a fatal error.
-    Fatal(FatalReport),
-    /// The request failed, as the helper reported (its text made plain).
-    Failed(VaultFailure),
-    /// Anything else.
-    Error(VaultClientError),
-}
-
-fn channel_error(error: asya_connect_ipc::Error) -> Ended {
-    match error {
-        asya_connect_ipc::Error::Closed => Ended::Closed,
-        other => Ended::Error(protocol(other.to_string())),
-    }
+/// Whom the helper is to trust, and what has to go with the request for it.
+async fn trusted(
+    trust: &ServerTrust,
+) -> Result<(TrustSource, Option<OutgoingSecret>), VaultClientError> {
+    let chosen = match trust {
+        ServerTrust::System => None,
+        ServerTrust::CaFile(pem) if SecretLen::<MAX_CA_FILE_BYTES>::new(pem.len()).is_none() => {
+            return Err(VaultClientError::OutOfBounds { what: "CA file" });
+        }
+        ServerTrust::CaFile(pem) => Some(pem.clone()),
+    };
+    // Reading the system's asks its services, and a file may have a megabyte.
+    tokio::task::spawn_blocking(move || -> Result<_, VaultClientError> {
+        let pem = match chosen {
+            Some(pem) => pem,
+            None => match system_roots()? {
+                Roots::ReadByHelper => return Ok((TrustSource::System, None)),
+                Roots::Pem(pem) => pem,
+            },
+        };
+        let len =
+            SecretLen::new(pem.len()).ok_or(VaultClientError::OutOfBounds { what: "CA file" })?;
+        let file = SecretMemory::holding(&pem).map_err(VaultClientError::Handover)?;
+        Ok((TrustSource::CaFile { len }, Some(file)))
+    })
+    .await
+    .map_err(|_| VaultClientError::Interrupted)?
 }
 
 fn token_extras(token: &VaultToken) -> Extras<'_> {
@@ -1348,6 +1171,31 @@ mod tests {
                 Some(encrypted),
                 "{address}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ca_file_goes_with_the_request_and_only_one_that_can() {
+        let (source, file) = trusted(&ServerTrust::CaFile(b"pem".to_vec()))
+            .await
+            .unwrap();
+        let len = SecretLen::new(3).unwrap();
+        assert_eq!(source, TrustSource::CaFile { len });
+        assert_eq!(file.unwrap().size(), 3);
+        for bad in [Vec::new(), vec![b'a'; MAX_CA_FILE_BYTES + 1]] {
+            assert!(matches!(
+                trusted(&ServerTrust::CaFile(bad)).await,
+                Err(VaultClientError::OutOfBounds { what: "CA file" })
+            ));
+        }
+        // The system's goes with it where the helper cannot read it.
+        let (source, file) = trusted(&ServerTrust::System).await.unwrap();
+        match source {
+            TrustSource::System => assert!(cfg!(target_os = "linux") && file.is_none()),
+            TrustSource::CaFile { len } => {
+                assert!(!cfg!(target_os = "linux"));
+                assert_eq!(file.unwrap().size(), len.get());
+            }
         }
     }
 

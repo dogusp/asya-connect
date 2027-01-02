@@ -3,8 +3,8 @@
 //! `NtCreateFile` and `NtSetInformationFile` are documented (Windows driver kit, `ntifs.h`) and the only
 //! calls that take a name relative to an open folder. `asya_connect_fs` has calls of the same kind for
 //! our own files, with one difference that matters here: it opens what the system resolves by itself
-//! (OneDrive's files) as an ordinary file, and never says so. Here whatever is opened is the entry
-//! itself, and the caller looks at what it is.
+//! (OneDrive's files) as an ordinary file, and never says so. Here the caller is told what it opened,
+//! reparse tag included, and decides.
 
 use std::io;
 use std::mem::offset_of;
@@ -20,17 +20,20 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtSetInformationFile, RtlSetThreadPlaceholderCompatibilityMode,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
     OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_INVALID_DEVICE_REQUEST,
     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
     STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FileFullDirectoryInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW, ReOpenFile,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, FileAttributeTagInfo, FileFullDirectoryInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+    GetVolumeInformationByHandleW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, ReOpenFile, SetFileTime,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+use windows_sys::Win32::System::Ioctl::{FSCTL_DELETE_REPARSE_POINT, FSCTL_GET_REPARSE_POINT};
 use windows_sys::Win32::System::SystemServices::FILE_NAMED_STREAMS;
 use windows_sys::Win32::System::WindowsProgramming::{
     FILE_CREATED, PUBLIC_OBJECT_BASIC_INFORMATION,
@@ -148,10 +151,18 @@ pub(crate) fn open_at(
     Ok((handle, status.Information == FILE_CREATED as usize))
 }
 
-/// Opens the file behind a handle again, wherever it is now, with other rights.
+/// Opens the file behind a handle again, wherever it is now, with other rights. Always the file itself:
+/// if it has become a reparse point since, that is not followed.
 pub(crate) fn reopen(file: BorrowedHandle<'_>, access: u32) -> io::Result<OwnedHandle> {
     // SAFETY: the handle is open while borrowed; the other arguments are numbers.
-    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, SHARE_ALL, 0) };
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            access,
+            SHARE_ALL,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -162,7 +173,11 @@ pub(crate) fn reopen(file: BorrowedHandle<'_>, access: u32) -> io::Result<OwnedH
 /// What is known of an open file or folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
+    /// Which file of which disk.
+    pub(crate) id: (u32, u64),
     pub(crate) attributes: u32,
+    /// What kind of reparse point it is; 0 when it is none.
+    pub(crate) tag: u32,
     pub(crate) len: i64,
     /// In 100 nanoseconds since 1601.
     pub(crate) modified: i64,
@@ -177,15 +192,114 @@ pub(crate) fn facts(file: BorrowedHandle<'_>) -> io::Result<Option<Facts>> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open while borrowed and `info` is the structure the call writes.
     succeeded(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) })?;
-    let join = |high: u32, low: u32| ((u64::from(high) << 32) | u64::from(low)).cast_signed();
+    let tag = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        0
+    } else {
+        reparse_tag(file)?
+    };
+    let unsigned = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    let join = |high: u32, low: u32| unsigned(high, low).cast_signed();
     Ok(Some(Facts {
+        id: (
+            info.dwVolumeSerialNumber,
+            unsigned(info.nFileIndexHigh, info.nFileIndexLow),
+        ),
         attributes: info.dwFileAttributes,
+        tag,
         len: join(info.nFileSizeHigh, info.nFileSizeLow),
         modified: join(
             info.ftLastWriteTime.dwHighDateTime,
             info.ftLastWriteTime.dwLowDateTime,
         ),
     }))
+}
+
+/// The tag of an open reparse point.
+fn reparse_tag(file: BorrowedHandle<'_>) -> io::Result<u32> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle is open while borrowed; `info` is the structure the class stands for, as large
+    // as is said.
+    succeeded(unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of_u32::<FILE_ATTRIBUTE_TAG_INFO>(),
+        )
+    })?;
+    Ok(info.ReparseTag)
+}
+
+/// Takes away what makes an open file a reparse point; its content stays. The handle needs a right to
+/// write, and to have been opened as the reparse point itself.
+///
+/// The system takes it away only if it still has the tag (and, for a tag that is not Microsoft's, the
+/// owner) that is named to it, so one that was exchanged meanwhile stays and this fails.
+pub(crate) fn remove_reparse_point(file: BorrowedHandle<'_>) -> io::Result<()> {
+    /// Tag, length of the data, reserved.
+    const HEADER: usize = 8;
+    /// Behind it, for a tag that is not Microsoft's.
+    const OWNER: usize = 16;
+    const MICROSOFT: u32 = 0x8000_0000;
+    let mut buffer = vec![0_u64; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize / size_of::<u64>()];
+    let mut written = 0;
+    // SAFETY: the handle is open while borrowed and synchronous; `buffer` is as large as is said and
+    // takes any bytes, and nothing is given in.
+    succeeded(unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+            &raw mut written,
+            ptr::null_mut(),
+        )
+    })?;
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let tag = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let length = if tag & MICROSOFT == 0 {
+        HEADER + OWNER
+    } else {
+        HEADER
+    };
+    let mut named = bytes[..length].to_vec();
+    // The length of the data must be 0 here.
+    named[4..HEADER].fill(0);
+    // SAFETY: as above; `named` is only read, as long as is said, and nothing is written back.
+    succeeded(unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_DELETE_REPARSE_POINT,
+            named.as_ptr().cast(),
+            if tag & MICROSOFT == 0 { 24 } else { 8 },
+            ptr::null_mut(),
+            0,
+            &raw mut written,
+            ptr::null_mut(),
+        )
+    })
+}
+
+/// What is written through this handle from now on does not change the file's time of change. The
+/// handle needs the right `FILE_WRITE_ATTRIBUTES`.
+pub(crate) fn keep_times(file: BorrowedHandle<'_>) -> io::Result<()> {
+    // All bits set: documented for this, and not a time.
+    let keep = FILETIME {
+        dwLowDateTime: u32::MAX,
+        dwHighDateTime: u32::MAX,
+    };
+    // SAFETY: the handle is open while borrowed; a null pointer says that a time is left alone, and
+    // `keep` is only read.
+    succeeded(unsafe {
+        SetFileTime(
+            file.as_raw_handle(),
+            ptr::null(),
+            ptr::null(),
+            &raw const keep,
+        )
+    })
 }
 
 /// Whether files on this disk can have streams beside their contents.

@@ -1,23 +1,23 @@
 //! A session's isolation, worked out from the facts its worker reported before it read anything
 //! from a server.
 //!
-//! The rule is the sandbox's own, [`Walls::from_facts`], applied to the facts the worker reported
-//! (ARCHITECTURE 2.2): a worker is fully isolated when two walls stand, on top of seccomp and
-//! process hygiene:
+//! The rule is the sandbox's own, [`asya_connect_sandbox::walls`], applied to the facts the worker
+//! reported (ARCHITECTURE 2.2, docs/PORT.md 3.2 and 5.1): a worker is fully isolated when two walls
+//! stand, one around the **file system** and one around the **network**, on top of what holds the lock
+//! together.
 //!
-//! - the **file system** wall: Landlock (any ABI), or the namespace wall's empty read-only root;
-//! - the **network** wall: Landlock ABI 4 or newer (TCP), or the worker's own empty network
-//!   namespace.
-//!
-//! With a wall missing, isolation is reduced, and such a session starts only if the user allowed
-//! reduced isolation; its header then says which wall is missing and why. A report without
-//! seccomp is never accepted: `confine` cannot succeed without installing it, so such a report is
-//! not a worker's.
+//! On Linux a wall can be missing where the kernel offers less. Isolation is reduced then, and such a
+//! session starts only if the user allowed it; its header says which wall is missing and why. A
+//! report without seccomp is never accepted. Windows and macOS have no reduced lock: a report there
+//! that lacks anything is not one of a worker that locked itself in (docs/PORT.md D11).
 
 use std::fmt;
 
 use asya_connect_ipc::{LandlockStatus, NamespaceStatus, SandboxReport};
-use asya_connect_sandbox::{MIN_LANDLOCK_ABI, NamespaceFacts, Walls};
+use asya_connect_sandbox::{
+    LinuxFacts, LockFacts, MIN_LANDLOCK_ABI, MacosFacts, NamespaceFacts, NamespaceFailure, Walls,
+    WindowsFacts, walls,
+};
 use asya_connect_worker::namespace_step;
 
 /// How strongly a session is isolated.
@@ -29,7 +29,7 @@ pub enum IsolationLevel {
     Reduced,
 }
 
-/// A wall a session's worker runs without, with the facts that say why.
+/// A wall a session's worker runs without, with the facts that say why. Only on Linux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationGap {
     /// The worker can reach the file system: no Landlock, and no empty root.
@@ -99,70 +99,115 @@ impl fmt::Display for IsolationGap {
 /// A session's isolation, read from its worker's report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Isolation {
-    landlock: LandlockStatus,
-    namespaces: NamespaceStatus,
-    file_system: bool,
-    network: bool,
+    report: SandboxReport,
+    walls: Walls,
+}
+
+/// The sandbox's facts in a worker's report.
+fn facts(report: &SandboxReport) -> LockFacts {
+    match *report {
+        SandboxReport::Linux {
+            landlock,
+            seccomp,
+            namespaces,
+        } => {
+            let failed = |step, errno| {
+                Some(NamespaceFailure {
+                    step: namespace_step::name(step),
+                    errno,
+                })
+            };
+            let (namespaces, namespace_failure) = match namespaces {
+                NamespaceStatus::NotUsed => (NamespaceFacts::NotUsed, None),
+                NamespaceStatus::NotEntered { step, errno } => {
+                    (NamespaceFacts::NotEntered, failed(step, errno))
+                }
+                NamespaceStatus::NetworkOnly { step, errno } => {
+                    (NamespaceFacts::NetworkOnly, failed(step, errno))
+                }
+                NamespaceStatus::Full => (NamespaceFacts::Full, None),
+            };
+            LockFacts::Linux(LinuxFacts {
+                landlock_abi: match landlock {
+                    LandlockStatus::Enforced { abi } => Some(u32::from(abi)),
+                    LandlockStatus::NotEnforced => None,
+                },
+                seccomp,
+                namespaces,
+                namespace_failure,
+            })
+        }
+        SandboxReport::Windows {
+            container,
+            capabilities,
+            restricted,
+            job,
+            mitigations,
+            tried,
+        } => LockFacts::Windows(WindowsFacts {
+            container,
+            capabilities,
+            restricted,
+            job,
+            mitigations,
+            tried,
+        }),
+        SandboxReport::Macos { profile, tried } => LockFacts::Macos(MacosFacts { profile, tried }),
+    }
 }
 
 impl Isolation {
-    /// Works the walls out from a worker's report; `None` if it claims no seccomp filter (never
-    /// a real worker's).
+    /// Works the walls out from a worker's report; `None` if it is not one of a worker that locked
+    /// itself in: without seccomp on Linux, without any part of the lock elsewhere.
     pub(crate) fn from_report(report: &SandboxReport) -> Option<Self> {
-        if !report.seccomp {
-            return None;
-        }
-        let landlock_abi = match report.landlock {
-            LandlockStatus::Enforced { abi } => Some(u32::from(abi)),
-            LandlockStatus::NotEnforced => None,
+        let walls = walls(&facts(report));
+        let locked = match report {
+            SandboxReport::Linux { seccomp, .. } => *seccomp,
+            SandboxReport::Windows { .. } | SandboxReport::Macos { .. } => {
+                walls.file_system && walls.network
+            }
         };
-        let facts = match report.namespaces {
-            NamespaceStatus::NotUsed => NamespaceFacts::NotUsed,
-            NamespaceStatus::NotEntered { .. } => NamespaceFacts::NotEntered,
-            NamespaceStatus::NetworkOnly { .. } => NamespaceFacts::NetworkOnly,
-            NamespaceStatus::Full => NamespaceFacts::Full,
-        };
-        let walls = Walls::from_facts(landlock_abi, facts);
-        Some(Self {
-            landlock: report.landlock,
-            namespaces: report.namespaces,
-            file_system: walls.file_system,
-            network: walls.network,
+        locked.then_some(Self {
+            report: *report,
+            walls,
         })
     }
 
     /// Full or reduced.
     pub fn level(&self) -> IsolationLevel {
-        if self.file_system && self.network {
+        if self.walls.file_system && self.walls.network {
             IsolationLevel::Full
         } else {
             IsolationLevel::Reduced
         }
     }
 
-    /// Landlock's state in the worker.
-    pub fn landlock(&self) -> LandlockStatus {
-        self.landlock
-    }
-
-    /// The worker's namespaces.
-    pub fn namespaces(&self) -> NamespaceStatus {
-        self.namespaces
+    /// What the worker reported.
+    pub fn report(&self) -> &SandboxReport {
+        &self.report
     }
 
     /// The walls that are missing, each with its reason; empty when isolation is full.
     pub fn gaps(&self) -> Vec<IsolationGap> {
+        let SandboxReport::Linux {
+            landlock,
+            namespaces,
+            ..
+        } = self.report
+        else {
+            return Vec::new();
+        };
         let mut gaps = Vec::new();
-        if !self.file_system {
+        if !self.walls.file_system {
             gaps.push(IsolationGap::NoFileSystemWall {
-                landlock: self.landlock,
-                namespaces: self.namespaces,
+                landlock,
+                namespaces,
             });
         }
-        if !self.network {
+        if !self.walls.network {
             gaps.push(IsolationGap::NoNetworkWall {
-                landlock: self.landlock,
-                namespaces: self.namespaces,
+                landlock,
+                namespaces,
             });
         }
         gaps
@@ -170,6 +215,7 @@ impl Isolation {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -189,7 +235,7 @@ mod tests {
         seccomp: bool,
         namespaces: NamespaceStatus,
     ) -> Option<Isolation> {
-        Isolation::from_report(&SandboxReport {
+        Isolation::from_report(&SandboxReport::Linux {
             landlock: landlock.map_or(LandlockStatus::NotEnforced, |abi| {
                 LandlockStatus::Enforced { abi }
             }),
@@ -259,5 +305,97 @@ mod tests {
                     .to_owned(),
             ]
         );
+    }
+
+    const WINDOWS: SandboxReport = SandboxReport::Windows {
+        container: true,
+        capabilities: 0,
+        restricted: true,
+        job: true,
+        mitigations: WindowsFacts::MITIGATIONS,
+        tried: WindowsFacts::TRIED,
+    };
+    const MACOS: SandboxReport = SandboxReport::Macos {
+        profile: true,
+        tried: MacosFacts::TRIED_SYSTEM_FILE
+            | MacosFacts::TRIED_CONNECTION
+            | MacosFacts::TRIED_PROGRAM,
+    };
+
+    #[test]
+    fn a_whole_lock_is_full_on_the_other_systems_and_has_no_gap() {
+        for report in [WINDOWS, MACOS] {
+            let isolation = Isolation::from_report(&report).expect("it is locked in");
+            assert_eq!(isolation.level(), IsolationLevel::Full);
+            assert_eq!(isolation.gaps(), Vec::new());
+            assert_eq!(*isolation.report(), report);
+        }
+    }
+
+    /// There is no reduced lock there, so nothing may come of it that a user's permission opens.
+    #[test]
+    fn a_lock_with_a_part_missing_is_none_on_the_other_systems() {
+        let windows = |container, capabilities, restricted, job, mitigations, tried| {
+            Isolation::from_report(&SandboxReport::Windows {
+                container,
+                capabilities,
+                restricted,
+                job,
+                mitigations,
+                tried,
+            })
+        };
+        let (all, tried) = (WindowsFacts::MITIGATIONS, WindowsFacts::TRIED);
+        assert!(windows(true, 0, true, true, all, tried).is_some());
+        for lacking in [
+            windows(false, 0, true, true, all, tried),
+            windows(true, 1, true, true, all, tried),
+            windows(true, 0, false, true, all, tried),
+            windows(true, 0, true, false, all, tried),
+            windows(true, 0, true, true, all & !1, tried),
+            windows(true, 0, true, true, all, 0),
+        ] {
+            assert_eq!(lacking, None);
+        }
+        for tried in [
+            MacosFacts::TRIED_SYSTEM_FILE | MacosFacts::TRIED_PROGRAM,
+            MacosFacts::TRIED_CONNECTION | MacosFacts::TRIED_PROGRAM,
+            MacosFacts::TRIED_SYSTEM_FILE | MacosFacts::TRIED_CONNECTION,
+        ] {
+            let report = SandboxReport::Macos {
+                profile: true,
+                tried,
+            };
+            assert_eq!(Isolation::from_report(&report), None, "{tried:#b}");
+        }
+        assert_eq!(
+            Isolation::from_report(&SandboxReport::Macos {
+                profile: false,
+                tried: u8::MAX
+            }),
+            None
+        );
+    }
+
+    /// Both crates name the bits; a report carries them as they are.
+    #[test]
+    fn the_report_and_the_sandbox_mean_the_same_by_a_bit() {
+        use asya_connect_ipc::report_bits::{macos, windows};
+        assert_eq!(
+            WindowsFacts::MITIGATIONS,
+            windows::MITIGATION_NO_WIN32K
+                | windows::MITIGATION_NO_DYNAMIC_CODE
+                | windows::MITIGATION_NO_CHILD_PROCESS
+                | windows::MITIGATION_SIGNED_LIBRARIES
+                | windows::MITIGATION_NO_EXTENSION_POINTS
+        );
+        assert_eq!(
+            WindowsFacts::TRIED,
+            windows::TRIED_SYSTEM_FILE | windows::TRIED_DYNAMIC_CODE
+        );
+        assert_eq!(MacosFacts::TRIED_SYSTEM_FILE, macos::TRIED_SYSTEM_FILE);
+        assert_eq!(MacosFacts::TRIED_HOME, macos::TRIED_HOME);
+        assert_eq!(MacosFacts::TRIED_CONNECTION, macos::TRIED_CONNECTION);
+        assert_eq!(MacosFacts::TRIED_PROGRAM, macos::TRIED_PROGRAM);
     }
 }

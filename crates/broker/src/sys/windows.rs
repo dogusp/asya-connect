@@ -16,7 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use crate::config::KeepAlive;
 use crate::error::{AttemptFailure, Family};
-use crate::raw::set_option;
+use crate::raw::{not_inherited, set_option};
 
 pub(crate) use crate::raw::interface_index;
 
@@ -50,9 +50,18 @@ pub(crate) fn has_no_ipv6(code: i32) -> bool {
     matches!(code, WSAEAFNOSUPPORT | WSAEADDRNOTAVAIL)
 }
 
-/// Sets how a connection notices a peer that went silent: keep-alive while it is idle, and a limit
-/// for data nobody acknowledges.
+/// Whether the system, or this process, has no room for one more connection.
+pub(crate) fn is_out_of_room(code: i32) -> bool {
+    failure(code, Family::Ipv4) == AttemptFailure::LocalResources
+}
+
+/// Makes sure that no process inherits the socket, and sets how a connection notices a peer that went
+/// silent: keep-alive while it is idle, and a limit for data nobody acknowledges.
+///
+/// Winsock gives a socket that is inherited unless it is asked not to, and what an accepted one is,
+/// is not documented. The runtime asks for its own; here nobody has to rely on that.
 pub(crate) fn configure(stream: &TcpStream, keepalive: &KeepAlive) -> io::Result<()> {
+    not_inherited(stream)?;
     let socket = stream.as_socket();
     set_option(socket, SOL_SOCKET, SO_KEEPALIVE, 1)?;
     // `BrokerConfig::validate` allows at most 32,767 seconds.
@@ -106,7 +115,7 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
-    use crate::raw::option;
+    use crate::raw::{is_inherited, make_inherited, option};
 
     #[test]
     fn error_codes() {
@@ -139,6 +148,30 @@ mod tests {
     fn the_loopback_interface_has_an_index_and_a_missing_one_does_not() {
         assert!(interface_index("loopback_0").unwrap().unwrap() > 0);
         assert_eq!(interface_index("nosuchif0").unwrap(), None);
+    }
+
+    /// One that was made here and one that was accepted, whatever they were before.
+    #[test]
+    fn no_process_inherits_a_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let connected = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        for stream in [connected, accepted] {
+            make_inherited(&stream).unwrap();
+            assert!(is_inherited(&stream).unwrap());
+            configure(&stream, &KeepAlive::default()).unwrap();
+            assert!(!is_inherited(&stream).unwrap());
+        }
+    }
+
+    #[test]
+    fn only_a_lack_of_room_is_one() {
+        for code in [WSAEMFILE, WSAENOBUFS, WSA_NOT_ENOUGH_MEMORY] {
+            assert!(is_out_of_room(code));
+        }
+        for code in [WSAECONNRESET, WSAEINVAL, WSAEACCES] {
+            assert!(!is_out_of_room(code));
+        }
     }
 
     #[test]

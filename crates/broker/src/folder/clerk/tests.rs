@@ -26,6 +26,8 @@ pub(in crate::folder) struct State {
     in_use: usize,
     /// What a folder lists, part by part.
     parts: Vec<Vec<FolderEntry>>,
+    /// Set when a folder goes on for ever instead; called at each part.
+    endless: Option<Box<dyn FnMut() -> Vec<FolderEntry> + Send>>,
     /// Listings that are open.
     listings: usize,
 }
@@ -113,6 +115,9 @@ impl Disk for FakeDisk {
     }
 
     fn more(&self, listing: &mut FakeListing) -> Result<Option<Vec<FolderEntry>>, FolderProblem> {
+        if let Some(next) = &mut self.state().endless {
+            return Ok(Some(next()));
+        }
         Ok(listing.parts.pop_front())
     }
 
@@ -161,7 +166,8 @@ fn entries(numbers: std::ops::Range<usize>) -> Vec<FolderEntry> {
 fn clerk(read_only: bool) -> (Clerk<FakeDisk>, Arc<Mutex<State>>) {
     let disk = FakeDisk::default();
     let state = Arc::clone(&disk.state);
-    (Clerk::new(disk, vec![Grant { read_only }]), state)
+    let over = Arc::new(AtomicBool::new(false));
+    (Clerk::new(disk, vec![Grant { read_only }], over), state)
 }
 
 fn make(name: &str) -> FolderRequest {
@@ -353,4 +359,37 @@ fn every_file_is_let_go_of_at_the_end() {
     let mut let_go = state.lock().unwrap().let_go.clone();
     let_go.sort_unstable();
     assert_eq!(let_go, [0, 1, 2]);
+}
+
+#[test]
+fn a_folder_without_an_end_is_given_up() {
+    for part in [0, 1000] {
+        let (mut clerk, state) = clerk(false);
+        // The names do not matter here.
+        state.lock().unwrap().endless = Some(Box::new(move || entries(0..part)));
+        let skip = FolderOp::List { after: u32::MAX };
+        assert_eq!(
+            result(&mut clerk, &request(&["sub"], skip)),
+            FolderResult::Failed(FolderProblem::Other)
+        );
+        assert_eq!(state.lock().unwrap().listings, 0, "nothing of it is kept");
+    }
+}
+
+#[test]
+fn a_listing_ends_with_its_session() {
+    let (mut clerk, state) = clerk(false);
+    let over = Arc::clone(&clerk.over);
+    let parts = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&parts);
+    state.lock().unwrap().endless = Some(Box::new(move || {
+        *count.lock().unwrap() += 1;
+        over.store(true, Ordering::Release);
+        Vec::new()
+    }));
+    assert_eq!(
+        result(&mut clerk, &request(&["sub"], FolderOp::List { after: 0 })),
+        FolderResult::Failed(FolderProblem::Other)
+    );
+    assert_eq!(*parts.lock().unwrap(), 1);
 }

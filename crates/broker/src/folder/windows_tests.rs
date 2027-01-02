@@ -3,14 +3,21 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::symlink_file;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
 use asya_connect_ipc::{FolderOp, FolderRequest, FolderResult};
 use tempfile::TempDir;
+use windows_sys::Win32::Storage::CloudFilters::{
+    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+    CF_HYDRATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
+    CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
+    CF_SYNC_REGISTRATION, CfConvertToPlaceholder, CfRegisterSyncRoot, CfUnregisterSyncRoot,
+};
 
 use super::*;
 use crate::folder::check::tests::{REFUSED, path, request};
@@ -45,7 +52,11 @@ impl Shared {
             handle: open_root(&self.inside).unwrap(),
             read_only,
         }];
-        Clerk::new(Folders { roots }, vec![Grant { read_only }])
+        Clerk::new(
+            Folders::new(roots),
+            vec![Grant { read_only }],
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 }
 
@@ -235,23 +246,176 @@ fn a_link_inside_the_folder_is_not_followed_either() {
     assert_is_never_followed(&shared, "junction");
 }
 
-/// A cloud's placeholder needs a provider that is registered with Windows, which a test cannot be
-/// without changing the user's system. Its attributes are what the rule looks at, and a file can have
-/// another program's reparse point; `listing` tests the attribute without the reparse point.
+/// Which tags are let in is tested with `listing`; here that the tag is read from a file at all.
 #[test]
 fn a_file_that_stands_for_something_else_is_a_link() {
     let shared = shared();
     let placeholder = shared.inside.join("placeholder");
     fs::write(&placeholder, b"").unwrap();
-    set_unknown_reparse_point(&placeholder);
+    set_reparse_point(&placeholder, &unknown_reparse_point());
     assert_is_never_followed(&shared, "placeholder");
 }
 
-/// Gives a file a reparse point of a tag that is nobody's (not Microsoft's, so with a GUID).
-fn set_unknown_reparse_point(path: &Path) {
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    /// `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 41, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)`.
-    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+/// A folder that is kept in a cloud, as a program like OneDrive registers it with Windows. Nobody
+/// answers for this cloud, so everything in it is on this disk. It is taken back at the end.
+struct Cloud(Vec<u16>);
+
+impl Cloud {
+    fn at(folder: &Path) -> Self {
+        let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+        let name: Vec<u16> = "Made-up cloud\0".encode_utf16().collect();
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: u32::try_from(size_of::<CF_SYNC_REGISTRATION>()).unwrap(),
+            ProviderName: name.as_ptr(),
+            ProviderVersion: name.as_ptr(),
+            ..Default::default()
+        };
+        let policies = CF_SYNC_POLICIES {
+            StructSize: u32::try_from(size_of::<CF_SYNC_POLICIES>()).unwrap(),
+            Hydration: CF_HYDRATION_POLICY {
+                Primary: CF_HYDRATION_POLICY_FULL,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+            },
+            Population: CF_POPULATION_POLICY {
+                // Windows asks nobody what else there is in a folder.
+                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+            },
+            ..Default::default()
+        };
+        // SAFETY: both texts end in a zero and live through the call, as the structures do, whose
+        // sizes are said in them.
+        let result = unsafe {
+            CfRegisterSyncRoot(
+                path.as_ptr(),
+                &raw const registration,
+                &raw const policies,
+                CF_REGISTER_FLAG_NONE,
+            )
+        };
+        assert_eq!(result, 0, "{result:#x}");
+        Self(path)
+    }
+
+    /// Makes what is there a placeholder, with its content still on this disk.
+    fn take(&self, entry: &Path) {
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(entry)
+            .unwrap();
+        let identity = b"made up";
+        // SAFETY: the file is open; the identity is read only, as long as is said; the two null
+        // pointers say that no number of a change is wanted and that the call waits.
+        let result = unsafe {
+            CfConvertToPlaceholder(
+                file.as_raw_handle(),
+                identity.as_ptr().cast(),
+                7,
+                CF_CONVERT_FLAG_MARK_IN_SYNC,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0, "{result:#x}");
+    }
+}
+
+impl Drop for Cloud {
+    fn drop(&mut self) {
+        // SAFETY: the path ends in a zero.
+        unsafe { CfUnregisterSyncRoot(self.0.as_ptr()) };
+    }
+}
+
+#[test]
+fn what_a_cloud_keeps_is_used_as_any_other_file() {
+    let shared = shared();
+    let sub = shared.inside.join("sub");
+    let deep = sub.join("deep");
+    fs::write(&deep, b"in the cloud").unwrap();
+    let cloud = Cloud::at(&shared.inside);
+    cloud.take(&sub);
+    cloud.take(&deep);
+    let mut clerk = shared.clerk(false);
+
+    // It is what the test is about.
+    let parent = open_root(&sub).unwrap();
+    let options = FILE_OPEN_REPARSE_POINT;
+    let (itself, _) = files::open_at(parent.as_handle(), "deep", LOOK, FILE_OPEN, options).unwrap();
+    let facts = files::facts(itself.as_handle()).unwrap().unwrap();
+    assert_ne!(facts.attributes & REPARSE_POINT, 0);
+    assert_ne!(facts.tag, 0);
+    drop((itself, parent));
+
+    let FolderResult::Listed { entries, .. } =
+        ask(&mut clerk, &["sub"], FolderOp::List { after: 0 })
+    else {
+        panic!("a cloud's folder can be listed");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].info.kind, EntryKind::File);
+    assert_eq!(entries[0].info.size, 12);
+    let FolderResult::Looked(info) = ask(&mut clerk, &["sub"], FolderOp::Look) else {
+        panic!("a cloud's folder can be looked at");
+    };
+    assert_eq!(info.kind, EntryKind::Folder);
+
+    let mut content = Vec::new();
+    file(&mut clerk, &["sub", "deep"], opening(false, false, false))
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, b"in the cloud");
+    file(&mut clerk, &["sub", "deep"], opening(true, false, false))
+        .write_all(b"on")
+        .unwrap();
+    assert_eq!(fs::read(&deep).unwrap(), b"on the cloud");
+    assert_eq!(
+        ask(&mut clerk, &["sub", "deep"], rename(&["sub", "new"], false)),
+        FolderResult::Done
+    );
+    assert_eq!(
+        ask(&mut clerk, &["sub", "new"], FolderOp::Remove),
+        FolderResult::Done
+    );
+    assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
+}
+
+/// Only Windows Server has deduplication, and only on volumes it was turned on for, so nobody puts this
+/// content together. The file is shown as one, and opening it fails: never a file of zeros.
+#[test]
+fn a_deduplicated_file_without_its_store_is_shown_and_not_opened() {
+    let shared = shared();
+    let path = shared.inside.join("deduplicated");
+    fs::write(&path, b"").unwrap();
+    set_reparse_point(&path, &made_up_deduplication());
+    let mut clerk = shared.clerk(false);
+    let FolderResult::Looked(info) = ask(&mut clerk, &["deduplicated"], FolderOp::Look) else {
+        panic!("it can be looked at");
+    };
+    assert_eq!(info.kind, EntryKind::File);
+    for write in [false, true] {
+        let what = opening(write, false, false);
+        let result = ask(&mut clerk, &["deduplicated"], what);
+        assert!(matches!(result, FolderResult::Failed(_)), "{result:?}");
+    }
+    assert_eq!(
+        ask(&mut clerk, &["deduplicated"], FolderOp::Remove),
+        FolderResult::Done
+    );
+}
+
+/// `REPARSE_DATA_BUFFER`, as the tag is Microsoft's: tag, length of the data, reserved, data.
+fn made_up_deduplication() -> Vec<u8> {
+    let mut buffer = 0x8000_0013_u32.to_ne_bytes().to_vec();
+    buffer.extend(8_u16.to_ne_bytes());
+    buffer.extend([0; 2]);
+    buffer.extend(b"made up!");
+    buffer
+}
+
+/// A reparse point of a tag that is nobody's (not Microsoft's, so with a GUID).
+fn unknown_reparse_point() -> Vec<u8> {
     const TAG: u32 = 0x0000_1234;
     const DATA: &[u8] = b"made up!";
     // `REPARSE_GUID_DATA_BUFFER`: tag, length of the data, reserved, GUID, data.
@@ -261,11 +425,21 @@ fn set_unknown_reparse_point(path: &Path) {
     buffer.extend([0; 2]);
     buffer.extend([0x5A; 16]);
     buffer.extend(DATA);
+    buffer
+}
+
+fn set_reparse_point(path: &Path, buffer: &[u8]) {
     let file = OpenOptions::new()
         .write(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .unwrap();
+    set_reparse_point_of(&file, buffer);
+}
+
+fn set_reparse_point_of(file: &File, buffer: &[u8]) {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
     let mut returned = 0;
     // SAFETY: the file is open; `buffer` is read only, as long as is said; nothing is written back.
     let result = unsafe {
@@ -305,7 +479,7 @@ fn a_folder_exchanged_for_a_link_between_two_steps_changes_nothing() {
         write: true,
         make: Make::Always,
     };
-    open_file(sub.as_handle(), &entry.name, how).unwrap();
+    open_file(sub.as_handle(), &entry.name, how, |_| true).unwrap();
     assert!(moved.join("new").exists());
     assert!(!shared.outside.join("new").exists());
     // And from the start the link is seen.
@@ -463,37 +637,110 @@ fn a_new_file_is_marked_before_the_worker_has_it() {
 }
 
 #[test]
-fn a_file_that_was_there_is_marked_when_it_was_changed() {
+fn a_file_that_was_there_is_marked_before_the_worker_can_write_it() {
     let shared = shared();
     let mut clerk = shared.clerk(false);
     let path = shared.inside.join("file");
-    // Opened to write, and only read.
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    drop(file(&mut clerk, &["file"], opening(false, false, false)));
+    assert_eq!(mark_of(&path), None, "it was only read");
+    // Nothing is written, and nothing of the file changes but its mark.
     drop(file(&mut clerk, &["file"], opening(true, false, false)));
-    ask(&mut clerk, &[], FolderOp::Look);
-    assert_eq!(mark_of(&path), None);
-    let changed = file(&mut clerk, &["file"], opening(true, true, false));
-    (&changed).write_all(b"longer than before").unwrap();
-    assert_eq!(mark_of(&path), None, "the worker is not done");
-    drop(changed);
-    ask(&mut clerk, &[], FolderOp::Look);
+    assert_eq!(mark_of(&path).as_deref(), Some(MARK));
+    assert_eq!(fs::read(&path).unwrap(), b"inside");
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+}
+
+/// The way around a mark that waited for the file to be closed.
+#[test]
+fn a_file_written_through_a_mapping_after_it_was_closed_is_marked() {
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    };
+    let shared = shared();
+    let mut clerk = shared.clerk(false);
+    let path = shared.inside.join("file");
+    let opened = file(&mut clerk, &["file"], opening(true, false, false));
+    // SAFETY: the file is open; no name and no access list are given.
+    let section = unsafe {
+        CreateFileMappingW(
+            opened.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert!(!section.is_null(), "{}", io::Error::last_os_error());
+    // SAFETY: a new handle that nobody else owns.
+    let section = unsafe { OwnedHandle::from_raw_handle(section) };
+    // SAFETY: the section is open; the whole of it is asked for.
+    let view = unsafe { MapViewOfFile(section.as_raw_handle(), FILE_MAP_WRITE, 0, 0, 0) };
+    assert!(!view.Value.is_null(), "{}", io::Error::last_os_error());
+    drop((opened, section));
+    // It counts as closed, and is let go of.
+    assert!(matches!(
+        ask(&mut clerk, &[], FolderOp::Look),
+        FolderResult::Looked(_)
+    ));
+    assert!(clerk.is_idle());
+    // SAFETY: the view is at least the file's six bytes long and may be written; it is given back
+    // once, and not used after that.
+    unsafe {
+        view.Value.cast::<u8>().write(b'X');
+        assert_ne!(UnmapViewOfFile(view), 0);
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"Xnside");
     assert_eq!(mark_of(&path).as_deref(), Some(MARK));
 }
 
+/// A reparse point of a tag that is nobody's can be set by everybody who may write the file.
 #[test]
-fn a_changed_file_is_marked_at_the_end_under_its_new_name() {
+fn a_file_that_became_a_reparse_point_is_an_ordinary_one_again() {
     let shared = shared();
     let mut clerk = shared.clerk(false);
-    let changed = file(&mut clerk, &["file"], opening(true, false, false));
-    (&changed).write_all(b"changed by a server").unwrap();
+    let worker_s = file(&mut clerk, &["new"], opening(true, true, true));
+    (&worker_s).write_all(b"content").unwrap();
+    set_reparse_point_of(&worker_s, &unknown_reparse_point());
+    // While it is one it is refused, also under the worker's own hands.
+    for what in [opening(false, false, false), opening(true, true, false)] {
+        assert_eq!(
+            ask(&mut clerk, &["new"], what),
+            failed(FolderProblem::NotAllowed)
+        );
+    }
+    drop(worker_s);
+    ask(&mut clerk, &[], FolderOp::Look);
+    let path = shared.inside.join("new");
     assert_eq!(
-        ask(&mut clerk, &["file"], rename(&["sub", "renamed"], false)),
-        FolderResult::Done
+        kind(&facts(File::open(&path).unwrap().as_handle()).unwrap()),
+        EntryKind::File
     );
-    // The worker dies: the system closes what it had.
-    drop(changed);
-    clerk_end(clerk);
-    let path = shared.inside.join("sub").join("renamed");
+    assert_eq!(fs::read(&path).unwrap(), b"content");
     assert_eq!(mark_of(&path).as_deref(), Some(MARK));
+}
+
+/// Its pieces can be those of files outside. If the system lets a worker set the tag at all, nothing is
+/// read through it, now or later in the session.
+#[test]
+fn nothing_is_read_through_a_deduplication_a_worker_made_up() {
+    let shared = shared();
+    let mut clerk = shared.clerk(false);
+    let worker_s = file(&mut clerk, &["new"], opening(true, true, true));
+    set_reparse_point_of(&worker_s, &made_up_deduplication());
+    let reading = opening(false, false, false);
+    assert_eq!(
+        ask(&mut clerk, &["new"], reading.clone()),
+        failed(FolderProblem::NotAllowed)
+    );
+    drop(worker_s);
+    assert_eq!(
+        ask(&mut clerk, &["new"], reading.clone()),
+        failed(FolderProblem::NotAllowed)
+    );
+    // Every other file is as before.
+    file(&mut clerk, &["file"], reading);
 }
 
 /// Ends a session as its thread does.
@@ -501,7 +748,7 @@ fn clerk_end(clerk: Clerk<Folders>) {
     let (questions, asked) = mpsc::channel::<FolderRequest>();
     let (reply, _replies) = unbounded_channel();
     drop(questions);
-    serve(clerk, &asked, &reply, &AtomicBool::new(false));
+    serve(clerk, &asked, &reply);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Windows: socket options, interface names, `GetAddrInfoExW`, and the pipes of a relay.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, BorrowedSocket, FromRawHandle, IntoRawHandle, OwnedHandle,
 };
@@ -12,7 +12,7 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
     ERROR_NOT_FOUND, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToIndex, ConvertInterfaceNameToLuidW,
@@ -125,6 +125,31 @@ pub(crate) fn option(socket: BorrowedSocket<'_>, level: i32, name: i32) -> io::R
     } else {
         Err(failed())
     }
+}
+
+/// Makes sure that no process started from here gets the socket.
+pub(crate) fn not_inherited(stream: &TcpStream) -> io::Result<()> {
+    let socket = stream.as_raw_socket() as usize as HANDLE;
+    // SAFETY: an open socket, which is a handle of this process.
+    check(unsafe { SetHandleInformation(socket, HANDLE_FLAG_INHERIT, 0) })
+}
+
+/// The opposite, which no code of ours does.
+#[cfg(test)]
+pub(crate) fn make_inherited(stream: &TcpStream) -> io::Result<()> {
+    let socket = stream.as_raw_socket() as usize as HANDLE;
+    // SAFETY: as above.
+    check(unsafe { SetHandleInformation(socket, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })
+}
+
+/// Whether a process that is started and inherits gets the socket.
+#[cfg(test)]
+pub(crate) fn is_inherited(stream: &TcpStream) -> io::Result<bool> {
+    let socket = stream.as_raw_socket() as usize as HANDLE;
+    let mut flags = 0;
+    // SAFETY: as above, and a place for the answer.
+    check(unsafe { windows_sys::Win32::Foundation::GetHandleInformation(socket, &raw mut flags) })?;
+    Ok(flags & HANDLE_FLAG_INHERIT != 0)
 }
 
 /// The index of the interface Windows calls `name` (`ethernet_32769`), `None` if there is none.
@@ -247,13 +272,13 @@ fn socket_addr(info: &ADDRINFOEXW) -> Option<SocketAddr> {
 /// One lookup under way: everything the system reads and writes until `done` is set. In a box that
 /// is reached by its pointer alone meanwhile.
 struct Question {
-    name: Vec<u16>,
+    _name: Vec<u16>,
     hints: ADDRINFOEXW,
     overlapped: OVERLAPPED,
     found: *mut ADDRINFOEXW,
     /// What `GetAddrInfoExCancel` wants.
     query: HANDLE,
-    done: OwnedHandle,
+    _done: OwnedHandle,
 }
 
 /// Asks the system for the addresses of `name` in one family. Blocks until the answer is there or
@@ -261,8 +286,11 @@ struct Question {
 pub(crate) fn getaddrinfo(name: &str, family: Family, stop: &Stop) -> Result<Names, i32> {
     start_winsock()?;
     let done = event().map_err(|error| error.raw_os_error().unwrap_or(0))?;
+    // Taken before these move into the box, which moves neither the text nor the event itself.
+    let name = wide(name);
+    let (name_start, ended) = (name.as_ptr(), done.as_raw_handle());
     let question = Box::into_raw(Box::new(Question {
-        name: wide(name),
+        _name: name,
         hints: ADDRINFOEXW {
             ai_family: i32::from(match family {
                 Family::Ipv4 => AF_INET,
@@ -273,19 +301,19 @@ pub(crate) fn getaddrinfo(name: &str, family: Family, stop: &Stop) -> Result<Nam
             ..ADDRINFOEXW::default()
         },
         overlapped: OVERLAPPED {
-            hEvent: done.as_raw_handle(),
+            hEvent: ended,
             ..OVERLAPPED::default()
         },
         found: null_mut(),
         query: null_mut(),
-        done,
+        _done: done,
     }));
     // SAFETY: every pointer leads into the box, which lives until the system is done with it: it
     // is freed only once the operation ended, and left alone for good if that cannot be told.
     // Between the start and the end nothing here makes a reference to what the system writes.
     unsafe {
         let started = GetAddrInfoExW(
-            (*question).name.as_ptr(),
+            name_start,
             null(),
             NS_ALL,
             null(),
@@ -297,12 +325,11 @@ pub(crate) fn getaddrinfo(name: &str, family: Family, stop: &Stop) -> Result<Nam
             &raw mut (*question).query,
         );
         let code = if started == WSA_IO_PENDING {
-            let done = (*question).done.as_raw_handle();
-            let events = [done, stop.0.as_raw_handle()];
+            let events = [ended, stop.0.as_raw_handle()];
             if WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) != WAIT_OBJECT_0 {
                 // An error says that it ended just now, which the wait below sees.
                 let _ = GetAddrInfoExCancel(&raw const (*question).query);
-                if WaitForSingleObject(done, INFINITE) != WAIT_OBJECT_0 {
+                if WaitForSingleObject(ended, INFINITE) != WAIT_OBJECT_0 {
                     return Err(failed().raw_os_error().unwrap_or(0));
                 }
             }

@@ -1,7 +1,6 @@
 use std::io::Write as _;
 use std::net::{TcpListener as StdListener, TcpStream as StdStream};
 
-use asya_connect_ipc::vault::MAX_BROWSER_STREAMS;
 use tokio::io::AsyncReadExt as _;
 
 use super::*;
@@ -20,11 +19,15 @@ fn has_ipv6_loopback() -> bool {
 }
 
 fn open(host: LoopbackHost, port: u16) -> Result<LoopbackListeners, ListenError> {
-    listen_loopback(host, port, MAX_BROWSER_STREAMS)
+    let limits = Limits {
+        at_once: 16,
+        in_all: Some(256),
+    };
+    listen_loopback(host, port, limits)
 }
 
 /// The next connection, or a failed test if none comes.
-async fn next(listeners: &mut LoopbackListeners) -> Option<BrokeredSocket> {
+async fn next(listeners: &mut LoopbackListeners) -> Option<Accepted> {
     tokio::time::timeout(Duration::from_secs(10), listeners.accept())
         .await
         .unwrap()
@@ -43,7 +46,7 @@ async fn localhost_listens_on_both_loopback_addresses_and_gives_what_connects() 
     for address in expected {
         let mut browser = StdStream::connect(address).unwrap();
         browser.write_all(b"GET /").unwrap();
-        let socket = next(&mut listeners).await.unwrap();
+        let Accepted { socket, .. } = next(&mut listeners).await.unwrap();
         assert_eq!(socket.peer(), browser.local_addr().unwrap());
         drop(browser);
         // What a worker gets of it reads what the browser wrote, and its end.
@@ -59,9 +62,13 @@ async fn localhost_listens_on_both_loopback_addresses_and_gives_what_connects() 
 }
 
 #[tokio::test]
-async fn no_more_connections_are_accepted_than_allowed_and_the_port_stays_taken() {
+async fn no_more_connections_are_accepted_in_all_than_allowed_and_the_port_stays_taken() {
     let port = free_port();
-    let mut listeners = listen_loopback(LoopbackHost::Ipv4, port, 2).unwrap();
+    let limits = Limits {
+        at_once: 16,
+        in_all: Some(2),
+    };
+    let mut listeners = listen_loopback(LoopbackHost::Ipv4, port, limits).unwrap();
     let address = (Ipv4Addr::LOCALHOST, port);
     let _browsers = [
         StdStream::connect(address).unwrap(),
@@ -78,6 +85,73 @@ async fn no_more_connections_are_accepted_than_allowed_and_the_port_stays_taken(
     ));
 }
 
+/// Those that live count, not those that were: a page that connects again and again does not keep the
+/// browser's own return out, and what lasts never stops for good.
+#[tokio::test]
+async fn a_connection_that_ended_makes_room_for_the_next() {
+    let port = free_port();
+    let limits = Limits {
+        at_once: 2,
+        in_all: None,
+    };
+    let mut listeners = listen_loopback(LoopbackHost::Ipv4, port, limits).unwrap();
+    let connect = || StdStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let _hostile = [connect(), connect()];
+    let first = next(&mut listeners).await.unwrap();
+    let mut living = next(&mut listeners).await.unwrap();
+    // The browser's return waits in the system's queue while both live.
+    let browser = connect();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listeners.accept())
+            .await
+            .is_err()
+    );
+    // The socket alone is not the end: somebody else has it by then.
+    let Accepted { socket, place } = first;
+    drop(socket);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listeners.accept())
+            .await
+            .is_err()
+    );
+    drop(place);
+    let accepted = next(&mut listeners).await.unwrap();
+    assert_eq!(accepted.socket.peer(), browser.local_addr().unwrap());
+    // One after the other there are more than would fit at once.
+    drop(accepted);
+    for _ in 0..5 {
+        let another = connect();
+        living = next(&mut listeners).await.unwrap();
+        assert_eq!(living.socket.peer(), another.local_addr().unwrap());
+    }
+    drop(living);
+}
+
+/// A queue that is full on one address does not hold up the other.
+#[tokio::test]
+#[allow(clippy::print_stderr, reason = "a test that cannot run says so")]
+async fn the_listeners_take_turns() {
+    if !has_ipv6_loopback() {
+        eprintln!("not tested: this computer has no IPv6 loopback");
+        return;
+    }
+    let port = free_port();
+    let mut listeners = open(LoopbackHost::Localhost, port).unwrap();
+    let flood: Vec<_> = (0..4)
+        .map(|_| StdStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
+        .collect();
+    let browser = StdStream::connect((Ipv6Addr::LOCALHOST, port)).unwrap();
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        peers.push(next(&mut listeners).await.unwrap().socket.peer());
+    }
+    assert!(
+        peers.contains(&browser.local_addr().unwrap()),
+        "{peers:?} {}",
+        flood.len()
+    );
+}
+
 /// Giving up the wait loses nothing: whoever connects meanwhile is there at the next one.
 #[tokio::test]
 async fn a_wait_that_is_given_up_loses_no_connection() {
@@ -89,8 +163,8 @@ async fn a_wait_that_is_given_up_loses_no_connection() {
             .is_err()
     );
     let browser = StdStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    let socket = next(&mut listeners).await.unwrap();
-    assert_eq!(socket.peer(), browser.local_addr().unwrap());
+    let accepted = next(&mut listeners).await.unwrap();
+    assert_eq!(accepted.socket.peer(), browser.local_addr().unwrap());
 }
 
 #[tokio::test]

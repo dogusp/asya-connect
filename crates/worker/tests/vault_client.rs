@@ -21,8 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_broker::{AttemptFailure, Broker, BrokerConfig, ConnectError, ListenError};
 use asya_connect_core::{
-    AccountEvent, KeptToken, KeptTokens, OpenLinkFailed, Prompting, RenewalPace, Resumed,
-    ServerTrust, TokenOrigin, TokenStore, TokenStoreError, UrlOpener, VAULT_REFUSED_RETRY,
+    AccountEvent, KeptToken, KeptTokens, OpenLinkFailed, ProcessError, Prompting, RenewalPace,
+    Resumed, ServerTrust, TokenOrigin, TokenStore, TokenStoreError, UrlOpener, VAULT_REFUSED_RETRY,
     VAULT_RENEWAL_RETRY, VaultAccount, VaultAccountError, VaultClient, VaultClientConfig,
     VaultClientError, VaultServer, VaultTimeouts, WorkerExit,
 };
@@ -36,9 +36,9 @@ use asya_connect_ipc::vault::{
     CertificateInfo, KvField, PasswordMethod, ServerProblem, TlsProblem, VaultAnswer, VaultFailure,
     VersionInfo,
 };
-use asya_connect_ipc::{BoundedString, BoundedVec, WipedText};
-use asya_connect_platform::portal::WebLink;
-use asya_connect_platform::secret_service::SecretServiceError;
+use asya_connect_ipc::{BoundedString, BoundedVec, FatalKind, WipedText};
+use asya_connect_platform::secrets::SecretStoreError;
+use asya_connect_platform::values::WebLink;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use http_body_util::{BodyExt, Full};
@@ -162,7 +162,7 @@ fn timeouts() -> VaultTimeouts {
 
 fn client_for(program: &Path, timeouts: VaultTimeouts) -> VaultClient {
     let manager = common::manager(common::fast_timeouts());
-    let broker = Broker::new(BrokerConfig::default(), manager.resolver_helper())
+    let broker = Broker::new(BrokerConfig::default(), manager.resolver())
         .expect("a valid broker configuration");
     let program =
         asya_connect_sandbox::WorkerProgram::open(program).expect("the worker program opens");
@@ -182,11 +182,11 @@ fn client() -> VaultClient {
     client_for(&common::worker_program(), timeouts())
 }
 
-/// A client whose helper misbehaves as `behaviour` (with an `answer` file next to it, if given).
+/// A client whose helper misbehaves as `behaviour` (and answers with `answer`, if given).
 fn misbehaving(behaviour: &str, answer: Option<&[u8]>) -> (tempfile::TempDir, VaultClient) {
     let (folder, program) = common::test_worker(behaviour);
     if let Some(answer) = answer {
-        std::fs::write(folder.path().join("answer"), answer).unwrap();
+        common::give(&folder, answer);
     }
     let client = client_for(&program, timeouts());
     (folder, client)
@@ -903,7 +903,7 @@ impl Keyring {
     fn call(&self, name: &'static str, prompting: Prompting) -> Result<(), TokenStoreError> {
         self.calls.lock().unwrap().push((name, prompting));
         if prompting == Prompting::Never && self.silent.load(Ordering::SeqCst) {
-            return Err(SecretServiceError::TimedOut.into());
+            return Err(SecretStoreError::TimedOut.into());
         }
         if !self.locked.load(Ordering::SeqCst) {
             return Ok(());
@@ -914,8 +914,8 @@ impl Keyring {
     /// What a locked keyring answers.
     fn refusal(prompting: Prompting) -> TokenStoreError {
         match prompting {
-            Prompting::Never => SecretServiceError::Locked,
-            Prompting::Allowed => SecretServiceError::Dismissed,
+            Prompting::Never => SecretStoreError::Locked,
+            Prompting::Allowed => SecretStoreError::Dismissed,
         }
         .into()
     }
@@ -1003,7 +1003,7 @@ impl TokenStore for MemoryStore {
             Keyring::set(&self.1.store_hangs, true);
             std::future::pending::<()>().await;
         }
-        Err(SecretServiceError::TimedOut.into())
+        Err(SecretStoreError::TimedOut.into())
     }
     async fn unlock(&self) -> Result<(), TokenStoreError> {
         self.1.call("unlock", Prompting::Allowed)
@@ -1017,14 +1017,14 @@ impl TokenStore for MemoryStore {
     ) -> Result<(), TokenStoreError> {
         self.1.call("delete", prompting)?;
         if self.1.stuck.load(Ordering::SeqCst) {
-            return Err(SecretServiceError::InvalidAnswer.into());
+            return Err(SecretStoreError::InvalidAnswer.into());
         }
         self.0.lock().unwrap().retain(|item| match read(item) {
             Ok(kept) => !tokens.iter().any(|token| token.is_same(&kept.token)),
             Err(_) => !unreadable,
         });
         if self.1.elsewhere.load(Ordering::SeqCst) > 0 {
-            return Err(SecretServiceError::Locked.into());
+            return Err(SecretStoreError::Locked.into());
         }
         Ok(())
     }
@@ -1441,9 +1441,7 @@ async fn a_locked_keyring_is_not_opened_for_a_renewal() {
     assert!(matches!(
         next_event(&mut events).await,
         AccountEvent::RenewalFailed {
-            error: VaultAccountError::Store(TokenStoreError::SecretService(
-                SecretServiceError::Locked
-            )),
+            error: VaultAccountError::Store(TokenStoreError::Store(SecretStoreError::Locked)),
         }
     ));
     assert!(account.lease().is_some());
@@ -1498,9 +1496,7 @@ async fn a_sign_in_that_cannot_be_kept_leaves_the_old_one_as_it_was() {
     assert!(
         matches!(
             error,
-            VaultAccountError::Store(TokenStoreError::SecretService(
-                SecretServiceError::Dismissed
-            ))
+            VaultAccountError::Store(TokenStoreError::Store(SecretStoreError::Dismissed))
         ),
         "{error:?}"
     );
@@ -1909,8 +1905,8 @@ async fn a_sign_ins_token_that_cannot_be_kept_is_revoked() {
     store.1.calls.lock().unwrap().clear();
     assert!(matches!(
         sign_in_alice(&account).await,
-        Err(VaultAccountError::Store(TokenStoreError::SecretService(
-            SecretServiceError::Dismissed
+        Err(VaultAccountError::Store(TokenStoreError::Store(
+            SecretStoreError::Dismissed
         )))
     ));
     assert_eq!(
@@ -1956,8 +1952,8 @@ async fn a_store_without_an_answer_is_read_back() {
         } else {
             assert!(matches!(
                 signed_in,
-                Err(VaultAccountError::Store(TokenStoreError::SecretService(
-                    SecretServiceError::TimedOut
+                Err(VaultAccountError::Store(TokenStoreError::Store(
+                    SecretStoreError::TimedOut
                 )))
             ));
             // The old sign-in goes on, on its own lease.
@@ -2276,8 +2272,8 @@ async fn a_token_used_in_the_background_opens_no_prompt() {
     assert!(
         matches!(
             used,
-            Err(VaultAccountError::Store(TokenStoreError::SecretService(
-                SecretServiceError::Locked
+            Err(VaultAccountError::Store(TokenStoreError::Store(
+                SecretStoreError::Locked
             )))
         ),
         "{used:?}"
@@ -2305,34 +2301,91 @@ async fn a_sign_out_that_cannot_reach_the_server_still_forgets_the_token() {
 // ---------------------------------------------------------------------------------------------
 // Confinement
 
-#[tokio::test]
-async fn a_helper_that_claims_confinement_without_it_is_caught() {
-    let fake = idle_vault().await;
-    let (_folder, client) = misbehaving("vault-claims-full", None);
-    let error = client
-        .lookup_self(&http_server(&fake), &token("hvs.x"))
+/// What a request to a helper that misbehaves as `behaviour` ends with.
+async fn ends_with(behaviour: &str, fake: &FakeVault) -> VaultClientError {
+    let (_folder, client) = misbehaving(behaviour, None);
+    client
+        .lookup_self(&http_server(fake), &token("hvs.x"))
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, VaultClientError::NotConfined { .. }),
-        "{error:?}"
-    );
+        .unwrap_err()
 }
 
 #[tokio::test]
-async fn a_forbidden_system_call_kills_the_helper() {
+async fn a_helper_that_claims_confinement_without_it_is_caught() {
     let fake = idle_vault().await;
-    let (_folder, client) = misbehaving("vault-forbidden-syscall", None);
+    let error = ends_with("vault-claims-full", &fake).await;
+    assert!(
+        matches!(
+            error,
+            VaultClientError::Process(ProcessError::NotConfined(_))
+        ),
+        "{error:?}"
+    );
+    // It was looked at before it could get anything.
+    assert_eq!(fake.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_helper_that_cannot_be_locked_in_gives_up() {
+    let fake = idle_vault().await;
+    let error = ends_with("vault-cannot-lock", &fake).await;
+    let VaultClientError::HelperFailed { report, exit } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(report.kind, FatalKind::SandboxSetup);
+    assert_eq!(*exit, WorkerExit::Failed { status: 70 });
+    assert_eq!(fake.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_helper_that_crashes_at_any_step_ends_the_request() {
+    let fake = idle_vault().await;
+    for behaviour in [
+        "vault-abort-before-lock",
+        "vault-abort-after-ready",
+        "vault-abort-with-request",
+    ] {
+        match ends_with(behaviour, &fake).await {
+            VaultClientError::HelperEnded { exit } => assert_eq!(
+                exit,
+                WorkerExit::Crashed {
+                    code: common::ABORTED
+                },
+                "{behaviour}"
+            ),
+            // Just after its report it may be gone before it was looked at.
+            VaultClientError::Process(ProcessError::NotConfined(_))
+                if behaviour == "vault-abort-after-ready" => {}
+            other => panic!("{behaviour}: {other:?}"),
+        }
+    }
+}
+
+/// On Linux its sandbox ends it for trying; elsewhere it is refused. Nobody came either way.
+#[tokio::test]
+async fn a_helper_cannot_connect_anywhere_by_itself() {
+    let fake = idle_vault().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (_folder, client) = misbehaving("vault-connects", Some(address.as_bytes()));
     let error = client
         .lookup_self(&http_server(&fake), &token("hvs.x"))
         .await
         .unwrap_err();
+    let expected = if cfg!(target_os = "linux") {
+        WorkerExit::StoppedBySandbox
+    } else {
+        WorkerExit::Failed { status: 42 }
+    };
     match error {
-        VaultClientError::HelperEnded { exit } => {
-            assert_eq!(exit, WorkerExit::StoppedBySandbox);
-        }
+        VaultClientError::HelperEnded { exit } => assert_eq!(exit, expected),
         other => panic!("{other:?}"),
     }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
@@ -2344,7 +2397,7 @@ async fn the_confined_helper_can_open_no_file() {
         .await
         .unwrap_err();
     match error {
-        // 42: every open, and a creation, was refused with EACCES (43: one opened, 44: another
+        // 42: every open, and a creation, was refused by the lock (43: one opened, 44: another
         // error).
         VaultClientError::HelperEnded { exit } => {
             assert_eq!(exit, WorkerExit::Failed { status: 42 });
@@ -2396,21 +2449,22 @@ async fn a_helper_that_never_answers_is_killed_at_the_deadline() {
 #[tokio::test]
 async fn answers_in_the_wrong_form_are_refused() {
     let fake = idle_vault().await;
-    let (_unsealed_folder, unsealed) = misbehaving("vault-unsealed-answer", None);
+    let (_unwritten_folder, unwritten) = misbehaving("vault-unwritten-answer", None);
     let what = protocol_break(
-        unsealed
+        unwritten
             .revoke_self(&http_server(&fake), &token("hvs.x"))
             .await,
     );
     assert!(what.contains("the answer"), "{what}");
 
+    // Longer than the room for it: no length the protocol has.
     let (_oversized_folder, oversized) = misbehaving("vault-oversized-answer", None);
     let what = protocol_break(
         oversized
             .revoke_self(&http_server(&fake), &token("hvs.x"))
             .await,
     );
-    assert!(what.contains("the answer"), "{what}");
+    assert!(!what.is_empty());
 
     let (_garbage_folder, garbage) = misbehaving("vault-answer-file", Some(&[0xff; 64]));
     let what = protocol_break(
@@ -2592,7 +2646,7 @@ async fn a_helper_cannot_make_the_main_process_open_a_page_or_connect() {
     assert!(what.contains("OpenUrl"), "{what}");
 
     // During a sign-in: a page that is not the sign-in's, and a connection before the page.
-    for behaviour in ["vault-open-url-foreign", "vault-need-socket-early"] {
+    for behaviour in ["vault-open-url-foreign", "vault-need-stream-early"] {
         let (_folder, client) = misbehaving(behaviour, None);
         let browser = Browser {
             opened: Arc::default(),

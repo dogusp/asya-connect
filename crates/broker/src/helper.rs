@@ -81,6 +81,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::broker::SessionId;
 use crate::error::{Family, ResolveFailure};
 use crate::resolve::{
     LookupError, MAX_ADDRESSES_PER_FAMILY, MAX_CONCURRENT_LOOKUPS, Resolve, getaddrinfo,
@@ -300,6 +301,12 @@ impl SystemResolver {
             helper: Arc::new(helper),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
         }
+    }
+
+    /// The same, for the names of one session. Here there is nothing to count for it: a lookup that is
+    /// given up ends at once, with its helper.
+    pub(crate) fn for_session(&self, _: SessionId) -> Self {
+        self.clone()
     }
 }
 

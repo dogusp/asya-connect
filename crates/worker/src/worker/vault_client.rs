@@ -2,56 +2,62 @@
 //! server, made with `asya-connect-hashivault` inside a confined process, so that what the server
 //! sends (HTTP, TLS, JSON, a signed certificate) is parsed outside the main process.
 //!
-//! Its life:
+//! Its life, the same on every system:
 //!
-//! 1. the handshake of `asya_connect_ipc::vault` on [`CHANNEL_FD`];
-//! 2. the system's CA store is read ([`Trust::system`]), the only files it ever reads, and kept
-//!    whether or not the request will want it; a failure is kept too and reported only to a
-//!    request that needs that store;
-//! 3. confinement: seccomp (no `socket`, `connect`, `bind`, `listen`; `accept4` for an OIDC
-//!    sign-in's listeners the broker opened), Landlock with no folder at all, the namespace
-//!    walls (it needs no file and no network of its own: every socket comes from the broker,
-//!    and a socket keeps working across namespaces), non-dumpable, no core dumps; reduced
-//!    isolation only when the user allowed it for sessions;
-//! 4. `Ready` with the facts of the confinement, then a current-thread runtime;
-//! 5. the one request with its descriptors, each checked on arrival (`asya_connect_ipc`'s
-//!    [`ConnectedSocket`], [`ListeningSocket`], [`SecretFd`]); the token or password is read
-//!    from its `memfd` into wiped memory once, and wiped from the `memfd`;
-//! 6. the answer in a sealed `memfd` (`Done`), or `Failed` with the library's error kinds, then
-//!    it exits. A channel that closes ends it at once, whatever it was doing.
+//! 1. the handshake of `asya_connect_ipc::vault`;
+//! 2. the system's CA store is read where it is a file ([`Trust::system`], Linux), the only files it
+//!    ever reads, and kept whether or not the request will want it; a failure is kept too and reported
+//!    only to a request that needs that store. Elsewhere the main process sends it;
+//! 3. the lock of [`LockRole::VaultClient`]: no file, no connection of its own, as every connection comes
+//!    from the main process; with a wall missing only when the user allowed it for sessions (Linux);
+//! 4. `Ready` with the facts of the lock, then a current-thread runtime;
+//! 5. the one request with the memory of its secrets, each checked on arrival
+//!    (`VaultRequest::receive_secrets`); the token or password is read into wiped memory once, and wiped
+//!    where it came from. Then the connection to the server, as a message of its own;
+//! 6. the answer in the room that came with the request (`Done`), or `Failed` with the library's error
+//!    kinds, then it exits. A channel that closes ends it at once, whatever it was doing.
 //!
-//! An OIDC sign-in asks the main process to open the provider's page (`OpenUrl`), waits for the
-//! browser on the broker's listeners, then asks for a second connection (`NeedSocket`) to
-//! complete on, since the browser may take minutes and the first connection may have closed.
+//! An OIDC sign-in asks the main process to open the provider's page (`OpenUrl`), and answers the
+//! browser on the connections the main process accepted and sends. Then it asks for a second connection
+//! to the server (`NeedStream`) to complete on, since the browser may take minutes and the first one may
+//! have closed.
+//!
+//! # Connections
+//!
+//! [`Link`] keeps the books the protocol asks for: `Took` for every connection as soon as it is here,
+//! also in the middle of a request, and `StreamDone` for each of the browser's once it is closed,
+//! whoever closed it.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use asya_connect_hashivault::oidc::{CallbackHost, OidcPending, RedirectUri};
 use asya_connect_hashivault::{
-    AddressError, Client, ClientConfig, Error as VaultError, Extensions, KvEntry, MountPath, Name,
-    Namespace, OidcError, SecretPath, SecretText, SecretValue, ServerErrorKind, ServerText,
-    SignRequest, Stage, Timeouts, TlsError, TokenLease, TokenType, Trust, VaultAddress, VaultToken,
+    AddressError, BrowserConnection, Client, ClientConfig, Error as VaultError, Extensions,
+    KvEntry, MountPath, Name, Namespace, OidcError, SecretPath, SecretText, SecretValue,
+    ServerErrorKind, ServerText, SignRequest, Stage, Timeouts, TlsError, TokenLease, TokenType,
+    Trust, VaultAddress, VaultToken,
 };
 use asya_connect_hostkeys::PublicKey;
 use asya_connect_ipc::vault::{
     AddressProblem, CallbackHostKind, CertificateInfo, CertificateProblem, ConnectionProblem,
-    FromVaultClient, KvField, KvListEntry, KvMetadataInfo, Lease, MAX_CA_FILE_BYTES,
-    MAX_CREDENTIAL_BYTES, MAX_SERVER_MESSAGES, Metadata, OidcProblem, OidcSignIn, Operation,
-    PROTOCOL_VERSION, PasswordMethod, ServerMessages, ServerProblem, SignExtensions, SshSign,
-    TimeoutStage, TlsProblem, ToVaultClient, TokenKind, TrustSource, VaultAnswer, VaultFailure,
-    VaultRequest, VersionInfo,
+    FromVaultClient, KvField, KvListEntry, KvMetadataInfo, Lease, MAX_ANSWER_BYTES,
+    MAX_BROWSER_STREAMS_TOTAL, MAX_SERVER_MESSAGES, Metadata, OidcProblem, OidcSignIn, Operation,
+    PROTOCOL_VERSION, PasswordMethod, SecretLen, ServerMessages, ServerProblem, SignExtensions,
+    SshSign, StreamPurpose, TimeoutStage, TlsProblem, ToVaultClient, TokenKind, VaultAnswer,
+    VaultFailure, VaultRequest, VersionInfo,
 };
 use asya_connect_ipc::{
-    AsyncHelperEndpoint, BoundedString, BoundedVec, Channel, ConnectedSocket, FatalKind,
-    FatalReport, HelperEndpoint, HelperMessage as _, ListeningSocket, SecretFd, WipedText,
+    AnswerRoom, AsyncHelperEndpoint, BoundedString, BoundedVec, Channel, FatalKind, FatalReport,
+    HelperEndpoint, HelperMessage as _, OwnedRaw, ReceivedSecret, ServerStream, SocketId,
+    StreamEnd, StreamHandles, WipedText,
 };
-use asya_connect_sandbox::{Policy, SyscallGroup};
-use asya_connect_worker::{CHANNEL_FD, Invocation, exit_code};
+use asya_connect_sandbox::LockRole;
+use asya_connect_worker::{Invocation, exit_code};
+use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use super::{Hooks, panic, report};
+use super::{Hooks, lock_in, panic, report, runtime};
 
 /// The helper's end of its channel.
 pub(crate) type Endpoint = HelperEndpoint<ToVaultClient, FromVaultClient>;
@@ -59,52 +65,36 @@ pub(crate) type Endpoint = HelperEndpoint<ToVaultClient, FromVaultClient>;
 type AsyncEndpoint = AsyncHelperEndpoint<ToVaultClient, FromVaultClient>;
 
 /// The helper's life; returns the exit status.
-pub(crate) fn run(hooks: &impl Hooks, invocation: Invocation, channel: Channel) -> u8 {
+pub(crate) fn run(hooks: &impl Hooks, invocation: &Invocation, channel: Channel) -> u8 {
     let endpoint = match Endpoint::handshake(channel, PROTOCOL_VERSION) {
         Ok(endpoint) => endpoint,
         Err(asya_connect_ipc::Error::Closed) => return exit_code::SUCCESS,
         Err(_) => return exit_code::FATAL,
     };
-    panic::fatal_variant(panic::VAULT_CLIENT_FATAL);
-    panic::report_to(CHANNEL_FD);
     hooks.vault_after_handshake(&endpoint);
 
-    // The only files it reads, before confinement; whether it worked is decided per request.
+    // The only files it reads, before the lock; whether it worked is decided per request.
     let system_trust = Trust::system();
 
-    let confined = {
-        // SAFETY: descriptor CHANNEL_FD is the channel `endpoint` owns (`channel::take` took
-        // that number and `Channel::from_fd` keeps it); the endpoint outlives this borrow and
-        // `policy`, both dropped at the end of this block.
-        let channel_fd = unsafe { BorrowedFd::borrow_raw(CHANNEL_FD) };
-        let mut policy = Policy::new()
-            .keep_fd(channel_fd)
-            .allow_syscalls(SyscallGroup::AcceptConnections);
-        if invocation.allow_reduced_isolation {
-            policy = policy.allow_reduced_isolation();
-        }
-        asya_connect_sandbox::confine(&policy)
-    };
-    let report = match confined {
+    let role = hooks.lock_role(LockRole::VaultClient);
+    let sandbox = match lock_in(role, invocation, endpoint.raw_handle(), &[]) {
         Ok(report) => report,
         Err(error) => return fatal(&endpoint, FatalKind::SandboxSetup, &error),
     };
-    if let Err(error) = endpoint.send(&FromVaultClient::Ready {
-        sandbox: report::to_ipc(&report),
-    }) {
-        panic::stop_reporting();
+    // Only now: the lock leaves nothing open but the channel itself.
+    match endpoint.last_words() {
+        Ok(words) => panic::report_with(words, panic::VAULT_CLIENT_FATAL),
+        Err(error) => return fatal(&endpoint, FatalKind::Internal, &error),
+    }
+    if let Err(error) = endpoint.send(&FromVaultClient::Ready { sandbox }) {
         return super::session::exit_after_send_error(&error);
     }
     hooks.vault_after_ready(&endpoint);
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => return fatal(&endpoint, FatalKind::Internal, &error),
-    };
-    runtime.block_on(serve(endpoint, system_trust))
+    match runtime() {
+        Ok(runtime) => runtime.block_on(serve(endpoint, system_trust)),
+        Err(error) => fatal(&endpoint, FatalKind::Internal, &error),
+    }
 }
 
 /// Reports a fatal error on the blocking endpoint and returns the fatal exit status.
@@ -115,7 +105,6 @@ fn fatal(endpoint: &Endpoint, kind: FatalKind, error: &dyn std::error::Error) ->
             detail: report::detail(error),
         },
     });
-    panic::stop_reporting();
     exit_code::FATAL
 }
 
@@ -137,158 +126,320 @@ impl From<VaultFailure> for Stop {
     }
 }
 
-impl From<VaultError> for Stop {
-    fn from(error: VaultError) -> Self {
-        Self::Failed(failure(&error))
+/// What a failed send on the channel means.
+fn of_channel(error: asya_connect_ipc::Error) -> Stop {
+    match error {
+        asya_connect_ipc::Error::Closed => Stop::Closed,
+        _ => Stop::Channel,
     }
 }
 
 /// Serves the one request.
 async fn serve(endpoint: Endpoint, system_trust: Result<Trust, TlsError>) -> u8 {
-    // `into_async` closes the channel if it fails, so the panic hook lets go of it first.
-    panic::stop_reporting();
     let Ok(endpoint) = endpoint.into_async() else {
         return exit_code::FATAL;
     };
-    panic::report_to(CHANNEL_FD);
-    let outcome = match endpoint.recv_with_fds().await {
-        Ok((ToVaultClient::Request(request), fds)) => {
-            handle(&endpoint, &request, fds, system_trust).await
+    let mut link = Link::new(endpoint);
+    let outcome = match link.endpoint.recv_with_handles().await {
+        Ok((ToVaultClient::Request(request), handles)) => {
+            handle(&mut link, &request, handles, system_trust).await
         }
         Ok((other, _)) => Err(Stop::Protocol(format!("{} before Request", other.name()))),
         Err(asya_connect_ipc::Error::Closed) => Err(Stop::Closed),
         Err(error) => Err(Stop::Protocol(format!("the request was refused: {error}"))),
     };
-    let sent = match outcome {
-        Ok(answer) => send_answer(&endpoint, &answer).await,
-        Err(Stop::Failed(failure)) => endpoint.send(&FromVaultClient::Failed { failure }).await,
+    let (last, code) = match outcome {
+        Ok(len) => (FromVaultClient::Done { len }, exit_code::SUCCESS),
+        Err(Stop::Failed(failure)) => (FromVaultClient::Failed { failure }, exit_code::SUCCESS),
         Err(Stop::Protocol(detail)) => {
-            let _ = endpoint
-                .send(&FromVaultClient::Fatal {
-                    report: FatalReport {
-                        kind: FatalKind::Protocol,
-                        detail: BoundedString::truncating(&detail),
-                    },
-                })
-                .await;
-            panic::stop_reporting();
-            return exit_code::FATAL;
+            let report = FatalReport {
+                kind: FatalKind::Protocol,
+                detail: BoundedString::truncating(&detail),
+            };
+            (FromVaultClient::Fatal { report }, exit_code::FATAL)
         }
-        Err(Stop::Closed) => {
-            panic::stop_reporting();
-            return exit_code::SUCCESS;
-        }
-        Err(Stop::Channel) => {
-            panic::stop_reporting();
-            return exit_code::FATAL;
-        }
+        Err(Stop::Closed) => return exit_code::SUCCESS,
+        Err(Stop::Channel) => return exit_code::FATAL,
     };
-    panic::stop_reporting();
-    match sent {
-        Ok(()) | Err(asya_connect_ipc::Error::Closed) => exit_code::SUCCESS,
+    match link.say_last(&last).await {
+        Ok(()) | Err(Stop::Closed) => code,
         Err(_) => exit_code::FATAL,
     }
 }
 
-/// Encodes the answer into wiped memory, seals it into a `memfd` and sends it. An answer above
-/// the protocol's limit is reported as such instead.
-async fn send_answer(
-    endpoint: &AsyncEndpoint,
-    answer: &VaultAnswer,
-) -> Result<(), asya_connect_ipc::Error> {
-    match answer.encode().and_then(|bytes| SecretFd::create(&bytes)) {
-        Ok(fd) => {
-            endpoint
-                .send_with_fds(&FromVaultClient::Done, &[fd.as_fd()])
-                .await?;
-            // The main process reads the same file: not wiped here.
-            fd.handed_over();
-            Ok(())
-        }
-        Err(_) => {
-            endpoint
-                .send(&FromVaultClient::Failed {
-                    failure: VaultFailure::AnswerTooLarge,
-                })
-                .await
-        }
+/// The channel during a request, and the connections that came on it.
+struct Link {
+    endpoint: AsyncEndpoint,
+    /// What must still be sent, in this order. A message leaves it only once it was sent, and a send
+    /// that is dropped sent nothing: none is lost and none goes twice.
+    owed: VecDeque<FromVaultClient>,
+    /// A connection to the server may come: after the request, and after `NeedStream`.
+    server_expected: bool,
+    /// It came; or it was lost while it was handed over.
+    server: Option<Result<ServerStream, StreamEnd>>,
+    /// The newest connection to the server, and why it ended, if the main process said so (Windows,
+    /// where a pipe only ends).
+    server_id: Option<SocketId>,
+    server_end: Option<StreamEnd>,
+    browser: Browser,
+    /// The browser's connections that were closed.
+    closed: mpsc::UnboundedReceiver<SocketId>,
+    closes: mpsc::UnboundedSender<SocketId>,
+}
+
+/// What becomes of the browser's connections.
+enum Browser {
+    /// This request is no sign-in with a browser: none may come.
+    No,
+    /// They go to whoever waits for the browser.
+    Wanted(mpsc::Sender<BrowserConnection<ServerStream, Close>>),
+    /// The browser has come back. One that was already on its way is closed.
+    Over,
+}
+
+/// Says that a connection of the browser is closed, by being dropped after it.
+struct Close {
+    id: SocketId,
+    closes: mpsc::UnboundedSender<SocketId>,
+}
+
+impl Drop for Close {
+    fn drop(&mut self) {
+        // Nobody listens once the answer went, and then it must not be said either.
+        let _ = self.closes.send(self.id);
     }
 }
 
-/// The request's descriptors, checked.
+/// The most messages looked at to learn why a connection ended. More than can be under way.
+const CATCH_UP: usize = 64;
+
+impl Link {
+    fn new(endpoint: AsyncEndpoint) -> Self {
+        let (closes, closed) = mpsc::unbounded_channel();
+        Self {
+            endpoint,
+            owed: VecDeque::new(),
+            server_expected: false,
+            server: None,
+            server_id: None,
+            server_end: None,
+            browser: Browser::No,
+            closed,
+            closes,
+        }
+    }
+
+    /// Sends what is owed.
+    async fn pay(&mut self) -> Result<(), Stop> {
+        while let Some(next) = self.owed.front() {
+            self.endpoint.send(next).await.map_err(of_channel)?;
+            self.owed.pop_front();
+        }
+        Ok(())
+    }
+
+    async fn say(&mut self, message: FromVaultClient) -> Result<(), Stop> {
+        self.owed.push_back(message);
+        self.pay().await
+    }
+
+    /// Sends the last message of this process, after what is owed.
+    async fn say_last(&mut self, message: &FromVaultClient) -> Result<(), Stop> {
+        self.pay().await?;
+        self.endpoint.send_last(message).await.map_err(of_channel)
+    }
+
+    /// Does one thing for the channel. May be dropped while it waits.
+    async fn turn(&mut self) -> Result<(), Stop> {
+        self.pay().await?;
+        tokio::select! {
+            Some(id) = self.closed.recv() => {
+                self.owed.push_back(FromVaultClient::StreamDone { id });
+                Ok(())
+            }
+            received = self.endpoint.recv_with_handles() => match received {
+                Ok((message, handles)) => self.accept(message, handles),
+                Err(asya_connect_ipc::Error::Closed) => Err(Stop::Closed),
+                Err(error) => Err(Stop::Protocol(format!("a message was refused: {error}"))),
+            },
+        }
+    }
+
+    /// Takes a message of the main process during a request: a connection, or the end of one.
+    fn accept(&mut self, message: ToVaultClient, handles: Vec<OwnedRaw>) -> Result<(), Stop> {
+        match message {
+            ToVaultClient::Stream { id, purpose } => {
+                // It is here, whatever it turns out to be: the main process may let go of it.
+                self.owed.push_back(FromVaultClient::Took { id });
+                let came =
+                    StreamHandles::from_received(handles).and_then(StreamHandles::into_stream);
+                let stream = match came {
+                    Ok(stream) => Ok(stream),
+                    Err(asya_connect_ipc::Error::ConnectionLost(reason)) => {
+                        Err(StreamEnd::of(&reason))
+                    }
+                    Err(error) => {
+                        return Err(Stop::Protocol(format!("a stream was refused: {error}")));
+                    }
+                };
+                match purpose {
+                    StreamPurpose::Server => self.server_came(id, stream),
+                    StreamPurpose::Browser => self.browser_came(id, stream.ok()),
+                }
+            }
+            ToVaultClient::StreamEnded { id, why } => {
+                if self.server_id == Some(id) {
+                    self.server_end = Some(why);
+                }
+                // One of the browser's is seen to end by whoever serves it.
+                Ok(())
+            }
+            ToVaultClient::Request(_) => Err(Stop::Protocol("Request during a request".to_owned())),
+        }
+    }
+
+    fn server_came(
+        &mut self,
+        id: SocketId,
+        stream: Result<ServerStream, StreamEnd>,
+    ) -> Result<(), Stop> {
+        if !std::mem::take(&mut self.server_expected) {
+            return Err(Stop::Protocol(
+                "a connection to the server that was not asked for".to_owned(),
+            ));
+        }
+        self.server = Some(stream);
+        self.server_id = Some(id);
+        self.server_end = None;
+        Ok(())
+    }
+
+    /// `stream` is `None` when it was lost on its way.
+    fn browser_came(&mut self, id: SocketId, stream: Option<ServerStream>) -> Result<(), Stop> {
+        let guard = Close {
+            id,
+            closes: self.closes.clone(),
+        };
+        let waiting = match &self.browser {
+            Browser::No => {
+                return Err(Stop::Protocol(
+                    "a browser's connection without a sign-in".to_owned(),
+                ));
+            }
+            Browser::Wanted(waiting) => Some(waiting),
+            Browser::Over => None,
+        };
+        if let (Some(waiting), Some(stream)) = (waiting, stream) {
+            // There is room for as many as one sign-in may have in all. If nobody takes it any more, it
+            // comes back with the error and is closed here.
+            let _ = waiting.try_send(BrowserConnection { stream, guard });
+        }
+        Ok(())
+    }
+
+    /// The next connection to the server.
+    async fn server(&mut self) -> Result<ServerStream, Stop> {
+        self.server_expected = true;
+        loop {
+            match self.server.take() {
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(why)) => {
+                    return Err(VaultFailure::Connection(end_problem(why)).into());
+                }
+                None => self.turn().await?,
+            }
+        }
+    }
+
+    /// Does `work` and serves the channel meanwhile, which also ends it when the main process gives up.
+    async fn with<T>(
+        &mut self,
+        work: impl Future<Output = Result<T, VaultError>>,
+    ) -> Result<T, Stop> {
+        let mut work = std::pin::pin!(work);
+        let done = loop {
+            tokio::select! {
+                biased;
+                done = &mut work => break done,
+                turned = self.turn() => turned?,
+            }
+        };
+        match done {
+            Ok(done) => Ok(done),
+            Err(error) => {
+                let mut failure = failure(&error);
+                if matches!(failure, VaultFailure::Connection(_) | VaultFailure::Http) {
+                    self.catch_up().await?;
+                    if let Some(why @ (StreamEnd::Reset | StreamEnd::TimedOut | StreamEnd::Other)) =
+                        self.server_end
+                    {
+                        failure = VaultFailure::Connection(end_problem(why));
+                    }
+                }
+                Err(failure.into())
+            }
+        }
+    }
+
+    /// Reads what is there already: why a connection ended is said before it ends.
+    async fn catch_up(&mut self) -> Result<(), Stop> {
+        for _ in 0..CATCH_UP {
+            tokio::select! {
+                biased;
+                turned = self.turn() => turned?,
+                () = tokio::task::yield_now() => break,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How a connection that ended failed the request.
+fn end_problem(why: StreamEnd) -> ConnectionProblem {
+    match why {
+        StreamEnd::Closed => ConnectionProblem::UnexpectedEof,
+        StreamEnd::Reset => ConnectionProblem::Reset,
+        StreamEnd::TimedOut => ConnectionProblem::TimedOut,
+        StreamEnd::Other => ConnectionProblem::Other,
+    }
+}
+
+/// Puts the answer into its room, from wiped memory. An answer above the protocol's limit is a failure
+/// of the request.
+fn fill(room: AnswerRoom, answer: &VaultAnswer) -> Result<SecretLen<MAX_ANSWER_BYTES>, Stop> {
+    answer
+        .encode()
+        .and_then(|bytes| room.fill(&bytes))
+        .ok()
+        .and_then(SecretLen::new)
+        .ok_or(Stop::Failed(VaultFailure::AnswerTooLarge))
+}
+
+/// The credential and the CA file, read.
 struct Handed {
-    socket: tokio::net::TcpStream,
-    listeners: Vec<tokio::net::TcpListener>,
     credential: Option<Zeroizing<Vec<u8>>>,
     trust: Trust,
 }
 
-/// Checks the descriptors, each at its place in `request`'s layout, and takes them. The secrets
-/// come first: once read they are wiped from their files, whatever is wrong with the rest.
-fn take_fds(
-    request: &VaultRequest,
-    fds: Vec<OwnedFd>,
+/// Reads what came with the request. Both are wiped where they came from, whatever is wrong with either.
+fn read_secrets(
+    credential: Option<ReceivedSecret>,
+    ca_file: Option<ReceivedSecret>,
     system_trust: Result<Trust, TlsError>,
 ) -> Result<Handed, Stop> {
-    let refused = |what: &str, error: asya_connect_ipc::Error| {
-        Stop::Protocol(format!("the {what} was refused: {error}"))
+    let read = |what: &str, secret: Option<ReceivedSecret>| {
+        secret
+            .map(ReceivedSecret::read_and_wipe)
+            .transpose()
+            .map_err(|error| Stop::Protocol(format!("the {what} was refused: {error}")))
     };
-    let layout = request.fd_layout();
-    let mut fds: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
-    let mut take = |position: usize| {
-        fds.get_mut(position)
-            .and_then(Option::take)
-            .ok_or_else(|| Stop::Protocol("a descriptor is missing".to_owned()))
-    };
-    let credential = layout
-        .credential
-        .map(|position| {
-            SecretFd::from_fd(take(position)?, MAX_CREDENTIAL_BYTES)
-                .and_then(SecretFd::read_and_wipe)
-                .map_err(|e| refused("credential", e))
-        })
-        .transpose()?;
-    let ca_file = layout
-        .ca_file
-        .map(|position| {
-            SecretFd::from_fd(take(position)?, MAX_CA_FILE_BYTES)
-                .and_then(SecretFd::read_and_wipe)
-                .map_err(|e| refused("CA file", e))
-        })
-        .transpose()?;
-    let socket =
-        ConnectedSocket::from_fd(take(layout.socket)?).map_err(|e| refused("socket", e))?;
-    let socket = tokio_stream(socket.into_tcp_stream())?;
-    let mut listeners = Vec::with_capacity(layout.listeners.len());
-    for position in layout.listeners {
-        let listener = ListeningSocket::from_fd(take(position)?)
-            .map_err(|e| refused("listener", e))?
-            .into_tcp_listener();
-        let listener = listener
-            .set_nonblocking(true)
-            .and_then(|()| tokio::net::TcpListener::from_std(listener))
-            .map_err(|error| Stop::Protocol(format!("a listener cannot be used: {error}")))?;
-        listeners.push(listener);
-    }
-    let trust = match ca_file {
+    let credential = read("credential", credential)?;
+    let trust = match read("CA file", ca_file)? {
         Some(pem) => Trust::from_pem(&pem),
         None => system_trust,
     }
     .map_err(|error| Stop::Failed(tls_failure(&error)))?;
-    Ok(Handed {
-        socket,
-        listeners,
-        credential,
-        trust,
-    })
-}
-
-/// A checked socket on the runtime.
-fn tokio_stream(stream: std::net::TcpStream) -> Result<tokio::net::TcpStream, Stop> {
-    stream
-        .set_nonblocking(true)
-        .and_then(|()| tokio::net::TcpStream::from_std(stream))
-        .map_err(|error| Stop::Protocol(format!("the socket cannot be used: {error}")))
+    Ok(Handed { credential, trust })
 }
 
 /// The credential as text, read once from wiped memory into the library's wiped type.
@@ -304,14 +455,23 @@ fn credential_token(credential: Option<&Zeroizing<Vec<u8>>>) -> Result<VaultToke
         .map_err(|_| Stop::Failed(VaultFailure::CredentialRefused))
 }
 
-/// Runs the request.
+/// Runs the request and puts its answer into the room that came with it.
 async fn handle(
-    endpoint: &AsyncEndpoint,
+    link: &mut Link,
     request: &VaultRequest,
-    fds: Vec<OwnedFd>,
+    handles: Vec<OwnedRaw>,
     system_trust: Result<Trust, TlsError>,
-) -> Result<VaultAnswer, Stop> {
-    let handed = take_fds(request, fds, system_trust)?;
+) -> Result<SecretLen<MAX_ANSWER_BYTES>, Stop> {
+    let secrets = request
+        .receive_secrets(handles)
+        .map_err(|error| Stop::Protocol(format!("the request was refused: {error}")))?;
+    let handed = read_secrets(secrets.credential, secrets.ca_file, system_trust)?;
+    let answer = ask(link, request, handed).await?;
+    fill(secrets.answer, &answer)
+}
+
+/// Asks the server.
+async fn ask(link: &mut Link, request: &VaultRequest, handed: Handed) -> Result<VaultAnswer, Stop> {
     let config = ClientConfig {
         address: VaultAddress::parse(&request.address).map_err(address_failure)?,
         namespace: request
@@ -327,8 +487,8 @@ async fn handle(
         },
     };
     let credential = handed.credential.as_ref();
-    let mut client =
-        with_channel(endpoint, Client::connect(config.clone(), handed.socket)).await??;
+    let stream = link.server().await?;
+    let mut client = link.with(Client::connect(config.clone(), stream)).await?;
     match &request.operation {
         Operation::KvRead {
             mount,
@@ -340,8 +500,9 @@ async fn handle(
                 mount_path(mount)?,
                 secret_path(path)?,
             );
-            let secret =
-                with_channel(endpoint, client.kv_read(&token, &mount, &path, *version)).await??;
+            let secret = link
+                .with(client.kv_read(&token, &mount, &path, *version))
+                .await?;
             let mut fields = Vec::with_capacity(secret.fields.len());
             for (name, value) in &secret.fields {
                 fields.push(KvField {
@@ -362,8 +523,7 @@ async fn handle(
                 mount_path(mount)?,
                 secret_path(path)?,
             );
-            let metadata =
-                with_channel(endpoint, client.kv_metadata(&token, &mount, &path)).await??;
+            let metadata = link.with(client.kv_metadata(&token, &mount, &path)).await?;
             let versions = metadata
                 .versions
                 .values()
@@ -385,7 +545,7 @@ async fn handle(
                 mount_path(mount)?,
                 secret_path(path)?,
             );
-            let entries = with_channel(endpoint, client.kv_list(&token, &mount, &path)).await??;
+            let entries = link.with(client.kv_list(&token, &mount, &path)).await?;
             let entries = entries
                 .iter()
                 .map(|entry| {
@@ -410,16 +570,14 @@ async fn handle(
                 mount_path(&sign.mount)?,
                 name(&sign.role)?,
             );
-            let certificate = with_channel(
-                endpoint,
-                client.ssh_sign(&token, &mount, &role, &sign_request, expected_ca.as_ref()),
-            )
-            .await??;
+            let certificate = link
+                .with(client.ssh_sign(&token, &mount, &role, &sign_request, expected_ca.as_ref()))
+                .await?;
             certificate_answer(&certificate)
         }
         Operation::SshCaPublicKey { mount } => {
             let mount = mount_path(mount)?;
-            let key = with_channel(endpoint, client.ssh_ca_public_key(&mount)).await??;
+            let key = link.with(client.ssh_ca_public_key(&mount)).await?;
             let wire = key
                 .to_wire()
                 .map_err(|_| VaultFailure::Certificate(CertificateProblem::Unreadable))?;
@@ -439,25 +597,20 @@ async fn handle(
             );
             let signed_in = match method {
                 PasswordMethod::Userpass => {
-                    with_channel(
-                        endpoint,
-                        client.sign_in_userpass(&mount, &username, &password),
-                    )
-                    .await??
+                    link.with(client.sign_in_userpass(&mount, &username, &password))
+                        .await?
                 }
                 PasswordMethod::Ldap => {
-                    with_channel(endpoint, client.sign_in_ldap(&mount, &username, &password))
-                        .await??
+                    link.with(client.sign_in_ldap(&mount, &username, &password))
+                        .await?
                 }
             };
             signed_in_answer(&signed_in.token, &signed_in.lease, signed_in.token_type)
         }
-        Operation::SignInOidc(oidc) => {
-            sign_in_oidc(endpoint, client, &config, oidc, &handed.listeners).await
-        }
+        Operation::SignInOidc(oidc) => sign_in_oidc(link, client, &config, oidc).await,
         Operation::LookupSelf => {
             let token = credential_token(credential)?;
-            let info = with_channel(endpoint, client.lookup_self(&token)).await??;
+            let info = link.with(client.lookup_self(&token)).await?;
             Ok(VaultAnswer::TokenInfo {
                 lease: lease(&info.lease),
                 token_type: token_kind(info.token_type),
@@ -467,7 +620,7 @@ async fn handle(
         Operation::RenewSelf { increment_secs } => {
             let token = credential_token(credential)?;
             let increment = increment_secs.map(|secs| Duration::from_secs(u64::from(secs)));
-            let renewed = with_channel(endpoint, client.renew_self(&token, increment)).await??;
+            let renewed = link.with(client.renew_self(&token, increment)).await?;
             Ok(VaultAnswer::Renewed {
                 lease: lease(&renewed.lease),
                 capped: renewed.capped,
@@ -475,35 +628,18 @@ async fn handle(
         }
         Operation::RevokeSelf => {
             let token = credential_token(credential)?;
-            with_channel(endpoint, client.revoke_self(&token)).await??;
+            link.with(client.revoke_self(&token)).await?;
             Ok(VaultAnswer::Revoked)
         }
     }
 }
 
-/// Runs `work` while watching the channel: the main process sends nothing while a request runs,
-/// so anything it sends is a protocol error, and a channel that closes ends the request at once.
-async fn with_channel<T>(
-    endpoint: &AsyncEndpoint,
-    work: impl Future<Output = T>,
-) -> Result<T, Stop> {
-    tokio::select! {
-        done = work => Ok(done),
-        message = endpoint.recv_with_fds() => Err(match message {
-            Ok((message, _)) => Stop::Protocol(format!("{} during a request", message.name())),
-            Err(asya_connect_ipc::Error::Closed) => Stop::Closed,
-            Err(_) => Stop::Channel,
-        }),
-    }
-}
-
-/// An OIDC sign-in: begin, `OpenUrl`, the browser's return, `NeedSocket`, complete.
+/// An OIDC sign-in: begin, `OpenUrl`, the browser's return, `NeedStream`, complete.
 async fn sign_in_oidc(
-    endpoint: &AsyncEndpoint,
+    link: &mut Link,
     mut client: Client,
     config: &ClientConfig,
     oidc: &OidcSignIn,
-    listeners: &[tokio::net::TcpListener],
 ) -> Result<VaultAnswer, Stop> {
     let host = match oidc.callback_host {
         CallbackHostKind::Localhost => CallbackHost::Localhost,
@@ -513,48 +649,31 @@ async fn sign_in_oidc(
         .map_err(|error| failure(&VaultError::Oidc(error)))?;
     let mount = mount_path(&oidc.mount)?;
     let role = oidc.role.as_ref().map(|role| name(role)).transpose()?;
-    let pending: OidcPending = with_channel(
-        endpoint,
-        client.oidc_begin(&mount, role.as_ref(), &redirect),
-    )
-    .await??;
+    // Before the first wait, so that there is a place for every one that may come.
+    let (waiting, mut connections) = mpsc::channel(MAX_BROWSER_STREAMS_TOTAL);
+    link.browser = Browser::Wanted(waiting);
+    let pending: OidcPending = link
+        .with(client.oidc_begin(&mount, role.as_ref(), &redirect))
+        .await?;
     drop(client);
     let url = BoundedString::new(pending.auth_url())
         .map_err(|_| failure(&VaultError::Oidc(OidcError::BadAuthUrl)))?;
-    send(endpoint, &FromVaultClient::OpenUrl { url }).await?;
-    let callback = with_channel(
-        endpoint,
-        asya_connect_hashivault::wait_for_callback(&pending, listeners, oidc.wait_secs.get()),
-    )
-    .await??;
-    send(endpoint, &FromVaultClient::NeedSocket).await?;
-    let socket = match endpoint.recv_with_fds().await {
-        Ok((ToVaultClient::Socket, mut fds)) => fds
-            .pop()
-            .ok_or_else(|| Stop::Protocol("a descriptor is missing".to_owned()))?,
-        Ok((other, _)) => {
-            return Err(Stop::Protocol(format!(
-                "{} instead of Socket",
-                other.name()
-            )));
-        }
-        Err(asya_connect_ipc::Error::Closed) => return Err(Stop::Closed),
-        Err(error) => return Err(Stop::Protocol(format!("the socket was refused: {error}"))),
-    };
-    let socket = ConnectedSocket::from_fd(socket)
-        .map_err(|error| Stop::Protocol(format!("the socket was refused: {error}")))?;
-    let stream = tokio_stream(socket.into_tcp_stream())?;
-    let mut client = with_channel(endpoint, Client::connect(config.clone(), stream)).await??;
-    let signed_in = with_channel(endpoint, client.oidc_complete(&pending, callback)).await??;
+    link.say(FromVaultClient::OpenUrl { url }).await?;
+    let callback = link
+        .with(asya_connect_hashivault::wait_for_callback(
+            &pending,
+            &mut connections,
+            oidc.wait_secs.get(),
+        ))
+        .await?;
+    link.browser = Browser::Over;
+    // Those nobody served are closed with it.
+    drop(connections);
+    link.say(FromVaultClient::NeedStream).await?;
+    let stream = link.server().await?;
+    let mut client = link.with(Client::connect(config.clone(), stream)).await?;
+    let signed_in = link.with(client.oidc_complete(&pending, callback)).await?;
     signed_in_answer(&signed_in.token, &signed_in.lease, signed_in.token_type)
-}
-
-/// Sends a message, mapping the channel's errors.
-async fn send(endpoint: &AsyncEndpoint, message: &FromVaultClient) -> Result<(), Stop> {
-    endpoint.send(message).await.map_err(|error| match error {
-        asya_connect_ipc::Error::Closed => Stop::Closed,
-        _ => Stop::Channel,
-    })
 }
 
 /// A sign-in's answer.
@@ -839,8 +958,8 @@ fn oidc_problem(error: &OidcError) -> OidcProblem {
     match error {
         OidcError::NoAuthUrl => OidcProblem::NoAuthUrl,
         OidcError::BadAuthUrl => OidcProblem::BadAuthUrl,
-        OidcError::BadListener => OidcProblem::BadListener,
-        OidcError::Listener(kind) => OidcProblem::Listener(connection_problem(*kind)),
+        // The protocol has no port 0 (`CallbackPort`), and the connections end only with the sign-in.
+        OidcError::BadPort | OidcError::NoMoreConnections => OidcProblem::Other,
         OidcError::Provider { error, description } => OidcProblem::Provider {
             error: server_messages(error),
             description: server_messages(description),
@@ -853,51 +972,56 @@ fn oidc_problem(error: &OidcError) -> OidcProblem {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::os::unix::fs::FileExt as _;
-
-    use asya_connect_ipc::vault::RequestTimeouts;
+    use asya_connect_ipc::SecretMemory;
 
     use super::*;
 
-    /// A secret as it is handed over, and a second look at its file.
-    fn secret(text: &[u8]) -> (OwnedFd, File) {
-        let secret = SecretFd::create(text).unwrap();
-        let handed = secret.as_fd().try_clone_to_owned().unwrap();
-        let observer = File::from(secret.as_fd().try_clone_to_owned().unwrap());
-        secret.handed_over();
-        (handed, observer)
-    }
-
-    fn content(file: &File, len: usize) -> Vec<u8> {
-        let mut bytes = vec![0xff; len];
-        file.read_exact_at(&mut bytes, 0).unwrap();
-        bytes
+    /// A CA file that is none ends the request, and not the protocol; that both are wiped is tested where
+    /// they are read (`asya_connect_ipc`).
+    #[test]
+    fn a_ca_file_that_is_none_fails_the_request() {
+        let (token, ca) = (
+            SecretMemory::holding(b"hvs.token").unwrap(),
+            SecretMemory::holding(b"a CA file").unwrap(),
+        );
+        let refused = read_secrets(
+            Some(ReceivedSecret::receive(token.handle().unwrap(), token.size()).unwrap()),
+            Some(ReceivedSecret::receive(ca.handle().unwrap(), ca.size()).unwrap()),
+            Err(TlsError::NoSystemRoots),
+        );
+        assert!(matches!(
+            refused,
+            Err(Stop::Failed(VaultFailure::Tls(TlsProblem::CaFile)))
+        ));
+        // Without one it is the system's store that counts, and that it is missing.
+        let refused = read_secrets(None, None, Err(TlsError::NoSystemRoots));
+        assert!(matches!(
+            refused,
+            Err(Stop::Failed(VaultFailure::Tls(TlsProblem::NoSystemRoots)))
+        ));
     }
 
     #[test]
-    fn the_secrets_are_wiped_also_when_another_descriptor_is_refused() {
-        let request = VaultRequest {
-            address: BoundedString::truncating("https://vault.example:8200"),
-            namespace: None,
-            trust: TrustSource::CaFile,
-            timeouts: RequestTimeouts::new(Duration::from_secs(1), Duration::from_secs(1)).unwrap(),
-            operation: Operation::LookupSelf,
+    fn a_closed_connection_is_told_once_it_is_closed() {
+        let (closes, mut closed) = mpsc::unbounded_channel();
+        let guard = Close {
+            id: SocketId(7),
+            closes,
         };
-        let (token, token_file) = secret(b"hvs.token");
-        let (ca, ca_file) = secret(b"a CA file");
-        assert_eq!(content(&token_file, 9), b"hvs.token");
-        let not_a_socket = OwnedFd::from(File::open("/dev/null").unwrap());
-        match take_fds(
-            &request,
-            vec![not_a_socket, token, ca],
-            Err(TlsError::CaFile),
-        ) {
-            Err(Stop::Protocol(what)) => assert!(what.contains("the socket"), "{what}"),
-            Err(_) => panic!("another failure"),
-            Ok(_) => panic!("a file passed for a socket"),
+        assert!(closed.try_recv().is_err());
+        drop(guard);
+        assert_eq!(closed.try_recv(), Ok(SocketId(7)));
+    }
+
+    #[test]
+    fn why_a_connection_ended_is_not_lost() {
+        for (why, problem) in [
+            (StreamEnd::Closed, ConnectionProblem::UnexpectedEof),
+            (StreamEnd::Reset, ConnectionProblem::Reset),
+            (StreamEnd::TimedOut, ConnectionProblem::TimedOut),
+            (StreamEnd::Other, ConnectionProblem::Other),
+        ] {
+            assert_eq!(end_problem(why), problem);
         }
-        assert_eq!(content(&token_file, 9), [0; 9]);
-        assert_eq!(content(&ca_file, 9), [0; 9]);
     }
 }

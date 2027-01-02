@@ -1,8 +1,8 @@
 //! The broker against real sockets on this computer: listeners on the loopback addresses, a port
-//! nothing listens on, and `localhost` through the system's resolver (the one name looked up for
-//! real, which the system answers itself, RFC 6761 section 6.3). Nothing here leaves the machine or
-//! asks a name server. What one system alone has or can show is in `connect/`: on Linux scripted
-//! and hostile resolver helpers, and a server that never answers.
+//! nothing listens on, and `localhost`, which the broker knows itself (RFC 6761 section 6.3). Nothing
+//! here leaves the machine or asks a name server. What one system alone has or can show is in
+//! `connect/`: on Linux real, scripted and hostile resolver helpers, and a server that never answers. A
+//! real lookup on the other systems is a unit test of `resolve/`.
 //!
 //! Harness-less: on Linux the binary is also the resolver helper the broker starts (`common`).
 
@@ -159,8 +159,7 @@ fn a_zone_naming_a_missing_interface_is_a_typed_error() -> TestResult {
 }
 
 fn localhost_by_name_falls_back_across_families() -> TestResult {
-    // Only IPv4 listens. If localhost also resolves to ::1 (it does on most systems), that
-    // attempt is refused and IPv4 is tried. On Linux both lookups ran in resolver helpers.
+    // Only IPv4 listens: `::1` is refused first, and IPv4 is tried.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let target = Target::parse("localhost", port)?;
@@ -169,7 +168,8 @@ fn localhost_by_name_falls_back_across_families() -> TestResult {
         connection.peer() == SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         "peer",
     )?;
-    ensure(connection.resolved_after().is_some(), "resolved")?;
+    ensure(connection.resolved_after().is_none(), "looked up")?;
+    ensure(connection.failed_attempts().len() <= 1, "one other address")?;
     for attempt in connection.failed_attempts() {
         ensure(
             attempt.address.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)

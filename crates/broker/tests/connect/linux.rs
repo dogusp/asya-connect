@@ -21,7 +21,15 @@ use crate::{broker, check_connection, ensure, unreachable};
 /// The loopback interface, as a zone.
 pub(crate) const LOOPBACK_ZONE: &str = "lo";
 
+/// A name that is really looked up, and that the system answers itself: `/etc/hosts` has it, or
+/// systemd-resolved and `nss-myhostname` know it (`nss-myhostname(8)`). `localhost` is never looked up.
+const LOCAL_NAME: &str = "localhost.localdomain";
+
 pub(crate) const SCENARIOS: &[Scenario] = &[
+    (
+        "a_name_is_looked_up_in_real_helpers",
+        a_name_is_looked_up_in_real_helpers,
+    ),
     (
         "a_host_that_never_answers_ends_with_its_attempt_timeout",
         a_host_that_never_answers_ends_with_its_attempt_timeout,
@@ -321,6 +329,17 @@ fn fixed_addresses_connect_without_any_lookup() -> TestResult {
     ensure(empty.tried().next().is_none(), "nothing tried")
 }
 
+/// Both families, in resolver helpers as the application starts them, and none is left.
+fn a_name_is_looked_up_in_real_helpers() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let target = Target::parse(LOCAL_NAME, listener.local_addr()?.port())?;
+    let connection = block_on(broker()?.open(SessionId(17), &target))??;
+    ensure(connection.peer() == listener.local_addr()?, "peer")?;
+    ensure(connection.resolved_after().is_some(), "not looked up")?;
+    check_connection(connection, &listener)?;
+    check_nothing_is_left()
+}
+
 fn a_helper_that_cannot_start_is_a_typed_error() -> TestResult {
     // A file the checks accept but the kernel will not execute (no execute permission).
     let folder = private_folder("unstartable")?;
@@ -330,7 +349,7 @@ fn a_helper_that_cannot_start_is_a_typed_error() -> TestResult {
         BrokerConfig::default(),
         SystemResolver::new(helper_from(&program, "honest")?),
     )?;
-    let target = Target::parse("localhost", 22)?;
+    let target = Target::parse("server.example", 22)?;
     let result = block_on(broker.open(SessionId(11), &target));
     std::fs::remove_dir_all(&folder)?;
     match result? {
@@ -531,7 +550,7 @@ fn thread_names() -> Vec<String> {
 fn honest_lookups_are_reaped_without_reaper_threads() -> TestResult {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
-    let target = Target::parse("localhost", listener.local_addr()?.port())?;
+    let target = Target::parse(LOCAL_NAME, listener.local_addr()?.port())?;
     let broker = broker()?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sampler = {
@@ -580,11 +599,11 @@ fn honest_lookups_are_reaped_without_reaper_threads() -> TestResult {
 }
 
 /// Not a check but a measurement: what a lookup in helper processes costs, end to end (two
-/// helpers in parallel for `localhost`, and the loopback connect).
+/// helpers in parallel, and the loopback connect).
 fn resolver_helper_cost() -> TestResult {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    let target = Target::parse("localhost", port)?;
+    let target = Target::parse(LOCAL_NAME, port)?;
     let broker = broker()?;
     let runs = 20u32;
     let mut resolve = Duration::ZERO;
@@ -600,7 +619,7 @@ fn resolver_helper_cost() -> TestResult {
         Ok::<(), Box<dyn std::error::Error>>(())
     })??;
     eprintln!(
-        "resolver helper cost over {runs} opens of localhost: resolution {:.2} ms, whole open \
+        "resolver helper cost over {runs} opens: resolution {:.2} ms, whole open \
          {:.2} ms on average",
         resolve.as_secs_f64() * 1000.0 / f64::from(runs),
         total.as_secs_f64() * 1000.0 / f64::from(runs)

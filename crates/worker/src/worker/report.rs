@@ -3,26 +3,39 @@
 use asya_connect_ipc::{
     BoundedString, LandlockStatus, MAX_FATAL_DETAIL_BYTES, NamespaceStatus, SandboxReport,
 };
-use asya_connect_sandbox::NamespaceFacts;
+use asya_connect_sandbox::{LinuxFacts, LockFacts, NamespaceFacts};
 use asya_connect_worker::namespace_step;
 
-/// The confinement report sent in `Ready`: the facts `confine` established, never a verdict
-/// (the main process works out the walls from them). `seccomp` is always true: `confine`
-/// installs its filter last and fails if it cannot.
-pub(crate) fn to_ipc(report: &asya_connect_sandbox::SandboxReport) -> SandboxReport {
-    let namespaces = match &report.namespaces {
-        None => NamespaceStatus::NotUsed,
-        Some(namespaces) => namespace_status(
-            namespaces.facts(),
-            namespaces
-                .failure
+/// The report sent in `Ready`: the facts of the lock, never a verdict (the main process works out the
+/// walls from them, and asks the system besides).
+pub(crate) fn to_ipc(facts: &LockFacts) -> SandboxReport {
+    match facts {
+        LockFacts::Linux(facts) => linux(facts),
+        LockFacts::Windows(facts) => SandboxReport::Windows {
+            container: facts.container,
+            capabilities: facts.capabilities,
+            restricted: facts.restricted,
+            job: facts.job,
+            mitigations: facts.mitigations,
+            tried: facts.tried,
+        },
+        LockFacts::Macos(facts) => SandboxReport::Macos {
+            profile: facts.profile,
+            tried: facts.tried,
+        },
+    }
+}
+
+fn linux(facts: &LinuxFacts) -> SandboxReport {
+    SandboxReport::Linux {
+        landlock: landlock_status(facts.landlock_abi),
+        seccomp: facts.seccomp,
+        namespaces: namespace_status(
+            facts.namespaces,
+            facts
+                .namespace_failure
                 .map(|failure| (failure.step, failure.errno)),
         ),
-    };
-    SandboxReport {
-        landlock: landlock_status(report.landlock.as_ref().map(|l| l.enforced_abi)),
-        seccomp: true,
-        namespaces,
     }
 }
 
@@ -63,7 +76,60 @@ pub(crate) fn detail(error: &dyn std::error::Error) -> BoundedString<MAX_FATAL_D
 
 #[cfg(test)]
 mod tests {
+    use asya_connect_sandbox::{MacosFacts, WindowsFacts};
+
     use super::*;
+
+    #[test]
+    fn every_fact_arrives_as_it_is() {
+        let facts = WindowsFacts {
+            container: true,
+            capabilities: 3,
+            restricted: false,
+            job: true,
+            mitigations: WindowsFacts::MITIGATION_NO_WIN32K,
+            tried: WindowsFacts::TRIED,
+        };
+        assert_eq!(
+            to_ipc(&LockFacts::Windows(facts)),
+            SandboxReport::Windows {
+                container: true,
+                capabilities: 3,
+                restricted: false,
+                job: true,
+                mitigations: WindowsFacts::MITIGATION_NO_WIN32K,
+                tried: WindowsFacts::TRIED,
+            }
+        );
+        let facts = MacosFacts {
+            profile: true,
+            tried: MacosFacts::TRIED_HOME,
+        };
+        assert_eq!(
+            to_ipc(&LockFacts::Macos(facts)),
+            SandboxReport::Macos {
+                profile: true,
+                tried: MacosFacts::TRIED_HOME,
+            }
+        );
+        // A filter that is missing is said, and never taken for granted.
+        for seccomp in [false, true] {
+            let facts = LinuxFacts {
+                landlock_abi: None,
+                seccomp,
+                namespaces: NamespaceFacts::NotUsed,
+                namespace_failure: None,
+            };
+            assert_eq!(
+                to_ipc(&LockFacts::Linux(facts)),
+                SandboxReport::Linux {
+                    landlock: LandlockStatus::NotEnforced,
+                    seccomp,
+                    namespaces: NamespaceStatus::NotUsed,
+                }
+            );
+        }
+    }
 
     #[test]
     fn landlock_is_reported_by_its_abi() {
@@ -117,14 +183,8 @@ mod tests {
 
     #[test]
     fn the_detail_carries_the_chain_within_the_limit() {
-        let error = Outer(std::io::Error::from_raw_os_error(libc::EPERM));
-        let text = detail(&error);
-        assert!(text.starts_with("outer: "), "{}", text.as_str());
-        assert!(
-            text.contains("Operation not permitted"),
-            "{}",
-            text.as_str()
-        );
+        let error = Outer(std::io::Error::other("the cause"));
+        assert_eq!(detail(&error).as_str(), "outer: the cause");
 
         #[derive(Debug, thiserror::Error)]
         #[error("{0}")]

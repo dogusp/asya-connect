@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::PROTOCOL_VERSION;
-use crate::channel::{AsyncChannel, Channel, Packet};
+use crate::channel::{AsyncChannel, Channel, LastWords, Packet};
 use crate::error::Error;
 use crate::folder::{FolderAnswer, FolderRequest, MAX_FOLDER_REQUESTS};
 use crate::frames::{BufferOrder, FrameReceiver, FrameSender, FrameTarget, HeldFrame, NewBuffers};
@@ -483,6 +483,15 @@ impl WorkerEndpoint {
     /// The channel's handle: what the worker's lock must leave open.
     pub fn raw_handle(&self) -> BorrowedRaw<'_> {
         self.channel.raw_handle()
+    }
+
+    /// As [`Channel::last_words`]. For after the lock, which leaves nothing open but the channel itself.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses a second handle of this end.
+    pub fn last_words(&self) -> Result<LastWords, Error> {
+        self.channel.last_words()
     }
 
     /// Reports the confinement achieved; the first message after the handshake.

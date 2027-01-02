@@ -14,7 +14,8 @@ mod unix;
 
 pub(crate) use raw::interface_index;
 pub(crate) use unix::{
-    INVALID, NO_CODE, failure, has_no_ipv6, is_taken, only_ipv6, prepare_listener, silent_peer_end,
+    INVALID, NO_CODE, failure, has_no_ipv6, is_out_of_room, is_taken, only_ipv6, prepare_listener,
+    silent_peer_end,
 };
 
 /// Sets how a connection notices a peer that went silent: keep-alive while it is idle (rustix sets

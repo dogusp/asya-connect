@@ -1421,14 +1421,7 @@ pub enum OidcProblem {
     /// An authorisation URL that cannot be used.
     #[error("the sign-in address Vault gave cannot be used")]
     BadAuthUrl,
-    /// The listeners are not the redirect URI's.
-    #[error(
-        "the sign-in listener must be bound to this computer's loopback address and the redirect URI's port"
-    )]
-    BadListener,
-    /// The listener failed.
-    #[error("the sign-in listener failed ({0})")]
-    Listener(ConnectionProblem),
+
     /// The identity provider refused.
     #[error("the identity provider refused the sign-in: {error}{}", if .description.is_empty() { String::new() } else { format!(" ({})", .description) })]
     Provider {

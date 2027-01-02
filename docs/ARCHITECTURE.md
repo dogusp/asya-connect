@@ -176,7 +176,7 @@ How it is built (`crates/sandbox`, 2026-12-22):
   hung for ever; a test starts 400 workers while other threads spawn programs). It resets every
   signal handler with `rt_sigaction`, clears the mask, closes every descriptor it is not given,
   sets `no_new_privs` and runs the worker with only the environment it was given. The pidfd
-  rules out PID reuse.
+  rules out PID reuse; on macOS a `kqueue` and on Windows the process's handle take its place.
 - **Not dumpable first, namespaces after.** The worker clears `PR_SET_DUMPABLE` before anything
   else and refuses to go on if it is already being traced (`TracerPid`). A user namespace created
   before `execve` would make the namespace the owner of the worker's memory, and one created while
@@ -280,14 +280,26 @@ session header. No socket or credential is sent to a worker before `Ready`. Unle
 allowed reduced isolation, a probe runs first and no process starts on a kernel that cannot give
 full isolation. Timeouts: 5 s for the handshake and for `Ready`; a ping every 10 s, answered
 within 10 s or the worker is killed; on close, 2 s to end by itself, then `SIGKILL` through the
-pidfd; a timeout may not exceed one hour. The worker runs one current-thread runtime (confinement needs one thread; RDP's codecs may
+pidfd (macOS: to a process not collected yet; Windows: `TerminateProcess`); a timeout may not exceed one hour. The worker runs one current-thread runtime (confinement needs one thread; RDP's codecs may
 revisit this) and exits when its channel closes. A panic sends a `Fatal` report naming only the
-place, never the message, and ends with exit 101. Exits are classified for the interface: ended,
+place, never the message, and ends with exit 101; before the lock a panic is seen by the exit status
+alone. Exits are classified for the interface: ended,
 failed (with its code), stopped by its sandbox (`SIGSYS`), crashed (any other signal, including
 a `SIGKILL` Asya Connect did not send, such as the OOM killer's), killed by Asya Connect. Test-only
 behaviours (a forbidden call, a hang, a panic, a lying report) live in a separate program,
 `asya-connect-test-worker`, built only for the tests; the shipped `asya-connect-worker` has no test
 role with any features, and CI checks the release binary for the test program's marker string.
+
+The main process starts every worker and helper through one interface (`core/src/process.rs`,
+2027-01-02). A process gets a connection, a credential or memory only after two things agree: its own
+report of its lock, and what the system says of it (`Worker::inspect`). If either is missing, it is
+ended.
+
+On Windows the main process keeps the socket, makes it non-blocking, and copies. A session has at
+most 256 such relays. It owns them, and they end with it: what the worker wrote last has 2 s to be
+taken. `localhost` and every name below it are this computer's two loopback addresses and are never
+looked up (RFC 6761 section 6.3). On macOS a lookup can't be stopped, so a session has at most 4
+lookup threads, and all together 64.
 
 If the kernel cannot give both walls (for example neither Landlock ABI 4 nor user namespaces, or
 a folder that could be bound into the empty root only with Landlock missing), sessions do not

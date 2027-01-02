@@ -19,7 +19,8 @@
 //! // Show `connection.peer()` in the connecting screen, then hand the connection over.
 //! let handover = hand_over(connection.into_socket())?;
 //! endpoint.send_stream(asya_connect_ipc::SocketId(1), handover.handles)?;
-//! // `handover.relay`, where there is one, now has to run: see `hand_over`.
+//! // `handover.relay`, where there is one, now has to run among the session's `Relays`: see
+//! // `hand_over`.
 //! # Ok(()) }
 //! ```
 //!
@@ -46,8 +47,8 @@
 //!   its own fixes, such as `localhost` in a Vault address (`127.0.0.1` and `::1`, RFC 6761
 //!   section 6.3), is raced the same way without any lookup.
 //! - **Loopback listeners** ([`listen_loopback`]) for a browser to come back to at the end of an
-//!   OIDC sign-in. They stay in this process, which accepts a bounded number of connections and
-//!   hands each to the vault-client helper.
+//!   OIDC sign-in. They stay in this process, which accepts a bounded number of connections at
+//!   once and hands each to the vault-client helper.
 //! - **The socket** ([`BrokeredSocket`]) is inherited by nobody, has `TCP_NODELAY` and keep-alive
 //!   set for interactive sessions, and offers no way to read or write: the main process parses
 //!   nothing a server wrote.
@@ -111,8 +112,10 @@ pub use folder::{FolderError, FolderReply, SessionFolders, SharedFolder, TooMany
 pub use handover::{Handover, hand_over};
 #[cfg(target_os = "linux")]
 pub use helper::{RESOLVER_HELPER_FD, ResolverHelper, run_resolver_helper};
-pub use listen::{ListenError, LoopbackHost, LoopbackListeners, listen_loopback};
-pub use relay::Relay;
+pub use listen::{
+    Accepted, Limits, ListenError, LoopbackHost, LoopbackListeners, Place, listen_loopback,
+};
+pub use relay::{MAX_RELAYS, Relay, Relays, TooManyRelays};
 pub use resolve::{MAX_ADDRESSES_PER_FAMILY, MAX_CONCURRENT_LOOKUPS, SystemResolver};
 pub use socket::BrokeredSocket;
 pub use target::{

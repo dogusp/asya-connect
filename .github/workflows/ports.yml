@@ -29,7 +29,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  PORTED: -p asya-connect-model -p asya-connect-fs -p asya-connect-sandbox -p asya-connect-ipc -p asya-connect-vault -p asya-connect-hostkeys -p asya-connect-broker -p asya-connect-platform -p asya-connect-dialogs -p asya-connect-sources -p asya-connect-ssh-config -p asya-connect-import -p asya-connect-state
+  PORTED: -p asya-connect-model -p asya-connect-fs -p asya-connect-sandbox -p asya-connect-ipc -p asya-connect-vault -p asya-connect-hostkeys -p asya-connect-broker -p asya-connect-platform -p asya-connect-dialogs -p asya-connect-sources -p asya-connect-ssh-config -p asya-connect-import -p asya-connect-state -p asya-connect-hashivault -p asya-connect-worker -p asya-connect-core
 
 jobs:
   crates:

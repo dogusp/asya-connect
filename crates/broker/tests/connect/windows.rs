@@ -10,8 +10,10 @@ pub(crate) const LOOPBACK_ZONE: &str = "loopback_0";
 /// Nothing that only this system has.
 pub(crate) const SCENARIOS: &[Scenario] = &[];
 
-/// The socket cannot be asked from here; `sys/windows.rs` tests its options.
+/// The socket cannot be asked from outside the broker here; `sys/windows.rs` tests its options, and that
+/// no process inherits it.
 pub(crate) fn check_options(_socket: &BrokeredSocket) -> TestResult {
+    eprintln!("connect: not looked at here: the socket's options (sys/windows.rs does)");
     Ok(())
 }
 

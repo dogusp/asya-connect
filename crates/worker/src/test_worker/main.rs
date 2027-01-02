@@ -2,34 +2,48 @@
 //!
 //! It runs the very same flow as `asya-connect-worker` (the shared `worker` folder) with hooks that
 //! misbehave at one point each, so the tests can prove how the main process handles a worker
-//! that does. It is built only with this package's `test-support` feature (the package's own
-//! dev-dependencies turn it on), is never installed, and is not the program the main process
-//! starts in the application: `asya-connect-worker` contains none of this.
+//! that does; and with a few that do what a protocol will do (use a folder, answer on a connection,
+//! draw), as no protocol is in the worker yet. It is built only with this package's `test-support`
+//! feature (the package's own dev-dependencies turn it on), is never installed, and is not the program
+//! the main process starts in the application: `asya-connect-worker` contains none of this.
 //!
-//! The behaviour is the file name it is started by (`argv[0]`): the tests link this binary under
-//! a behaviour's name and give that path to the session manager, which starts it exactly as it
-//! starts the real worker (`session`, no environment, the channel on descriptor 3). An unknown
-//! name exits with the usage status before anything else.
+//! The behaviour is the name of the file it is started by (`argv[0]`, without `.exe`): the tests put
+//! this binary under a behaviour's name and give that path to the session manager, which starts it
+//! exactly as it starts the real worker. An unknown name exits with the usage status before anything
+//! else. What a behaviour needs besides is in the file `given` next to it, read at the very start, as no
+//! file opens after the lock.
+//!
+//! What it claims and aims at on each system is in `system`.
 
+#[cfg_attr(target_os = "linux", path = "system/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "system/macos.rs")]
+#[cfg_attr(windows, path = "system/windows.rs")]
+mod system;
 #[path = "../worker/mod.rs"]
 mod worker;
 
-use std::os::fd::{AsFd, BorrowedFd};
-use std::path::Path;
+use std::cell::Cell;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use asya_connect_ipc::vault::{
-    FromVaultClient, ServerMessages, ServerProblem, ToVaultClient, VaultAnswer, VaultFailure,
+    FromVaultClient, MAX_ANSWER_BYTES, SecretLen, ServerMessages, ServerProblem, ToVaultClient,
+    VaultFailure,
 };
 use asya_connect_ipc::{
-    BoundedString, Channel, FatalKind, FatalReport, FromWorker, LandlockStatus, NamespaceStatus,
-    PROTOCOL_VERSION, SandboxReport, WorkerEndpoint,
+    AnswerRoom, AsyncWorkerEndpoint, BoundedString, BoundedVec, BufferGeometry, Channel,
+    DamageRect, Error, FatalKind, FatalReport, FolderName, FolderOp, FolderPath, FolderProblem,
+    FolderRequest, FromWorker, HelperMessage as _, MainCommand, PROTOCOL_VERSION, PixelFormat,
+    ServerStream, WorkerEndpoint,
 };
-use asya_connect_ipc::{BoundedVec, HelperMessage as _, SecretFd};
-use asya_connect_worker::{CHANNEL_FD, exit_code};
-use rustix::net::{RecvFlags, SendFlags};
+use asya_connect_sandbox::LockRole;
+use asya_connect_worker::exit_code;
+use asya_connect_worker::folder::{Folder, FolderError, How};
+use tokio::io::AsyncWriteExt as _;
 
 /// A marker that is in this binary and must never be in `asya-connect-worker`: CI builds the
 /// release worker and greps it for these bytes (and this binary, to know the check works), so a
@@ -42,41 +56,63 @@ static MARKER: [u8; 59] = *b"asya-connect-test-worker: misbehaves on purpose; ne
 enum Behaviour {
     /// Never reads its channel: the handshake times out.
     NoHandshake,
+    /// Crashes before it reads its channel.
+    AbortBeforeHandshake,
     /// Answers the hello with the next protocol version.
     WrongVersion,
     /// Completes the handshake, then never reports `Ready`.
     SilentAfterHandshake,
     /// Exits with the fatal status after the handshake, without a report.
     ExitBeforeReady,
+    /// Crashes after the handshake, on the way into its lock.
+    AbortBeforeLock,
+    /// Crashes as soon as it reported `Ready`.
+    AbortAfterReady,
+    /// Makes its lock impossible in a way each system refuses, and goes on as the real one does.
+    CannotLock,
     /// Reports that its sandbox could not be set up.
     FatalSandboxSetup,
     /// Reports an internal error before `Ready`.
     FatalInternal,
-    /// Reports `Ready` claiming no seccomp filter, without confining itself.
-    ClaimsNoSeccomp,
-    /// Reports `Ready` with no wall at all, without confining itself.
+    /// Reports `Ready` with nothing that holds a lock together, without locking itself in.
+    ClaimsNoLock,
+    /// Reports `Ready` with a wall missing, without locking itself in.
     ClaimsReduced,
-    /// Reports `Ready` claiming full confinement (Landlock ABI 6, namespaces, seccomp) without
-    /// confining itself: only the kernel's view of the process tells the lie.
+    /// Reports `Ready` claiming the whole lock without locking itself in: only what the system says
+    /// of the process tells the lie.
     ClaimsFull,
-    /// Confines itself, reports `Ready`, then sends bytes that are no message.
+    /// Locks itself in, reports `Ready`, then sends bytes that are no message.
     GarbageAfterReady,
-    /// Confines itself, reports `Ready`, then never reads its channel.
+    /// Locks itself in, reports `Ready`, then never reads its channel.
     Unresponsive,
-    /// On its first liveness check, makes a system call its sandbox forbids (`socket`).
-    ForbiddenSyscallOnPing,
+    /// On its first liveness check, connects to the address in `given`. On Linux its sandbox kills it
+    /// for that; elsewhere it must be refused.
+    ConnectsOnPing,
+    /// On its first liveness check, tries to open files.
+    OpensFilesOnPing,
     /// On its first liveness check, panics.
     PanicOnPing,
-    /// On its first liveness check, aborts (`SIGABRT`).
+    /// On its first liveness check, aborts.
     AbortOnPing,
-    /// A vault-client helper that reports full confinement without confining itself.
+    /// Uses the session's folders: the first may be written, the second only read.
+    UsesFolders,
+    /// Asks the main process for a file though the session has no folder.
+    AsksForAFile,
+    /// Sends back what comes on each connection, until its end.
+    Echoes,
+    /// Draws a picture, and another small change whenever it gets a buffer back.
+    Draws,
+    /// A vault-client helper that reports the whole lock without locking itself in.
     VaultClaimsFull,
-    /// A vault-client helper that, once confined and given its request, makes a system call it
-    /// may not (`socket`).
-    VaultForbiddenSyscall,
-    /// A vault-client helper that, once confined and given its request, tries to open files:
-    /// exits with
-    /// [`ALL_OPENS_REFUSED`] when every one was refused with `EACCES`.
+    /// A vault-client helper that cannot be locked in, as [`Self::CannotLock`].
+    VaultCannotLock,
+    /// Vault-client helpers that crash before the lock, after `Ready` and with the request.
+    VaultAbortBeforeLock,
+    VaultAbortAfterReady,
+    VaultAbortWithRequest,
+    /// A vault-client helper that, once it has its request, does as [`Self::ConnectsOnPing`].
+    VaultConnects,
+    /// A vault-client helper that, once it has its request, tries to open files.
     VaultOpensFiles,
     /// A vault-client helper that sends bytes that are no message after `Ready`.
     VaultGarbage,
@@ -84,12 +120,11 @@ enum Behaviour {
     VaultReadyTwice,
     /// A vault-client helper that takes the request and never answers.
     VaultSilent,
-    /// A vault-client helper that answers with the bytes of the file `answer` next to it, in a
-    /// sealed `memfd`, whatever was asked.
+    /// A vault-client helper that answers with the bytes of `given`, whatever was asked.
     VaultAnswerFile,
-    /// A vault-client helper that answers in a `memfd` without seals.
-    VaultUnsealedAnswer,
-    /// A vault-client helper that answers in a sealed `memfd` larger than any answer.
+    /// A vault-client helper that says it answered, and wrote nothing.
+    VaultUnwrittenAnswer,
+    /// A vault-client helper that says its answer is longer than the room for it.
     VaultOversizedAnswer,
     /// A vault-client helper that fails with server messages full of control characters.
     VaultHostileFailure,
@@ -98,49 +133,62 @@ enum Behaviour {
     /// A vault-client helper that asks to open a page that is not the sign-in's.
     VaultOpenUrlForeign,
     /// A vault-client helper that asks for a second connection at once.
-    VaultNeedSocketEarly,
+    VaultNeedStreamEarly,
 }
 
-/// The status of [`Behaviour::VaultOpensFiles`] when every open was refused with `EACCES`.
-const ALL_OPENS_REFUSED: i32 = 42;
-/// The status when a file opened.
-const A_FILE_OPENED: i32 = 43;
-/// The status when an open failed otherwise.
-const OPEN_FAILED_OTHERWISE: i32 = 44;
+/// The status when everything tried was refused, or everything needed was possible.
+const AS_IT_MUST_BE: i32 = 42;
+/// The status when something worked that must not.
+const IT_WORKED: i32 = 43;
+/// The status when something failed for another reason.
+const FAILED_OTHERWISE: i32 = 44;
 
 impl Behaviour {
-    const ALL: [(&'static str, Self); 27] = [
+    const ALL: &'static [(&'static str, Self)] = &[
         ("no-handshake", Self::NoHandshake),
+        ("abort-before-handshake", Self::AbortBeforeHandshake),
         ("wrong-version", Self::WrongVersion),
         ("silent-after-handshake", Self::SilentAfterHandshake),
         ("exit-before-ready", Self::ExitBeforeReady),
+        ("abort-before-lock", Self::AbortBeforeLock),
+        ("abort-after-ready", Self::AbortAfterReady),
+        ("cannot-lock", Self::CannotLock),
         ("fatal-sandbox-setup", Self::FatalSandboxSetup),
         ("fatal-internal", Self::FatalInternal),
-        ("claims-no-seccomp", Self::ClaimsNoSeccomp),
+        ("claims-no-lock", Self::ClaimsNoLock),
         ("claims-reduced", Self::ClaimsReduced),
         ("claims-full", Self::ClaimsFull),
         ("garbage-after-ready", Self::GarbageAfterReady),
         ("unresponsive", Self::Unresponsive),
-        ("forbidden-syscall-on-ping", Self::ForbiddenSyscallOnPing),
+        ("connects-on-ping", Self::ConnectsOnPing),
+        ("opens-files-on-ping", Self::OpensFilesOnPing),
         ("panic-on-ping", Self::PanicOnPing),
         ("abort-on-ping", Self::AbortOnPing),
+        ("uses-folders", Self::UsesFolders),
+        ("asks-for-a-file", Self::AsksForAFile),
+        ("echoes", Self::Echoes),
+        ("draws", Self::Draws),
         ("vault-claims-full", Self::VaultClaimsFull),
-        ("vault-forbidden-syscall", Self::VaultForbiddenSyscall),
+        ("vault-cannot-lock", Self::VaultCannotLock),
+        ("vault-abort-before-lock", Self::VaultAbortBeforeLock),
+        ("vault-abort-after-ready", Self::VaultAbortAfterReady),
+        ("vault-abort-with-request", Self::VaultAbortWithRequest),
+        ("vault-connects", Self::VaultConnects),
         ("vault-opens-files", Self::VaultOpensFiles),
         ("vault-garbage", Self::VaultGarbage),
         ("vault-ready-twice", Self::VaultReadyTwice),
         ("vault-silent", Self::VaultSilent),
         ("vault-answer-file", Self::VaultAnswerFile),
-        ("vault-unsealed-answer", Self::VaultUnsealedAnswer),
+        ("vault-unwritten-answer", Self::VaultUnwrittenAnswer),
         ("vault-oversized-answer", Self::VaultOversizedAnswer),
         ("vault-hostile-failure", Self::VaultHostileFailure),
         ("vault-open-url-unasked", Self::VaultOpenUrlUnasked),
         ("vault-open-url-foreign", Self::VaultOpenUrlForeign),
-        ("vault-need-socket-early", Self::VaultNeedSocketEarly),
+        ("vault-need-stream-early", Self::VaultNeedStreamEarly),
     ];
 
     fn from_program(program: &Path) -> Option<Self> {
-        let name = program.file_name()?.to_str()?;
+        let name = program.file_stem()?.to_str()?;
         Self::ALL
             .iter()
             .find(|(known, _)| *known == name)
@@ -150,23 +198,29 @@ impl Behaviour {
 
 fn main() -> ExitCode {
     std::hint::black_box(&MARKER);
-    let program = std::env::args_os().next().unwrap_or_default();
-    let Some(behaviour) = Behaviour::from_program(Path::new(&program)) else {
+    let program = PathBuf::from(std::env::args_os().next().unwrap_or_default());
+    let Some(behaviour) = Behaviour::from_program(&program) else {
         return ExitCode::from(exit_code::USAGE);
     };
+    let given = program.with_file_name("given");
     worker::run(&Misbehave {
         behaviour,
-        program: program.into(),
-        answer: Mutex::new(None),
+        given: std::fs::read(&given).unwrap_or_default(),
+        own_file: given,
+        drawn: Cell::new(false),
+        came_back: Cell::new(false),
     })
 }
 
 struct Misbehave {
     behaviour: Behaviour,
-    /// The path it was started by.
-    program: std::path::PathBuf,
-    /// [`Behaviour::VaultAnswerFile`]'s answer, read before confinement.
-    answer: Mutex<Option<Vec<u8>>>,
+    /// What the test put into the file `given`, and where that is.
+    given: Vec<u8>,
+    own_file: PathBuf,
+    /// Whether [`Behaviour::Draws`] has begun.
+    drawn: Cell<bool>,
+    /// Whether it got a buffer back since it drew last.
+    came_back: Cell<bool>,
 }
 
 /// Holds whatever it is given and never returns.
@@ -176,12 +230,11 @@ fn hang() -> ! {
     }
 }
 
-/// Sends raw bytes on the channel, outside the endpoint.
+/// Sends raw bytes on the channel, outside the endpoint. Only after the lock.
 fn send_raw(bytes: &[u8]) {
-    // SAFETY: CHANNEL_FD is the channel, open for the whole life of the worker (the endpoint
-    // that owns it is alive in every caller).
-    let channel = unsafe { BorrowedFd::borrow_raw(CHANNEL_FD) };
-    let _ = rustix::net::send(channel, bytes, SendFlags::NOSIGNAL);
+    if let Some(words) = worker::panic::last_words() {
+        let _ = words.say(bytes);
+    }
 }
 
 fn fatal(endpoint: &WorkerEndpoint, kind: FatalKind, detail: &str) -> ! {
@@ -192,19 +245,139 @@ fn fatal(endpoint: &WorkerEndpoint, kind: FatalKind, detail: &str) -> ! {
     std::process::exit(i32::from(exit_code::FATAL))
 }
 
+/// Something that the lock of each system cannot be put around: a second thread for Linux, a file that
+/// was left open for macOS. ([`worker::Hooks::lock_role`] has Windows's.)
+fn spoil_the_lock(own_file: &Path) {
+    std::thread::spawn(|| {
+        hang();
+    });
+    if let Ok(file) = File::open(own_file) {
+        std::mem::forget(file);
+    }
+}
+
+impl Misbehave {
+    /// Connects to the address in `given`, and says with the exit status what came of it.
+    fn connect(&self) -> ! {
+        let address = std::str::from_utf8(&self.given)
+            .ok()
+            .and_then(|text| text.parse::<SocketAddr>().ok());
+        let Some(address) = address else {
+            std::process::exit(FAILED_OTHERWISE)
+        };
+        // Any error will do: the test sees whether somebody came.
+        std::process::exit(match TcpStream::connect(address) {
+            Ok(_) => IT_WORKED,
+            Err(_) => AS_IT_MUST_BE,
+        })
+    }
+
+    /// Tries to open files a worker might want, which opened before the lock, and to make one; and says
+    /// with the exit status whether every one was refused. `gone_will_do`: also that it is not there
+    /// counts, as it is not in the empty root of a session on Linux.
+    fn open_files(&self, gone_will_do: bool) -> ! {
+        let refused = |opened: std::io::Result<File>| match opened {
+            Ok(_) => IT_WORKED,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => AS_IT_MUST_BE,
+            Err(error) if gone_will_do && error.kind() == ErrorKind::NotFound => AS_IT_MUST_BE,
+            Err(_) => FAILED_OTHERWISE,
+        };
+        let new = self.own_file.with_file_name("made-by-a-worker");
+        let tries = [
+            refused(File::open(system::SYSTEM_FILE)),
+            refused(File::open(&self.own_file)),
+            refused(OpenOptions::new().write(true).create(true).open(new)),
+        ];
+        let failed = tries.into_iter().find(|tried| *tried != AS_IT_MUST_BE);
+        std::process::exit(failed.unwrap_or(AS_IT_MUST_BE))
+    }
+
+    /// Whether the files of [`Self::open_files`] open now.
+    fn files_open(&self) -> bool {
+        File::open(system::SYSTEM_FILE).is_ok() && File::open(&self.own_file).is_ok()
+    }
+}
+
+fn path(names: &[&str]) -> FolderPath {
+    let names = names
+        .iter()
+        .map(|name| FolderName::truncating(name))
+        .collect();
+    BoundedVec::new(names).unwrap_or_default()
+}
+
+/// What a file transfer does in its folders. The error is the step that went wrong.
+async fn use_folders(folders: &[Folder]) -> Result<(), i32> {
+    let [writable, readable] = folders else {
+        return Err(50);
+    };
+    let file = path(&["new folder", "file"]);
+    writable
+        .make_folder(&path(&["new folder"]))
+        .await
+        .map_err(|_| 51)?;
+    let mut out = writable.open(&file, How::NEW).await.map_err(|_| 52)?;
+    out.write_all(b"from the worker").map_err(|_| 53)?;
+    drop(out);
+    writable
+        .rename(&file, &path(&["moved"]), false)
+        .await
+        .map_err(|_| 54)?;
+    writable
+        .remove(&path(&["new folder"]))
+        .await
+        .map_err(|_| 55)?;
+    let entries = writable.list(&path(&[])).await.map_err(|_| 56)?;
+    if entries.len() != 1 {
+        return Err(57);
+    }
+
+    let mut text = String::new();
+    readable
+        .open(&path(&["file"]), How::READ)
+        .await
+        .map_err(|_| 58)?
+        .read_to_string(&mut text)
+        .map_err(|_| 59)?;
+    if text != "from the test" {
+        return Err(60);
+    }
+    let refused = readable.open(&path(&["another"]), How::NEW).await;
+    if !matches!(refused, Err(FolderError::Problem(FolderProblem::ReadOnly))) {
+        return Err(61);
+    }
+    let outside = readable
+        .open(&path(&["..", "outside", "file"]), How::READ)
+        .await;
+    if !matches!(
+        outside,
+        Err(FolderError::Problem(FolderProblem::NotAllowed))
+    ) {
+        return Err(62);
+    }
+    Ok(())
+}
+
+async fn echo(stream: ServerStream) {
+    let (mut from, mut to) = tokio::io::split(stream);
+    let _ = tokio::io::copy(&mut from, &mut to).await;
+    let _ = to.shutdown().await;
+}
+
 impl worker::Hooks for Misbehave {
     fn before_handshake(&self, channel: &Channel) {
         match self.behaviour {
             Behaviour::NoHandshake => hang(),
+            Behaviour::AbortBeforeHandshake => std::process::abort(),
             Behaviour::WrongVersion => {
-                let mut hello = [0u8; 64];
-                let _ = rustix::net::recv(channel.as_fd(), &mut hello, RecvFlags::empty());
                 let answer = FromWorker::HelloAck {
                     version: PROTOCOL_VERSION + 1,
                 }
                 .encode()
                 .unwrap_or_default();
-                let _ = rustix::net::send(channel.as_fd(), &answer, SendFlags::NOSIGNAL);
+                if let Ok(words) = channel.last_words() {
+                    let _ = words.say(&answer);
+                }
                 hang()
             }
             _ => {}
@@ -212,42 +385,44 @@ impl worker::Hooks for Misbehave {
     }
 
     fn after_handshake(&self, endpoint: &WorkerEndpoint) {
-        let unconfined = |seccomp: bool| SandboxReport {
-            landlock: LandlockStatus::NotEnforced,
-            seccomp,
-            namespaces: NamespaceStatus::NotUsed,
+        let claim = |report| {
+            let _ = endpoint.ready(report);
+            hang()
         };
         match self.behaviour {
             Behaviour::SilentAfterHandshake => hang(),
             Behaviour::ExitBeforeReady => std::process::exit(i32::from(exit_code::FATAL)),
+            Behaviour::AbortBeforeLock => std::process::abort(),
+            Behaviour::CannotLock => spoil_the_lock(&self.own_file),
             Behaviour::FatalSandboxSetup => fatal(
                 endpoint,
                 FatalKind::SandboxSetup,
                 "test: no sandbox\u{1b}[31m\nhere",
             ),
             Behaviour::FatalInternal => fatal(endpoint, FatalKind::Internal, "test: internal"),
-            Behaviour::ClaimsNoSeccomp => {
-                let _ = endpoint.ready(unconfined(false));
-                hang()
-            }
-            Behaviour::ClaimsReduced => {
-                let _ = endpoint.ready(unconfined(true));
-                hang()
-            }
-            Behaviour::ClaimsFull => {
-                let _ = endpoint.ready(SandboxReport {
-                    landlock: LandlockStatus::Enforced { abi: 6 },
-                    seccomp: true,
-                    namespaces: NamespaceStatus::Full,
-                });
-                hang()
+            Behaviour::ClaimsNoLock => claim(system::NO_LOCK),
+            Behaviour::ClaimsReduced => claim(system::REDUCED),
+            Behaviour::ClaimsFull => claim(system::FULL),
+            // What is refused later must be possible now.
+            Behaviour::OpensFilesOnPing if !self.files_open() => {
+                fatal(endpoint, FatalKind::Internal, "test: the files do not open")
             }
             _ => {}
         }
     }
 
+    fn lock_role(&self, role: LockRole) -> LockRole {
+        match (self.behaviour, role) {
+            // On Windows the lock looks at the limits that the process was started with.
+            (Behaviour::CannotLock, _) => LockRole::VaultClient,
+            (Behaviour::VaultCannotLock, _) => LockRole::Session,
+            (_, role) => role,
+        }
+    }
+
     fn after_ready(&self, _endpoint: &WorkerEndpoint) {
         match self.behaviour {
+            Behaviour::AbortAfterReady => std::process::abort(),
             Behaviour::GarbageAfterReady => {
                 send_raw(&[0xff, 0xff, 0xff]);
                 hang()
@@ -259,20 +434,71 @@ impl worker::Hooks for Misbehave {
 
     fn on_ping(&self) {
         match self.behaviour {
-            Behaviour::ForbiddenSyscallOnPing => {
-                // `socket` is not on the allow-list: seccomp kills the process with SIGSYS here.
-                let _ = rustix::net::socket(
-                    rustix::net::AddressFamily::INET,
-                    rustix::net::SocketType::STREAM,
-                    None,
-                );
-                // Still alive: the sandbox did not stop the call. Exiting with a status (not by a
-                // signal) makes the test that expects SIGSYS fail.
-                std::process::exit(i32::from(exit_code::FATAL));
-            }
+            Behaviour::ConnectsOnPing => self.connect(),
+            Behaviour::OpensFilesOnPing => self.open_files(true),
             Behaviour::PanicOnPing => panic_now(),
             Behaviour::AbortOnPing => std::process::abort(),
             _ => {}
+        }
+    }
+
+    async fn work(&self, folders: &[Folder]) {
+        if self.behaviour == Behaviour::UsesFolders {
+            std::process::exit(match use_folders(folders).await {
+                Ok(()) => AS_IT_MUST_BE,
+                Err(step) => step,
+            });
+        }
+        std::future::pending().await
+    }
+
+    fn take(&self, command: MainCommand) -> Option<MainCommand> {
+        if matches!(command, MainCommand::BufferReleased { .. }) {
+            self.came_back.set(true);
+        }
+        match (self.behaviour, command) {
+            (Behaviour::Echoes, MainCommand::Stream { stream, .. }) => {
+                tokio::spawn(echo(stream));
+                None
+            }
+            (Behaviour::Echoes, MainCommand::StreamEnded { .. })
+            | (
+                Behaviour::Draws,
+                MainCommand::BufferArrived { .. } | MainCommand::BufferReleased { .. },
+            ) => None,
+            (_, command) => Some(command),
+        }
+    }
+
+    async fn draw(&self, endpoint: &mut AsyncWorkerEndpoint) -> Result<(), Error> {
+        match self.behaviour {
+            Behaviour::AsksForAFile => {
+                let request = FolderRequest {
+                    id: 0,
+                    folder: 0,
+                    path: path(&["file"]),
+                    what: FolderOp::Look,
+                };
+                endpoint.request_folder(request).await
+            }
+            Behaviour::Draws => {
+                if !self.drawn.replace(true) {
+                    let Ok(size) = BufferGeometry::new(64, 48, PixelFormat::Xrgb8888) else {
+                        return Ok(());
+                    };
+                    return endpoint.resize(size).await;
+                }
+                if self.came_back.replace(false)
+                    && let Some(rect) = DamageRect::new(1, 2, 3, 4)
+                {
+                    endpoint.add_damage(rect)?;
+                }
+                endpoint
+                    .present(|mut frame| frame.pixels_mut().fill(0x5a))
+                    .await
+                    .map(drop)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -280,15 +506,14 @@ impl worker::Hooks for Misbehave {
         match self.behaviour {
             Behaviour::VaultClaimsFull => {
                 let _ = endpoint.send(&FromVaultClient::Ready {
-                    sandbox: full_claim(),
+                    sandbox: system::FULL,
                 });
                 hang()
             }
-            Behaviour::VaultAnswerFile => {
-                // Before confinement: afterwards no file opens.
-                let path = self.program.with_file_name("answer");
-                let bytes = std::fs::read(path).unwrap_or_default();
-                *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes);
+            Behaviour::VaultCannotLock => spoil_the_lock(&self.own_file),
+            Behaviour::VaultAbortBeforeLock => std::process::abort(),
+            Behaviour::VaultOpensFiles if !self.files_open() => {
+                std::process::exit(FAILED_OTHERWISE)
             }
             _ => {}
         }
@@ -296,21 +521,20 @@ impl worker::Hooks for Misbehave {
 
     fn vault_after_ready(&self, endpoint: &VaultEndpoint) {
         match self.behaviour {
-            Behaviour::VaultForbiddenSyscall => {
-                // After the request, so the main process has checked the kernel's view of the
-                // helper first (a process that is gone has no seccomp state to show).
+            Behaviour::VaultAbortAfterReady => std::process::abort(),
+            Behaviour::VaultAbortWithRequest => {
                 take_request(endpoint);
-                // `socket` is not on the allow-list: seccomp kills the process with SIGSYS here.
-                let _ = rustix::net::socket(
-                    rustix::net::AddressFamily::INET,
-                    rustix::net::SocketType::STREAM,
-                    None,
-                );
-                std::process::exit(i32::from(exit_code::FATAL));
+                std::process::abort()
+            }
+            Behaviour::VaultConnects => {
+                // After the request, so the main process has looked at the helper first (nothing can
+                // be said of a process that is gone).
+                take_request(endpoint);
+                self.connect()
             }
             Behaviour::VaultOpensFiles => {
                 take_request(endpoint);
-                std::process::exit(try_to_open_files())
+                self.open_files(false)
             }
             Behaviour::VaultGarbage => {
                 send_raw(&[0xff, 0xff, 0xff]);
@@ -318,40 +542,28 @@ impl worker::Hooks for Misbehave {
             }
             Behaviour::VaultReadyTwice => {
                 let _ = endpoint.send(&FromVaultClient::Ready {
-                    sandbox: full_claim(),
+                    sandbox: system::FULL,
                 });
                 finish(endpoint)
             }
             Behaviour::VaultSilent => hang(),
             Behaviour::VaultAnswerFile => {
-                take_request(endpoint);
-                let answer = self
-                    .answer
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                    .unwrap_or_default();
-                if let Ok(fd) = SecretFd::create(&answer)
-                    && endpoint
-                        .send_with_fds(&FromVaultClient::Done, &[fd.as_fd()])
-                        .is_ok()
-                {
-                    fd.handed_over();
+                let room = take_request(endpoint);
+                if let Some(len) = room.fill(&self.given).ok().and_then(SecretLen::new) {
+                    let _ = endpoint.send(&FromVaultClient::Done { len });
                 }
                 finish(endpoint)
             }
-            Behaviour::VaultUnsealedAnswer => {
-                take_request(endpoint);
-                if let Ok(answer) = VaultAnswer::Revoked.encode() {
-                    let fd = memfd(&answer, false);
-                    let _ = endpoint.send_with_fds(&FromVaultClient::Done, &[fd.as_fd()]);
+            Behaviour::VaultUnwrittenAnswer => {
+                let _room = take_request(endpoint);
+                if let Some(len) = SecretLen::new(MAX_ANSWER_BYTES) {
+                    let _ = endpoint.send(&FromVaultClient::Done { len });
                 }
                 finish(endpoint)
             }
             Behaviour::VaultOversizedAnswer => {
-                take_request(endpoint);
-                let fd = memfd(&[], true);
-                let _ = endpoint.send_with_fds(&FromVaultClient::Done, &[fd.as_fd()]);
+                let _room = take_request(endpoint);
+                send_raw(&done_with(MAX_ANSWER_BYTES + 1));
                 finish(endpoint)
             }
             Behaviour::VaultHostileFailure => {
@@ -381,9 +593,9 @@ impl worker::Hooks for Misbehave {
                 });
                 finish(endpoint)
             }
-            Behaviour::VaultNeedSocketEarly => {
+            Behaviour::VaultNeedStreamEarly => {
                 take_request(endpoint);
-                let _ = endpoint.send(&FromVaultClient::NeedSocket);
+                let _ = endpoint.send(&FromVaultClient::NeedStream);
                 finish(endpoint)
             }
             _ => {}
@@ -393,89 +605,51 @@ impl worker::Hooks for Misbehave {
 
 type VaultEndpoint = worker::vault_client::Endpoint;
 
-/// A report of full confinement (Landlock ABI 6, namespaces, seccomp).
-fn full_claim() -> SandboxReport {
-    SandboxReport {
-        landlock: LandlockStatus::Enforced { abi: 6 },
-        seccomp: true,
-        namespaces: NamespaceStatus::Full,
+/// `Done` with a length that [`SecretLen`] would not take: the length is the last thing in the
+/// message, seven bits a byte, the low ones first.
+fn done_with(len: usize) -> Vec<u8> {
+    let Some(one) = SecretLen::new(1) else {
+        return Vec::new();
+    };
+    let mut message = FromVaultClient::Done { len: one }
+        .encode()
+        .unwrap_or_default();
+    message.pop();
+    let mut left = len;
+    while left >= 0x80 {
+        message.push((left & 0x7f) as u8 | 0x80);
+        left >>= 7;
     }
+    message.push(left as u8);
+    message
 }
 
-/// Takes the request and drops its descriptors.
-fn take_request(endpoint: &VaultEndpoint) {
-    match endpoint.recv_with_fds() {
-        Ok((ToVaultClient::Request(_), _fds)) => {}
-        Ok((other, _)) => {
-            let _ = other.name();
-            std::process::exit(i32::from(exit_code::FATAL));
-        }
-        Err(_) => std::process::exit(i32::from(exit_code::FATAL)),
-    }
+/// Ends when the main process did not send what it has to.
+fn gone() -> ! {
+    std::process::exit(i32::from(exit_code::FATAL))
+}
+
+/// Takes the request and the connection to the server, which it closes, and gives back the room for the
+/// answer.
+fn take_request(endpoint: &VaultEndpoint) -> AnswerRoom {
+    let Ok((ToVaultClient::Request(request), handles)) = endpoint.recv_with_handles() else {
+        gone()
+    };
+    let Ok(secrets) = request.receive_secrets(handles) else {
+        gone()
+    };
+    let Ok((ToVaultClient::Stream { id, .. }, stream)) = endpoint.recv_with_handles() else {
+        gone()
+    };
+    drop(stream);
+    let _ = endpoint.send(&FromVaultClient::Took { id });
+    secrets.answer
 }
 
 /// Reads the channel until it closes, then exits.
 fn finish(endpoint: &VaultEndpoint) -> ! {
-    while endpoint.recv_with_fds().is_ok() {}
+    while endpoint.recv_with_handles().is_ok() {}
     std::process::exit(0)
-}
-
-/// A `memfd` holding `bytes`, sealed or not; `oversized` makes it one byte larger than any
-/// answer may be (its pages are never touched).
-fn memfd(bytes: &[u8], oversized: bool) -> std::os::fd::OwnedFd {
-    use rustix::fs::{MemfdFlags, SealFlags};
-    let Ok(fd) = rustix::fs::memfd_create(
-        "test-answer",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    ) else {
-        std::process::exit(i32::from(exit_code::FATAL));
-    };
-    if oversized {
-        let size = asya_connect_ipc::vault::MAX_ANSWER_BYTES as u64 + 1;
-        if rustix::fs::ftruncate(&fd, size).is_err() {
-            std::process::exit(i32::from(exit_code::FATAL));
-        }
-    } else if rustix::io::pwrite(&fd, bytes, 0).ok() != Some(bytes.len()) {
-        std::process::exit(i32::from(exit_code::FATAL));
-    }
-    if oversized
-        && rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)
-            .is_err()
-    {
-        std::process::exit(i32::from(exit_code::FATAL));
-    }
-    fd
-}
-
-/// Tries to open files a helper might want, and returns [`ALL_OPENS_REFUSED`] only when every
-/// one was refused with `EACCES`.
-fn try_to_open_files() -> i32 {
-    use rustix::fs::{Mode, OFlags};
-    let paths = [
-        "/etc/passwd",
-        "/etc/ssl/certs/ca-bundle.crt",
-        "/proc/self/status",
-        "/",
-        ".",
-        "/tmp",
-    ];
-    for path in paths {
-        match rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
-            Ok(_) => return A_FILE_OPENED,
-            Err(rustix::io::Errno::ACCESS) => {}
-            Err(_) => return OPEN_FAILED_OTHERWISE,
-        }
-    }
-    // Creating one is refused too.
-    match rustix::fs::open(
-        "/tmp/asya-connect-vault-test",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    ) {
-        Ok(_) => A_FILE_OPENED,
-        Err(rustix::io::Errno::ACCESS) => ALL_OPENS_REFUSED,
-        Err(_) => OPEN_FAILED_OTHERWISE,
-    }
 }
 
 #[allow(clippy::panic, reason = "the test behaviour exists to panic")]

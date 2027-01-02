@@ -136,7 +136,7 @@ pub enum EntryKind {
     File,
     /// A folder.
     Folder,
-    /// A link, a junction or a placeholder. It is shown and never followed.
+    /// A link or a junction. It is shown and never followed.
     Link,
     /// Something else.
     Other,

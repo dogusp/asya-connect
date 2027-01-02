@@ -1,8 +1,8 @@
-//! A signed-in Vault or OpenBao account: the token in the Secret Service, renewed while the
+//! A signed-in Vault or OpenBao account: the token in the system's credential store, renewed while the
 //! account is in use, revoked at sign-out (ARCHITECTURE section 4.5).
 //!
-//! - The token lives in the [`TokenStore`] only (in Asya Connect the Secret Service,
-//!   [`SecretServiceStore`]); it is read from there at the moment of each use
+//! - The token lives in the [`TokenStore`] only (in Asya Connect the system's credential store,
+//!   [`SystemTokenStore`]); it is read from there at the moment of each use
 //!   ([`VaultAccount::with_token`]) and dropped, wiped, right after.
 //! - While the [`VaultAccount`] exists and is signed in, a timer renews the token at two thirds of
 //!   its time to live ([`TokenLease::renew_at`]), never sooner than [`RENEWAL_FLOOR`] after the
@@ -30,6 +30,11 @@
 //!   is unsettled: the store is read back to find out which token it holds, next to the renewal
 //!   of the token the account still has ([`AccountEvent::SignedIn`]). A later sign-in or sign-out
 //!   takes an unsettled token over; it is never forgotten unrevoked because something else began.
+//!   Where a store can still be at work after it did not answer in time
+//!   ([`SecretStoreError::StillStoring`]), its next answer comes after that work, so a token that is
+//!   not found then will not appear later.
+//! - A store that kept the new token and could not remove the older one has done what a sign-in
+//!   needs: the account is signed in, and told ([`AccountEvent::OldTokenRemains`]).
 //! - **Tokens that Asya Connect obtained** by a sign-in are revoked when they are not kept, and when
 //!   another sign-in replaced them, in the background and best effort. A token the user gave
 //!   ([`TokenOrigin::Given`]) is theirs and may be in use elsewhere: only a sign-out revokes it.
@@ -45,10 +50,8 @@ use std::time::Duration;
 use asya_connect_hashivault::oidc::RedirectUri;
 use asya_connect_hashivault::{MountPath, Name, SecretText, TokenLease, VaultToken};
 use asya_connect_ipc::vault::{PasswordMethod, ServerProblem, VaultFailure};
-use asya_connect_platform::SessionBus;
-use asya_connect_platform::secret_service::{
-    Prompting, SecretKey, SecretService, SecretServiceError,
-};
+use asya_connect_platform::PlatformContext;
+use asya_connect_platform::secrets::{Prompting, SecretKey, SecretStore, SecretStoreError};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -99,9 +102,9 @@ impl Default for RenewalPace {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TokenStoreError {
-    /// The Secret Service failed.
+    /// The credential store failed, or is missing or locked. Its own words say which.
     #[error(transparent)]
-    SecretService(#[from] SecretServiceError),
+    Store(#[from] SecretStoreError),
     /// The stored token is not one Vault takes (another program wrote it).
     #[error("the stored token is not a Vault token")]
     NotAToken,
@@ -111,24 +114,38 @@ impl TokenStoreError {
     /// Whether the store works and what it holds is not a token: trying again cannot help, a new
     /// sign-in or a sign-out replaces or removes it.
     fn is_unreadable(&self) -> bool {
-        matches!(
-            self,
-            Self::NotAToken | Self::SecretService(SecretServiceError::TooLarge)
-        )
+        match self {
+            Self::NotAToken => true,
+            Self::Store(error) => error.is_about_item(),
+        }
+    }
+
+    /// Whether what is kept is certainly not a token that was just stored whole. An answer that made
+    /// no sense is not that certain: the token may be there.
+    fn is_no_token(&self) -> bool {
+        self.is_unreadable() && !matches!(self, Self::Store(SecretStoreError::InvalidAnswer))
     }
 
     /// Whether the store refused before it could have kept anything.
     fn is_before_storing(&self) -> bool {
         matches!(
             self,
-            Self::SecretService(
-                SecretServiceError::Dismissed
-                    | SecretServiceError::Locked
-                    | SecretServiceError::NoDefaultCollection
-                    | SecretServiceError::RandomUnavailable
-                    | SecretServiceError::Unavailable
+            Self::Store(
+                SecretStoreError::Dismissed
+                    | SecretStoreError::Locked
+                    | SecretStoreError::Busy
+                    | SecretStoreError::NoDefaultKeyring
+                    | SecretStoreError::RandomUnavailable
+                    | SecretStoreError::Unavailable
+                    | SecretStoreError::TooLarge
+                    | SecretStoreError::Damaged
             )
         )
+    }
+
+    /// Whether the store kept the token all the same.
+    fn is_after_storing(&self) -> bool {
+        matches!(self, Self::Store(SecretStoreError::OldRemains { .. }))
     }
 }
 
@@ -150,8 +167,9 @@ pub struct KeptToken {
     pub origin: TokenOrigin,
 }
 
-/// Everything kept for one server. More than one token only when the user changed the default
-/// keyring and the old one still holds a token.
+/// Everything kept for one server. More than one token when the user changed the default
+/// keyring and the old one still holds one, and on macOS when an older one could not be removed; the
+/// newest is first there.
 #[derive(Debug, Default)]
 pub struct KeptTokens {
     /// The tokens that could be read.
@@ -162,7 +180,7 @@ pub struct KeptTokens {
     pub locked: usize,
 }
 
-/// Where tokens are kept between uses: the Secret Service in Asya Connect. `prompting` says
+/// Where tokens are kept between uses: the system's credential store in Asya Connect. `prompting` says
 /// whether the store may ask the user something for it, such as a keyring's password.
 pub trait TokenStore: Send + Sync + 'static {
     /// The token kept for `server`, if any; of several, the one stored last.
@@ -179,7 +197,8 @@ pub trait TokenStore: Send + Sync + 'static {
         prompting: Prompting,
     ) -> impl Future<Output = Result<KeptTokens, TokenStoreError>> + Send;
     /// Keeps `token` for `server`, replacing the one kept. Only a sign-in stores, and the user
-    /// is waiting for it, so the store may ask.
+    /// is waiting for it, so the store may ask. After [`SecretStoreError::OldRemains`] the token is
+    /// kept; after an error that leaves it open, the account reads it back.
     fn store(
         &self,
         server: &VaultServer,
@@ -201,21 +220,27 @@ pub trait TokenStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), TokenStoreError>> + Send;
 }
 
-/// The Secret Service as the token store: one item per server and namespace
-/// ([`SecretKey::vault_token`]), labelled `Asya Connect: Vault token for <address>`. The secret is
-/// the token, followed by a space and `sign-in` when Asya Connect obtained it (no token has a
-/// space); without that it counts as the user's own. A session with the service is opened for
-/// each use and closed after it.
+/// The system's credential store ([`SecretStore`]) as the token store: one entry per server and
+/// namespace ([`SecretKey::vault_token`]), labelled `Asya Connect: Vault token for <address>`. The
+/// secret is the token, followed by a space and `sign-in` when Asya Connect obtained it (no token has
+/// a space); without that it counts as the user's own. The store is opened for each use and closed
+/// after it, so one that is started or unlocked later is found.
+///
+/// On Windows every program of the user can read the token (docs/PORT.md 6.3).
 #[derive(Debug, Clone)]
-pub struct SecretServiceStore {
-    bus: SessionBus,
+pub struct SystemTokenStore {
+    context: PlatformContext,
 }
 
-impl SecretServiceStore {
-    /// The Secret Service of `bus`.
+impl SystemTokenStore {
+    /// The credential store of the user that `context` names.
     #[must_use]
-    pub fn new(bus: SessionBus) -> Self {
-        Self { bus }
+    pub fn new(context: PlatformContext) -> Self {
+        Self { context }
+    }
+
+    async fn open(&self) -> Result<SecretStore, SecretStoreError> {
+        SecretStore::open(&self.context).await
     }
 }
 
@@ -253,14 +278,14 @@ fn decode(bytes: &[u8]) -> Result<KeptToken, TokenStoreError> {
     Ok(KeptToken { token, origin })
 }
 
-impl TokenStore for SecretServiceStore {
+impl TokenStore for SystemTokenStore {
     async fn load(
         &self,
         server: &VaultServer,
         prompting: Prompting,
     ) -> Result<Option<KeptToken>, TokenStoreError> {
-        let service = SecretService::open(&self.bus).await?;
-        let stored = service.load(&key(server), prompting).await?;
+        let store = self.open().await?;
+        let stored = store.load(&key(server), prompting).await?;
         stored.map(|bytes| decode(&bytes)).transpose()
     }
 
@@ -269,8 +294,8 @@ impl TokenStore for SecretServiceStore {
         server: &VaultServer,
         prompting: Prompting,
     ) -> Result<KeptTokens, TokenStoreError> {
-        let service = SecretService::open(&self.bus).await?;
-        let stored = service.load_all(&key(server), prompting).await?;
+        let store = self.open().await?;
+        let stored = store.load_all(&key(server), prompting).await?;
         let mut kept = KeptTokens {
             tokens: Vec::new(),
             unreadable: stored.unreadable.into_iter().next().map(Into::into),
@@ -291,9 +316,9 @@ impl TokenStore for SecretServiceStore {
         token: &VaultToken,
         origin: TokenOrigin,
     ) -> Result<(), TokenStoreError> {
-        let service = SecretService::open(&self.bus).await?;
+        let store = self.open().await?;
         let label = format!("Asya Connect: Vault token for {}", server.address);
-        service
+        store
             .store(
                 &key(server),
                 &label,
@@ -304,8 +329,8 @@ impl TokenStore for SecretServiceStore {
     }
 
     async fn unlock(&self) -> Result<(), TokenStoreError> {
-        let service = SecretService::open(&self.bus).await?;
-        service.unlock_default().await?;
+        let store = self.open().await?;
+        store.unlock_default().await?;
         Ok(())
     }
 
@@ -316,12 +341,12 @@ impl TokenStore for SecretServiceStore {
         unreadable: bool,
         prompting: Prompting,
     ) -> Result<(), TokenStoreError> {
-        let service = SecretService::open(&self.bus).await?;
-        let which = |item: Result<&[u8], &SecretServiceError>| match item.ok().map(decode) {
+        let store = self.open().await?;
+        let which = |item: Result<&[u8], &SecretStoreError>| match item.ok().map(decode) {
             Some(Ok(kept)) => tokens.iter().any(|token| token.is_same(&kept.token)),
             Some(Err(_)) | None => unreadable,
         };
-        service.delete(&key(server), which, prompting).await?;
+        store.delete(&key(server), which, prompting).await?;
         Ok(())
     }
 }
@@ -366,6 +391,14 @@ pub enum AccountEvent {
     RenewalFailed {
         /// Why.
         error: VaultAccountError,
+    },
+    /// A sign-in succeeded and its token is kept, but an older token could not be removed from the
+    /// credential store, where another program of the user may still read it. One that Asya Connect
+    /// obtained itself is revoked; one the user gave stays valid. The next sign-in and the sign-out
+    /// try to remove it again.
+    OldTokenRemains {
+        /// Why.
+        error: TokenStoreError,
     },
     /// The token expired, was revoked elsewhere, or is gone from the store: the account is
     /// signed out.
@@ -437,11 +470,11 @@ pub enum VaultAccountError {
         #[source]
         source: VaultClientError,
     },
-    /// Signed out: something that the keyring held for this server could not be read as a token,
+    /// Signed out: something that the store held for this server could not be read as a token,
     /// so nothing could be revoked for it; it is removed.
     #[error(
-        "signed out{}; something in the keyring could not be read as a token and was removed \
-         without being revoked: {source}",
+        "signed out{}; something in the credential store could not be read as a token and was \
+         removed without being revoked: {source}",
         and_revoked(.revoked)
     )]
     UnreadableRemoved {
@@ -456,18 +489,20 @@ pub enum VaultAccountError {
     #[error("signed out, but a locked keyring still holds a token for this server")]
     LeftInLockedKeyring,
     /// Signed out: the token is revoked at the server, but it could not be removed from the
-    /// keyring. What is left there is of no use to anyone.
-    #[error("signed out and the token is revoked, but it is still in the keyring: {source}")]
+    /// store. What is left there is of no use to anyone.
+    #[error(
+        "signed out and the token is revoked, but it is still in the credential store: {source}"
+    )]
     NotForgotten {
         /// Why.
         #[source]
         source: TokenStoreError,
     },
     /// Still signed in: the server did not revoke the token, and it could not be removed from
-    /// the keyring either.
+    /// the store either.
     #[error(
         "not signed out: the server did not revoke the token ({revoke}), and it could not be \
-         removed from the keyring ({forget})"
+         removed from the credential store ({forget})"
     )]
     SignOutFailed {
         /// Why it was not revoked.
@@ -546,7 +581,7 @@ impl<S: TokenStore> Inner<S> {
     async fn stored(&self) -> Result<Option<VaultToken>, TokenStoreError> {
         match self.store.load(&self.server, Prompting::Never).await {
             Ok(kept) => Ok(kept.map(|kept| kept.token)),
-            Err(error) if error.is_unreadable() => Ok(None),
+            Err(error) if error.is_no_token() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -885,7 +920,7 @@ impl<S: TokenStore> VaultAccount<S> {
     /// # Errors
     ///
     /// [`VaultAccountError::NotSignedIn`] when no token is kept; [`VaultAccountError::Store`] with
-    /// [`SecretServiceError::Locked`] when the keyring is locked and may not ask; what `work`
+    /// [`SecretStoreError::Locked`] when the keyring is locked and may not ask; what `work`
     /// returns.
     pub async fn with_token<T>(
         &self,
@@ -957,7 +992,7 @@ impl<S: TokenStore> VaultAccount<S> {
             .await;
         match deleted {
             Ok(()) => {}
-            Err(TokenStoreError::SecretService(SecretServiceError::Locked)) if locked > 0 => {}
+            Err(TokenStoreError::Store(SecretStoreError::Locked)) if locked > 0 => {}
             Err(forget) => {
                 return Err(match revocation {
                     Revocation::Done if had_tokens => {
@@ -1049,6 +1084,11 @@ impl<S: TokenStore> VaultAccount<S> {
             inner.kept(&token);
             return Ok(());
         };
+        if error.is_after_storing() {
+            inner.kept(&token);
+            inner.event(AccountEvent::OldTokenRemains { error });
+            return Ok(());
+        }
         if error.is_before_storing() {
             inner.not_kept(&token);
         } else if let Ok(Some(stored)) = inner.stored().await
@@ -1076,7 +1116,7 @@ impl<S: TokenStore> VaultAccount<S> {
         let Inner { server, store, .. } = &*self.inner;
         // Only the keyring that storing needs anyway: an old token in another one is no reason to
         // ask the user for that one's password.
-        if let Err(error @ TokenStoreError::SecretService(SecretServiceError::Dismissed)) =
+        if let Err(error @ TokenStoreError::Store(SecretStoreError::Dismissed)) =
             store.unlock().await
         {
             return Err(error);
@@ -1441,27 +1481,4 @@ async fn wait_to_retry(lease: &TokenLease, longest: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn token(text: &str) -> VaultToken {
-        VaultToken::new(SecretText::copy_from(text)).unwrap()
-    }
-
-    #[test]
-    fn the_store_keeps_where_a_token_came_from() {
-        for origin in [TokenOrigin::SignIn, TokenOrigin::Given] {
-            let text = encode(&token("hvs.one"), origin);
-            let kept = decode(text.expose_secret().as_bytes()).unwrap();
-            assert!(kept.token.is_same(&token("hvs.one")));
-            assert_eq!(kept.origin, origin);
-            assert!(!format!("{kept:?}").contains("hvs"));
-        }
-        // A bare token, as another program would write it, is not ours to revoke.
-        let bare = decode(b"hvs.one").unwrap();
-        assert_eq!(bare.origin, TokenOrigin::Given);
-        for bad in [b"".as_slice(), b" sign-in", b"two words", b"a\nb", b"\xff"] {
-            assert!(matches!(decode(bad), Err(TokenStoreError::NotAToken)));
-        }
-    }
-}
+mod tests;

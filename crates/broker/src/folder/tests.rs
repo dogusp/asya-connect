@@ -21,8 +21,8 @@ fn session(disk: FakeDisk) -> (SessionFolders, std::thread::JoinHandle<()>) {
     let over = Arc::new(AtomicBool::new(false));
     let is_over = Arc::clone(&over);
     let thread = std::thread::spawn(move || {
-        let clerk = Clerk::new(disk, vec![Grant { read_only: false }]);
-        serve(clerk, &asked, &reply, &is_over);
+        let clerk = Clerk::new(disk, vec![Grant { read_only: false }], is_over);
+        serve(clerk, &asked, &reply);
     });
     let folders = SessionFolders {
         line: Some((questions, replies)),

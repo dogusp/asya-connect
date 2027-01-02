@@ -9,21 +9,16 @@ mod common;
 
 use std::time::Duration;
 
-use asya_connect_core::{EndCause, SessionManager, StartError, Timeouts, WorkerExit};
+use asya_connect_core::{EndCause, ProcessError, StartError, Timeouts, WorkerExit};
 use asya_connect_ipc::{FatalKind, PROTOCOL_VERSION};
 use asya_connect_worker::exit_code;
-use common::{children, ended, fast_timeouts, manager_for, test_worker};
+use common::{ABORTED, ended, fast_timeouts, misbehaving, refused_as_reduced, start};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
-fn misbehaving(behaviour: &str, timeouts: Timeouts) -> (tempfile::TempDir, SessionManager) {
-    let (folder, program) = test_worker(behaviour);
-    (folder, manager_for(program, timeouts))
-}
-
 async fn start_error(behaviour: &str, timeouts: Timeouts) -> StartError {
     let (_folder, manager) = misbehaving(behaviour, timeouts);
-    match manager.start().await {
+    match manager.start(Vec::new()).await {
         Ok(session) => panic!("{behaviour}: the session started: {session:?}"),
         Err(error) => error,
     }
@@ -43,51 +38,78 @@ async fn a_worker_of_another_version_is_refused() {
 }
 
 #[tokio::test]
-async fn a_report_without_seccomp_is_refused() {
-    let error = start_error("claims-no-seccomp", fast_timeouts()).await;
-    assert!(matches!(error, StartError::NoSeccomp), "{error:?}");
+async fn a_report_of_no_lock_is_refused() {
+    let error = start_error("claims-no-lock", fast_timeouts()).await;
+    assert!(
+        matches!(error, StartError::Process(ProcessError::NoLock)),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
 async fn reduced_isolation_is_refused_unless_allowed() {
     let error = start_error("claims-reduced", fast_timeouts()).await;
-    let StartError::ReducedIsolationRefused { isolation } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(isolation.gaps().len(), 2, "{isolation:?}");
+    assert!(refused_as_reduced(&error), "{error:?}");
 }
 
+/// That it was also ended and collected is proven in the `no_leaks` test binary, which owns all of its
+/// process's children.
 #[tokio::test]
-async fn a_worker_that_claims_full_confinement_without_it_is_caught_and_collected() {
-    let (_folder, manager) = misbehaving("claims-full", fast_timeouts());
-    let before = children();
-    let error = match manager.start().await {
-        Ok(session) => panic!("the session started: {session:?}"),
-        Err(error) => error,
-    };
+async fn a_worker_that_claims_the_whole_lock_without_it_is_caught() {
+    let error = start_error("claims-full", fast_timeouts()).await;
     assert!(
-        matches!(
-            error,
-            StartError::NotConfined {
-                what: "no seccomp filter"
-            }
-        ),
+        matches!(error, StartError::Process(ProcessError::NotConfined(_))),
         "{error:?}"
     );
-    // The worker was killed and collected before the error was returned: no child of this
-    // process is left that was not there before (other tests in this binary start their own).
-    let left: Vec<u32> = children()
-        .into_iter()
-        .filter(|pid| !before.contains(pid) && is_claims_full(*pid))
-        .collect();
-    assert_eq!(left, Vec::<u32>::new());
 }
 
-/// Whether `pid` is the claims-full test worker, running or a zombie: its name (`comm`) is the
-/// file name it was started by, and stays readable until it is collected.
-fn is_claims_full(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .is_ok_and(|comm| comm.trim_end() == "claims-full")
+/// The worker's own code finds out and says so: it does not go on without a lock.
+#[tokio::test]
+async fn a_worker_that_cannot_be_locked_in_gives_up() {
+    let error = start_error("cannot-lock", fast_timeouts()).await;
+    let StartError::SandboxSetup { report, exit } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(report.kind, FatalKind::SandboxSetup);
+    assert!(!report.detail.as_str().is_empty());
+    assert_eq!(
+        *exit,
+        WorkerExit::Failed {
+            status: i32::from(exit_code::FATAL)
+        }
+    );
+}
+
+/// A crash at each step of the start ends in an error that says so, and never in a wait.
+#[tokio::test]
+async fn a_worker_that_crashes_on_the_way_is_reported() {
+    for behaviour in ["abort-before-handshake", "abort-before-lock"] {
+        let error = start_error(behaviour, fast_timeouts()).await;
+        assert!(
+            matches!(
+                error,
+                StartError::WorkerEnded {
+                    exit: WorkerExit::Crashed { code: ABORTED }
+                }
+            ),
+            "{behaviour}: {error:?}"
+        );
+    }
+}
+
+/// Just after its report it may be seen to be gone before it was looked at, or after.
+#[tokio::test]
+async fn a_worker_that_crashes_once_it_is_ready_ends_the_start_or_the_session() {
+    let (_folder, manager) = misbehaving("abort-after-ready", fast_timeouts());
+    match manager.start(Vec::new()).await {
+        Ok(mut session) => {
+            let end = ended(&mut session, LIMIT).await;
+            assert!(matches!(end.cause, EndCause::WorkerEnded), "{end:?}");
+            assert_eq!(end.exit, WorkerExit::Crashed { code: ABORTED });
+        }
+        Err(StartError::Process(ProcessError::NotConfined(_))) => {}
+        Err(other) => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -143,7 +165,7 @@ async fn another_fatal_report_before_ready_is_a_worker_failure() {
 #[tokio::test]
 async fn garbage_after_ready_kills_the_worker() {
     let (_folder, manager) = misbehaving("garbage-after-ready", fast_timeouts());
-    let mut session = manager.start().await.expect("the worker starts");
+    let mut session = start(&manager).await;
     let end = ended(&mut session, LIMIT).await;
     assert!(
         matches!(end.cause, EndCause::ProtocolViolation(_)),
@@ -165,4 +187,23 @@ async fn an_unknown_test_name_never_speaks_on_the_channel() {
         ),
         "{error:?}"
     );
+}
+
+/// Without a folder there is none to ask for. Where a worker opens files itself, asking at all breaks the
+/// protocol; on Windows the answer is no, and the session goes on.
+#[tokio::test]
+async fn a_worker_that_asks_for_a_file_without_a_folder_gets_none() {
+    let (_folder, manager) = misbehaving("asks-for-a-file", fast_timeouts());
+    let mut session = start(&manager).await;
+    let end = ended(&mut session, LIMIT).await;
+    if cfg!(windows) {
+        // The test worker asked outside of its own books, so it takes the answer for a broken protocol.
+        assert!(matches!(end.cause, EndCause::WorkerFatal), "{end:?}");
+    } else {
+        assert!(
+            matches!(end.cause, EndCause::ProtocolViolation(_)),
+            "{end:?}"
+        );
+        assert_eq!(end.exit, WorkerExit::Killed);
+    }
 }

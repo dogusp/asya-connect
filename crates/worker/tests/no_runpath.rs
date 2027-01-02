@@ -1,8 +1,8 @@
 //! The worker executable has no `RUNPATH` or `RPATH`: the resolver role loads the NSS modules
 //! with `dlopen("libnss_<name>.so.2")` before it confines itself, and `dlopen` searches those
 //! paths first, so one pointing at a folder the user can write would load code of the user's
-//! choosing into the resolver (`asya_connect_sandbox::Policy::for_name_resolution`).
-
+//! choosing into the resolver (`asya_connect_sandbox::linux::Policy::for_name_resolution`). Only Linux has the resolver role.
+#![cfg(target_os = "linux")]
 // Failing loudly at the line that failed is the point.
 #![allow(clippy::expect_used, clippy::panic)]
 

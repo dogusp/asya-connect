@@ -1,14 +1,16 @@
 //! How the main process starts `asya-connect-worker`: the launch contract both sides compile
 //! against (ARCHITECTURE sections 2.2 and 2.3).
 //!
-//! This library owns only the contract, so the main process links none of the worker's code:
+//! This library owns only the contract and what a protocol in the worker sees of its session's folders
+//! ([`folder`]), so the main process links none of the worker's own code:
 //!
 //! - the executable's name ([`EXECUTABLE_NAME`]), which the main process looks for next to
 //!   itself, never in `PATH`;
-//! - the descriptor its channel arrives on ([`CHANNEL_FD`]), for both roles;
 //! - the command line ([`Invocation`]): the worker's [`Role`] and whether the user allowed
-//!   reduced isolation. Nothing secret ever goes on it (`/proc/<pid>/cmdline` is readable by
-//!   the user's other programs), and the worker gets no environment variables;
+//!   reduced isolation. Nothing secret ever goes on it (the user's other programs can read it),
+//!   and the worker gets no environment variables. Where its channel is, the sandbox says:
+//!   descriptor [`asya_connect_sandbox::CHANNEL_NUMBER`], or on Windows one more argument at the
+//!   end, which [`Invocation`] knows nothing of;
 //! - the exit statuses ([`exit_code`]) the main process classifies;
 //! - the numbers that name a failed namespace step in a confinement report
 //!   ([`namespace_step`]).
@@ -25,18 +27,20 @@
 //! installed.
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::RawFd;
+
+use asya_connect_sandbox::{DirAccess, LockRole, MAX_FOLDERS};
+
+pub mod folder;
 
 /// The worker executable's file name.
-pub const EXECUTABLE_NAME: &str = "asya-connect-worker";
+pub const EXECUTABLE_NAME: &str = if cfg!(windows) {
+    "asya-connect-worker.exe"
+} else {
+    "asya-connect-worker"
+};
 
-/// The descriptor number of the worker's end of its channel: a `SOCK_SEQPACKET` socket, the IPC
-/// channel of a session worker or the resolver helper's request socket. Standard input, output
-/// and error are `/dev/null`; 3 is the first free number.
-pub const CHANNEL_FD: RawFd = 3;
-
-/// The worker's exit statuses. A worker killed by a signal has none: the main process reads the
-/// signal instead (`SIGSYS`: its sandbox stopped it).
+/// The worker's exit statuses, the same on every system. A worker that crashed or was ended has
+/// none of these.
 pub mod exit_code {
     /// The session ended: the main process asked for it, or closed the channel.
     pub const SUCCESS: u8 = 0;
@@ -109,6 +113,10 @@ const PORTAL: &str = "portal";
 const VAULT_CLIENT: &str = "vault-client";
 /// The command-line flag that accepts reduced isolation.
 const ALLOW_REDUCED: &str = "--allow-reduced-isolation";
+/// The command-line flag for a folder the session may read.
+const FOLDER_READ: &str = "--folder=read";
+/// The command-line flag for a folder the session may read and write.
+const FOLDER_WRITE: &str = "--folder=write";
 
 /// What a worker process is started to do: the first argument after `argv[0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,19 +126,19 @@ pub enum Role {
     /// liveness checks and ends when asked or when the channel closes.
     Session,
     /// The broker's resolver helper (`asya_connect_broker::run_resolver_helper`): one `getaddrinfo`
-    /// lookup outside the main process, answered in its own wire format on [`CHANNEL_FD`]. It
-    /// takes no flags.
+    /// lookup outside the main process, answered in its own wire format on its channel. It
+    /// takes no flags. Linux only: elsewhere a worker asked for it ends with [`exit_code::USAGE`].
     Resolver,
     /// The portal helper (`asya_connect_platform::portal::run_portal_helper`, ARCHITECTURE 6): the
     /// long-lived process that makes Asya Connect's portal calls, because the portal refuses a
     /// caller that is not dumpable and the main process is not. It stays dumpable (with no core
     /// dumps) and holds no secret; it gets the session bus address on its channel, not on the
-    /// command line. It takes no flags.
+    /// command line. It takes no flags. Linux only, as [`Role::Resolver`].
     Portal,
     /// The vault-client helper (ARCHITECTURE 4.5): one request to a HashiCorp Vault or OpenBao
     /// server (a KV read, an SSH certificate, a sign-in, a token's renewal or revocation) on a
-    /// socket the broker connected, with the token handed over in a sealed `memfd`, answered in
-    /// `asya_connect_ipc::vault`'s messages on [`CHANNEL_FD`]. It parses what the server sends, so
+    /// socket the broker connected, with the token handed over in memory of its own, answered in
+    /// `asya_connect_ipc::vault`'s messages on its channel. It parses what the server sends, so
     /// it is confined as a session worker is, without files; it takes
     /// `--allow-reduced-isolation` as a session does, by the user's same choice.
     VaultClient,
@@ -161,17 +169,34 @@ impl Role {
             Self::VaultClient => VAULT_CLIENT,
         }
     }
+
+    /// How a process in this role locks itself in, and so what the main process starts it as
+    /// (`asya_connect_sandbox::WorkerCommand::role`): both must name the same. `None` for the two
+    /// helpers of Linux, which have policies of their own.
+    pub fn lock_role(self) -> Option<LockRole> {
+        match self {
+            Self::Session => Some(LockRole::Session),
+            Self::VaultClient => Some(LockRole::VaultClient),
+            Self::Resolver | Self::Portal => None,
+        }
+    }
 }
 
-/// A worker's command line, after `argv[0]`: `session [--allow-reduced-isolation]`, `resolver`,
-/// `portal` or `vault-client [--allow-reduced-isolation]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A worker's command line, after `argv[0]`:
+/// `session [--allow-reduced-isolation] [--folder=read|--folder=write]...`, `resolver`, `portal` or
+/// `vault-client [--allow-reduced-isolation]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     /// What the worker does.
     pub role: Role,
     /// Whether the worker may run with a wall missing: only when the user allowed reduced
     /// isolation (ARCHITECTURE 2.2). Always false for the resolver and the portal helper.
     pub allow_reduced_isolation: bool,
+    /// What a session may do in each of its folders, in their order; at most [`MAX_FOLDERS`]. Where
+    /// they are is not said here (other programs can read the command line): on Linux and macOS the
+    /// worker gets them open, on Windows it asks for what is in them by their number. Empty for every
+    /// other role.
+    pub folders: Vec<DirAccess>,
 }
 
 /// Why a command line is not a worker's.
@@ -196,6 +221,7 @@ impl Invocation {
         Self {
             role: Role::Session,
             allow_reduced_isolation: false,
+            folders: Vec::new(),
         }
     }
 
@@ -204,6 +230,7 @@ impl Invocation {
         Self {
             role: Role::Resolver,
             allow_reduced_isolation: false,
+            folders: Vec::new(),
         }
     }
 
@@ -212,6 +239,7 @@ impl Invocation {
         Self {
             role: Role::Portal,
             allow_reduced_isolation: false,
+            folders: Vec::new(),
         }
     }
 
@@ -221,6 +249,7 @@ impl Invocation {
         Self {
             role: Role::VaultClient,
             allow_reduced_isolation,
+            folders: Vec::new(),
         }
     }
 
@@ -234,6 +263,12 @@ impl Invocation {
         let mut args = vec![self.role.as_arg()];
         if self.allow_reduced_isolation && Self::takes_reduced_isolation(self.role) {
             args.push(ALLOW_REDUCED);
+        }
+        if self.role == Role::Session {
+            args.extend(self.folders.iter().map(|access| match access {
+                DirAccess::ReadOnly => FOLDER_READ,
+                DirAccess::ReadWrite => FOLDER_WRITE,
+            }));
         }
         args
     }
@@ -250,12 +285,25 @@ impl Invocation {
         let first = args.next().ok_or(UsageError::MissingRole)?;
         let role = Role::from_arg(&first).ok_or(UsageError::UnknownRole)?;
         let mut allow_reduced_isolation = false;
+        let mut folders = Vec::new();
         for arg in args {
+            let folder = if arg == FOLDER_READ {
+                Some(DirAccess::ReadOnly)
+            } else if arg == FOLDER_WRITE {
+                Some(DirAccess::ReadWrite)
+            } else {
+                None
+            };
             if Self::takes_reduced_isolation(role)
                 && arg == ALLOW_REDUCED
                 && !allow_reduced_isolation
             {
                 allow_reduced_isolation = true;
+            } else if let Some(access) = folder
+                && role == Role::Session
+                && folders.len() < MAX_FOLDERS
+            {
+                folders.push(access);
             } else {
                 return Err(UsageError::UnknownArgument);
             }
@@ -263,6 +311,7 @@ impl Invocation {
         Ok(Self {
             role,
             allow_reduced_isolation,
+            folders,
         })
     }
 }
@@ -279,6 +328,19 @@ mod tests {
             Invocation::session(),
             Invocation {
                 allow_reduced_isolation: true,
+                ..Invocation::session()
+            },
+            Invocation {
+                allow_reduced_isolation: true,
+                folders: vec![
+                    DirAccess::ReadOnly,
+                    DirAccess::ReadWrite,
+                    DirAccess::ReadOnly,
+                ],
+                ..Invocation::session()
+            },
+            Invocation {
+                folders: vec![DirAccess::ReadWrite; MAX_FOLDERS],
                 ..Invocation::session()
             },
             Invocation::resolver(),
@@ -312,12 +374,29 @@ mod tests {
             reduced.to_args(),
             vec!["session", "--allow-reduced-isolation"]
         );
-        // The flag is never written for the resolver.
+        let folders = Invocation {
+            folders: vec![DirAccess::ReadOnly, DirAccess::ReadWrite],
+            ..Invocation::session()
+        };
+        assert_eq!(
+            folders.to_args(),
+            vec!["session", "--folder=read", "--folder=write"]
+        );
+        // No flag is ever written for the resolver.
         let resolver = Invocation {
             allow_reduced_isolation: true,
+            folders: vec![DirAccess::ReadOnly],
             ..Invocation::resolver()
         };
         assert_eq!(resolver.to_args(), vec!["resolver"]);
+    }
+
+    #[test]
+    fn every_role_that_every_system_has_is_one_of_the_lock_s() {
+        assert_eq!(Role::Session.lock_role(), Some(LockRole::Session));
+        assert_eq!(Role::VaultClient.lock_role(), Some(LockRole::VaultClient));
+        assert_eq!(Role::Resolver.lock_role(), None);
+        assert_eq!(Role::Portal.lock_role(), None);
     }
 
     #[test]
@@ -334,6 +413,10 @@ mod tests {
                 "--allow-reduced-isolation",
             ][..],
             &["session", "extra"],
+            &["session", "--folder=/home/someone"],
+            &["session", "--folder="],
+            &["vault-client", "--folder=read"],
+            &["resolver", "--folder=read"],
             &["resolver", "--allow-reduced-isolation"],
             &["resolver", "session"],
             &["portal", "--allow-reduced-isolation"],
@@ -350,6 +433,12 @@ mod tests {
                 Err(UsageError::UnknownArgument)
             );
         }
+        let mut too_many = vec!["session"];
+        too_many.extend(vec!["--folder=read"; MAX_FOLDERS + 1]);
+        assert_eq!(
+            Invocation::parse(too_many),
+            Err(UsageError::UnknownArgument)
+        );
     }
 
     proptest! {
@@ -362,6 +451,8 @@ mod tests {
                     Just("portal".to_owned()),
                     Just("vault-client".to_owned()),
                     Just("--allow-reduced-isolation".to_owned()),
+                    Just("--folder=read".to_owned()),
+                    Just("--folder=write".to_owned()),
                     ".{0,12}",
                 ],
                 0..5,

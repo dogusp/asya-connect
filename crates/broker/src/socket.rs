@@ -16,9 +16,11 @@ use crate::sys;
 ///
 /// What it is:
 ///
-/// - **inherited by nobody**, so no other process the main process starts gets it;
+/// - **inherited by nobody**, so no other process the main process starts gets it. On Windows that is
+///   set once more for every socket here, whoever made it;
 /// - **blocking**, the mode a socket has by default. On Linux and macOS the mode belongs to the
-///   socket that the worker's descriptor shares, so the worker sets the one it needs itself;
+///   socket that the worker's descriptor shares, so `asya_connect_ipc` sets the one it needs where it is
+///   used; on Windows the relay in this process does;
 /// - **`TCP_NODELAY`** on: interactive sessions send small writes (a key press, a mouse move)
 ///   that must leave at once, not wait for an acknowledgement under Nagle's algorithm (RFC 896);
 ///   SSH and RDP frame and batch their own data, and OpenSSH and FreeRDP set it too;

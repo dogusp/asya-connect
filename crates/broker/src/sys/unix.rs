@@ -41,6 +41,11 @@ pub(crate) fn has_no_ipv6(code: i32) -> bool {
     )
 }
 
+/// Whether the system, or this process, has no room for one more connection.
+pub(crate) fn is_out_of_room(code: i32) -> bool {
+    failure(code, Family::Ipv4) == AttemptFailure::LocalResources
+}
+
 /// What an error number of a connection attempt means.
 pub(crate) fn failure(errno: i32, family: Family) -> AttemptFailure {
     match Errno::from_raw_os_error(errno) {
@@ -86,7 +91,10 @@ mod tests {
         assert_eq!(of(Errno::CONNRESET), AttemptFailure::Reset);
         for errno in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM] {
             assert_eq!(of(errno), AttemptFailure::LocalResources);
+            assert!(is_out_of_room(errno.raw_os_error()));
         }
+        // What one connection that is over already says.
+        assert!(!is_out_of_room(Errno::CONNABORTED.raw_os_error()));
         assert_eq!(
             of(Errno::PROTO),
             AttemptFailure::Other {

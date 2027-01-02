@@ -152,6 +152,10 @@ async fn session() -> Result<Session, Box<dyn std::error::Error>> {
     })
 }
 
+/// How long what was open may take to be closed: `asya_connect_ipc` closes its copies of what it handed
+/// over on a thread of its own, and on Windows the system closes a pipe after its last operation.
+const CLOSING: Duration = Duration::from_secs(5);
+
 /// Runs `scenario` and checks that it left no descriptor open here.
 fn without_leaks<F>(scenario: impl FnOnce() -> F) -> TestResult
 where
@@ -164,7 +168,12 @@ where
     block_on(async {})?;
     let before = open_handles()?;
     block_on(scenario())??;
-    let after = open_handles()?;
+    let until = std::time::Instant::now() + CLOSING;
+    let mut after = open_handles()?;
+    while after != before && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+        after = open_handles()?;
+    }
     if after != before {
         return Err(format!("descriptors leaked: {before:?} before, {after:?} after").into());
     }

@@ -15,8 +15,9 @@ workspace = true
 
 [features]
 # Builds `asya-connect-test-worker`, the misbehaving worker of the tests. It changes nothing in the
-# library or in `asya-connect-worker`; only this package's dev-dependency on itself turns it on.
-test-support = []
+# library or in `asya-connect-worker`; only this package's dev-dependency on itself turns it on. (Tokio's
+# `io-util` is what it echoes with.)
+test-support = ["tokio/io-util"]
 
 # The worker the application ships.
 [[bin]]
@@ -40,24 +41,35 @@ asya-connect-hostkeys = { path = "../hostkeys" }
 asya-connect-broker = { path = "../broker" }
 # The channel to the main process: handshake, Ready and Fatal reports, commands.
 asya-connect-ipc = { path = "../ipc" }
-# The portal role: the portal helper runs in this executable.
-asya-connect-platform = { path = "../platform" }
-# Confinement: `confine` with the role's policy before anything is read from a server.
+# Confinement: `lock` with the role, before anything is read from a server.
 asya-connect-sandbox = { path = "../sandbox" }
+# The libraries that ask the system for random numbers, asked once before the lock: afterwards some of
+# them could not begin any more. Both are in the tree through `asya-connect-hashivault`.
+getrandom.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+thiserror.workspace = true
+# The session's runtime: current-thread, started after the lock; the thread that waits for a disk; the
+# questions for a session's folders.
+tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync"] }
+# The vault-client role's credential, read once into wiped memory.
+zeroize = { workspace = true, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
 # `_exit` in the panic hook, which must end the process without running any more of its code
 # (rustix offers it only in its unstable `runtime` module), and `fcntl` on a bare descriptor
 # number before it may be borrowed.
 libc.workspace = true
-# The channel descriptor's flags, the panic hook's one non-blocking send, and the dump settings
-# that come first in `main`.
-# `fs`: the test worker's hostile answers (`memfd` without seals, or too large) and its attempts
-# to open files once confined.
-rustix = { workspace = true, features = ["std", "fs", "net", "process"] }
-thiserror.workspace = true
-# The session's runtime: current-thread, started after confinement.
-tokio = { workspace = true, features = ["rt", "net", "time", "macros"] }
-# The vault-client role's credential, read once into wiped memory.
-zeroize = { workspace = true, features = ["alloc"] }
+# The files in a session's folders, name by name from the open folder (`fs`); the resolver's channel and
+# the portal helper's core dumps (`process`).
+rustix = { workspace = true, features = ["std", "fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The portal role: the portal helper runs in this executable.
+asya-connect-platform = { path = "../platform" }
+
+[target.'cfg(windows)'.dependencies]
+# Ending the process at once in the panic hook, and the user's language before the lock.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # The lifecycle tests drive both binaries through the main process's session manager.
@@ -67,13 +79,10 @@ asya-connect-worker = { path = ".", features = ["test-support"] }
 # Folders for the test worker's behaviour links, inside the target folder.
 tempfile.workspace = true
 proptest = { workspace = true, features = ["std"] }
-rustix = { workspace = true, features = ["std", "net", "process", "fs", "rand"] }
 # `signal`: the workers these tests start are built with Tokio's signal driver, as in any build
 # together with a crate that turns on tokio's `signal` or `process` feature (Asya Connect's
 # interface: `signal`; zbus's `tokio` feature: `process`), so the sandbox is tested against it.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros", "sync", "signal", "io-util"] }
-# The portal role's test: a fake portal on a private bus (platform's own test helpers).
-zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 # The vault-client tests: a fake Vault on the loopback address (HTTP and TLS), its test CA and
 # server certificates, SSH certificates signed by a test CA; the live tests' state file and
 # scripted browser.
@@ -84,9 +93,16 @@ hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 asya-connect-broker = { path = "../broker" }
 rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 ssh-key = { workspace = true, features = ["alloc", "ed25519"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The portal role's test: a fake portal on a private bus (platform's own test helpers).
+zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Which processes this one started, and whether they are gone.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }

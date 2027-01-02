@@ -1,52 +1,78 @@
-//! The session manager: starting, supervising and ending session workers.
+//! The session manager: starting, supervising and ending session workers, the same on every system
+//! (docs/PORT.md 2).
 //!
 //! # Lifecycle
 //!
 //! [`SessionManager::start`]:
 //!
-//! 1. unless the user allowed reduced isolation, asks the kernel whether full isolation is
-//!    possible at all ([`asya_connect_sandbox::probe`]) and starts nothing if not;
-//! 2. creates the channel and starts the worker from the pinned program
-//!    ([`asya_connect_sandbox::WorkerCommand::with_program`], `execveat` on its descriptor): its
-//!    command line from [`asya_connect_worker::Invocation`], no environment, the channel on
-//!    [`asya_connect_worker::CHANNEL_FD`], standard input, output and error on `/dev/null`;
+//! 1. opens the folders the session may use, so that one that cannot be used ends the start before
+//!    anything runs: for the worker itself on Linux and macOS, for [`SessionFolders`] on Windows;
+//! 2. starts the worker with its command line ([`asya_connect_worker::Invocation`]), its channel and
+//!    its folders, and nothing else ([`crate::process`]);
 //! 3. does the version handshake within [`Timeouts::handshake`];
-//! 4. waits within [`Timeouts::ready`] for the worker's confinement report and reads it into the
-//!    session's [`Isolation`]; a reduced one is accepted only if the user allowed it;
-//! 5. reads `/proc/<pid>/status` and ends the start if the kernel's view contradicts the report:
-//!    seccomp filter mode 2, `NoNewPrivs` 1 and `TracerPid` 0, or [`StartError::NotConfined`];
+//! 4. waits within [`Timeouts::ready`] for the worker's report of its lock and reads it into the
+//!    session's [`Isolation`]; a reduced one (Linux only) is accepted only if the user allowed it;
+//! 5. asks the system whether the worker is locked in, which must agree with the report, or the
+//!    start ends with [`ProcessError::NotConfined`](crate::ProcessError::NotConfined);
 //! 6. hands the session to a supervisor task and returns its [`Session`].
 //!
-//! Any failure kills and collects the worker before the error is returned; a start future that
-//! is dropped half-way kills it too (the worker handle kills on drop). Every timeout is at most
-//! [`Timeouts::MAX`], an hour, so no deadline computed from one can overflow.
+//! Any failure ends and collects the worker before the error is returned; a start future that
+//! is dropped half-way ends it too. Every timeout is at most [`Timeouts::MAX`], an hour, so no
+//! deadline computed from one can overflow.
 //!
-//! The supervisor checks liveness every [`Timeouts::ping_interval`] and ends a session whose
-//! worker does not answer within [`Timeouts::ping_timeout`]. A close asks the worker to shut down
-//! and gives it [`Timeouts::shutdown_grace`] before `SIGKILL`. A worker that breaks the protocol
-//! is killed at once: it may be under a server's control. However it ends, the worker is
-//! collected through its pidfd and the end is reported once, as [`SessionEvent::Ended`].
+//! # The supervisor
+//!
+//! One task per session owns everything of it: the channel, the process, its connections' relays
+//! ([`Relays`], where this process keeps the sockets), its folders and its screen. All of it ends
+//! with the session, in this order: the worker, then the relays, then the folders, as both may still
+//! have something of the worker's to finish.
+//!
+//! - It checks liveness every [`Timeouts::ping_interval`] and ends a session whose worker does not
+//!   answer within [`Timeouts::ping_timeout`].
+//! - A close asks the worker to shut down and gives it [`Timeouts::shutdown_grace`] before it is
+//!   ended.
+//! - A worker that breaks the protocol is ended at once: it may be under a server's control.
+//! - Why a connection ended is told to the worker before its pipe is closed (Windows).
+//! - An interface that does not take its events ([`Session::next_event`]) stops the session from
+//!   being served, and nothing piles up; the worker is not blamed for that time.
+//!
+//! However it ends, the worker is collected and the end is reported once, as
+//! [`SessionEvent::Ended`].
 
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use asya_connect_ipc::{AsyncMainEndpoint, Channel, FatalKind, FatalReport, WorkerEvent};
-use asya_connect_sandbox::{ReducedIsolation, Worker, WorkerCommand, WorkerProgram};
-use asya_connect_worker::{CHANNEL_FD, Invocation, Role};
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
+use asya_connect_broker::{
+    BrokeredSocket, FolderError, MAX_RELAYS, Relays, SessionFolders, SharedFolder, hand_over,
+};
+use asya_connect_ipc::{
+    AsyncMainEndpoint, Error, FatalKind, FatalReport, HeldFrame, SocketId, StreamEnd, WorkerEvent,
+};
+use asya_connect_sandbox::{MAX_FOLDERS, ReducedIsolation, WorkerProgram};
+use asya_connect_worker::{Invocation, Role};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::error::{ConfigError, StartError};
 use crate::exit::WorkerExit;
-use crate::isolation::{Isolation, IsolationLevel};
+use crate::isolation::Isolation;
+use crate::process::{Process, Start, access, granted};
 
-/// How long to wait for a worker to be collected after `SIGKILL`.
-const KILL_WAIT: Duration = Duration::from_secs(5);
+#[cfg_attr(target_os = "linux", path = "session/resolver_linux.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "session/resolver_other.rs")]
+mod resolver;
+mod screen;
+
+use screen::Screen;
+
+/// How long what a worker wrote into its connections before it ended may take to reach the servers,
+/// where this process sends it. Long enough for an orderly goodbye, short enough for nobody to wait.
+const LAST_BYTES: Duration = Duration::from_secs(2);
+
+/// How many events wait for the interface before the session is not served any further.
+const EVENTS: usize = 4;
 
 /// The timeouts of a session's lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +150,8 @@ pub struct SessionManager {
 
 impl SessionManager {
     /// A manager that starts `worker`: the program [`crate::locate_worker`] found, opened and
-    /// checked once with [`WorkerProgram::open`] at start-up. Every worker runs that very file
-    /// (its descriptor, not its path), so an update installed while Asya Connect runs takes effect
-    /// when Asya Connect restarts.
+    /// checked once with [`WorkerProgram::open`] at start-up. Every worker runs that very file, so an
+    /// update installed while Asya Connect runs takes effect when Asya Connect restarts.
     pub fn new(worker: WorkerProgram, config: SessionConfig) -> Result<Self, ConfigError> {
         config.timeouts.check()?;
         Ok(Self {
@@ -141,64 +166,59 @@ impl SessionManager {
         self.worker.path()
     }
 
-    /// How the broker starts its resolver helper: the same executable as the session workers, in
-    /// its resolver role (ARCHITECTURE 2.3).
-    pub fn resolver_helper(&self) -> asya_connect_broker::ResolverHelper {
-        asya_connect_broker::ResolverHelper::new(
-            self.worker.clone(),
-            Invocation::resolver().to_args(),
-        )
-    }
-
     /// The configuration sessions start with.
     pub fn config(&self) -> &SessionConfig {
         &self.config
     }
 
-    /// Starts a session worker and returns once it is confined and ready. Must run inside a Tokio
-    /// runtime with I/O and time enabled.
-    pub async fn start(&self) -> Result<Session, StartError> {
+    /// Starts a session worker that may use `folders`, and returns once it is locked in and ready. Must
+    /// run inside a Tokio runtime with I/O and time enabled.
+    pub async fn start(&self, folders: Vec<SharedFolder>) -> Result<Session, StartError> {
         let id = SessionId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let timeouts = self.config.timeouts;
-        let allow_reduced = self.config.reduced_isolation == ReducedIsolation::Allow;
+        let reduced = self.config.reduced_isolation;
 
-        if !allow_reduced {
-            let support = tokio::task::spawn_blocking(asya_connect_sandbox::probe)
-                .await
-                .map_err(StartError::Interrupted)?;
-            if !support.full_isolation_possible() {
-                return Err(StartError::InsufficientIsolation { support });
-            }
+        if folders.len() > MAX_FOLDERS {
+            return Err(StartError::TooManyFolders {
+                count: folders.len(),
+            });
         }
-
-        let (main_end, worker_end) = Channel::pair().map_err(StartError::Channel)?;
         let invocation = Invocation {
             role: Role::Session,
-            allow_reduced_isolation: allow_reduced,
+            allow_reduced_isolation: reduced == ReducedIsolation::Allow,
+            folders: folders.iter().map(access).collect(),
         };
-        let mut command = WorkerCommand::with_program(&self.worker);
-        for arg in invocation.to_args() {
-            command.arg(arg);
-        }
-        command.fd(CHANNEL_FD, worker_end.into_fd());
-        let worker = tokio::task::spawn_blocking(move || command.spawn())
+        let granted = granted(&folders).await?;
+        let paths: Vec<_> = folders.iter().map(|folder| folder.path.clone()).collect();
+        let shared = SessionFolders::open(folders)
             .await
-            .map_err(StartError::Interrupted)?
-            .map_err(StartError::Spawn)?;
-        let mut process = Process::new(worker).map_err(StartError::Watch)?;
-        debug!(session = id.0, pid = process.pid(), "worker started");
+            .map_err(|error| match error {
+                FolderError::Folder { index, problem } => StartError::Folder {
+                    path: paths.into_iter().nth(index).unwrap_or_default(),
+                    source: std::io::Error::other(problem),
+                },
+                FolderError::Thread(source) => StartError::FolderThread(source),
+            })?;
 
-        let mut endpoint = match AsyncMainEndpoint::handshake(main_end, timeouts.handshake).await {
+        let start = Start {
+            invocation,
+            reduced,
+            folders: granted,
+        };
+        let (mut process, channel) = Process::start(&self.worker, start).await?;
+        debug!(session = id.0, pid = process.id(), "worker started");
+
+        let mut endpoint = match AsyncMainEndpoint::handshake(channel, timeouts.handshake).await {
             Ok(endpoint) => endpoint,
-            Err(asya_connect_ipc::Error::Closed) => {
+            Err(Error::Closed) => {
                 let exit = process.end(Some(timeouts.shutdown_grace)).await;
                 return Err(StartError::WorkerEnded { exit });
             }
             Err(error) => {
                 process.end(None).await;
                 return Err(match error {
-                    asya_connect_ipc::Error::Timeout => StartError::HandshakeTimeout,
-                    asya_connect_ipc::Error::VersionMismatch { ours, theirs } => {
+                    Error::Timeout => StartError::HandshakeTimeout,
+                    Error::VersionMismatch { ours, theirs } => {
                         StartError::VersionMismatch { ours, theirs }
                     }
                     other => StartError::Handshake(other),
@@ -219,12 +239,12 @@ impl SessionManager {
             // The endpoint hands out nothing but Ready or Fatal first; refused all the same.
             Ok(Ok(other)) => {
                 process.end(None).await;
-                return Err(StartError::Protocol(asya_connect_ipc::Error::Unexpected {
+                return Err(StartError::Protocol(Error::Unexpected {
                     expected: "Ready or Fatal",
                     actual: event_name(&other),
                 }));
             }
-            Ok(Err(asya_connect_ipc::Error::Closed)) => {
+            Ok(Err(Error::Closed)) => {
                 let exit = process.end(Some(timeouts.shutdown_grace)).await;
                 return Err(StartError::WorkerEnded { exit });
             }
@@ -238,123 +258,39 @@ impl SessionManager {
             }
         };
 
-        let Some(isolation) = Isolation::from_report(&report) else {
-            process.end(None).await;
-            return Err(StartError::NoSeccomp);
-        };
-        if isolation.level() == IsolationLevel::Reduced && !allow_reduced {
-            process.end(None).await;
-            return Err(StartError::ReducedIsolationRefused { isolation });
-        }
-        // The report is the worker's word; the kernel's view of the process must agree with it.
-        let pid = process.pid();
-        let checked = match process.exited.get_ref().try_clone() {
-            Ok(pidfd) => tokio::task::spawn_blocking(move || kernel_view(pid, &pidfd))
-                .await
-                .map_err(StartError::Interrupted)?,
-            Err(error) => Err(error),
-        };
-        let mismatch = match checked {
-            Ok(mismatch) => mismatch,
-            Err(error) => {
-                process.end(None).await;
-                return Err(StartError::Check(error));
-            }
-        };
-        if let Some(what) = mismatch {
-            process.end(None).await;
-            return Err(StartError::NotConfined { what });
-        }
-        debug!(
-            session = id.0,
-            pid = process.pid(),
-            isolation = ?isolation.level(),
-            "worker confined"
-        );
+        // The report is the worker's word; what the system says of the process must agree with it.
+        let (process, isolation) = process.confirm(&report, reduced).await?;
+        let pid = process.id();
+        debug!(session = id.0, pid, isolation = ?isolation.level(), "worker locked in");
 
-        let pid = process.pid();
-        let (commands, command_rx) = mpsc::channel(4);
-        let (event_tx, events) = mpsc::channel(4);
+        let (close, closing) = mpsc::channel(1);
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, events) = mpsc::channel(EVENTS);
+        let (ends, ended_streams) = mpsc::channel(1);
         let supervisor = Supervisor {
             id,
             endpoint,
             process,
             timeouts,
+            closing,
             commands: command_rx,
             events: event_tx,
+            next_stream: 0,
+            relays: Relays::default(),
+            ends,
+            ended_streams,
+            folders: shared,
+            screen: Screen::default(),
         };
         tokio::spawn(supervisor.run());
         Ok(Session {
             id,
             pid,
             isolation,
+            close,
             commands,
             events,
         })
-    }
-}
-
-/// What the kernel says about the worker `pid`, whose pidfd is `pidfd`: what contradicts a
-/// confined worker, if anything ([`confinement_mismatch`]). Blocking: a few `/proc` reads.
-///
-/// `/proc/<pid>/status` names a process by number, and a number is reused once its process is
-/// collected. It is our worker's as long as the worker has not been collected yet, and only the
-/// main process collects it: through the worker's handle (`waitid` on its pidfd), never with
-/// `wait(-1)`, and SIGCHLD is never set to be ignored (which would make the kernel collect
-/// children by itself). Nothing in Asya Connect may break that assumption. So the status is read
-/// first, and then the pidfd must still reach the process (signal 0, which a zombie accepts and a
-/// collected process refuses with `ESRCH`): it was not collected before the read, so the number
-/// was still its own. The pidfd's own `Pid:` (`/proc/self/fdinfo`) must name the same number.
-pub(crate) fn kernel_view(pid: u32, pidfd: &OwnedFd) -> std::io::Result<Option<&'static str>> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-    // SAFETY: pidfd_send_signal with signal 0 only checks that the process the pidfd refers to
-    // exists and may be signalled; it sends nothing. The pidfd is open for the whole call, and
-    // the null `siginfo` and zero flags are what the call documents for "no information".
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            0,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-    if sent != 0 {
-        let error = std::io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(Some("it was collected before it could be checked"))
-        } else {
-            Err(error)
-        };
-    }
-    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
-    if proc_field(&fdinfo, "Pid") != Some(pid.to_string().as_str()) {
-        return Ok(Some("its pidfd names another process"));
-    }
-    Ok(confinement_mismatch(&status))
-}
-
-/// The value of `key` in a `/proc` file of `Key:\tvalue` lines.
-fn proc_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
-        line.strip_prefix(key)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .map(str::trim)
-    })
-}
-
-/// What in a worker's `/proc/<pid>/status` contradicts a confined worker, if anything: it must
-/// be under a seccomp filter (mode 2), unable to gain privileges, and not traced.
-fn confinement_mismatch(status: &str) -> Option<&'static str> {
-    let field = |key: &str| proc_field(status, key);
-    if field("Seccomp") != Some("2") {
-        Some("no seccomp filter")
-    } else if field("NoNewPrivs") != Some("1") {
-        Some("no_new_privs is not set")
-    } else if field("TracerPid") != Some("0") {
-        Some("it is being traced")
-    } else {
-        None
     }
 }
 
@@ -363,8 +299,10 @@ fn event_name(event: &WorkerEvent) -> &'static str {
         WorkerEvent::Ready(_) => "Ready",
         WorkerEvent::Pong { .. } => "Pong",
         WorkerEvent::Fatal(_) => "Fatal",
-        WorkerEvent::BufferAttached { .. } => "Buffer",
+        WorkerEvent::NeedBuffers(_) => "NeedBuffers",
         WorkerEvent::Frame(_) => "Damage",
+        WorkerEvent::FolderRequest(_) => "FolderRequest",
+        WorkerEvent::Took { .. } => "Took",
     }
 }
 
@@ -372,6 +310,9 @@ fn event_name(event: &WorkerEvent) -> &'static str {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SessionEvent {
+    /// A frame of the remote screen. Copy its rectangles and give it back with [`Session::release`]:
+    /// until then the worker cannot draw into it.
+    Frame(HeldFrame),
     /// The session ended and its worker was collected. The last event.
     Ended(SessionEnded),
 }
@@ -387,11 +328,14 @@ pub enum EndCause {
     WorkerEnded,
     /// The worker reported a fatal error ([`SessionEnded::fatal`]).
     WorkerFatal,
-    /// The worker did not answer a liveness check in time, or stopped reading its channel. It was
-    /// killed.
+    /// The worker did not answer a liveness check in time, or stopped reading its channel or taking
+    /// its connections. It was ended.
     Unresponsive,
-    /// The worker sent something the protocol does not allow. It was killed at once.
-    ProtocolViolation(asya_connect_ipc::Error),
+    /// The worker sent something the protocol does not allow. It was ended at once.
+    ProtocolViolation(Error),
+    /// This computer could not give the session what it needs: no memory for its screen, no handle
+    /// or thread for a connection. The worker was ended.
+    OutOfResources(Error),
 }
 
 /// How a session ended.
@@ -412,10 +356,29 @@ impl SessionEnded {
     }
 }
 
-/// What the interface asks of a running session.
+/// Why a connection was not given to a session. It is closed then.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectionRefused {
+    /// The session is over, or about to end.
+    #[error("the session has ended")]
+    Ended,
+    /// It has as many as it may have at once.
+    #[error("the session has {} connections open already", MAX_RELAYS)]
+    TooMany,
+    /// The system could not prepare it for the worker. The session goes on.
+    #[error("the connection could not be handed to the session")]
+    HandOver(#[source] std::io::Error),
+}
+
+/// What is asked of a running session, besides its end.
 #[derive(Debug)]
 enum Command {
-    Close,
+    Connection {
+        socket: BrokeredSocket,
+        given: oneshot::Sender<Result<SocketId, ConnectionRefused>>,
+    },
+    Release(HeldFrame),
 }
 
 /// A running session. Dropping it ends the session as [`close`](Self::close) does.
@@ -424,7 +387,8 @@ pub struct Session {
     id: SessionId,
     pid: u32,
     isolation: Isolation,
-    commands: mpsc::Sender<Command>,
+    close: mpsc::Sender<()>,
+    commands: mpsc::UnboundedSender<Command>,
     events: mpsc::Receiver<SessionEvent>,
 }
 
@@ -434,7 +398,7 @@ impl Session {
         self.id
     }
 
-    /// The worker's process id, for logs (it is signalled only through its pidfd).
+    /// The worker's process id, for logs (nothing is ever done to the worker by it).
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -444,11 +408,35 @@ impl Session {
         &self.isolation
     }
 
-    /// Asks the session to end: the worker is asked to shut down and killed if it has not exited
+    /// Gives the session a connection the broker made, and says under which number the worker has it.
+    /// The session owns it from here on: it ends with the session at the latest.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectionRefused`]; the connection is closed then.
+    pub async fn give_connection(
+        &self,
+        socket: BrokeredSocket,
+    ) -> Result<SocketId, ConnectionRefused> {
+        let (given, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Connection { socket, given })
+            .map_err(|_| ConnectionRefused::Ended)?;
+        answer.await.unwrap_or(Err(ConnectionRefused::Ended))
+    }
+
+    /// Gives a frame back once its rectangles are copied. Does not wait, so that it can be called
+    /// where the picture is drawn.
+    pub fn release(&self, frame: HeldFrame) {
+        // Fails when the session has ended, and then nobody waits for the frame.
+        let _ = self.commands.send(Command::Release(frame));
+    }
+
+    /// Asks the session to end: the worker is asked to shut down and ended if it has not exited
     /// within the grace period. [`SessionEvent::Ended`] follows. Asking again changes nothing.
     pub fn close(&self) {
         // Full: a close is already queued. Closed: the session already ended.
-        let _ = self.commands.try_send(Command::Close);
+        let _ = self.close.try_send(());
     }
 
     /// The next event; `None` after [`SessionEvent::Ended`] was received.
@@ -457,88 +445,53 @@ impl Session {
     }
 }
 
-/// A started worker, watched through its pidfd on the reactor.
-pub(crate) struct Process {
-    worker: Worker,
-    exited: AsyncFd<OwnedFd>,
-    killed: bool,
+/// A server ended a connection, or it broke: what its relay says before it closes the worker's pipe.
+#[derive(Debug)]
+struct EndedStream {
+    id: SocketId,
+    why: StreamEnd,
+    /// Dropped once the worker was told.
+    told: oneshot::Sender<()>,
 }
 
-impl Process {
-    pub(crate) fn new(worker: Worker) -> std::io::Result<Self> {
-        let pidfd = worker.pidfd().try_clone_to_owned()?;
-        // SAFETY: an `OwnedFd` is a valid open descriptor that stays open, and refers to the same
-        // file description (the worker's pidfd), until it is dropped; its `as_raw_fd` always
-        // returns that one descriptor.
-        let exited = unsafe { AsyncFd::register_with_interest(pidfd, Interest::READABLE) }
-            .map_err(|error| error.into_parts().1)?;
-        Ok(Self {
-            worker,
-            exited,
-            killed: false,
-        })
-    }
-
-    pub(crate) fn pid(&self) -> u32 {
-        self.worker.pid()
-    }
-
-    /// A copy of the worker's pidfd, for [`kernel_view`].
-    pub(crate) fn pidfd(&self) -> std::io::Result<OwnedFd> {
-        self.exited.get_ref().try_clone()
-    }
-
-    /// Kills the worker, unless it has already ended: a worker that exited by itself (and waits
-    /// to be collected) is not counted as killed.
-    fn kill(&mut self) {
-        if let Ok(Some(_)) = self.worker.try_wait() {
-            return;
-        }
-        match self.worker.kill() {
-            Ok(()) => self.killed = true,
-            Err(error) => warn!(pid = self.pid(), %error, "could not kill a worker"),
-        }
-    }
-
-    /// Waits until the worker has ended and collects it.
-    async fn wait(&mut self) -> std::io::Result<asya_connect_sandbox::WorkerExit> {
-        loop {
-            let mut ready = self.exited.readable().await?;
-            match self.worker.try_wait() {
-                Ok(Some(exit)) => return Ok(exit),
-                // A pidfd turns readable only once its process ended; look again on the next
-                // readiness.
-                Ok(None) => ready.clear_ready(),
-                Err(error) => return Err(std::io::Error::other(error)),
-            }
-        }
-    }
-
-    /// Ends the worker: waits up to `grace` for it to exit by itself (`None`: not at all), then
-    /// kills it and collects it.
-    pub(crate) async fn end(&mut self, grace: Option<Duration>) -> WorkerExit {
-        if let Some(grace) = grace
-            && let Ok(Ok(exit)) = tokio::time::timeout(grace, self.wait()).await
-        {
-            return WorkerExit::classify(exit, self.killed);
-        }
-        self.kill();
-        match tokio::time::timeout(KILL_WAIT, self.wait()).await {
-            Ok(Ok(exit)) => WorkerExit::classify(exit, self.killed),
-            // The worker handle collects it in the background when it is dropped.
-            _ => WorkerExit::Unknown,
-        }
-    }
-}
-
-/// The task that owns a running session's channel and process.
+/// The task that owns a running session.
 struct Supervisor {
     id: SessionId,
     endpoint: AsyncMainEndpoint,
     process: Process,
     timeouts: Timeouts,
-    commands: mpsc::Receiver<Command>,
+    closing: mpsc::Receiver<()>,
+    commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::Sender<SessionEvent>,
+    /// The number of the next connection. None is used twice.
+    next_stream: u32,
+    relays: Relays,
+    /// For each relay, a way to say how its connection ended.
+    ends: mpsc::Sender<EndedStream>,
+    ended_streams: mpsc::Receiver<EndedStream>,
+    folders: SessionFolders,
+    screen: Screen,
+}
+
+/// What a failed send means for the session. `None` when the channel is closed: the next receive
+/// says so too, and then how the worker ended is known.
+fn cause_of_send(error: Error) -> Option<EndCause> {
+    match error {
+        Error::Closed => None,
+        Error::PeerBacklogged => Some(EndCause::Unresponsive),
+        Error::Io(_) => Some(EndCause::OutOfResources(error)),
+        other => Some(EndCause::ProtocolViolation(other)),
+    }
+}
+
+/// Goes on, or ends the session.
+type Served = Result<(), EndCause>;
+
+fn sent(result: Result<(), Error>) -> Served {
+    match result.map_err(cause_of_send) {
+        Err(Some(cause)) => Err(cause),
+        Ok(()) | Err(None) => Ok(()),
+    }
 }
 
 impl Supervisor {
@@ -552,8 +505,21 @@ impl Supervisor {
         } else {
             debug!(session = self.id.0, cause = ?ended.cause, exit = %ended.exit, "session ended");
         }
+        let Self {
+            events,
+            relays,
+            folders,
+            endpoint,
+            ended_streams,
+            ..
+        } = self;
+        // Nobody has to be told any more how a connection ended.
+        drop((endpoint, ended_streams));
+        relays.end(LAST_BYTES).await;
+        // Its thread lets go of the worker's files by itself.
+        drop(folders);
         // The receiver may be gone (the session was dropped); the end is logged either way.
-        let _ = self.events.send(SessionEvent::Ended(ended)).await;
+        let _ = events.send(SessionEvent::Ended(ended)).await;
     }
 
     async fn supervise(&mut self) -> SessionEnded {
@@ -561,58 +527,154 @@ impl Supervisor {
         let mut unanswered_since: Option<Instant> = None;
         let mut next_ping = Instant::now() + self.timeouts.ping_interval;
         loop {
+            if self.events.capacity() == 0 {
+                // Nothing that could be an event is read until there is room for it.
+                let (events, closing) = (&self.events, &mut self.closing);
+                let goes_on = tokio::select! {
+                    biased;
+                    _ = closing.recv() => false,
+                    room = events.reserve() => room.is_ok(),
+                };
+                if !goes_on {
+                    return self.close().await;
+                }
+                // The worker's answer may have been waiting all the while.
+                unanswered_since = unanswered_since.map(|_| Instant::now());
+                continue;
+            }
             let deadline = match unanswered_since {
-                Some(sent) => sent + self.timeouts.ping_timeout,
+                Some(asked) => asked + self.timeouts.ping_timeout,
                 None => next_ping,
             };
-            tokio::select! {
+            let served = tokio::select! {
                 biased;
                 // A close, or the session handle dropped.
-                Some(Command::Close) | None = self.commands.recv() => {
-                    // A failed send (closed, or not reading) leaves it to the grace period.
-                    let _ = self.endpoint.shutdown();
-                    return self.finish_gracefully().await;
-                }
+                _ = self.closing.recv() => return self.close().await,
                 event = self.endpoint.recv() => match event {
                     Ok(WorkerEvent::Pong { .. }) => {
                         unanswered_since = None;
                         next_ping = Instant::now() + self.timeouts.ping_interval;
+                        Ok(())
                     }
                     Ok(WorkerEvent::Fatal(report)) => {
                         return self.ended_by_worker(EndCause::WorkerFatal, Some(report)).await;
                     }
-                    // A session without a protocol has no screen: buffers and frames are not
-                    // part of its protocol.
-                    Ok(other) => {
-                        let error = asya_connect_ipc::Error::Unexpected {
-                            expected: "Pong or Fatal",
-                            actual: event_name(&other),
-                        };
-                        return self.kill(EndCause::ProtocolViolation(error)).await;
-                    }
-                    Err(asya_connect_ipc::Error::Closed) => {
+                    Ok(event) => self.serve(event),
+                    Err(Error::Closed) => {
                         return self.ended_by_worker(EndCause::WorkerEnded, None).await;
                     }
-                    Err(error) => return self.kill(EndCause::ProtocolViolation(error)).await,
+                    Err(error) => Err(EndCause::ProtocolViolation(error)),
+                },
+                Some(ended) = self.ended_streams.recv() => self.stream_ended(ended),
+                Some(command) = self.commands.recv() => self.obey(command),
+                reply = self.folders.next() => {
+                    sent(self.endpoint.answer_folder(reply.answer, reply.file))
+                }
+                buffers = self.screen.made() => match buffers {
+                    Ok(buffers) => sent(self.endpoint.give_buffers(buffers)),
+                    Err(error) => Err(EndCause::OutOfResources(error)),
                 },
                 () = tokio::time::sleep_until(deadline) => {
                     if unanswered_since.is_some() {
-                        return self.kill(EndCause::Unresponsive).await;
-                    }
-                    nonce = nonce.wrapping_add(1);
-                    match self.endpoint.ping(nonce) {
+                        Err(EndCause::Unresponsive)
+                    } else {
+                        nonce = nonce.wrapping_add(1);
+                        unanswered_since = Some(Instant::now());
                         // Closed: the next receive reports the end; the ping timeout bounds it.
-                        Ok(()) | Err(asya_connect_ipc::Error::Closed) => {
-                            unanswered_since = Some(Instant::now());
-                        }
-                        Err(asya_connect_ipc::Error::PeerBacklogged) => {
-                            return self.kill(EndCause::Unresponsive).await;
-                        }
-                        Err(error) => return self.kill(EndCause::ProtocolViolation(error)).await,
+                        sent(self.endpoint.ping(nonce))
                     }
                 }
+            };
+            if let Err(cause) = served {
+                return self.kill(cause).await;
             }
         }
+    }
+
+    /// Does what the worker asks for.
+    fn serve(&mut self, event: WorkerEvent) -> Served {
+        match event {
+            WorkerEvent::NeedBuffers(order) => {
+                self.screen.ordered(order);
+                Ok(())
+            }
+            WorkerEvent::Frame(frame) => {
+                // There is room, and if nobody listens any more the session is about to be closed.
+                let _ = self.events.try_send(SessionEvent::Frame(frame));
+                Ok(())
+            }
+            WorkerEvent::FolderRequest(request) => self.folders.ask(request).map_err(|_| {
+                EndCause::ProtocolViolation(Error::Unexpected {
+                    expected: "no more folder requests than may wait",
+                    actual: "FolderRequest",
+                })
+            }),
+            // The endpoint keeps the books.
+            WorkerEvent::Took { .. } => Ok(()),
+            // Looked at before, and `Ready` comes only once.
+            other @ (WorkerEvent::Ready(_) | WorkerEvent::Pong { .. } | WorkerEvent::Fatal(_)) => {
+                Err(EndCause::ProtocolViolation(Error::Unexpected {
+                    expected: "an event of a running session",
+                    actual: event_name(&other),
+                }))
+            }
+        }
+    }
+
+    fn obey(&mut self, command: Command) -> Served {
+        match command {
+            Command::Release(frame) => sent(self.endpoint.release(frame)),
+            Command::Connection { socket, given } => {
+                let (answer, served) = match self.connect(socket) {
+                    Ok(id) => (Ok(id), Ok(())),
+                    Err(NotGiven::Refused(refused)) => (Err(refused), Ok(())),
+                    Err(NotGiven::Ends(cause)) => (Err(ConnectionRefused::Ended), Err(cause)),
+                };
+                // Whoever asked may have gone; the worker has the connection all the same.
+                let _ = given.send(answer);
+                served
+            }
+        }
+    }
+
+    /// Hands a connection to the worker, and starts its relay where there is one.
+    fn connect(&mut self, socket: BrokeredSocket) -> Result<SocketId, NotGiven> {
+        // Asked before the worker hears of it. Without relays there are none to count, and the
+        // system's limit for the worker holds.
+        if self.relays.living() >= MAX_RELAYS {
+            return Err(NotGiven::Refused(ConnectionRefused::TooMany));
+        }
+        let handover = hand_over(socket)
+            .map_err(|error| NotGiven::Refused(ConnectionRefused::HandOver(error)))?;
+        let id = SocketId(self.next_stream);
+        self.next_stream = self.next_stream.wrapping_add(1);
+        self.endpoint
+            .send_stream(id, handover.handles)
+            .map_err(|error| match cause_of_send(error) {
+                Some(cause) => NotGiven::Ends(cause),
+                None => NotGiven::Refused(ConnectionRefused::Ended),
+            })?;
+        if let Some(relay) = handover.relay {
+            let ends = self.ends.clone();
+            self.relays
+                .start(relay, move |why| async move {
+                    let (told, was_told) = oneshot::channel();
+                    if ends.send(EndedStream { id, why, told }).await.is_ok() {
+                        // An error is the sign: the other half was dropped.
+                        let _ = was_told.await;
+                    }
+                })
+                .map_err(|_| NotGiven::Refused(ConnectionRefused::TooMany))?;
+        }
+        Ok(id)
+    }
+
+    /// Tells the worker how a connection ended; the relay closes the pipe after this.
+    fn stream_ended(&mut self, ended: EndedStream) -> Served {
+        let EndedStream { id, why, told } = ended;
+        let served = sent(self.endpoint.stream_ended(id, why));
+        drop(told);
+        served
     }
 
     /// The worker ended the session itself (a fatal report, or its channel closed): it has the
@@ -626,7 +688,7 @@ impl Supervisor {
         SessionEnded { cause, exit, fatal }
     }
 
-    /// Kills the worker at once.
+    /// Ends the worker at once.
     async fn kill(&mut self, cause: EndCause) -> SessionEnded {
         warn!(session = self.id.0, ?cause, "ending the session's worker");
         let exit = self.process.end(None).await;
@@ -637,16 +699,36 @@ impl Supervisor {
         }
     }
 
-    /// After a shutdown request: reads what the worker still sends (a fatal report counts) until
-    /// its channel closes, then collects it; all within the grace period, then `SIGKILL`.
-    async fn finish_gracefully(&mut self) -> SessionEnded {
+    /// Asks the worker to end, and serves what it still needs for that (a fatal report counts) until
+    /// its channel closes, then collects it; all within the grace period.
+    async fn close(&mut self) -> SessionEnded {
+        // A failed send (closed, or not reading) leaves it to the grace period.
+        let _ = self.endpoint.shutdown();
         let deadline = Instant::now() + self.timeouts.shutdown_grace;
         let mut fatal = None;
         loop {
-            match tokio::time::timeout_at(deadline, self.endpoint.recv()).await {
-                Ok(Ok(WorkerEvent::Fatal(report))) => fatal = Some(report),
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) | Err(_) => break,
+            let served = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => break,
+                event = self.endpoint.recv() => match event {
+                    Ok(WorkerEvent::Fatal(report)) => {
+                        fatal = Some(report);
+                        Ok(())
+                    }
+                    Ok(WorkerEvent::FolderRequest(request)) => {
+                        self.serve(WorkerEvent::FolderRequest(request))
+                    }
+                    // Nobody looks at its screen any more.
+                    Ok(_) => Ok(()),
+                    Err(_) => break,
+                },
+                Some(ended) = self.ended_streams.recv() => self.stream_ended(ended),
+                reply = self.folders.next() => {
+                    sent(self.endpoint.answer_folder(reply.answer, reply.file))
+                }
+            };
+            if served.is_err() {
+                break;
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -659,13 +741,27 @@ impl Supervisor {
     }
 }
 
+/// Why [`Supervisor::connect`] gave nothing.
+enum NotGiven {
+    /// The session goes on without this connection.
+    Refused(ConnectionRefused),
+    /// The session cannot go on.
+    Ends(EndCause),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A real, checked program to build managers with (root's, in root's folders).
-    fn program() -> WorkerProgram {
-        WorkerProgram::open("/usr/bin/true").expect("/usr/bin/true opens")
+    /// A program of the system's to build managers with.
+    const PROGRAM: &str = if cfg!(windows) {
+        r"C:\Windows\System32\whoami.exe"
+    } else {
+        "/usr/bin/true"
+    };
+
+    pub(super) fn program() -> WorkerProgram {
+        WorkerProgram::open(PROGRAM).expect("the program opens")
     }
 
     #[test]
@@ -680,16 +776,7 @@ mod tests {
             })
         ));
         let manager = SessionManager::new(program(), config);
-        assert!(manager.is_ok_and(|m| m.worker_program() == Path::new("/usr/bin/true")));
-    }
-
-    #[test]
-    fn the_resolver_helper_is_the_worker_in_its_resolver_role() {
-        let manager = SessionManager::new(program(), SessionConfig::default())
-            .expect("the configuration is valid");
-        let helper = manager.resolver_helper();
-        assert_eq!(helper.program_path(), Path::new("/usr/bin/true"));
-        assert_eq!(helper.args(), [std::ffi::OsString::from("resolver")]);
+        assert!(manager.is_ok_and(|m| m.worker_program() == Path::new(PROGRAM)));
     }
 
     #[test]
@@ -718,68 +805,6 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_s_view_must_match_a_confined_worker() {
-        let confined = "Name:\tasya-connect-worker\nTracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\n";
-        assert_eq!(confinement_mismatch(confined), None);
-        assert_eq!(
-            confinement_mismatch(&confined.replace("Seccomp:\t2", "Seccomp:\t0")),
-            Some("no seccomp filter")
-        );
-        assert_eq!(
-            confinement_mismatch(&confined.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0")),
-            Some("no_new_privs is not set")
-        );
-        assert_eq!(
-            confinement_mismatch(&confined.replace("TracerPid:\t0", "TracerPid:\t4242")),
-            Some("it is being traced")
-        );
-        // Seccomp_filters is another field; a missing field never passes.
-        assert_eq!(
-            confinement_mismatch("Seccomp_filters:\t2\nNoNewPrivs:\t1\nTracerPid:\t0\n"),
-            Some("no seccomp filter")
-        );
-        assert_eq!(confinement_mismatch(""), Some("no seccomp filter"));
-    }
-
-    #[test]
-    fn proc_fields_are_read_by_their_exact_key() {
-        let fdinfo = "pos:\t0\nflags:\t02000002\nPid:\t4242\nNSpid:\t4242\n";
-        assert_eq!(proc_field(fdinfo, "Pid"), Some("4242"));
-        assert_eq!(proc_field(fdinfo, "NSpid"), Some("4242"));
-        assert_eq!(proc_field(fdinfo, "id"), None);
-        assert_eq!(proc_field("", "Pid"), None);
-    }
-
-    #[test]
-    fn the_kernel_s_view_of_a_child_is_checked_through_its_pidfd() {
-        // A child that is not confined: the view says so, and the pidfd checks pass.
-        let mut command = WorkerCommand::with_program(&program());
-        command.arg("--never-read");
-        let mut child = command.spawn().expect("a child starts");
-        let pidfd = child.pidfd().try_clone_to_owned().expect("a pidfd copy");
-        // `true` may have exited (a zombie): the pidfd still reaches it.
-        assert_eq!(
-            kernel_view(child.pid(), &pidfd).ok(),
-            Some(Some("no seccomp filter"))
-        );
-        // A pidfd of another process than the number read: refused.
-        assert_eq!(
-            kernel_view(std::process::id(), &pidfd).ok(),
-            Some(Some("its pidfd names another process"))
-        );
-        child.wait().expect("the child is collected");
-        // Collected: its number may already be another process's. With a status that could
-        // still be read (here this process's own), the pidfd says the child is gone.
-        assert_eq!(
-            kernel_view(std::process::id(), &pidfd).ok(),
-            Some(Some("it was collected before it could be checked"))
-        );
-        // And the collected child's own number has no status any more, or another process's:
-        // never a pass.
-        assert!(!matches!(kernel_view(child.pid(), &pidfd), Ok(None)));
-    }
-
-    #[test]
     fn reduced_isolation_is_refused_by_default() {
         assert_eq!(
             SessionConfig::default().reduced_isolation,
@@ -787,26 +812,65 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_program_that_is_no_worker_ends_the_start() {
-        // `true` ignores its arguments and the channel and exits 0: the handshake finds the
-        // channel closed.
-        let manager = SessionManager::new(
+    #[test]
+    fn a_failed_send_ends_the_session_unless_the_channel_is_closed() {
+        assert!(cause_of_send(Error::Closed).is_none());
+        assert!(matches!(
+            cause_of_send(Error::PeerBacklogged),
+            Some(EndCause::Unresponsive)
+        ));
+        assert!(matches!(
+            cause_of_send(Error::Io(std::io::ErrorKind::OutOfMemory.into())),
+            Some(EndCause::OutOfResources(_))
+        ));
+        assert!(matches!(
+            cause_of_send(Error::EmptyPacket),
+            Some(EndCause::ProtocolViolation(_))
+        ));
+    }
+
+    fn manager() -> SessionManager {
+        SessionManager::new(
             program(),
             SessionConfig {
                 reduced_isolation: ReducedIsolation::Allow,
                 ..SessionConfig::default()
             },
         )
-        .expect("the configuration is valid");
-        let result = manager.start().await;
+        .expect("the configuration is valid")
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_no_worker_ends_the_start() {
+        // It looks at neither its channel nor what it does not know, and ends: the handshake finds
+        // the channel closed.
+        let result = manager().start(Vec::new()).await;
         assert!(
-            matches!(
-                result,
-                Err(StartError::WorkerEnded {
-                    exit: WorkerExit::Ended
-                })
-            ),
+            matches!(result, Err(StartError::WorkerEnded { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_used_starts_nothing() {
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = |name: &str| SharedFolder {
+            path: root.path().join(name),
+            read_only: true,
+        };
+        std::fs::create_dir(root.path().join("there")).expect("a folder");
+        let missing = folder("missing");
+        let path = missing.path.clone();
+        let result = manager().start(vec![folder("there"), missing]).await;
+        assert!(
+            matches!(&result, Err(StartError::Folder { path: named, .. }) if *named == path),
+            "{result:?}"
+        );
+        let result = manager()
+            .start(vec![folder("there"); MAX_FOLDERS + 1])
+            .await;
+        assert!(
+            matches!(result, Err(StartError::TooManyFolders { count }) if count == MAX_FOLDERS + 1),
             "{result:?}"
         );
     }

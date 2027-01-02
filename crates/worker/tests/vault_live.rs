@@ -42,7 +42,7 @@ use asya_connect_hostkeys::PublicKey;
 use asya_connect_ipc::vault::{
     CertificateProblem, PasswordMethod, ServerProblem, TlsProblem, VaultFailure,
 };
-use asya_connect_platform::portal::WebLink;
+use asya_connect_platform::values::WebLink;
 use http::Request;
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1;
@@ -107,7 +107,7 @@ fn state() -> Option<State> {
 /// The client Asya Connect ships, with the default timeouts.
 fn client() -> VaultClient {
     let manager = common::manager(common::fast_timeouts());
-    let broker = Broker::new(BrokerConfig::default(), manager.resolver_helper())
+    let broker = Broker::new(BrokerConfig::default(), manager.resolver())
         .expect("a valid broker configuration");
     let program = asya_connect_sandbox::WorkerProgram::open(common::worker_program())
         .expect("the worker program opens");
@@ -348,7 +348,7 @@ fn is_gone(error: &VaultClientError) -> bool {
     )
 }
 
-/// Tokens kept in memory, in place of the Secret Service.
+/// Tokens kept in memory, in place of the system's credential store.
 #[derive(Default, Clone)]
 struct MemoryStore(Arc<Mutex<Option<(String, TokenOrigin)>>>);
 
@@ -474,7 +474,7 @@ async fn an_account_signs_in_uses_its_token_and_revokes_it_at_sign_out() {
 
 fn user_key() -> PrivateKey {
     let mut seed = [0u8; 32];
-    rustix::rand::getrandom(&mut seed, rustix::rand::GetRandomFlags::empty()).unwrap();
+    getrandom::fill(&mut seed).unwrap();
     PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed)), "").unwrap()
 }
 

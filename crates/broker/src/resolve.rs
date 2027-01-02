@@ -19,8 +19,8 @@
 //!   helper process of its own ([`crate::helper`]), which is killed when the lookup is given up.
 //! - Windows (`resolve/windows.rs`) and macOS (`resolve/macos.rs`): a service of the system reads
 //!   it, and the process that asks gets addresses the service checked. It is asked from a thread
-//!   of this process, [`MAX_CONCURRENT_LOOKUPS`] at most. Windows is told when the answer is no
-//!   longer wanted; macOS cannot be, and its late answer is thrown away.
+//!   of this process. Windows is told when the answer is no longer wanted; macOS cannot be, and its
+//!   late answer is thrown away (`resolve/thread.rs` says how many such threads there can be).
 
 use std::future::Future;
 use std::net::{SocketAddr, SocketAddrV6};

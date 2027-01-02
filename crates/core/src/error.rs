@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 
 use asya_connect_ipc::FatalReport;
-use asya_connect_sandbox::KernelSupport;
+use asya_connect_sandbox::Why;
 
 use crate::exit::WorkerExit;
 use crate::isolation::Isolation;
@@ -14,15 +14,15 @@ use crate::isolation::Isolation;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LocateError {
-    /// The path of the running program could not be read (`/proc/self/exe`).
+    /// The path of the running program could not be read.
     #[error("could not find where Asya Connect itself is installed")]
     OwnPath(#[source] io::Error),
     /// The running program's path is not absolute.
     #[error("the path of Asya Connect itself is not absolute")]
     NotAbsolute,
     /// No candidate is an executable file: the installation is incomplete.
-    #[error("asya-connect-worker is not installed next to Asya Connect (looked at \
-             {})", display_paths(.tried))]
+    #[error("{} is not installed next to Asya Connect (looked at {})",
+            asya_connect_worker::EXECUTABLE_NAME, display_paths(.tried))]
     NotFound {
         /// The places looked at, in order.
         tried: Vec<PathBuf>,
@@ -55,33 +55,87 @@ pub enum ConfigError {
     },
 }
 
-/// Why a session did not start. Any worker started for it has been killed and collected.
+/// Why a worker or helper was not started, or was ended again because it is not locked in. Nothing of
+/// it runs any more.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProcessError {
+    /// This computer cannot lock a worker in completely. On Linux the user may allow reduced isolation
+    /// (Settings → Security); elsewhere there is no such thing. Nothing was started.
+    #[error("this computer cannot isolate sessions fully: {}", why_text(.why))]
+    InsufficientIsolation {
+        /// What is missing.
+        why: Why,
+    },
+    /// Its channel could not be created.
+    #[error("could not create the worker's channel")]
+    Channel(#[source] asya_connect_ipc::Error),
+    /// The process could not be started.
+    #[error("could not start the worker")]
+    Spawn(#[source] asya_connect_sandbox::SpawnError),
+    /// The process could not be watched.
+    #[error("could not watch the worker")]
+    Watch(#[source] io::Error),
+    /// A blocking step did not finish: the runtime is shutting down.
+    #[error("the start was interrupted")]
+    Interrupted(#[source] tokio::task::JoinError),
+    /// It reported a lock that lacks what holds a lock together (on Linux the filter of system calls;
+    /// on the other systems any part), which no worker that locked itself in does.
+    #[error("the worker reported that it is not locked in")]
+    NoLock,
+    /// What the system says about it contradicts its report, or the system could not say.
+    #[error("the worker is not locked in as it reported")]
+    NotConfined(#[source] asya_connect_sandbox::InspectError),
+    /// Its isolation is reduced and the user has not allowed reduced isolation.
+    #[error("the worker's isolation is reduced, and reduced isolation is not allowed")]
+    ReducedIsolationRefused {
+        /// What it achieved.
+        isolation: Isolation,
+    },
+}
+
+fn why_text(why: &Why) -> String {
+    match why {
+        Why::Kernel(_) => format!(
+            "the kernel has no Landlock ABI {} and no user namespaces, and reduced isolation is not \
+             allowed",
+            asya_connect_sandbox::MIN_LANDLOCK_ABI
+        ),
+        Why::FunctionMissing(name) => format!("this macOS has no {name}"),
+        Why::Refused { what, code } => format!("Windows refused {what} (error {code})"),
+        // A reason added later.
+        _ => "a part of the lock is missing".to_owned(),
+    }
+}
+
+/// Why a session did not start. Any worker started for it has been ended and collected.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StartError {
-    /// The kernel offers neither Landlock ABI 4 nor user namespaces, and the user has not allowed
-    /// reduced isolation (Settings → Security). No worker was started.
-    #[error(
-        "this computer cannot isolate sessions fully (no Landlock ABI {min} and no user \
-         namespaces), and reduced isolation is not allowed",
-        min = asya_connect_sandbox::MIN_LANDLOCK_ABI
-    )]
-    InsufficientIsolation {
-        /// What the kernel offers.
-        support: KernelSupport,
+    /// Its worker could not be started, or is not locked in.
+    #[error(transparent)]
+    Process(#[from] ProcessError),
+    /// A folder the session may use could not be opened.
+    #[error("the folder {} cannot be given to the session", .path.display())]
+    Folder {
+        /// The folder.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
     },
-    /// The worker's channel could not be created.
-    #[error("could not create the session's channel")]
-    Channel(#[source] asya_connect_ipc::Error),
-    /// The worker process could not be started.
-    #[error("could not start the session's worker")]
-    Spawn(#[source] asya_connect_sandbox::SpawnError),
-    /// The worker process could not be watched (its pidfd on the reactor).
-    #[error("could not watch the session's worker")]
-    Watch(#[source] io::Error),
-    /// A blocking step (the kernel probe, the spawn) did not finish: the runtime is shutting down.
-    #[error("the session start was interrupted")]
-    Interrupted(#[source] tokio::task::JoinError),
+    /// More folders than one worker can be given.
+    #[error(
+        "a session can be given {} folders, not {count}",
+        asya_connect_sandbox::MAX_FOLDERS
+    )]
+    TooManyFolders {
+        /// How many were to be given.
+        count: usize,
+    },
+    /// The thread that opens the files of the session's folders could not be started (Windows).
+    #[error("the session's folders cannot be used")]
+    FolderThread(#[source] io::Error),
     /// The worker did not answer the handshake in time.
     #[error("the session's worker did not answer in time")]
     HandshakeTimeout,
@@ -99,10 +153,10 @@ pub enum StartError {
     /// The handshake failed otherwise.
     #[error("the session's worker failed its handshake")]
     Handshake(#[source] asya_connect_ipc::Error),
-    /// The worker did not report its confinement in time.
+    /// The worker did not report its lock in time.
     #[error("the session's worker did not report its sandbox in time")]
     ReadyTimeout,
-    /// The worker could not confine itself.
+    /// The worker could not lock itself in.
     #[error("the session's sandbox could not be set up: {}", plain(.report.detail.as_str()))]
     SandboxSetup {
         /// The worker's report.
@@ -127,25 +181,6 @@ pub enum StartError {
     /// The worker sent something the protocol does not allow before it was ready.
     #[error("the session's worker broke the protocol")]
     Protocol(#[source] asya_connect_ipc::Error),
-    /// The worker claimed no seccomp filter, which no worker that confined itself can.
-    #[error("the session's worker reported no system call filter")]
-    NoSeccomp,
-    /// What the kernel says about the worker (`/proc/<pid>/status`) contradicts its report: it
-    /// is not filtered by seccomp, can gain privileges, or is being traced. It was killed.
-    #[error("the session's worker is not confined as it reported ({what})")]
-    NotConfined {
-        /// What did not match.
-        what: &'static str,
-    },
-    /// The kernel's view of the worker could not be read.
-    #[error("could not check the session's worker")]
-    Check(#[source] io::Error),
-    /// The worker's isolation is reduced and the user has not allowed reduced isolation.
-    #[error("the session's isolation is reduced, and reduced isolation is not allowed")]
-    ReducedIsolationRefused {
-        /// What the worker achieved.
-        isolation: Isolation,
-    },
 }
 
 /// Text a worker wrote, made safe to show as plain text: every character a one-line text field
@@ -229,6 +264,17 @@ mod tests {
                 u32::from(c)
             );
         }
+    }
+
+    #[test]
+    fn a_computer_without_a_lock_is_told_why() {
+        let text = |why| ProcessError::InsufficientIsolation { why }.to_string();
+        assert!(text(Why::FunctionMissing("sandbox_init")).ends_with("no sandbox_init"));
+        let refused = Why::Refused {
+            what: "the container",
+            code: 5,
+        };
+        assert!(text(refused).ends_with("refused the container (error 5)"));
     }
 
     #[test]

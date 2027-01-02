@@ -6,53 +6,56 @@
 //! - [`locate_worker`] finds the `asya-connect-worker` executable where the package put it (never
 //!   in `PATH`), and the caller opens it once with `asya_connect_sandbox::WorkerProgram::open`,
 //!   which checks it and pins the file every worker then runs;
-//! - [`SessionManager::start`] starts one confined worker per session, with a cleared
-//!   environment and only its IPC channel, does the version handshake with a deadline, and reads
-//!   the facts of the worker's confinement report into the session's [`Isolation`] with the
-//!   sandbox's own rule: full, or reduced with the walls that are missing and why; then checks
-//!   the kernel's view of the worker agrees (seccomp, `no_new_privs`, no tracer). A session
-//!   whose isolation is reduced starts only if the user allowed reduced isolation
-//!   ([`SessionConfig::reduced_isolation`]);
-//! - a running [`Session`] is supervised by a task of its own: liveness checks with a timeout, a
-//!   shutdown with a grace period and then `SIGKILL` through the worker's pidfd, the exit collected
-//!   and classified ([`WorkerExit`]: ended, failed, stopped by its sandbox, crashed, killed), all
-//!   reported as typed [`SessionEvent`]s.
+//! - [`SessionManager::start`] starts one confined worker per session, with its IPC channel and the
+//!   folders it may use and nothing else, does the version handshake with a deadline, reads the
+//!   worker's report of its lock into the session's [`Isolation`] with the sandbox's own rule, and
+//!   checks that the system says the same of it. On Linux a wall can be missing; such a session
+//!   starts only if the user allowed reduced isolation ([`SessionConfig::reduced_isolation`]). On
+//!   Windows and macOS there is a whole lock or no session;
+//! - a running [`Session`] is supervised by a task of its own: connections given to the worker,
+//!   framebuffers, folders, liveness checks with a timeout, a shutdown with a grace period and then
+//!   the end by force, the exit collected and classified ([`WorkerExit`]: ended, failed, stopped by
+//!   its sandbox, crashed, killed), all reported as typed [`SessionEvent`]s.
 //!
-//! - [`PortalHelper`] keeps the portal helper running (ARCHITECTURE 6): the `portal` role of the
-//!   same executable, which makes the portal calls the main process cannot make itself (the
+//! - `PortalHelper` (Linux only) keeps the portal helper running (ARCHITECTURE 6): the `portal` role
+//!   of the same executable, which makes the portal calls the main process cannot make itself (the
 //!   portal refuses a caller that is not dumpable), started again with a growing pause when it
 //!   ends, given up only when there is no session bus.
 //! - [`VaultClient`] makes requests to HashiCorp Vault and OpenBao servers (ARCHITECTURE 4.5),
-//!   each in a confined vault-client helper started for it, with sockets and listeners from the
-//!   broker and the token in a sealed one-shot `memfd`; it checks again what the helper returns.
-//!   [`VaultAccount`] keeps a server's token in the Secret Service ([`SecretServiceStore`]),
-//!   renews it while in use and revokes it at sign-out.
+//!   each in a confined vault-client helper started for it, with connections from the broker and
+//!   the token in one-shot memory; it checks again what the helper returns. [`VaultAccount`] keeps
+//!   a server's token in the system's credential store ([`SystemTokenStore`]), renews it while in
+//!   use and revokes it at sign-out.
 //!
 //! Everything a worker sends is treated as hostile: the IPC endpoint checks each message, and a
 //! worker that breaks the protocol is killed at once.
 
+#[cfg(target_os = "linux")]
+mod desktop;
 mod error;
 mod exit;
 mod isolation;
 mod locate;
-mod portal;
+mod process;
 mod session;
 mod vault;
 
-pub use error::{ConfigError, LocateError, StartError};
+#[cfg(target_os = "linux")]
+pub use desktop::{PortalHelper, PortalHelperConfig, PortalHelperError, PortalHelperEvent};
+pub use error::{ConfigError, LocateError, ProcessError, StartError};
 pub use exit::WorkerExit;
 pub use isolation::{Isolation, IsolationGap, IsolationLevel};
 pub use locate::{locate_worker, worker_candidates};
-pub use portal::{PortalHelper, PortalHelperConfig, PortalHelperError, PortalHelperEvent};
+pub use process::raise_open_files_limit;
 pub use session::{
-    EndCause, Session, SessionConfig, SessionEnded, SessionEvent, SessionId, SessionManager,
-    Timeouts,
+    ConnectionRefused, EndCause, Session, SessionConfig, SessionEnded, SessionEvent, SessionId,
+    SessionManager, Timeouts,
 };
 pub use vault::{
     AccountEvent, KeptToken, KeptTokens, OpenLinkFailed, Prompting,
     REFUSED_RETRY_EVERY as VAULT_REFUSED_RETRY, RENEWAL_FLOOR as VAULT_RENEWAL_FLOOR,
-    RETRY_EVERY as VAULT_RENEWAL_RETRY, RenewalPace, Resumed, SecretServiceStore, ServerTrust,
-    TokenOrigin, TokenStatus, TokenStore, TokenStoreError, UrlOpener, VaultAccount,
-    VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
+    RETRY_EVERY as VAULT_RENEWAL_RETRY, RenewalPace, Resumed, ServerTrust, SystemRootsError,
+    SystemTokenStore, TokenOrigin, TokenStatus, TokenStore, TokenStoreError, UrlOpener,
+    VaultAccount, VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
     VaultTimeouts,
 };

@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::channel::{AsyncChannel, Channel, Packet};
+use crate::channel::{AsyncChannel, Channel, LastWords, Packet};
 use crate::endpoint::{LAST_MESSAGE_LIMIT, SEND_LIMIT, check_count};
 use crate::error::{CodecError, Error};
 use crate::handle::{BorrowedRaw, OwnedRaw};
@@ -213,6 +213,15 @@ impl<In: HelperMessage, Out: HelperMessage> HelperEndpoint<In, Out> {
             channel,
             _messages: PhantomData,
         })
+    }
+
+    /// As [`Channel::last_words`]. For after the lock, which leaves nothing open but the channel itself.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the system refuses a second handle of this end.
+    pub fn last_words(&self) -> Result<LastWords, Error> {
+        self.channel.last_words()
     }
 
     /// Sends a message, waiting while the main process does not read.
