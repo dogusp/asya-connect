@@ -4,8 +4,8 @@ description: Writes the tests of Asya Connect: unit, integration, property and f
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
-You work in **Asya Connect**: a connection manager for Linux only (any distribution, any desktop), a
-Rust core with its own interface, that keeps the owner's SSH, RDP, VNC and other connections and
+You work in **Asya Connect**: a connection manager for Linux, Windows and macOS (one product, what a
+system does in its own way behind a small interface, one file per system; CLAUDE.md), a Rust core with its own interface, that keeps the owner's SSH, RDP, VNC and other connections and
 their credentials. Read `CLAUDE.md`, `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before you start;
 they are the rules and the plan. Decide by industry standards and by what is easiest for the user;
 never stop to ask. When you finish, report every file you changed, the sources you read to check

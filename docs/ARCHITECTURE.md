@@ -7,8 +7,9 @@ them are in `research/m0/`, each with a `RESULTS.md` that says how to reproduce 
 ## 1. What Asya Connect is
 
 One window that keeps remote connections (SSH, RDP, VNC) in folders, opens them in tabs, and keeps
-their credentials safe; native on Linux, the same on every distribution and desktop. The look and
-behaviour are in `docs/DESIGN.md`; the order of work is in `docs/ROADMAP.md`.
+their credentials safe; native on Linux, Windows and macOS, the same product on every system,
+distribution and desktop. The look and behaviour are in `docs/DESIGN.md`; the order of work is in
+`docs/ROADMAP.md`.
 
 Three properties shape everything below, in this order:
 
@@ -17,6 +18,40 @@ Three properties shape everything below, in this order:
    not other sessions.
 3. **It feels native and immediate**: keys go to the remote side, screens are smooth, nothing
    blocks the window.
+
+### 1.1 Linux, Windows and macOS (the owner, 2026-12-30)
+
+All three are in the first release. **Everything below this section was designed and written for Linux
+and is not ported yet**: Asya Connect has not run on Windows or macOS. This section says what holds for the
+port; each part's own section gains its Windows and macOS side when that part is designed.
+
+- **One interface per thing a system does in its own way**, in the crate it belongs to, with one file per
+  system behind it. The logic above names no system and has no `cfg`.
+- **The three properties above hold on every system.** A session's process is confined everywhere, and a
+  session that cannot be confined does not start. The locks are not equal: what one does not promise is
+  written in section 10.5.
+- **The worker still opens no connection of its own.** The broker connects and hands the socket over,
+  whatever the system calls that.
+- **The port comes before the protocols**, so that SSH, RDP and VNC are written once, on the finished
+  layer.
+
+| What | Linux (written) | Windows | macOS |
+| --- | --- | --- | --- |
+| Confining a worker | Landlock, seccomp, namespaces | AppContainer or a restricted token, in a job object | Seatbelt |
+| Starting it, its messages and the socket's handover | `clone3`, `SOCK_SEQPACKET`, `SCM_RIGHTS` | to be designed | to be designed |
+| Screens | sealed `memfd` | to be designed | to be designed |
+| Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | to be designed | to be designed |
+| The vault's key and the Vault token | Secret Service | Credential Manager | Keychain |
+| SSH agent | the socket of `SSH_AUTH_SOCK` | OpenSSH's named pipe | the socket of `SSH_AUTH_SOCK` |
+| File chooser, notifications, light and dark, links | portals, through the portal helper | the system's own | the system's own |
+| One Asya Connect | the name on the session bus | to be designed | to be designed |
+| Folders and private files | XDG, modes | `%LOCALAPPDATA%`, access lists | `~/Library`, modes |
+| Changes in a source | inotify, polling where it doesn't work | to be designed | to be designed |
+
+**Known before the design:** Apple calls `sandbox_init`, the way into Seatbelt for a program outside its
+store, deprecated, and the owner's other project saw macOS 27 end a program that used it when it was
+built with the newest SDK. The macOS lock is therefore tried first, by a small program of its own in
+`research/` on a real Mac, before the worker is written for it.
 
 ## 2. Processes
 
@@ -1533,7 +1568,7 @@ nothing in `crates/` depends on the interface toolkit).
 
 | Date | Decision | Where |
 | --- | --- | --- |
-| 2026-12-16 | Rust, Linux only, native; the direction (processes, protocols, order) | CLAUDE.md |
+| 2026-12-16 | Rust, native; the direction (processes, protocols, order). "Linux only" until 2026-12-30 | CLAUDE.md |
 | 2026-12-16 | Sources are folders of TOML files; credentials referenced by name | 3.1 |
 | 2026-12-16 | HashiCorp Vault / OpenBao over HTTP only | 2.3, 2.5 |
 | 2026-12-16 | The look | DESIGN.md |
@@ -1569,3 +1604,5 @@ nothing in `crates/` depends on the interface toolkit).
 | 2026-12-22 | Local state in one SQLite file (`crates/state`, `rusqlite` with bundled SQLite): keyed by (source local id, connection id); write-ahead log with `synchronous = NORMAL`, `FULL` for writes that take a permission away or make a check stricter, rollback journal on network file systems; newer schemas refused unchanged, a schema other than its version's not ours; damaged files moved aside (only while no other handle holds the lock file) and approvals asked again, files that never held data removed, unreadable files refused; sources list in the settings, pins in `pins.toml` | 3.4, 9 |
 | 2026-12-22 | Credentials allowed by the user are keyed by (credential name, service, host, port), not by name and host: another port of the same host may be another person's server | 3.4, 10.3 |
 | 2026-12-22 | Imports in `crates/import`, on bytes only: credentials found come apart as wiping secrets offered for the vault and referenced by name, never written to a source; files bounded, XML without DTDs or entities; names unique per folder by Unicode's canonical caseless match; a jump host never dropped; `ProxyCommand` imported switched off | 3.3, 9 |
+| 2026-12-30 | Linux, Windows and macOS in the first release; the port before the protocols; sessions confined on all three, failing closed | 1.1 |
+| 2027-01-02 | The first release is v1.0.0 with everything; Flatpak, AppImage, `.rpm`, `.deb`, `.exe`, `.dmg` on GitHub only | CLAUDE.md |

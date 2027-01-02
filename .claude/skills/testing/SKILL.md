@@ -1,6 +1,6 @@
 ---
 name: testing
-description: How Asya Connect is tested: unit, integration, property and fuzz tests, live tests against containerised test servers (SSH, RDP, VNC), and running the app, all in the main session's one build round. Read before writing tests, before claiming anything works and before every commit.
+description: How Asya Connect is tested: unit, integration, property and fuzz tests, live tests against containerised test servers (SSH, RDP, VNC), and running the app, on Linux, Windows and macOS, all in the main session's one build round. Read before writing tests, before claiming anything works and before every commit.
 ---
 
 # Testing
@@ -20,7 +20,7 @@ build round is green, written code is "not built".
 
 **Write first, build once** (the owner, 2026-12-25; CLAUDE.md). Agents write the tests with the
 code and never run them, nor anything else that compiles (`cargo fmt` is fine). The build starts
-only when the owner says so; then the main session runs, once for everything and never two cargo
+only when all the code of v1.0.0 is written and the owner says so; then the main session runs, once for everything and never two cargo
 runs in one target folder at a time:
 
 1. `cargo check --workspace --all-targets --keep-going --locked`, mending in bulk, round after
@@ -32,10 +32,26 @@ runs in one target folder at a time:
    the mend touched;
 4. the app itself (below).
 
-At the end of a milestone the round also holds every live test, the long runs and the GNOME, KDE
-and X11 runs. When `.claude/hooks/` changed:
+The round also holds every live test, the long runs, the GNOME, KDE and X11 runs, and the same tests on
+Windows and macOS (below). When `.claude/hooks/` changed:
 `python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py'`. Say which tests ran, and when
 the owner asks how far it is, give the round, the number of errors and what is left, from the log.
+
+## Linux, Windows and macOS
+The owner's rule (2027-01-02, as in Asya Mail and Asya Drive; CLAUDE.md "On all three systems"): a part is
+done when its tests, and the tests on the screen, pass on all three. They are separate machines, so
+their runs start together, never one after the other.
+
+- **Linux:** this computer, on its own screen (below).
+- **Windows:** a virtual machine of this project's own in `qemu:///session`, never another project's.
+- **macOS:** the owner's Mac over ssh, in a folder of this project's own. The code is changed only in this
+  repository and copied there to be built. Start the app with `open`, never its program directly: macOS
+  keeps the keychain shut for a program started over ssh. Tell the owner before windows open.
+- No ssh or scp call may ask for a password (`BatchMode=yes` and its key). Addresses, names and keys of
+  the machines stay out of this public repository.
+- A machine that cannot be reached is "not tested on …", never "done".
+- **No stress tests:** a test runs once; one that falls now and then is understood from its log and the
+  code, mended, and run once.
 
 ## Live tests
 Live tests are not optional: a change to a protocol is done only after that protocol's live tests

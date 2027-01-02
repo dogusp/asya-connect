@@ -1,19 +1,20 @@
 # Asya Connect
 
-The owner's own connection manager **for Linux, and only Linux**, written in Rust: one window that
+The owner's own connection manager for **Linux, Windows and macOS**, written in Rust: one window that
 keeps the owner's remote connections (SSH, RDP, VNC and more) in folders, opens them in tabs, and
-keeps their credentials safe. The kind of tool Remote Desktop Manager, Royal TS and mRemoteNG are on
-Windows, native on Linux and the same on every distribution and desktop. It stands on its own: no
-code is shared with the owner's other projects.
+keeps their credentials safe. The kind of tool Remote Desktop Manager, Royal TS and mRemoteNG are,
+native and the same product on every system, distribution and desktop. The first release, v1.0.0, has
+all three systems and every feature. It stands on its own: no code is shared with the owner's other
+projects.
 
-Read `docs/ARCHITECTURE.md`, `docs/ROADMAP.md` and `docs/DESIGN.md` before any work: they are the
-plan. M0 (decisions and measurements, `research/m0/`) was finished on 2026-12-22; M1 builds the
-skeleton.
+Read `docs/ARCHITECTURE.md`, `docs/ROADMAP.md` and `docs/DESIGN.md` before any work, and the
+project's open tasks (see "Tracking"): they are the plan. M0 (decisions and measurements,
+`research/m0/`) was finished on 2026-12-22.
 
 ## Hard rules
 
 - **Never leak a credential.** Every change is judged by this first: passwords, private keys,
-  passphrases and tokens live only in the vault or the Secret Service; never in plain files, logs,
+  passphrases and tokens live only in the vault or the system's credential store; never in plain files, logs,
   command lines, environment variables of child processes, crash dumps, test fixtures or commits.
   The `credential-safety` skill has the invariants.
 - **The remote side is untrusted.** A server, its banner, its terminal output, its clipboard, its
@@ -24,12 +25,20 @@ skeleton.
   interface is English only, with no translations (as in the owner's other projects, 2026-12-15).
 - **Free and open source, forever**: GPL-3.0-or-later. No paid tier, no paid features, no ads, no
   telemetry, no server of ours. Never add anything that phones home.
-- **Linux only.** No Windows or macOS code, packages, CI jobs or plans; nothing in the design gives
-  way for them.
+- **Linux, Windows and macOS** (the owner's decision, 2026-12-30; it replaces "Linux only" of
+  2026-12-16). All three are in the first release; none goes out alone. What a system does in its own
+  way (sandbox, processes and their messages, credential store, notifications, file chooser, folders,
+  light/dark, single instance, packages) sits behind a small interface in the crate it belongs to,
+  one file per system, never as `cfg` branches through logic. New code uses nothing that exists on
+  Linux alone unless it is behind such an interface. A system counts as supported only after Asya
+  Connect ran on it.
+- **Every session is confined on every system, and fails closed** (the owner, 2026-12-30). Where the
+  session's process cannot be locked in, there is no connection. What a system's lock does not
+  promise is written down in ARCHITECTURE, never glossed over.
 - **The same product on every desktop.** No dependency on KDE, GNOME or any desktop: no desktop
   styles, no KDE Frameworks. Our own controls draw everything; fonts are bundled. Only freedesktop
-  standards and portals (notifications, Secret Service, file chooser, light/dark preference).
-  Wayland first, X11 too.
+  standards and portals on Linux (notifications, Secret Service, file chooser, light/dark
+  preference); Wayland first, X11 too. On Windows and macOS the system's own services.
 - **The boundary.** All logic and state live in Rust (`crates/`); the interface only draws and
   reports input.
 - **The repository is public** on GitHub (the owner, 2026-12-16). Nothing private goes in: no
@@ -51,8 +60,8 @@ skeleton.
 - **Do not ask; decide and continue**, once the plan exists. Every decision, technical or visual, is
   taken by industry standards and by what is easiest for the user, written down with its reason
   (`docs/DESIGN.md` for the interface, ARCHITECTURE or this file for the rest) and the work goes on.
-  The owner reviews afterwards. Only what truly needs the owner's own hands is listed under "Things
-  the owner has to do by hand" in ROADMAP. **Exceptions:** the technology stack and the look are
+  The owner reviews afterwards. Only what truly needs the owner's own hands becomes a task marked
+  "For the owner" (see "Tracking"). **Exceptions:** the technology stack and the look are
   decided together with the owner; screens are drawn first and no interface code is written for a
   screen until the owner has approved its drawing.
 - **End to end, industry standard.** A milestone is built through every layer (core, interface,
@@ -68,15 +77,16 @@ skeleton.
   2. **Agents review every part by reading**, also without building. The writer mends what the
      review finds. One full review when a part is finished, then one look at the fixes only;
      credential, security, data-loss and crash findings are mended at once, small ones are listed
-     in ROADMAP and closed together before the first release.
+     as a task (see "Tracking") and closed together before the first release.
   3. **Everybody works in the repository itself**: no copies of the code, no patches to join, no
      second target folder. Each agent has its own area; two parts that need the same file come
      one after the other. Agents never commit, stash, reset or check out. The main session (the
      one the owner talks to) looks through everything and settles the shared files
      (`Cargo.toml`, the lock files, `docs/`).
   4. **At most five agents at the same time**, reviewers included. The rest waits in a queue.
-  5. **The build starts only when the owner says so.** When all the code is written and reviewed,
-     the main session tells the owner it is ready and waits for their word.
+  5. **The build starts only when all the code of v1.0.0 is written and the owner says so** (the
+     owner, 2027-01-02). Nothing is built for a part or a milestone in between. When everything is
+     written and reviewed, the main session tells the owner it is ready and waits for their word.
   6. **The main session builds, once for everything**, in this order:
      - `cargo check --workspace --all-targets --keep-going --locked`, so that all errors that can
        be found come in one round; mend them in bulk and repeat until there are none. Crates that
@@ -87,8 +97,9 @@ skeleton.
        after a mend, run only what failed and what the mend touched;
      - run the program itself, on this computer's screen ("On the computer's own screen" below;
        the `testing` skill: GNOME and KDE, Wayland and X11 where the change needs it).
-     At the end of a milestone this round also holds every live test, the long runs (10,000
-     property cases, long fuzzing) and the GNOME, KDE and X11 runs.
+     This round also holds every live test, the long runs (10,000 property cases, long fuzzing),
+     the GNOME, KDE and X11 runs, and the same tests on Windows and macOS ("On all three
+     systems" below).
   7. **The main session mends everything that falls in the build itself**, never an agent.
   8. **Never two cargo runs in the same target folder at once**: the second only waits for the
      first.
@@ -101,11 +112,23 @@ skeleton.
       deleted. Look at anything the main session did not create before deleting it, and ask the
       owner if it holds something unexpected.
 
-  CI runs the whole suite on every push and is the safety net; a red CI is mended first. Code is
-  committed after the build round is green (the commit rules below are unchanged).
+  CI runs on every push to `main` and is the safety net; nobody waits for it. Until the build round,
+  written code may be committed and pushed unbuilt: its commit message says "not built", and a red CI
+  is expected then. From the build round on CI must be green, and a red one is mended first.
+- **No stress tests** (as in Asya Mail and Asya Drive): a test runs once, and when it passes the work
+  goes on. No loops, no repeats by the hundred, no load on purpose. A test that falls now and then is
+  understood from its log and the code, mended, and run once.
+- **On all three systems** (the owner, 2027-01-02, as in Asya Mail and Asya Drive). The tests, and the
+  tests on the screen, run and pass on Linux (this computer), Windows (a virtual machine of this
+  project's own, KVM, `qemu:///session`) and macOS (the owner's Mac, over ssh), all three at the same
+  time, as they are separate machines. Real tests on a real Mac, not only GitHub's. Never another
+  project's virtual machine or folder; the owner's own files, accounts and settings on the Mac are not
+  touched, and the owner is told before windows open there. A machine that can't be reached is
+  reported as "not tested on …", never as done. No ssh or scp call may open a password window
+  (`BatchMode=yes` and its key). How the machines are reached is in Claude's project memory, never here.
 - **On the computer's own screen** (the owner's permanent rule, 2026-12-25). Every test that
   opens the application, and every run made to look at it, happens on this computer's real
-  screen, where the owner can watch:
+  screen, where the owner can watch (on Windows and macOS: on that machine's own screen):
   1. **No hidden display**: no Xvfb, no virtual compositor (`kwin_wayland --virtual`), no
      headless browser, no `QT_QPA_PLATFORM=offscreen`.
   2. **A display of the test's own stays isolated but visible**: it runs as a window on the
@@ -148,20 +171,43 @@ skeleton.
   idle on an agent: they run in the background while independent work goes on.
 - **Commit to `main` without asking**: the owner's approval for this repository (2026-12-16),
   given to the main session; agents do not commit.
-  Small commits, each passing the checks above; no AI attribution trailers in commit messages.
+  Small commits, one purpose each; no AI attribution trailers in commit messages.
   **Pushing is allowed too** (the owner, 2026-12-22: "commit ve push serbest"), to `main` on
-  GitHub, after the checks above and a look at the diff for anything private. CI must stay green.
-- **No InfraWise Desk items for this project** (the owner, 2026-12-16): progress is kept in
-  `docs/ROADMAP.md` and in Claude's project memory instead.
+  GitHub, after a look at the diff for anything private.
+- **A pull request starts no tests** (the owner, 2027-01-02, as in Asya Mail and Asya Drive): no
+  workflow has the trigger `pull_request` or `pull_request_target`, so nobody else's code runs, at
+  GitHub or on a machine of the owner's, before the owner has read and taken it. In the repository's
+  settings GitHub asks the owner before it runs anything of somebody from outside. A test keeps the
+  workflows so (`.github/scripts/test_triggers.py`).
+- **The `.dmg` is built on the owner's Mac** (the owner, 2027-01-02, as in Asya Mail and Asya Drive) by
+  GitHub's agent there, so that no release waits for a free machine at GitHub. Only that one job goes
+  there; the repository variable `OWN_MACHINES` names it (the `release` skill).
+- **Every release is installed and tried on Linux, Windows and macOS before it goes out** (the owner,
+  2027-01-02, as in Asya Mail and Asya Drive): the very packages that will go out are installed as a
+  user does, started, used, updated over the version before and removed, on all three at the same time,
+  before the draft is published, and once more with what the release page gives. A release that was
+  not tried on all three does not go out.
 - **Never release on your own.** No version tag, no GitHub release, no package published until the
   product is complete, the owner has tested it and says to release. Until then, prepare everything a
   release needs (changelog, packaging, CI) and stop there.
 
+## Tracking (the owner's rule, 2027-01-02, as in Asya Mail and Asya Drive)
+
+- Tasks, their state, history and notes live in the owner's private Obsidian vault, in this project's
+  folder there, and **no longer in md files of this repository**, nor in InfraWise Desk (2026-12-16). The
+  vault's own `CLAUDE.md` says how a task is written; the memory of this project says where the vault is.
+- Before work: search the open tasks, and open one if there is none. While working: `doing`, and a line
+  in its log. At the end: its result (cause, what was done, how it was verified, commits), then `done`.
+  Written code whose build round has not come yet stays `doing`, with "not built" in its log.
+- What is found and not mended at once becomes a task. Documents of the product (ARCHITECTURE, DESIGN,
+  ROADMAP, the formats, CHANGELOG) stay here.
+- Nothing from the vault is copied into this public repository.
+
 ## Working conventions
 
-- Development and testing happen on the owner's Fedora machine.
-- Small, tested steps that follow the roadmap's milestones; mark a milestone done in ROADMAP.md in
-  the change that finishes it.
+- Development happens on the owner's Fedora machine; testing on all three systems (above).
+- `docs/ROADMAP.md` says only what the product has and in which order it is built; it changes when
+  that changes.
 - **Self-contained.** This project shares no code with the owner's other projects (Asya Mail,
   Asya Drive, Asya KDE and the rest). Their `.claude/` setup was the starting point of this one
   (2026-12-16); what looks similar is written here again, the way this project needs it.
@@ -177,7 +223,20 @@ skeleton.
   migration from the old names: nothing was released. The project folder is
   `/work/my-dev/asya-connect` (moved from `/work/my-dev/my-cm` on 2026-12-28, as the owner's
   other renamed projects were).
-- **Rust, Linux only, native** (2026-12-16, the owner).
+- **Rust, native** (2026-12-16, the owner); "Linux only" held from 2026-12-16 to 2026-12-30.
+- **Linux, Windows and macOS** (2026-12-30, the owner), all in the first release. The port comes
+  before the protocols: first the layer for the three systems (sandbox, processes, messages, broker,
+  desktop), then SSH, RDP and VNC on top of it, so that no protocol is written twice
+  (ARCHITECTURE section 1.1). The windows' drawings for Windows and macOS are approved by the owner
+  before their code.
+- **The first release is v1.0.0, with everything in it** (2027-01-02, the owner): every part of
+  `docs/ROADMAP.md` on all three systems. Nothing is left for a later version, and nothing is released
+  before.
+- **Packages** (2026-12-30 and 2027-01-02, the owner), as Asya Mail's and Asya Drive's: Flatpak,
+  AppImage (with `.zsync`), `.rpm` and `.deb` for Linux, `.exe` for Windows, `.dmg` for macOS, with the
+  sources and `SHA256SUMS`, on the project's GitHub releases only. The Flatpak is not submitted to
+  Flathub, which accepts no manifest written with AI help. No store of Microsoft or Apple and no paid
+  signing: the user allows the app once, and the guide says how.
 - **The direction, approved by the owner** (2026-12-16); chosen for quality and safety, not for
   speed. Each point is measured in M0 and written into ARCHITECTURE with its numbers:
   - **Qt Quick through `cxx-qt`**; session surfaces (terminal, remote screens) drawn on the GPU by
@@ -199,7 +258,7 @@ skeleton.
   - **VNC: our own RFB client in Rust** (RFC 6143): Raw, CopyRect, Tight, ZRLE, VeNCrypt, RA2.
   - **Terminal**: `alacritty_terminal` (its `Term` and `vte` only), chosen in M0 by esctest, vttest,
     throughput and hostile-input tests (2026-12-22, ARCHITECTURE section 4.4).
-  - **Vault**: our own format with a written specification and test vectors; FIDO2 unlock later.
+  - **Vault**: our own format with a written specification and test vectors; FIDO2 unlock in v1.0.0.
     No KeePass support (the owner, 2026-12-16).
   - **Tests**: containerised OpenSSH (several versions), Dropbear, xrdp, TigerVNC, x11vnc; hostile
     fake servers; a Windows Server evaluation VM under KVM for real RDP; fuzzing of every parser.
@@ -264,7 +323,3 @@ skeleton.
   connection others use as their jump host: the dependents listed, Copy here the default) and
   `tree-marks` ("no jump host" and "same name" as short words at the row's end, the full sentence
   in the tooltip and the accessible description).
-
-## Open decisions (with the owner, 2026-12-16)
-
-- Packaging (Flatpak, .rpm, .deb).

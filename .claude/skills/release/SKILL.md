@@ -1,15 +1,16 @@
 ---
 name: release
-description: How Asya Connect is versioned, built in CI and released: GitHub Actions, packages, changelog, tags, third-party licences. Linux only. Read before changing CI or cutting a release.
+description: How Asya Connect is versioned, built in CI and released: GitHub Actions, packages for Linux, Windows and macOS, changelog, tags, third-party licences. Read before changing CI or cutting a release.
 ---
 
 # CI and releases
 
-The packaging targets are still an open decision (CLAUDE.md); this file gains their details when
-they are chosen. What follows holds whatever they are.
+The pipelines follow Asya Mail's and Asya Drive's (the owner, 2027-01-02); the files are written again
+here, for this project. What exists today is under "CI"; what is still to be written says so.
 
-## CI (`.github/workflows/ci.yml`)
-- Every push and pull request to `main`, daily (new advisories against an unchanged
+## CI (`.github/workflows/ci.yml`, `ports.yml`)
+- Every push to `main`, **never a pull request** (the owner, 2027-01-02; `.github/scripts/test_triggers.py`
+  keeps it so), daily (new advisories against an unchanged
   `Cargo.lock`) and by hand; a newer run on the same ref cancels the older one.
   `permissions: contents: read`, checkout without persisted credentials. Runners are numbered
   (`ubuntu-26.04`), never `-latest`.
@@ -38,7 +39,10 @@ they are chosen. What follows holds whatever they are.
   and two tools would need two lists of accepted advisories kept in step.
 - `fuzz`: every target of `cargo fuzz list` for 60 s on a dated nightly; crashing inputs are kept
   as an artifact for 30 days.
-- `checks`: the tests of `.claude/hooks`, `desktop-file-validate data/*.desktop`, `actionlint` and
+- `ports.yml`: Windows (`windows-2025`) and both kinds of Mac (`macos-26`, `macos-15-intel`): clippy and
+  tests of the crates ported so far, named in `PORTED`. A crate joins it in the change that ports it;
+  at the end of the port it is the whole workspace, the window included.
+- `checks`: the tests of `.claude/hooks` and `.github/scripts`, `desktop-file-validate data/*.desktop`, `actionlint` and
   `shellcheck` on the workflows and `.github/scripts/`.
 - `live` (to come with `tools/`): the containerised test servers where the runner allows it (the
   `testing` skill).
@@ -46,14 +50,49 @@ they are chosen. What follows holds whatever they are.
   proposes their updates monthly. Tools a step downloads (cargo-deny, cargo-fuzz, actionlint) are
   pinned by version and SHA-256 in `ci.yml`; they, the Fedora image digest and the nightly date are
   moved on by hand, in a commit of their own.
-- CI must be green; a red CI is fixed before anything else. Check workflow changes locally with
+- From the build round on CI must be green; a red CI is fixed before anything else. Before it, code is
+  pushed "not built" and may be red (CLAUDE.md "Write first, build once"). Check workflow changes locally with
   `actionlint` and `shellcheck` before pushing.
+
+## Packages (still to be written, with `packaging/`)
+Flatpak, AppImage (with `.zsync`), `.rpm`, `.deb`, `.exe` and `.dmg`, offered on the GitHub releases only
+(CLAUDE.md "Packages"). No workflow names a script before that script exists.
+
+- `packages.yml`: the Linux packages, each built offline from one set of sources, linted, installed,
+  updated and removed in a container of its own distribution.
+- `installers.yml`: the `.exe` and the `.dmg`, built, installed, updated and removed on their systems. Both
+  are called by `ci.yml` on every push to `main`, and by `release.yml`, which alone keeps the packages.
+- `release.yml`: builds the packages of a tagged version and puts them with their checksums and the
+  changelog's notes into a **draft**. It starts by hand only, on a tag `vX.Y.Z`, by the repository's owner,
+  with the variable `RELEASES_ENABLED` set to `true` and CI green for that commit. Jobs with a secret or the
+  right to write are in the environment `release`, which only a tag `v*` can use.
+
+### The owner's Mac
+The `.dmg` is built by [GitHub's agent](https://github.com/actions/runner) on the owner's Mac, so that no
+release waits for a free machine at GitHub:
+
+- the job's `runs-on` takes the machine from the repository variable `OWN_MACHINES`, and GitHub's own when
+  the variable is missing;
+- only the job that builds goes there. The trials of the package on clean machines, a signature and the
+  draft stay at GitHub, and no secret ever reaches the Mac;
+- the agent has one label of its own, none of the default ones, and a home folder of its own. It runs only
+  while a package is built; when it is stopped the variable goes too, or jobs wait for a day;
+- nobody else's code runs there: no workflow starts for a pull request.
+
+## Trying a release (the owner's permanent rule, 2027-01-02)
+With the very files of the draft, and again with what the release page gives, on Linux, Windows and macOS at
+the same time: install as a user does, start, add a made-up connection, connect to a test server by each
+protocol, quit, start again, update over the version before, remove. Every screen, light and dark. The
+vault and the connections must still be there after an update and after the removal. What was seen goes
+into the release's task; what could not be tried is named in the release notes.
 
 ## Who releases
 Only the owner decides when a release goes out, after testing the build. Without their word: no
 `vX.Y.Z` tag, no GitHub release, nothing published. Everything else can be prepared in advance.
 
 ## Versions
+- The first release is **v1.0.0**, with every feature on all three systems (the owner, 2027-01-02). Until then
+  the workspace's version is `1.0.0-dev`.
 - Semantic Versioning, one version for the workspace. `CHANGELOG.md` in Keep a Changelog form:
   user-facing words, `Unreleased` on top.
 - Release: move `Unreleased` under the new version and date, bump `Cargo.toml`, commit
