@@ -447,6 +447,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "asya-connect-sftp"
+version = "1.0.0-dev"
+dependencies = [
+ "proptest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "asya-connect-sources"
 version = "1.0.0-dev"
 dependencies = [

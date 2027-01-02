@@ -189,6 +189,8 @@ pub enum FileEvent {
         bytes: u64,
         /// The file arrived, and the server did not take its rights.
         mode_refused: bool,
+        /// Where the file that was replaced lies now, if it could not be removed.
+        left_behind: Option<RemotePath>,
     },
     /// A request or a transfer failed.
     Trouble {
@@ -336,6 +338,24 @@ pub enum FileFailure {
         /// Its words.
         text: Plain<256>,
     },
+    /// It is no regular file: a folder, a pipe, a device.
+    NotAFile,
+    /// It is larger than we take.
+    TooLarge {
+        /// The most we take.
+        most: u64,
+    },
+    /// Too much is open already.
+    Busy,
+    /// The path is empty, too long or holds a NUL.
+    BadPath,
+    /// The server's answer makes no sense.
+    Nonsense,
+    /// The file was not replaced, and the old one lies under another name.
+    Displaced {
+        /// Where the old one is now.
+        at: RemotePath,
+    },
 }
 
 impl FileCommand {
@@ -479,10 +499,12 @@ impl FileEvent {
             }),
             FileEvent::Found { entry, .. } => entry.check(),
             FileEvent::RealPath { path, .. } => check_path(path),
-            FileEvent::Failed { .. }
-            | FileEvent::Progress { .. }
-            | FileEvent::Done { .. }
-            | FileEvent::Trouble { .. } => Ok(()),
+            FileEvent::Failed { .. } | FileEvent::Progress { .. } => Ok(()),
+            FileEvent::Done { left_behind, .. } => left_behind.as_ref().map_or(Ok(()), check_path),
+            FileEvent::Trouble { what, .. } => match what {
+                FileFailure::Displaced { at } => check_path(at),
+                _ => Ok(()),
+            },
         }
     }
 }

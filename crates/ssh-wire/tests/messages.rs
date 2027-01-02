@@ -333,6 +333,17 @@ fn the_largest_events_fit() {
         job: JobId(u32::MAX),
         entry: largest_entry(),
     }));
+    event_fits(&SshEvent::Files(FileEvent::Done {
+        job: JobId(u32::MAX),
+        bytes: u64::MAX,
+        mode_refused: true,
+        left_behind: Some(full()),
+    }));
+    event_fits(&SshEvent::Files(FileEvent::Trouble {
+        job: JobId(u32::MAX),
+        what: FileFailure::Displaced { at: full() },
+        bytes: u64::MAX,
+    }));
 }
 
 #[test]
@@ -605,6 +616,17 @@ fn files_have_paths_and_entries_have_names() {
                 link: Some(bytes(path)),
                 ..entry(b"www")
             },
+        }));
+        refused_event(SshEvent::Files(FileEvent::Done {
+            job: JobId(1),
+            bytes: 0,
+            mode_refused: false,
+            left_behind: Some(bytes(path)),
+        }));
+        refused_event(SshEvent::Files(FileEvent::Trouble {
+            job: JobId(1),
+            what: FileFailure::Displaced { at: bytes(path) },
+            bytes: 0,
         }));
     }
     for mode in [0o10000, 0o100_644, u32::MAX] {

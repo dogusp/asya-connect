@@ -393,6 +393,12 @@ fn any_failure() -> impl Strategy<Value = FileFailure> {
         Just(FileFailure::Timeout),
         Just(FileFailure::Lost),
         (any::<u32>(), any_plain()).prop_map(|(code, text)| FileFailure::Server { code, text }),
+        Just(FileFailure::NotAFile),
+        any::<u64>().prop_map(|most| FileFailure::TooLarge { most }),
+        Just(FileFailure::Busy),
+        Just(FileFailure::BadPath),
+        Just(FileFailure::Nonsense),
+        any_path().prop_map(|at| FileFailure::Displaced { at }),
     ]
 }
 
@@ -478,13 +484,18 @@ fn any_file_event() -> impl Strategy<Value = FileEvent> {
         (job(), any_entry()).prop_map(|(job, entry)| FileEvent::Found { job, entry }),
         (job(), any_path()).prop_map(|(job, path)| FileEvent::RealPath { job, path }),
         (job(), any::<u64>()).prop_map(|(job, bytes)| FileEvent::Progress { job, bytes }),
-        (job(), any::<u64>(), any::<bool>()).prop_map(|(job, bytes, mode_refused)| {
-            FileEvent::Done {
+        (
+            job(),
+            any::<u64>(),
+            any::<bool>(),
+            prop::option::of(any_path())
+        )
+            .prop_map(|(job, bytes, mode_refused, left_behind)| FileEvent::Done {
                 job,
                 bytes,
                 mode_refused,
-            }
-        }),
+                left_behind,
+            }),
         (job(), any_failure(), any::<u64>()).prop_map(|(job, what, bytes)| FileEvent::Trouble {
             job,
             what,

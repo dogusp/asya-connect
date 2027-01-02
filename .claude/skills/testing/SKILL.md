@@ -65,6 +65,9 @@ ran green in the build round (SSH changes run the SSH live tests, not RDP's or V
   down. The script and its images are part of the repository; CI runs them too where it can.
 - Each server is also run hostile on purpose: a changed host key, a wrong certificate, a dropped
   connection, a server that floods escape sequences or never answers.
+- SFTP: `python3 -I tools/live/sftp/servers.py start`, then `ASYA_CONNECT_LIVE=1 cargo test -p
+  asya-connect-sftp --test live -- --ignored --test-threads=1`, then `stop`. On Windows and macOS only that
+  system's own `sftp-server` is tested.
 - They clean up the containers they start and tolerate leftovers from a crashed run.
 
 ## Running the app

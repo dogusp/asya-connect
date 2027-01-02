@@ -1,0 +1,22 @@
+# OpenSSH's sftp-server alone, for the live tests of crates/sftp (servers.py beside this file builds it
+# once for each release, from the Alpine release that carries it). Nothing listens: the tests start the
+# server with `podman exec` and talk to it over its standard input and output.
+ARG BASE
+FROM ${BASE}
+# What the tests cannot make themselves: version 3 as we speak it makes no links, and a file they may
+# not read has to belong to somebody else.
+RUN apk add --no-cache openssh-sftp-server \
+    && adduser -D tester \
+    && mkdir -p /srv/live/folder \
+    && cd /srv/live \
+    && printf 'hello' > file \
+    && ln -s file to-file \
+    && ln -s folder to-folder \
+    && ln -s nowhere to-nowhere \
+    && ln -s to-itself to-itself \
+    && mkfifo pipe \
+    && printf 'closed' > closed \
+    && chmod 600 closed
+USER tester
+WORKDIR /home/tester
+CMD ["sleep", "2147483647"]

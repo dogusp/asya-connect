@@ -1,0 +1,27 @@
+[package]
+name = "asya-connect-sftp"
+description = "Asya Connect's SFTP version 3 client: bounded against hostile servers, over any stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# No SSH and no runtime of its own (docs/SSH.md section 9.1): the client is a future over any
+# `AsyncRead + AsyncWrite`.
+[dependencies]
+thiserror.workspace = true
+# The stream's traits, the bounded queue of requests and its answers, and the time limits.
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["std"] }
+# A private folder for the live tests.
+tempfile.workspace = true
+# A runtime, a stream in memory and a clock that can be wound on, for the fake server; child
+# processes for the live tests.
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

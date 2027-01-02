@@ -110,7 +110,7 @@ russh-sftp 4.0.0 (2026-11-21) was read from end to end. It does what is needed (
 - each of its major versions changed the interface; it has no fuzzing; it brings `dashmap`, `tokio-util` and more.
 
 What is left to write is small: version 3 has 20 kinds of requests and 7 of answers, extensions included [sftp-02], and everything hard (resume, windows,
-atomic replacement, hostile names) lies above any library and would be ours in any case. About 1,500 lines. Versions 4 to 6 are not
+atomic replacement, hostile names) lies above any library and would be ours in any case. About 3,800 lines with unit tests. Versions 4 to 6 are not
 spoken by OpenSSH and not by us.
 
 `crates/sftp` has two layers: `wire` (bytes to types and back, no I/O, fuzzed) and `client` (over any `AsyncRead + AsyncWrite`).
@@ -664,7 +664,7 @@ Requests for a terminal (RFC 4254 section 6.2): `pty-req` with the type (default
 | A question to the user | none of ours; the server ends it. An agent's use: 30 s | |
 | A signature | 120 s: agent or touch | main |
 | A channel | 15 s | worker |
-| SFTP, one request | 30 s from when it was **sent**; listing and reading start anew with each answer | `crates/sftp` |
+| SFTP, one request | 30 s from when it was **sent**, and anew with each answer to one sent before it; flushing and closing 5 minutes. A late answer is accepted. More than 128 late requests, or a server that takes nothing for 30 s, end the file service | `crates/sftp` |
 | Goodbye | 2 s | session's grace |
 
 ### 7.3 Tasks and memory in the worker
@@ -1004,7 +1004,7 @@ pub enum FileEvent {
     Page { job: JobId, entries: BoundedVec<RemoteEntry, 256>, last: bool },
     Found { job: JobId, entry: RemoteEntry }, RealPath { job: JobId, path: RemotePath },
     Progress { job: JobId, bytes: u64 },                      // all before it has arrived, without a gap; 4 a second at most
-    Done { job: JobId, bytes: u64, mode_refused: bool },      // the local file is flushed and closed by now
+    Done { job: JobId, bytes: u64, mode_refused: bool, left_behind: Option<RemotePath> },      // left_behind: the replaced file, if it could not be removed; the local file is flushed and closed by now
     Trouble { job: JobId, what: FileFailure, bytes: u64 },
 }
 pub struct RemoteEntry { pub name: RemoteName, pub kind: RemoteKind, pub size: Option<u64>, pub mode: Option<u32>, pub uid: Option<u32>, pub gid: Option<u32>, pub modified: Option<u32>, pub link: Option<RemotePath> }
@@ -1014,7 +1014,8 @@ pub struct Limits { pub packet: u32, pub read: u32, pub write: u32, pub handles:
 pub struct Extensions { pub posix_rename: bool, pub fsync: bool, pub hardlink: bool, pub statvfs: bool }
 pub enum NoSftp { Refused, NotSftp { text: bool }, TooOld { version: u32 }, Ended, NoAnswer }
 pub struct Mark { pub size: u64, pub modified: Option<u32> }
-pub enum FileFailure { NotFound, Denied, Exists, NoSpace, NotSupported, Changed, LocalDisk(i32), Timeout, Lost, Server { code: u32, text: Plain<256> } }
+pub enum FileFailure { NotFound, Denied, Exists, NoSpace, NotSupported, Changed, LocalDisk(i32), Timeout, Lost, Server { code: u32, text: Plain<256> },
+    NotAFile, TooLarge { most: u64 }, Busy, BadPath, Nonsense, Displaced { at: RemotePath } }      // Displaced: not replaced, and the old file lies at `at`
 ```
 
 ```rust
@@ -1027,6 +1028,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 }
 pub struct Files { /* clone: a handle to the task */ }     // list, look, real_path, make_folder, rename, remove, set, get, put
 ```
+
+Before a file is opened, STAT says whether it is one: opening a pipe would stop the server. Two transfers run and a third waits; eight folders can be open. A download
+is given out in the file's order. An upload from the start makes a new file and never writes into one that is there, so what a lost transfer left is removed first.
+Without `posix-rename@openssh.com` the old file is first moved aside as `.name.N.old`; if it can't be put back or removed, the answer says where it lies.
 
 Limits: a packet of at most 256 KiB (OpenSSH's own); 32 KiB a read or write, or `limits@openssh.com` up to 255 KiB; **64 requests or 4 MiB in flight** for a transfer, whichever is less, beginning with 4 and doubled while answers come (an old server with slow disks is not flooded); two transfers at a time; a handle the server makes longer than 256 bytes is refused (draft section 6.2).
 An answer with an unknown id, a longer read than asked for or a name with `/`, NUL or nothing in it ends SFTP ("web-01's file service sent something that isn't SFTP"); the terminal goes on. Text that a shell's start file writes into the SFTP channel is the usual cause: if the first four bytes are
@@ -1389,6 +1394,7 @@ Hostile **workers** against the main process: a test worker that asks for signat
 | Three in a row, each in a network of its own | jump hosts, and one in the middle that goes away |
 | OpenSSH for Windows, in the Windows VM | SFTP names and paths (`/C:/Users`), console |
 | HashiCorp Vault and OpenBao | signed certificates end to end |
+| `sftp-server` alone, without SSH: OpenSSH 7.4, 7.9, 8.3, 8.8, 10.2, 10.6 (Alpine, pinned), over `podman exec`, by `tools/live/sftp/servers.py` | `crates/sftp` |
 
 Each live test runs from Linux, Windows and macOS against the containers of the Linux computer. Agents: OpenSSH's on all three, Pageant and the service on Windows. With a security key: the owner touches it (`ASYA_CONNECT_KEY=1`).
 

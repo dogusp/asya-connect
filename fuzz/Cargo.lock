@@ -169,6 +169,7 @@ dependencies = [
  "asya-connect-import",
  "asya-connect-ipc",
  "asya-connect-platform",
+ "asya-connect-sftp",
  "asya-connect-sources",
  "asya-connect-ssh-config",
  "asya-connect-ssh-wire",
@@ -179,6 +180,7 @@ dependencies = [
  "postcard",
  "secrecy",
  "ssh-key",
+ "tokio",
 ]
 
 [[package]]
@@ -312,6 +314,14 @@ dependencies = [
  "seccompiler",
  "thiserror",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "asya-connect-sftp"
+version = "1.0.0-dev"
+dependencies = [
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
