@@ -385,10 +385,12 @@ fn start(plan: &mut Plan) -> Result<Started, SpawnError> {
         // worker needs. Its process is ended and collected.
         if let Ok(pid) = libc::pid_t::try_from(pid) {
             // SAFETY: our own child, not collected yet, so the number is still its; no status is asked for.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, std::ptr::null_mut(), 0);
-            }
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            // A signal of ours may interrupt the wait.
+            // SAFETY: as above; a wait that was interrupted has collected nothing.
+            while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == -1
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {}
         }
         return Err(SpawnError::Create(std::io::Error::from_raw_os_error(
             libc::ENOSYS,

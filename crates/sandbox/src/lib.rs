@@ -452,7 +452,8 @@ impl Worker {
     ///   traces it, and that its memory and its open files are limited to what its role and its kind
     ///   of session may have. The filter is
     ///   installed last, so a worker of ours that has it has passed the walls;
-    /// - macOS: the limits on memory and on open files, and whether a descriptor was left open;
+    /// - macOS: the limits on memory and on open files, and whether a descriptor was left open. These
+    ///   are only the worker's own word;
     /// - Windows: whether what must fail was tried, and what other threads act with.
     pub fn inspect(&self) -> Result<(), InspectError> {
         SystemWorker::inspect(&self.0)

@@ -2205,6 +2205,13 @@ nothing in `crates/` depends on the interface toolkit).
   Connect shows, and could answer a file chooser in the portal's place if it also defeated the
   sender check; it gains nothing it could not get as the same user, and no secret ever passes
   through the helper.
+- **Ubuntu's rule against user namespaces** (2027-01-02): the `.deb` brings an AppArmor profile that lets our
+  worker make one, as browsers' packages do. Any user of that computer can start the worker so that code of
+  theirs gets a user namespace (with `LD_PRELOAD`, say), which Ubuntu's rule was to refuse them. Without the
+  profile the session's lock would lose a wall there.
+- **macOS, libraries of the main program** (2027-01-02): without a paid signature Qt's libraries load only with
+  `disable-library-validation`. Another program of the same user that can change the installed app can so bring
+  a library into the process that holds the vault. The worker does not have this exception.
 - Inside Flatpak, automatic unlock takes its key from the Secret portal through a helper started
   for that one call (section 6). The pipe keeps the key out of an honest helper; a helper that
   another program of the user exploits or traces at that moment can read the key, or put a key
