@@ -1,0 +1,38 @@
+[package]
+name = "windows-socket"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "W2: can a contained worker connect again with a socket it was handed (docs/PORT.md, section 3.1)?"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[[bin]]
+name = "windows-socket"
+path = "src/main.rs"
+
+[[bin]]
+name = "windows-socket-worker"
+path = "src/worker.rs"
+
+[dependencies]
+# The container, the job and the channel are W1's.
+windows-lock = { path = "../windows-lock" }
+
+[dependencies.windows-sys]
+version = "=0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+]
+
+[profile.release]
+debug = false
+lto = true
+codegen-units = 1

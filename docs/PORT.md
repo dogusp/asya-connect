@@ -106,6 +106,11 @@ opens the other end itself at once with `SECURITY_SQOS_PRESENT | SECURITY_ANONYM
 there is one instance and it is taken. Chromium makes its channels the same way [cr-channel]. Anonymous
 pipes (`CreatePipe`) are not used because they cannot do overlapped I/O.
 
+**The end of a pipe.** `mio` reports a write as done before it is, its `flush` does nothing, and it closes the handle only when the event loop
+turns again. So neither side stops its runtime right after its last write: it drops the writing end, lets the loop turn until the pipe is
+closed, and only then ends. A side that only writes learns that the other is gone at its next write, not before; the relay therefore also waits for
+the worker's process to end.
+
 The cost is one more copy and two more system calls per block. **[measure: W3]** the throughput; 2 Gbit/s on the
 test machine is plenty for remote screens, and anything below 500 Mbit/s has to be looked into.
 
@@ -141,13 +146,14 @@ and ask services, for instance to look up a name, which carries data out.
    `DeriveAppContainerSidFromAppContainerName` if it exists. One container for all workers; what keeps
    them apart is the token and each process's own access list. The uninstaller calls
    `DeleteAppContainerProfile`.
-2. The **process token**: `CreateRestrictedToken` on a copy of our own, `DISABLE_MAX_PRIVILEGE`, every group and the user
+2. The **process token**: `CreateRestrictedToken` on a copy of our own, `DISABLE_MAX_PRIVILEGE` (which leaves `SeChangeNotifyPrivilege`), every group and the user
    "deny only" (except the logon and the integrity group), and one restricting SID: `WinNullSid`. An access must
    then be allowed to nobody, which no list does.
 3. The **start token**: no program can load its libraries with the process token. So the first thread acts
    with a better one until the worker gives it up, as in Chromium [cr-sandbox]. It has to belong to the same
-   container. Documented way: make the worker's process once, suspended, with an ordinary restricted token in the
-   container, take its token with `OpenProcessToken` and `DuplicateTokenEx(SecurityImpersonation)`, and end
+   container. Documented way: make the worker's process once, suspended, with a restricted token in the
+   container that has restricting SIDs itself (the user, its groups and the logon; without them Windows silently lowers the thread's token to
+   "identification" when the process token is restricted, as Chromium's source says too), take its token with `OpenProcessToken` and `DuplicateTokenEx(SecurityImpersonation)`, and end
    that process without letting it run. Chromium calls the undocumented `NtCreateLowBoxToken` instead;
    rejected for that reason. **[measure: W1]**
 
@@ -156,7 +162,9 @@ and ask services, for instance to look up a name, which carries data out.
 1. `CreateJobObjectW`, without a name. `JobObjectExtendedLimitInformation`: `KILL_ON_JOB_CLOSE`,
    `ACTIVE_PROCESS` = 1, `DIE_ON_UNHANDLED_EXCEPTION`, and no `BREAKAWAY`. `JobObjectBasicUIRestrictions`: all
    eight (`DESKTOP`, `DISPLAYSETTINGS`, `EXITWINDOWS`, `GLOBALATOMS`, `HANDLES`, `READCLIPBOARD`,
-   `SYSTEMPARAMETERS`, `WRITECLIPBOARD`). The main process has the only handle, never inheritable. When it
+   `SYSTEMPARAMETERS`, `WRITECLIPBOARD`), **but only when the main process is in no job itself** (`IsProcessInJob`): Microsoft says that
+   jobs nest only if neither sets these limits, and a terminal or an IDE may have put us into one. Without them nothing opens, because win32k
+   is switched off for every worker, which closes the same things and more; that one is always demanded, here and in `inspect()`. The main process has the only handle, never inheritable. When it
    dies, however it dies, Windows closes the handle and ends the worker [ms-job].
 2. `InitializeProcThreadAttributeList` with:
    - `SECURITY_CAPABILITIES`: the container's SID, `CapabilityCount` 0;
@@ -165,7 +173,7 @@ and ask services, for instance to look up a name, which carries data out.
      a driver made would go along. `bInheritHandles` must be `TRUE` for the list to count [ms-attr];
    - `JOB_LIST`: the job, so the process is in it from its first instruction;
    - `CHILD_PROCESS_POLICY`: `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`;
-   - `MITIGATION_POLICY` (two `u64`), from the first instruction, always on: DEP and SEHOP, heap termination, bottom-up and
+   - `MITIGATION_POLICY` (two `u64`), from the first instruction, always on: DEP and SEHOP (they only matter to 32-bit processes, and like heap termination they cannot be asked for afterwards), heap termination, bottom-up and
      high-entropy ASLR, strict handle checks, **win32k system calls disabled**, extension points
      disabled, dynamic code prohibited, control flow guard, only Microsoft-signed DLLs, no fonts
      that are not installed, no images from other computers or with a low label, System32 first.
@@ -174,7 +182,8 @@ and ask services, for instance to look up a name, which carries data out.
    `%SystemRoot%\System32`; an environment of `SystemRoot` and `LOCALAPPDATA` (pointing to `%SystemRoot%\Temp`)
    alone, since most other variables hold the user's name. The process attributes carry an access list
    that gives the user only `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE` and the
-   owner only `READ_CONTROL` (see 6.9). Our own handles come from this call and keep all rights.
+   owner only `READ_CONTROL` (see 6.9), and the thread attributes one that gives the user only `SYNCHRONIZE |
+   THREAD_QUERY_LIMITED_INFORMATION`: without it another program of the user could open the first thread and set its registers. Our own handles come from this call and keep all rights.
 4. `SetThreadToken(first thread, start token)`, then `ResumeThread`.
 5. The channel's handle value goes on the command line (`--channel=<decimal>`): it is a number, not a secret.
 

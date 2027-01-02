@@ -1,0 +1,26 @@
+[package]
+name = "silent-peer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "N1: when does a connection end whose other side went silent (docs/PORT.md, section 6.1)?"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "=0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Rpc",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.192"
+
+[profile.release]
+debug = false

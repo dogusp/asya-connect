@@ -1,0 +1,39 @@
+[package]
+name = "windows-relay"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "W3: what does the relay between a socket and a locked worker cost (docs/PORT.md, section 3.1)?"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[lib]
+name = "windows_relay"
+
+[[bin]]
+name = "windows-relay"
+path = "src/main.rs"
+
+[[bin]]
+name = "windows-relay-worker"
+path = "src/worker.rs"
+
+[dependencies]
+# The lock, the pipes and the channel are W1's.
+windows-lock = { path = "../windows-lock" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "time", "io-util", "sync"] }
+
+[dependencies.windows-sys]
+version = "=0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+]
+
+[profile.release]
+debug = false
+lto = true
+codegen-units = 1

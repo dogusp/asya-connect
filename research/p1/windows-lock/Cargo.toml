@@ -1,0 +1,71 @@
+[package]
+name = "windows-lock"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "W1: does the lock of a Windows worker hold (docs/PORT.md, section 3.2), and does a worker still work in it?"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[lib]
+name = "windows_lock"
+
+[[bin]]
+name = "windows-lock"
+path = "src/main.rs"
+
+# The worker is a program of its own, as in the product: what it imports is part of the question.
+[[bin]]
+name = "windows-lock-worker"
+path = "src/worker/main.rs"
+
+# A library that Microsoft did not sign, for the worker to try to load.
+[[example]]
+name = "unsigned"
+crate-type = ["cdylib"]
+
+[dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
+getrandom = { version = "=0.4.4", default-features = false }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "net", "time", "io-util"] }
+
+# The version tokio, mio and socket2 use too, so that there is one in the program.
+[dependencies.windows-sys]
+version = "=0.61.2"
+features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemServices",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+]
+
+# Only what is reached from `main` stays, so the import table shows what a worker really needs.
+[profile.release]
+debug = false
+lto = true
+codegen-units = 1

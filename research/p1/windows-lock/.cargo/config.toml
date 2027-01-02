@@ -1,0 +1,3 @@
+# The C runtime inside the program (PORT.md 3.2): the worker loads nothing but Windows' own libraries.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

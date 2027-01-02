@@ -1,0 +1,166 @@
+# The programs that measure the port's design before product code is built on it (docs/PORT.md, section 11;
+# research/p1). Started by hand only:
+#
+#   gh workflow run measure.yml -f what=everything
+#
+# A red step is an answer too: the program says in its last line, "RESULT", what was not as designed. What
+# the programs said is in the log and in the artifacts; it is copied from there into each RESULTS.md.
+#
+# These machines are free for a public repository. Nothing is published and there is no secret. Actions are
+# pinned as in ci.yml.
+name: Measure
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: Which programs
+        type: choice
+        default: everything
+        options: [everything, lock, socket-and-relay, silent-peer]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Git's bash on Windows.
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lock:
+    # The runner's own account is an administrator with UAC off, so the same is done as an ordinary user that
+    # is made for it. Every file and every first line says which it was.
+    name: W1 the lock (${{ matrix.system }}, ${{ matrix.who }})
+    if: ${{ inputs.what == 'everything' || inputs.what == 'lock' }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub has Windows 11 on ARM only.
+        system: [windows-2025, windows-11-arm]
+        who: [administrator, ordinary-user]
+    defaults:
+      run:
+        working-directory: research/p1/windows-lock
+    env:
+      # The first word of the command line, or nothing.
+      AS: ${{ matrix.who == 'ordinary-user' && 'as-user' || '' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        # The channel comes from rust-toolchain.toml.
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: Build
+        run: cargo build --release --locked --bins --examples
+
+      - name: The whole lock
+        run: ./run.sh ${AS:+"$AS"} run --fixtures --clipboard --minutes=30
+
+      - name: Every part alone and left out
+        if: ${{ !cancelled() }}
+        run: ./run.sh ${AS:+"$AS"} each --fixtures --clipboard --minutes=75
+
+      - name: Clean up
+        # Each run cleans up itself; this is for one that was ended.
+        if: ${{ always() }}
+        continue-on-error: true
+        run: ./target/release/windows-lock.exe cleanup
+
+      - name: Keep the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: w1-lock-${{ matrix.system }}-${{ matrix.who }}
+          path: research/p1/windows-lock/results/raw/
+          if-no-files-found: warn
+
+  socket-and-relay:
+    name: W2 the socket, W3 the relay (${{ matrix.system }})
+    if: ${{ inputs.what == 'everything' || inputs.what == 'socket-and-relay' }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, windows-11-arm]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: W2, a handed-over socket
+        run: research/p1/windows-socket/run.sh
+
+      - name: W3, the relay
+        if: ${{ !cancelled() }}
+        run: research/p1/windows-relay/run.sh
+
+      - name: Keep the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: w2-w3-${{ matrix.system }}
+          path: |
+            research/p1/windows-socket/results/raw/
+            research/p1/windows-relay/results/raw/
+          if-no-files-found: warn
+
+  silent-peer:
+    name: N1 the silent peer (${{ matrix.system }})
+    if: ${{ inputs.what == 'everything' || inputs.what == 'silent-peer' }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, windows-11-arm, macos-26, macos-15-intel]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: N1, a peer that goes silent
+        run: research/p1/silent-peer/run.sh
+
+      - name: Clean up
+        if: ${{ always() && runner.os == 'macOS' }}
+        continue-on-error: true
+        run: sudo -n research/p1/silent-peer/target/release/silent-peer cleanup
+
+      - name: Keep the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: n1-${{ matrix.system }}
+          path: research/p1/silent-peer/results/raw/
+          if-no-files-found: warn
