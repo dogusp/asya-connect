@@ -958,7 +958,7 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - Disks without access lists (FAT, exFAT, most memory sticks) cannot be protected by the token. Chromium says the same of its sandbox. Whether the container keeps a worker out of them is measured (W1), and promised only if it does.
 - Who has administrator rights, or the right to debug, can read the memory of Asya Connect. Other programs of the user cannot once it has started; in the moment before, they can. They can still send keys to its window, or start a changed copy, if it is installed in the user's own folder.
 - An administrator can set Windows to keep the memory of every crashed program (`LocalDumps`). Windows then ignores our wish.
-- Memory can be written to the page file, which is not encrypted unless the disk is. We lock the pages of secrets in memory where Windows allows it.
+- Memory can be written to the page file, which is not encrypted unless the disk is. Only the memory that carries a secret from one process to another is locked (`VirtualLock`), as far as Windows allows it. The vault's own key and secrets are not locked, on any system: an open vault holds them until it is locked (ARCHITECTURE 10.5).
 - Software that hooks into name lookups, network traffic or the desktop (name service providers, input methods, some virus scanners) runs inside the main process.
 - Anything that may use the user's account can read the user's entries in the Credential Manager, as with the Secret Service on Linux.
 - Another program of the user may be able to give a drive letter another meaning. A worker of another program is noticed and never runs; libraries outside `\KnownDlls` may then come from elsewhere, but must be signed by Microsoft.

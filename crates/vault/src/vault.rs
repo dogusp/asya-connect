@@ -17,8 +17,8 @@ use crate::format::{self, Header, KeyringSlot, MAX_FILE_BYTES, PasswordSlot, Vau
 use crate::kdf::{self, KdfParams, Policy};
 use crate::secret::{Key32, KeyringKey};
 use crate::store::{
-    self, Aside, Backup, Before, Exposure, Folder, Found, Hook, KeptBackup, Lock, Mine, Outcome,
-    Paths, Save, Saved, Standing, VaultFile,
+    self, Aside, Backup, Before, Exposure, Folder, Found, Hook, KeptBackup, Lock, Mine, OldCopy,
+    Outcome, Paths, Save, Saved, Standing, VaultFile,
 };
 
 /// The most a vault's header, tag and checksum can add to its contents (both slots present):
@@ -45,8 +45,8 @@ pub struct Vault {
     on_disk: Vec<u8>,
     /// Opened from the backup because the vault file is damaged or missing: what was in its place.
     recovered: Option<Found>,
-    /// The version of a save whose outcome is unknown; the vault file may be it.
-    pending: Option<Written>,
+    /// The versions of saves whose outcome is unknown, oldest first; the vault file may be any of them.
+    pending: Vec<Written>,
     /// The backup moved aside last ([`Vault::kept_backup`]).
     kept_backup: Option<KeptBackup>,
     /// The next save replaces the backup with the new version too: a way to open the vault was
@@ -123,7 +123,7 @@ pub struct Opened {
     /// taken, so a password others may guess is worth changing.
     pub exposed: Vec<Exposure>,
     /// `Some` when temporary files of an interrupted save could not be removed. The vault is usable;
-    /// the next save tries again.
+    /// the next opening tries again.
     pub cleanup_error: Option<VaultError>,
     /// `Some` when the backup could not be put in order: moving one aside that is to be kept failed,
     /// or an interrupted change of the vault's keys (a crash after the vault file was
@@ -246,9 +246,9 @@ pub(crate) fn unlock_bytes(
     })
 }
 
-/// The error for a vault file that `error` kept from opening: when the backup says it is a later
-/// version of the same vault, that too. The backup's word is not proved, so it only adds to the
-/// message.
+/// The error for a vault file that `error` kept from opening: when the backup, or a backup that was
+/// moved aside, says it is a later version of the same vault, that too, of the latest. Its word is not
+/// proved, so it only adds to the message.
 fn or_older_than_backup(
     error: VaultError,
     paths: &Paths,
@@ -266,20 +266,29 @@ fn or_older_than_backup(
             .ok()
             .map(|parsed| parsed.header)
     };
-    let Ok(Found::Bytes(backup)) = store::read(paths, VaultFile::Backup) else {
+    let Some(vault) = header(bytes) else {
         return error;
     };
-    match (header(bytes), header(&backup)) {
-        (Some(vault), Some(backup))
-            if backup.vault_id == vault.vault_id && backup.generation > vault.generation =>
+    let mut latest: Option<(u64, Option<OldCopy>)> = None;
+    for (copy, bytes) in store::backups(paths) {
+        if let Some(backup) = header(&bytes)
+            && backup.vault_id == vault.vault_id
+            && backup.generation
+                > latest
+                    .as_ref()
+                    .map_or(vault.generation, |(generation, _)| *generation)
         {
-            VaultError::OlderThanBackup {
-                error: Box::new(error),
-                vault_generation: vault.generation,
-                backup_generation: backup.generation,
-            }
+            latest = Some((backup.generation, copy));
         }
-        _ => error,
+    }
+    match latest {
+        Some((backup_generation, kept)) => VaultError::OlderThanBackup {
+            error: Box::new(error),
+            vault_generation: vault.generation,
+            backup_generation,
+            kept,
+        },
+        None => error,
     }
 }
 
@@ -351,7 +360,7 @@ impl Vault {
             entries_len: 0,
             on_disk: bytes,
             recovered: None,
-            pending: None,
+            pending: Vec::new(),
             kept_backup: None,
             retire_backup: false,
             dirty: false,
@@ -537,7 +546,7 @@ impl Vault {
             // A recovered vault is dirty, so the next save repairs the vault file.
             dirty: recovered.is_some(),
             recovered,
-            pending: None,
+            pending: Vec::new(),
             kept_backup: None,
             saved: Saved::Confirmed,
             keyring_key: None,
@@ -909,6 +918,11 @@ impl Vault {
     /// contents with the old password or the old keyring key: an old copy opens only its own,
     /// old contents. The next save also replaces the backup.
     ///
+    /// Returns the copies that were moved aside earlier ([`Vault::kept_copies`],
+    /// [`Vault::damaged_copies`]) and stay as they are: they still open with the password they had,
+    /// usually the old one. When that one may be known to others, the interface says so and offers to
+    /// delete them.
+    ///
     /// `params` may not be weaker than the vault's present parameters (lower memory or fewer
     /// passes): that would make the password cheaper to guess, and is done only on purpose, with
     /// [`Vault::change_password_with_weaker_params`].
@@ -919,13 +933,14 @@ impl Vault {
     /// [`VaultError::WrongPassword`] when `current` is wrong (nothing changes),
     /// [`VaultError::WeakerKdfParams`], [`VaultError::EmptyPassword`],
     /// [`VaultError::KdfParamsRejected`], [`VaultError::NotEnoughMemory`],
-    /// [`VaultError::OutOfMemory`], [`VaultError::Random`].
+    /// [`VaultError::OutOfMemory`], [`VaultError::Random`], [`VaultError::Io`] when the folder cannot
+    /// be listed (nothing changes).
     pub fn change_password(
         &mut self,
         current: &SecretString,
         new: &SecretString,
         params: KdfParams,
-    ) -> Result<(), VaultError> {
+    ) -> Result<Vec<OldCopy>, VaultError> {
         let present = self.header.password.params;
         if params.is_weaker_than(&present) {
             return Err(VaultError::WeakerKdfParams);
@@ -945,13 +960,16 @@ impl Vault {
         current: &SecretString,
         new: &SecretString,
         params: KdfParams,
-    ) -> Result<(), VaultError> {
+    ) -> Result<Vec<OldCopy>, VaultError> {
         params.check(self.policy)?;
         let new = password_bytes(new)?;
         self.verify_password(current)?;
         let salt = crypto::random()?;
         let kek = kdf::derive_kek(new, &salt, &params)?;
-        self.rekey(&kek, params, salt, KeyringPlan::Rewrap)
+        let mut copies = store::copies_aside(&self.paths, Aside::Kept)?;
+        copies.extend(store::copies_aside(&self.paths, Aside::Damaged)?);
+        self.rekey(&kek, params, salt, KeyringPlan::Rewrap)?;
+        Ok(copies)
     }
 
     /// Replaces the vault key itself, keeping the password, for when a password or a keyring key
@@ -1079,8 +1097,10 @@ impl Vault {
     /// [`Vault::save`] and also after a failed one that had already replaced the vault file (a
     /// failure flushing the folder or replacing the backup): so a new keyring key is never lost
     /// while the vault file needs it. When it could not be seen whether the vault file was replaced
-    /// ([`VaultError::SaveUnknown`]), the next save finds out, and the key is handed over then. It
-    /// stays set, through later saves, until
+    /// ([`VaultError::SaveUnknown`]), the next save finds out, and the key is handed over then. If the
+    /// program ends before that, the new key is lost: should the vault file turn out to be the new
+    /// version, the password opens it, and automatic unlock has to be turned on again. It stays set,
+    /// through later saves, until
     /// [`Vault::keyring_updated`] says the Secret Service holds the change. A key stored after a
     /// failed save, or after one that is [`Saved::Unconfirmed`], may not be durable on disk yet;
     /// if the system then crashes, the vault file can come back as the version before it, which
@@ -1143,8 +1163,9 @@ impl Vault {
         // Above a version that may still appear too, so that no two versions have one number.
         header.generation = self
             .pending
-            .as_ref()
-            .map_or(header.generation, |pending| pending.generation)
+            .iter()
+            .map(|pending| pending.generation)
+            .fold(header.generation, u64::max)
             .saturating_add(1);
         let mut plaintext = contents::encode(&self.contents)?;
         let bytes = format::encode(&header, &crypto::random()?, &self.vault_key, &mut plaintext)?;
@@ -1157,8 +1178,9 @@ impl Vault {
             },
             pending: self
                 .pending
-                .as_ref()
-                .map(|pending| pending.bytes.as_slice()),
+                .iter()
+                .map(|pending| pending.bytes.as_slice())
+                .collect(),
             mine: self.mine(),
             backup: if self.retire_backup {
                 Backup::New
@@ -1170,6 +1192,7 @@ impl Vault {
         };
         let mut kept = None;
         let result = store::save(&self.paths, &plan, hook, &mut kept);
+        drop(plan);
         if kept.is_some() {
             self.kept_backup = kept;
         }
@@ -1191,8 +1214,10 @@ impl Vault {
             };
             if outcome == Outcome::Saved {
                 self.is_on_disk(written);
+                // Their temporary files are gone, so none of them comes any more.
+                self.pending.clear();
             } else {
-                self.pending = Some(written);
+                self.pending.push(written);
             }
         }
         match result {
@@ -1208,16 +1233,19 @@ impl Vault {
         }
     }
 
-    /// Looks whether the version of a save whose outcome was unknown is the vault file now. If it is
-    /// not, it may still become so, and the next save takes it for ours then.
+    /// Looks whether the version of a save whose outcome was unknown is the vault file now. The others
+    /// may still become so, until a save has removed their temporary files: they stay in the list.
     fn find_pending(&mut self) -> Result<(), VaultError> {
-        let Some(pending) = &self.pending else {
+        if self.pending.is_empty() {
             return Ok(());
-        };
+        }
         if let Found::Bytes(bytes) = store::read(&self.paths, VaultFile::Vault)?
-            && bytes == pending.bytes
-            && let Some(pending) = self.pending.take()
+            && let Some(at) = self
+                .pending
+                .iter()
+                .position(|pending| pending.bytes == bytes)
         {
+            let pending = self.pending.remove(at);
             self.is_on_disk(pending);
         }
         Ok(())
@@ -1241,7 +1269,6 @@ impl Vault {
         self.header.generation = written.generation;
         self.on_disk = written.bytes;
         self.recovered = None;
-        self.pending = None;
     }
 
     /// The backup that was moved aside last since this vault was opened, while opening or by a save,
@@ -1251,13 +1278,14 @@ impl Vault {
         self.kept_backup.as_ref()
     }
 
-    /// The backups that were ever moved aside (`<vault>.kept-*`), sorted by name. Each still opens with
-    /// the password (or keyring key) it had then: the interface offers to delete them with
-    /// [`Vault::remove_kept_copy`] once the user has seen what is in them.
+    /// The backups that were ever moved aside (`<vault>.kept-*`) and their sizes, sorted by name. Each
+    /// still opens with the password (or keyring key) it had then. None is deleted by itself, however
+    /// many there are: the interface says how many they are and how large, and offers to delete them
+    /// with [`Vault::remove_kept_copy`] once the user has seen what is in them.
     ///
     /// # Errors
     /// [`VaultError::Io`] when the folder cannot be listed.
-    pub fn kept_copies(&self) -> Result<Vec<PathBuf>, VaultError> {
+    pub fn kept_copies(&self) -> Result<Vec<OldCopy>, VaultError> {
         store::copies_aside(&self.paths, Aside::Kept)
     }
 
@@ -1278,7 +1306,10 @@ impl Vault {
     /// # Errors
     /// [`VaultError::Io`] when the folder cannot be listed.
     pub fn damaged_copies(&self) -> Result<Vec<PathBuf>, VaultError> {
-        store::copies_aside(&self.paths, Aside::Damaged)
+        Ok(store::copies_aside(&self.paths, Aside::Damaged)?
+            .into_iter()
+            .map(|copy| copy.path)
+            .collect())
     }
 
     /// Deletes one of [`Vault::damaged_copies`]. Returns whether `path` was one of them; any

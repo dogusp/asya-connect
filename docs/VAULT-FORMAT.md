@@ -254,7 +254,8 @@ device) is *not a file*, which names the file and says to move the thing away.
    is **no keyring slot**; failure is **wrong keyring key**. A wrong password or key MUST NOT
    fall back to the backup. When the backup's header names the same vault and a higher generation,
    the error also says that **the vault file is older than its backup**: it was probably put back
-   from an old copy, so the password may be the one of a later version.
+   from an old copy, so the password may be the one of a later version. The backups that were moved
+   aside (section 9.3) are looked at in the same way, and the latest of all is named.
 8. Decrypt the body with the vault key; a failed tag is **damaged (authentication failed)**. The
    checksum passed, so the change was deliberate.
 9. Decode and check the contents (section 4); failure is **damaged (invalid contents)**.
@@ -283,8 +284,8 @@ None of this keeps a vault that opened from opening; what fails is reported with
    restore or a copy can leave it so) is made the user's alone, and the caller is told which file
    it was and what others could do. One that others could write is not refused: the key proves that
    its contents are this vault's, and what remains is a rollback (section 12).
-2. **Temporary files** an interrupted save left (`.tmp`, `.bak.tmp`) are removed; the lock says no
-   save is running.
+2. **Temporary files** an interrupted save left, found by the form of their names (section 9), are
+   removed; the lock says no save is running.
 3. **The backup**, not after a recovery. Its header is read, without deriving a key, and judged as
    in section 9.3. One that has to be kept is moved aside, without a save. Otherwise it is retired
    at once, by saving (section 8.4), when
@@ -397,6 +398,10 @@ Secret Service is never given a key that the vault file on disk does not have ye
 after a failed save may not be durable on disk; if the system then crashes, the vault file can
 come back as the version before it, which the password opens.
 
+If the program ends while an outcome is unknown, the new keyring key of that version is gone with it.
+Should the vault file turn out to be that version, automatic unlock does not open it; the password does,
+and turning automatic unlock on again (*replacing*) makes a new key.
+
 The vault crate takes and hands over the 32 bytes only; talking to the Secret Service is the
 platform crate's job.
 
@@ -424,8 +429,9 @@ way. The save that follows therefore writes the new version to the backup too (a
 file), so no copy that opens with the old way stays in the folder. A crash between replacing the
 vault file and replacing the backup leaves the old backup; the next open finds it and retires it
 (section 5.2). A `.damaged-*` or `.kept-*` copy is not retired: it may be the only copy of
-whatever it held, so the user decides (sections 5.1 and 9.3); after any of these changes it opens only to
-its own old vault key, never to the current one (8.2, 8.3).
+whatever it held, so the user decides (sections 5.1 and 9.3). A password change returns the list of
+them, so that the interface can say that they still open with the password they had. After any of
+these changes such a copy opens only to its own old vault key, never to the current one (8.2, 8.3).
 
 File systems do not guarantee that overwritten blocks are erased (journals, copy-on-write, SSD
 remapping, snapshots, backups of the home folder): after a password change an old copy still
@@ -448,7 +454,7 @@ resolved once, when it is opened, so the files sit next to the real file):
 | --- | --- |
 | `vault.asyc` | the vault |
 | `vault.asyc.bak` | the previous version |
-| `vault.asyc.tmp`, `vault.asyc.bak.tmp` | being written; removed or replaced by the next save |
+| `.vault.asyc.<16 hex digits>.tmp`, `.vault.asyc.bak.<16 hex digits>.tmp` | being written; the digits are random, so every save has names of its own |
 | `vault.asyc.lock` | an exclusive lock (`flock`, `LockFileEx`) held while the vault is open; a second Asya Connect is refused |
 | `vault.asyc.damaged-<seconds>[-<n>]` | a damaged vault file moved aside after a recovery (section 5.1) |
 | `vault.asyc.kept-<seconds>[-<n>]` | a backup moved aside as it may hold what the vault file does not (section 9.3) |
@@ -486,23 +492,25 @@ would replace it stops with *not a file* (before the vault file changes, in an o
 A save:
 
 1. **Check** that the vault file still holds exactly the bytes this vault was opened from or
-   last saved (or those of a save whose outcome was unknown, below); otherwise stop with *changed
+   last saved (or those of any save whose outcome was unknown, below); otherwise stop with *changed
    on disk* and write nothing. (After a recovery, the file must still be what was found damaged at
    opening, or gone. Move it aside, without replacing any file, and flush the folder.)
 2. **Encode** the contents, increment the generation, draw a new body nonce, encrypt, append the
    checksum.
-3. **Write the new version**: remove a leftover `.tmp`, create `.tmp` (`O_CREAT | O_EXCL`), write,
+3. **Write the new version**: create its temporary file under a new name (`O_CREAT | O_EXCL`), write,
    `fsync`.
 4. **Keep the previous version** (an ordinary save): write the previous version's bytes to
-   `.bak.tmp` the same way, move a backup that has to be kept aside (section 9.3), rename
-   `.bak.tmp` over `.bak`, `fsync` the folder. (After a recovery the backup already holds the
+   another temporary file the same way, move a backup that has to be kept aside (section 9.3), rename
+   the temporary file over `.bak`, `fsync` the folder. (After a recovery the backup already holds the
    previous version and is left alone.)
-5. **Check again** as in step 1, then **replace** the vault file: rename `.tmp` over it (after a
-   recovery with a rename that never replaces), `fsync` the folder. No system replaces a file only
+5. When an earlier outcome is unknown, or the backup is to be retired, **remove every other temporary
+   file** first: once it is gone, no server can still rename it into the vault file's place, and no
+   copy with an old way in is left. **Check again** as in step 1, then **replace** the vault file:
+   rename its temporary file over it (after a recovery with a rename that never replaces), `fsync` the folder. No system replaces a file only
    if it has certain contents, so a moment remains between the look and the rename in which another
    program's version could be lost.
-6. **Retire the backup** (section 8.4 only): write the new version to `.bak.tmp`, move a backup that
-   has to be kept aside, rename `.bak.tmp` over `.bak`, `fsync` the folder.
+6. **Retire the backup** (section 8.4 only): write the new version to a temporary file, move
+   a backup that has to be kept aside, rename the temporary file over `.bak`, `fsync` the folder.
 
 Files are flushed with `fsync`, `F_FULLFSYNC` on macOS and `FlushFileBuffers` on Windows. Where the
 folder cannot be flushed (always on Windows) the save succeeds and is reported as *unconfirmed*: a
@@ -512,11 +520,13 @@ power cut can bring back the previous version, whole.
 lose the answer. The vault file is read: if it is the new version, the save goes on. If it is the
 previous one, and the error does not say that the server went away, nothing was saved. Otherwise
 the **outcome is unknown**: the vault stays open with its changes and remembers the version it tried
-to write, with its new keyring key if it has one; the temporary file stays. The next save accepts
-the previous version and that one, and writes a generation above both.
+to write, with its new keyring key if it has one; the temporary file stays. More than one save can end
+so, and each such version is remembered. The next save accepts the previous version and any of them, and
+writes a generation above all. As no two saves share a temporary name, a rename that a server does late
+puts a complete version into place, never one that is being written.
 
 At every point between two steps, the vault file is a complete version, the previous one or the
-new one, and the backup is a complete version too; a crash leaves at most `.tmp` files, which the
+new one, and the backup is a complete version too; a crash leaves at most temporary files, which the
 next open removes (section 5.2). When a step fails (a full disk, a failing device), the temporary files are
 removed (not when the outcome is unknown) and the vault stays open with its changes, so the save
 can be tried again; if the failure came after step 5, the vault file already holds the new version
@@ -547,10 +557,19 @@ read and judged:
 | has a newer format version | kept |
 | cannot be read, is too large, or has parameters outside the bounds | kept |
 
-To keep it, it is moved to `<vault>.kept-<unix seconds>` with a rename that never replaces, the
-folder is flushed, and the caller is told the file and the reason. If it cannot be moved, it is not
-overwritten and the save stops. The interface lists such files and offers to delete them; each opens
-as a vault of its own with the password it had.
+To keep it, it is made the user's alone (the caller is told if others could open it), moved to
+`<vault>.kept-<unix seconds>` with a rename that never replaces, the folder is flushed, and the caller is
+told the file and the reason. If it cannot be moved, it is not overwritten and the save stops. When a kept
+file with the very same bytes exists already, as when a program that keeps folders in step brings the same
+backup again and again, no second one is made and the backup may be overwritten; a backup that cannot be
+read cannot be compared. Nothing deletes a kept file by itself: the interface lists them with their number
+and sizes and offers to delete them; each opens as a vault of its own with the password it had.
+
+**What the generation cannot tell.** It counts saves, and does not say from which version each went on.
+When two computers went on from one version and a program brings one's file to the other, the two are side
+branches, each with changes the other lacks. The one with the lower generation looks like an older version
+and is overwritten as a backup; the one with the same or a higher generation is kept. Asya Connect does not
+join two branches, and a vault is meant to be used on one computer at a time.
 
 **The header of a backup that was not unlocked proves nothing**: its checksum is no secret, so whoever
 can write the file can write any generation. A reader MUST use it only to keep more, never to
@@ -568,9 +587,9 @@ prefer the backup to the vault file, to open it, or to call the vault file wrong
 | unsupported version | written by a newer Asya Connect; left untouched | no |
 | parameters rejected | the password slot's Argon2id parameters are outside the bounds | no |
 | damaged (missing, truncated, not a vault, too large, checksum, malformed, authentication failed, invalid contents) | the file cannot be used | yes |
-| older than its backup | the password or key is wrong for the vault file, and its backup says it is a later version | no |
+| older than its backup | the password or key is wrong for the vault file, and its backup, or one that was moved aside, says it is a later version | no |
 | changed on disk | something else wrote the vault file since it was opened; the vault file is not touched | — |
-| outcome unknown | the answer to replacing the vault file was lost: it is the previous version or the new one | — |
+| outcome unknown | the answer to replacing the vault file was lost: it is the previous version or the new one (after several, any of them) | — |
 | not enough memory | the KDF needs more memory than is available now; not started | — |
 | out of memory | the KDF's memory could not be allocated | — |
 | unsafe folder | the vault's folder, or one above it, belongs to another user or others can write to it | — |
@@ -599,15 +618,18 @@ carries the folder as a value of its own, for the interface to show.
   so wiped); no generic decoder buffers any part of the contents.
 - Names, notes, user names and hosts are ordinary strings: they are shown in the interface
   without being revealed.
-- **No page locking** (`mlock`, `VirtualLock`). Locking pages would cover only some of the copies: the 256 MiB of Argon2's
-  memory cannot be locked under the default `RLIMIT_MEMLOCK` (8 MiB), the secrets sit in ordinary
-  heap pages shared with other data, the interface toolkit holds its own copy of a revealed
-  password, and hibernation writes memory to disk whatever is locked. Windows lets a process lock
+- **What an open vault holds.** From unlocking until it is locked, an open vault has **every** secret of
+  its contents decrypted in memory, and the vault key with them. Locking the vault (by hand, after the
+  idle time, when the screen locks) drops and wipes them all.
+- **No page locking** (`mlock`, `VirtualLock`), so what an open vault holds can reach the swap. Locking
+  pages would cover only some of the copies: the secrets sit in ordinary heap pages
+  shared with other data, the interface toolkit holds its own copy of a revealed password, and hibernation writes memory to disk whatever is locked. Windows lets a process lock
   only a little below its minimum working set, and locks do not nest on any system: unlocking one
   secret unlocks every other on its page. A partial lock would promise
-  more than it keeps. What protects secrets in memory is that they are few, short-lived and
-  wiped; swap should be encrypted (Fedora's default zram swap never reaches the disk; macOS
-  encrypts its swap; Windows' page file is encrypted only if the disk is). Disabling
+  more than it keeps. Argon2's working memory is another matter: its 256 MiB are over the default
+  `RLIMIT_MEMLOCK` (8 MiB), and it is wiped as soon as the key is derived. What protects the secrets is
+  that the vault is locked when it is not used and that what is dropped is wiped; swap should
+  be encrypted (Fedora's default zram swap never reaches the disk; macOS encrypts its swap; Windows' page file is encrypted only if the disk is). Disabling
   core dumps and ptrace (`PR_SET_DUMPABLE` 0) while the vault is open is the main process's job
   (ARCHITECTURE 2.1).
 

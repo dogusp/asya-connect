@@ -66,6 +66,42 @@ fn a_vault_file_others_could_open_is_closed_and_told() {
     }
 }
 
+/// A sound vault opens also when its temporary files cannot be removed.
+#[test]
+fn leftovers_that_cannot_be_removed_do_not_keep_the_vault_closed() {
+    for recovered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, vault) = prepared(dir.path(), recovered);
+        drop(vault);
+        let leftover = dir.path().join(".vault.asyc.0123456789abcdef.tmp");
+        fs::write(&leftover, b"half written").unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+        // (Root may change every folder.)
+        let is_kept_out = fs::write(dir.path().join("probe"), b"").is_err();
+        let opened = open(&path, PASSWORD).unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(opened.recovery.is_some(), recovered);
+        if is_kept_out {
+            assert!(
+                matches!(
+                    opened.cleanup_error,
+                    Some(VaultError::Io {
+                        step: IoStep::RemoveStale,
+                        ..
+                    })
+                ),
+                "{:?}",
+                opened.cleanup_error
+            );
+            assert!(leftover.exists());
+        }
+        assert_eq!(passwords(&opened.vault), model(&[("a", "pa")]));
+        drop(opened);
+        assert!(open(&path, PASSWORD).unwrap().cleanup_error.is_none());
+        assert!(!leftover.exists());
+    }
+}
+
 #[test]
 fn a_backup_that_cannot_be_replaced_in_a_read_only_folder_is_replaced_later() {
     let dir = tempfile::tempdir().unwrap();

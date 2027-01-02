@@ -561,10 +561,14 @@ with test vectors in M2; the decisions:
 - **Writes**: whole file, atomic (temporary file, `fsync`, `rename`), previous version kept as
   `.bak`. The vault file is compared with the version that was opened at the start and again right
   before the rename. An error from the rename is not believed: the file is read, and only when that
-  does not tell is the outcome reported as unknown; the next save then goes on from either version. A
+  does not tell is the outcome reported as unknown; the next save
+  then goes on from whichever version is there, also after several such saves, as each has temporary
+  files of its own. A
   backup that is not simply an older version of this vault (a restore or a sync tool put an older
-  vault file back, it is another vault, a newer Asya Connect wrote it, it cannot be read) is moved
-  aside as `vault.asyc.kept-<seconds>` and the user is told (2027-01-02). Files of the vault that
+  vault file back, it is another vault, a newer Asya Connect wrote it, it cannot be read) is made the user's alone,
+  moved aside as `vault.asyc.kept-<seconds>`, and the user is told (2027-01-02). The same bytes are
+  kept once; nothing deletes such a file by itself, and the interface tells their number and size.
+  After a change of the password the user is told which of them still open with the password they had. Files of the vault that
   others could open are made the user's alone at opening, and the user is told. Vaults are small (thousands of entries at most); whole-file encryption keeps the format
   simple to specify and to audit.
 - **Crates**: RustCrypto `argon2`, `chacha20poly1305`, `blake2` (with `zeroize`), `zeroize`,
@@ -878,9 +882,14 @@ never touching the user's `~/.ssh/known_hosts`, which is read; an unreadable fil
 closed. Our own file is neither read nor written where somebody else could change it, or on a disk
 that keeps no rights, as a planted key would be trusted; the message says the
 way out, and the interface shows the folder. The file itself is refused too when others can write to
-it. A link to nothing anywhere on the way to it is an error, never "no keys saved". A host that no
-readable line names is not new while our own file has damaged lines: the connection stops and the
-lines are shown, and only typing the host's name saves a key. A revocation under the bare host name
+it. A link to nothing anywhere on the way to it is an error, never "no keys saved". Every line of our own file is checked at every connection, whatever host it names: its marker, its
+names and its key. While one is damaged, a host that no readable line names is not new: the
+connection stops and the lines are shown. A damaged line that may have revoked the offered key, or
+its certificate authority, stops a known host too, and typing the host's name does not pass over it.
+The way out is the repair: after the user saw and confirmed the lines, they are moved to
+`known_hosts.damaged-<seconds>` and the rest stays as it was. What they said is forgotten then, a
+revocation too. Without the repair, typing the host's name saves the key for one host, unless a
+revocation is in doubt. A revocation under the bare host name
 stops a connection to any port, whatever is saved with the port (OpenSSH looks there only when nothing
 is). Forget and Replace take only the host meant out of a line that names several. Every change says
 whether the disk confirmed it. On Windows the system's files are in `%ProgramData%\ssh` and are read only if nobody but the
@@ -1927,20 +1936,29 @@ nothing in `crates/` depends on the interface toolkit).
 - The dialogs helper runs other makers' shell extensions as the user, as every file dialog does. They
   see the chosen paths and the opened link.
 - On macOS any program can send the notice of a locked screen, and a later macOS may stop sending it.
-- **The vault's keys and secrets in memory are not locked** (`mlock`, `VirtualLock`), on any system.
-  Argon2's 256 MiB is over the default limit, secrets sit in heap pages shared with other data, locks
-  are by page and do not nest, the interface toolkit holds its own copy of a password it shows, and
-  hibernation writes everything. A partial lock would promise more than it keeps. Secrets are few,
-  short-lived and wiped; an encrypted disk or swap is the cure.
+- **An open vault holds every one of its secrets, decrypted, and its key in memory until it is
+  locked**, and these pages are not locked (`mlock`, `VirtualLock`) on any system, so they can reach
+  the swap. Secrets sit in heap pages shared with other data, locks are by page and do not nest, the
+  interface toolkit holds its own copy of a password it shows, and hibernation writes everything: a
+  partial lock would promise more than it keeps. Locking the vault ends it: the vault's key and
+  secrets are dropped and wiped. Argon2's working memory (256 MiB, over the default lock limit) is
+  wiped as soon as the key is derived. An encrypted disk or swap is the cure.
 - **Another program of the user can plant approvals**: local state is an ordinary file of the user's,
   so such a program can write an approval into it, and no key of ours could prevent that, as the
   program could read the key too. Only other users are kept out.
 - **An emptied or deleted known hosts file is not noticed**: every host is then new again, and a
-  changed key looks like a first one. Only a program of the user, or the user, can do that; a marker
-  elsewhere could be removed by the same program. Lines that are damaged are noticed.
+  changed key looks like a first one. A program of the user can do that, and so can a failing disk, a
+  restore or a program that keeps folders in step. A marker elsewhere would be removed by the same
+  program, or put back by the same restore.
+- **A changed byte in our known hosts that gives another valid line is not noticed**: another valid
+  host name, another valid key, or a comment. Every other damage is.
 - **An older vault put back is noticed only while the vault is open, or when a newer backup was left
   beside it.** The backup's header proves nothing before it is unlocked, so it is used only to keep
   the file.
+- **Two computers that went on from one version of a vault** make two side branches, and the
+  generation cannot tell them apart from an older and a newer version: the one with fewer saves is
+  overwritten as an old backup. A vault is meant to be used on one computer at a time (VAULT-FORMAT
+  9.3).
 - **On Windows, and on some network disks, no save is known to outlive a power cut** in the seconds
   after it. The version before it can come back whole: the old password opens the vault again, or a
   forgotten host key is trusted again. The interface says so after such a change.

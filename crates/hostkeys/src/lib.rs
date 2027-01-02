@@ -26,6 +26,9 @@
 //!   rereads the file, decides
 //!   again on what it holds now ([`KnownHostsError::KeyChangedMeanwhile`]) and replaces it
 //!   atomically; no writer loses another's entry.
+//! - Every line of our own file is looked at in every check, whatever host it names, and a damaged one
+//!   stops hosts from being called new ([`Verdict::OwnFileDamaged`]). [`KnownHosts::damaged_lines`]
+//!   shows them and [`KnownHosts::repair`] moves them to a file of their own.
 //! - [`PublicKey::fingerprint`] prints like `ssh-keygen -l`: `SHA256:` and unpadded Base64.
 //!
 //! Asya Connect's own file is used only where nobody else can change it
@@ -59,6 +62,7 @@
 
 mod address;
 mod cert;
+mod damage;
 mod error;
 mod hashed;
 mod key;
@@ -78,6 +82,7 @@ pub use known_hosts::{
 };
 pub use krl::MAX_REVOKED_KEYS_FILE;
 pub use store::{
-    CertificateOutcome, Check, EntryRef, KnownHosts, RevokedKey, Saved, SavedKey, SkippedLine,
-    Snapshot, Source, Target, TrustedBy, UnreadFile, Verdict, Written,
+    CertificateOutcome, Check, DamagedLine, DamagedLines, EntryRef, KnownHosts, Repaired,
+    RevokedKey, Saved, SavedKey, SkippedLine, Snapshot, Source, Target, TrustedBy, UnreadFile,
+    Verdict, Written,
 };

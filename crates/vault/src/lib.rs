@@ -104,5 +104,5 @@ pub use memory::available_memory;
 /// The password type the API takes, re-exported so callers use the same `secrecy` version.
 pub use secrecy::SecretString;
 pub use secret::{KEY_LEN, KeyringKey, SecretBytes};
-pub use store::{ByOthers, Exposure, KeptBackup, KeptReason, Saved, VaultFile};
+pub use store::{ByOthers, Exposure, KeptBackup, KeptReason, OldCopy, Saved, VaultFile};
 pub use vault::{KeyringUpdate, Opened, Recovery, Vault};

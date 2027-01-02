@@ -9,6 +9,8 @@ use std::io;
 
 use asya_connect_fs::Unsafe;
 
+use crate::store::OldCopy;
+
 /// Everything that can go wrong with the vault.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -85,14 +87,18 @@ pub enum VaultError {
     #[error("the vault file was changed on disk by something else since it was opened")]
     ChangedOnDisk,
     /// The password, or the key from the desktop keyring, does not open the vault file (why is in
-    /// `error`), and the backup beside it says that it is a **later** version of the same vault. So
+    /// `error`), and the backup beside it, or one that was moved aside earlier, says that it is a **later**
+    /// version of the same vault. So
     /// the vault file may be an older copy, put back by a restore or by a program that keeps folders
     /// in step, which still has an earlier password. Nothing was changed, and the backup is not opened
-    /// by itself: what it says about itself is not proved. Moving the vault file away opens it.
+    /// by itself: what it says about itself is not proved. Moving the vault file away opens the backup;
+    /// one moved aside opens as a vault of its own.
     #[error(
-        "{error}; the backup beside the vault file says it is newer (save {backup_generation}, the \
-         vault file {vault_generation}), so the vault file may be an older copy with an earlier \
-         password: try that one, or move the vault file to another folder to open the backup"
+        "{error}; {} says it is newer (save {backup_generation}, the vault file \
+         {vault_generation}), so the vault file may be an older copy with an earlier password: try \
+         that one, or {}",
+        newer_backup(kept.is_some()),
+        way_to_open_it(kept.is_some())
     )]
     OlderThanBackup {
         /// Why the vault file did not open: [`VaultError::WrongPassword`],
@@ -102,6 +108,8 @@ pub enum VaultError {
         vault_generation: u64,
         /// The generation the backup says it has.
         backup_generation: u64,
+        /// The file, when it is one that was moved aside; `None` for the backup beside the vault file.
+        kept: Option<OldCopy>,
     },
     /// The system's answer to replacing the vault file was lost, as when a server goes away: the
     /// vault file is the version before this save or the new one, whole in both cases, and which one
@@ -359,6 +367,22 @@ pub enum IoStep {
     SyncFolder,
 }
 
+fn newer_backup(kept: bool) -> &'static str {
+    if kept {
+        "a backup that was moved aside"
+    } else {
+        "the backup beside the vault file"
+    }
+}
+
+fn way_to_open_it(kept: bool) -> &'static str {
+    if kept {
+        "open the backup that was moved aside"
+    } else {
+        "move the vault file to another folder to open the backup"
+    }
+}
+
 impl fmt::Display for IoStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -466,17 +490,29 @@ mod tests {
         assert_eq!(io.to_string(), "replacing the vault file failed");
         let source = std::error::Error::source(&io).map(ToString::to_string);
         assert_eq!(source.as_deref(), Some("no storage space"));
-        let older = VaultError::OlderThanBackup {
+        let older = |kept| VaultError::OlderThanBackup {
             error: Box::new(VaultError::WrongPassword),
             vault_generation: 3,
             backup_generation: 9,
+            kept,
         };
         assert_eq!(
-            older.to_string(),
+            older(None).to_string(),
             "the password is wrong; the backup beside the vault file says it is newer (save 9, the \
              vault file 3), so the vault file may be an older copy with an earlier password: try \
              that one, or move the vault file to another folder to open the backup"
         );
+        let older = older(Some(OldCopy {
+            path: "somebody".into(),
+            size: 1,
+        }));
+        assert_eq!(
+            older.to_string(),
+            "the password is wrong; a backup that was moved aside says it is newer (save 9, the \
+             vault file 3), so the vault file may be an older copy with an earlier password: try \
+             that one, or open the backup that was moved aside"
+        );
+        assert!(!format!("{older:?}").contains("somebody"));
         let memory = VaultError::NotEnoughMemory {
             needed: 256 << 20,
             available: 100 << 20,

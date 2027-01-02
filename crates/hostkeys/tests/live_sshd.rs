@@ -244,7 +244,7 @@ fn our_verdict(
         Verdict::Changed { .. } => Outcome::Changed,
         Verdict::Revoked { .. } => Outcome::Revoked,
         // Our own file is not there in these tests.
-        Verdict::OwnFileDamaged { lines } => panic!("{lines:?}"),
+        Verdict::OwnFileDamaged { lines, .. } => panic!("{lines:?}"),
     }
 }
 

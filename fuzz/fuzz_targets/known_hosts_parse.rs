@@ -21,11 +21,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = entry.comment();
         }
     }
-    let Ok(snapshot) =
-        Snapshot::from_contents(vec![(Source::User, PathBuf::from("f"), data.to_vec())])
-    else {
-        return;
-    };
+
     let Ok(key) = PublicKey::from_openssh(KEY) else {
         return;
     };
@@ -36,15 +32,23 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let now = UNIX_EPOCH + Duration::from_secs(1_796_203_964);
-    for target in [
-        Target::new("web.example.org", 22),
-        Target::new("192.0.2.1", 2222),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = snapshot.check(&target, &offered, now);
-        let _ = snapshot.saved_keys(&target);
-        let _ = snapshot.order_host_key_algorithms(&target, &["ssh-ed25519".to_owned()]);
+    // Our own file is looked at line by line for damage too.
+    for source in [Source::User, Source::AsyaConnect] {
+        let Ok(snapshot) =
+            Snapshot::from_contents(vec![(source, PathBuf::from("f"), data.to_vec())])
+        else {
+            continue;
+        };
+        for target in [
+            Target::new("web.example.org", 22),
+            Target::new("192.0.2.1", 2222),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = snapshot.check(&target, &offered, now);
+            let _ = snapshot.saved_keys(&target);
+            let _ = snapshot.order_host_key_algorithms(&target, &["ssh-ed25519".to_owned()]);
+        }
     }
 });

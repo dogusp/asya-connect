@@ -19,7 +19,7 @@ fn saving<'a>(new: &'a [u8], old: &'a [u8], backup: Backup<'a>) -> Save<'a> {
     Save {
         new,
         before: Before::Version(old),
-        pending: None,
+        pending: Vec::new(),
         mine: mine(old),
         backup,
     }
@@ -52,8 +52,6 @@ fn siblings_sit_next_to_the_vault() {
     let paths = open_paths(&dir.path().join("vault.asyc")).unwrap();
     assert_eq!(paths.main, folder.join("vault.asyc"));
     assert_eq!(paths.backup(), folder.join("vault.asyc.bak"));
-    assert_eq!(paths.temp(), folder.join("vault.asyc.tmp"));
-    assert_eq!(paths.backup_temp(), folder.join("vault.asyc.bak.tmp"));
     assert_eq!(paths.lock_path(), folder.join("vault.asyc.lock"));
     // `..` and `.` in the folder's path are resolved before anything is opened.
     fs::create_dir(dir.path().join("sub")).unwrap();
@@ -204,16 +202,76 @@ fn save_with_a_new_backup_leaves_no_previous_version() {
 
 #[test]
 fn leftover_temporary_files_do_not_block_a_save() {
+    for (pending, retire, removed) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = open_paths(&dir.path().join("v")).unwrap();
+        create(&paths, b"one", &mut none()).unwrap();
+        let stale = [
+            leave(&paths.main_name, &paths),
+            leave(&paths.backup_name, &paths),
+        ];
+        let plan = Save {
+            pending: if pending {
+                vec![b"lost".as_slice()]
+            } else {
+                vec![]
+            },
+            ..saving(
+                b"two",
+                b"one",
+                if retire {
+                    Backup::New
+                } else {
+                    Backup::Previous(b"one")
+                },
+            )
+        };
+        save(&paths, &plan, &mut none(), &mut None).unwrap();
+        assert_eq!(fs::read(&paths.main).unwrap(), b"two");
+        // One that can still get the vault file's name, or has a way in that was removed, is gone. The
+        // others wait for the next opening.
+        for path in &stale {
+            assert_eq!(!path.exists(), removed, "{pending} {retire}");
+        }
+        remove_stale(&paths).unwrap();
+        assert_eq!(paths.temporaries(), Vec::<PathBuf>::new());
+    }
+}
+
+/// Leaves a temporary file for `target`, as a save that was interrupted does.
+fn leave(target: &FileName, paths: &Paths) -> PathBuf {
+    let path = paths.sibling(&target.temporary().unwrap());
+    fs::write(&path, b"stale").unwrap();
+    path
+}
+
+/// A rename that a server does late finds the file it was asked for, or none: never one that is being
+/// written.
+#[test]
+fn every_save_has_temporary_names_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("v")).unwrap();
-    create(&paths, b"one", &mut none()).unwrap();
-    fs::write(paths.temp(), b"stale").unwrap();
-    fs::write(paths.backup_temp(), b"stale").unwrap();
-    let plan = saving(b"two", b"one", Backup::Previous(b"one"));
-    save(&paths, &plan, &mut none(), &mut None).unwrap();
-    assert_eq!(fs::read(&paths.main).unwrap(), b"two");
-    assert!(!paths.temp().exists());
-    assert!(!paths.backup_temp().exists());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut count = 0;
+    let mut look = |step: IoStep| -> io::Result<()> {
+        if step == IoStep::SyncTemp {
+            count += 1;
+            seen.extend(paths.temporaries());
+        }
+        Ok(())
+    };
+    create(&paths, b"one", &mut look).unwrap();
+    for backup in [Backup::Previous(b"one"), Backup::New] {
+        let plan = saving(b"one", b"one", backup);
+        save(&paths, &plan, &mut look, &mut None).unwrap();
+    }
+    assert_eq!(seen.len(), count);
+    assert_eq!(count, 5);
+    assert_eq!(paths.temporaries(), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -225,7 +283,12 @@ fn damaged_files_never_replace_each_other() {
         fs::write(&paths.main, content).unwrap();
         move_aside(&paths, VaultFile::Vault, Aside::Damaged).unwrap();
     }
-    let copies = copies_aside(&paths, Aside::Damaged).unwrap();
+    let listed = || -> Vec<PathBuf> {
+        let copies = copies_aside(&paths, Aside::Damaged).unwrap();
+        assert!(copies.iter().all(|copy| copy.size == 3));
+        copies.into_iter().map(|copy| copy.path).collect()
+    };
+    let copies = listed();
     assert_eq!(copies.len(), 3, "{copies:?}");
     let mut contents: Vec<Vec<u8>> = copies.iter().map(|c| fs::read(c).unwrap()).collect();
     contents.sort();
@@ -237,11 +300,11 @@ fn damaged_files_never_replace_each_other() {
     fs::write(dir.path().join("v.damaged-"), b"x").unwrap();
     fs::write(dir.path().join("w.damaged-1"), b"x").unwrap();
     fs::create_dir(dir.path().join("v.damaged-dir")).unwrap();
-    assert_eq!(copies_aside(&paths, Aside::Damaged).unwrap(), copies);
+    assert_eq!(listed(), copies);
     assert!(!remove_aside(&paths, Aside::Damaged, &dir.path().join("w.damaged-1")).unwrap());
     assert!(dir.path().join("w.damaged-1").exists());
     assert!(remove_aside(&paths, Aside::Damaged, &copies[0]).unwrap());
-    assert_eq!(copies_aside(&paths, Aside::Damaged).unwrap().len(), 2);
+    assert_eq!(listed().len(), 2);
 }
 
 #[test]
@@ -278,12 +341,12 @@ fn a_folder_in_a_files_place_is_named_and_kept() {
         ));
         fs::remove_dir(&path).unwrap();
     }
-    fs::create_dir(paths.temp()).unwrap();
-    assert!(matches!(
-        create(&paths, b"new", &mut none()),
-        Err(VaultError::NotAFile(IoStep::RemoveStale))
-    ));
-    assert!(paths.temp().is_dir());
+    // One with the name of a temporary file is in nobody's way, and stays.
+    let folder = paths.sibling(&paths.main_name.temporary().unwrap());
+    fs::create_dir(&folder).unwrap();
+    create(&paths, b"new", &mut none()).unwrap();
+    remove_stale(&paths).unwrap();
+    assert!(folder.is_dir());
 }
 
 #[test]
@@ -356,7 +419,7 @@ fn a_vault_that_came_while_one_was_made_is_kept() {
     });
     assert!(matches!(result, Err(VaultError::AlreadyExists)));
     assert_eq!(fs::read(&paths.main).unwrap(), b"theirs");
-    assert!(!paths.temp().exists());
+    assert_eq!(paths.temporaries(), Vec::<PathBuf>::new());
 }
 
 /// A rename that was done, and whose answer said it was not.
@@ -364,10 +427,11 @@ fn a_vault_that_came_while_one_was_made_is_kept() {
 fn an_error_from_the_rename_is_not_believed() {
     let dir = tempfile::tempdir().unwrap();
     let paths = open_paths(&dir.path().join("v")).unwrap();
-    let (temp, main) = (paths.temp(), paths.main.clone());
     let mut done_all_the_same = |step: IoStep| {
         if step == IoStep::RenameVault {
-            fs::rename(&temp, &main).unwrap();
+            let temporaries = paths.temporaries();
+            assert_eq!(temporaries.len(), 1);
+            fs::rename(&temporaries[0], &paths.main).unwrap();
             return Err(io::Error::other("the answer was lost"));
         }
         Ok(())
@@ -447,7 +511,7 @@ fn a_version_that_came_during_the_save_is_not_overwritten() {
         );
         assert_eq!(failed.outcome, Outcome::NotSaved);
         assert_eq!(fs::read(&paths.main).unwrap(), b"theirs");
-        assert!(!paths.temp().exists() && !paths.backup_temp().exists());
+        assert_eq!(paths.temporaries(), Vec::<PathBuf>::new());
     }
 }
 
@@ -505,6 +569,13 @@ fn a_backup_too_large_to_read_is_moved_aside() {
     save(&paths, &plan, &mut none(), &mut kept).unwrap();
     let kept = kept.unwrap();
     assert_eq!(kept.reason, KeptReason::Unreadable);
-    assert_eq!(copies_aside(&paths, Aside::Kept).unwrap(), [kept.path]);
+    assert!(kept.is_new);
+    assert_eq!(
+        copies_aside(&paths, Aside::Kept).unwrap(),
+        [OldCopy {
+            path: kept.path,
+            size: MAX_FILE_BYTES as u64 + 1
+        }]
+    );
     assert_eq!(fs::read(paths.backup()).unwrap(), b"one");
 }

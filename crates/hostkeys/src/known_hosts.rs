@@ -45,6 +45,9 @@ pub enum LineProblem {
     Truncated,
     /// A hashed host name (`|1|…`) that cannot be read.
     BadHash,
+    /// Host names with characters that no host name or pattern has. Told only of Asya Connect's own
+    /// file; in the others such a line is read as OpenSSH reads it.
+    BadNames,
     /// The key cannot be read or is of a type OpenSSH 10.6 does not accept.
     BadKey(String),
 }
@@ -56,6 +59,7 @@ impl fmt::Display for LineProblem {
             Self::BadMarker => f.write_str("the line has an unknown marker"),
             Self::Truncated => f.write_str("the line ends before its key"),
             Self::BadHash => f.write_str("the hashed host name cannot be read"),
+            Self::BadNames => f.write_str("the host names cannot be read"),
             Self::BadKey(reason) => write!(f, "the key cannot be read: {reason}"),
         }
     }
@@ -95,7 +99,7 @@ impl<'a> Entry<'a> {
     /// Whether the host names are hashed (`|1|…`).
     #[must_use]
     pub fn is_hashed(&self) -> bool {
-        self.hosts.first() == Some(&b'|')
+        is_hashed(self.hosts)
     }
 
     /// The host-names field as written (for a hashed line, the hash). From a file: show as
@@ -108,6 +112,11 @@ impl<'a> Entry<'a> {
     /// The same field, byte for byte.
     pub(crate) fn hosts_field(&self) -> &'a [u8] {
         self.hosts
+    }
+
+    /// The key's type and its Base64, as written.
+    pub(crate) fn key_fields(&self) -> (&'a [u8], &'a [u8]) {
+        (self.key_name, self.key_base64)
     }
 
     /// The comment after the key, as written (possibly empty).
@@ -174,17 +183,34 @@ fn is_blank(byte: u8) -> bool {
     byte == b' ' || byte == b'\t'
 }
 
-fn skip_blanks(s: &[u8]) -> &[u8] {
+/// Whether a host-names field is a hash.
+pub(crate) fn is_hashed(hosts: &[u8]) -> bool {
+    hosts.first() == Some(&b'|')
+}
+
+pub(crate) fn skip_blanks(s: &[u8]) -> &[u8] {
     let start = s.iter().position(|&b| !is_blank(b)).unwrap_or(s.len());
     &s[start..]
 }
 
 /// Splits `s` at its first space or tab.
-fn split_field(s: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_field(s: &[u8]) -> (&[u8], &[u8]) {
     match s.iter().position(|&b| is_blank(b)) {
         Some(end) => (&s[..end], &s[end..]),
         None => (s, &s[s.len()..]),
     }
+}
+
+/// Splits a line that starts with a marker behind it; `None` when nothing follows. As in OpenSSH 10.6
+/// (`check_markers`), a marker ends at the first space anywhere on the rest of the line, or, only when
+/// there is no space at all, at the first tab; so `@revoked<TAB>host key` with a space later is not a
+/// valid marker and the line is skipped, as `ssh` skips it.
+pub(crate) fn split_marker(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = line
+        .iter()
+        .position(|&b| b == b' ')
+        .or_else(|| line.iter().position(|&b| b == b'\t'))?;
+    Some(line.split_at(end))
 }
 
 /// Reads one line (without its `\n`).
@@ -198,23 +224,15 @@ pub fn parse_line(number: usize, line: &[u8]) -> Line<'_> {
         return Line::Comment;
     }
 
-    // Markers (`check_markers`): at most one. As in OpenSSH 10.6, a marker ends at the first
-    // space anywhere on the rest of the line, or, only when there is no space at all, at the
-    // first tab; so `@revoked<TAB>host key` with a space later is not a valid marker and the
-    // line is skipped, as `ssh` skips it.
+    // Markers (`check_markers`): at most one.
     let mut marker = None;
     while cp.first() == Some(&b'@') {
         if marker.is_some() {
             return Line::Skipped(LineProblem::BadMarker);
         }
-        let Some(end) = cp
-            .iter()
-            .position(|&b| b == b' ')
-            .or_else(|| cp.iter().position(|&b| b == b'\t'))
-        else {
+        let Some((word, rest)) = split_marker(cp) else {
             return Line::Skipped(LineProblem::BadMarker);
         };
-        let (word, rest) = cp.split_at(end);
         if word.len() < 2 || word.len() >= 32 {
             return Line::Skipped(LineProblem::BadMarker);
         }

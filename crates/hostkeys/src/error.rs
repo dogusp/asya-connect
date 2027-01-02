@@ -151,14 +151,18 @@ pub enum KnownHostsError {
         #[source]
         source: io::Error,
     },
-    /// "Trust" was asked for a host that no readable line of Asya Connect's own file names, while that
-    /// file has lines that cannot be read ([`crate::Verdict::OwnFileDamaged`]). Nothing was written;
-    /// [`crate::KnownHosts::replace`], after the user typed the host's name, saves the key.
+    /// Asya Connect's own file has lines that cannot be read, one of which may be about this host
+    /// ([`crate::Verdict::OwnFileDamaged`]). Nothing was written. [`crate::KnownHosts::repair`] moves
+    /// those lines away.
     #[error(
         "the known hosts have damaged lines, one of which may be about this host; its key is not \
-         saved as a new one"
+         saved"
     )]
     OwnFileDamaged,
+    /// The damaged lines are not those the user was shown any more. Nothing was written; show them
+    /// again.
+    #[error("the damaged lines of the known hosts changed in the meantime; look at them again")]
+    DamageChangedMeanwhile,
     /// A host name or alias is empty, longer than 1,024 bytes, or holds whitespace, control
     /// characters or brackets.
     #[error("the host name is not valid")]
@@ -213,6 +217,7 @@ impl fmt::Debug for KnownHostsError {
             Self::RevokedKeysFile { reason, .. } => with("RevokedKeysFile", "reason", reason),
             Self::NoPrivateDisk { .. } => f.write_str("NoPrivateDisk"),
             Self::OwnFileDamaged => f.write_str("OwnFileDamaged"),
+            Self::DamageChangedMeanwhile => f.write_str("DamageChangedMeanwhile"),
             Self::InvalidHostName => f.write_str("InvalidHostName"),
             Self::UnsavableHostName => f.write_str("UnsavableHostName"),
             Self::Busy => f.write_str("Busy"),

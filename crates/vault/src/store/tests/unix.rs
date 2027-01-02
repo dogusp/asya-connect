@@ -230,6 +230,43 @@ fn files_others_could_open_are_closed_and_told() {
     }
 }
 
+/// A backup that is moved aside during a save was brought by another program after the opening looked.
+#[test]
+fn a_backup_others_could_open_is_closed_before_it_is_kept() {
+    for (bits, others) in [(0o644, ByOthers::Read), (0o666, ByOthers::Write)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = open_paths(&dir.path().join("v")).unwrap();
+        create(&paths, b"one", &mut none()).unwrap();
+        let bring = || {
+            File::create(paths.backup())
+                .unwrap()
+                .set_len(MAX_FILE_BYTES as u64 + 1)
+                .unwrap();
+            fs::set_permissions(paths.backup(), Permissions::from_mode(bits)).unwrap();
+        };
+        bring();
+        let mut kept = None;
+        let plan = saving(b"two", b"one", Backup::Previous(b"one"));
+        let mut is_closed = |step: IoStep| -> io::Result<()> {
+            if step == IoStep::MoveBackup {
+                assert_eq!(mode(&paths.backup()), 0o600, "before it has its name");
+            }
+            Ok(())
+        };
+        save(&paths, &plan, &mut is_closed, &mut kept).unwrap();
+        let kept = kept.unwrap();
+        assert_eq!(mode(&kept.path), 0o600);
+        assert_eq!(
+            kept.exposed,
+            Some(Exposure {
+                file: VaultFile::Backup,
+                others,
+                closed: true
+            })
+        );
+    }
+}
+
 #[test]
 fn the_folders_above_must_be_safe_too() {
     let dir = tempfile::tempdir().unwrap();

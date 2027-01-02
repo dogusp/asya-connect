@@ -17,6 +17,7 @@ use self::lock::{Failure, LOCK_TIMEOUT, Queue, WritersLock};
 
 use crate::address::canonical_host_name;
 use crate::cert::{CertificateProblem, DEFAULT_CA_SIGNATURE_ALGORITHMS, check_host_certificate};
+use crate::damage;
 use crate::error::{KnownHostsError, source_of};
 use crate::key::{HostCertificate, HostKey, PublicKey};
 use crate::known_hosts::{Line, LineProblem, MAX_FILE_SIZE, MAX_LINE_LENGTH, Marker, lines};
@@ -31,6 +32,9 @@ mod lock;
 const DEFAULT_PORT: u16 = 22;
 /// The longest host name or alias accepted, in bytes (DNS names are at most 253).
 const MAX_HOST_NAME: usize = 1024;
+/// At most this many damaged lines are shown, and this many bytes of each.
+const MAX_SHOWN_DAMAGED: usize = 100;
+const MAX_SHOWN_LINE: usize = 1024;
 /// At most this many skipped lines of our own file are reported per check, and as many of the others
 /// together, so that theirs never hide that ours is damaged.
 const MAX_REPORTED_SKIPPED: usize = 32;
@@ -239,15 +243,24 @@ pub enum Verdict {
         /// The revocation line.
         entry: EntryRef,
     },
-    /// No line that can be read names this host, but Asya Connect's **own** file has lines that cannot
-    /// be read, and one of them may have been this host's key or its revocation: stop, and say which
-    /// lines. It is not [`Verdict::Unknown`], as a changed key would then look like a new one.
-    /// [`KnownHosts::trust`] refuses; the user mends the file, or types the host's name to save the key
-    /// with [`KnownHosts::replace`]. Damaged lines of the other files are only reported
+    /// Asya Connect's **own** file has lines that cannot be read, and one of them may be about this host:
+    /// stop, and say which lines. Either no line that can be read names the host, so that a changed key
+    /// would look like a new one; or a damaged line may have said that the key is revoked
+    /// (`revocation`), and then this stands in place of [`Verdict::Known`] too.
+    ///
+    /// [`KnownHosts::trust`] refuses. The way out is [`KnownHosts::repair`], which moves the lines away
+    /// after the user saw them ([`KnownHosts::damaged_lines`]); without it every new host would stop
+    /// here. For one host, and only without `revocation`, [`KnownHosts::replace`] saves the key after
+    /// the user typed the host's name. Damaged lines of the other files are only reported
     /// ([`Check::skipped`]), as OpenSSH skips them.
     OwnFileDamaged {
-        /// The lines (at most 32).
+        /// The lines (at most 32). One with a key of a type this version does not know, for this very
+        /// host, is here too: it is not damaged, [`KnownHosts::repair`] leaves it, and only
+        /// [`KnownHosts::replace`] helps.
         lines: Vec<SkippedLine>,
+        /// Whether one of them may have said that the offered key, or its certificate authority, is
+        /// revoked for this host.
+        revocation: bool,
     },
 }
 
@@ -315,6 +328,72 @@ pub struct Written {
     pub removed: usize,
     /// How sure it is that this lasts.
     pub saved: Saved,
+}
+
+/// A damaged line of Asya Connect's own file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DamagedLine {
+    /// The 1-based line number.
+    pub line: usize,
+    /// What is wrong with it.
+    pub problem: LineProblem,
+    /// The line, at most its first 1,024 bytes, with what is not text replaced. Show it as plain text
+    /// only.
+    pub text: String,
+}
+
+impl fmt::Debug for DamagedLine {
+    /// Without the text, which can name the user's hosts.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DamagedLine")
+            .field("line", &self.line)
+            .field("problem", &self.problem)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The damaged lines of Asya Connect's own file ([`KnownHosts::damaged_lines`]), to be shown to the user
+/// and given to [`KnownHosts::repair`] when the user confirmed.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct DamagedLines {
+    /// The first 100 of them.
+    pub lines: Vec<DamagedLine>,
+    /// How many there are.
+    pub count: usize,
+    /// All of them, byte for byte, each with a line end.
+    bytes: Vec<u8>,
+}
+
+impl fmt::Debug for DamagedLines {
+    /// Without what the lines say.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DamagedLines")
+            .field("lines", &self.lines)
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`KnownHosts::repair`] did.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Repaired {
+    /// How many lines were moved.
+    pub moved: usize,
+    /// The file they are in now, `known_hosts.damaged-<seconds>` beside ours; `None` when there were
+    /// none.
+    pub file: Option<PathBuf>,
+    /// How sure it is that this lasts.
+    pub saved: Saved,
+}
+
+impl fmt::Debug for Repaired {
+    /// Without the path, which can hold the user's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Repaired")
+            .field("moved", &self.moved)
+            .field("saved", &self.saved)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KnownHosts {
@@ -488,7 +567,8 @@ impl KnownHosts {
     /// keeps them: only this one is taken out of it.
     ///
     /// # Errors
-    /// [`KnownHostsError::KeyRevoked`] when the key is revoked for the host (saving it would
+    /// [`KnownHostsError::KeyRevoked`] when the key is revoked for the host, and
+    /// [`KnownHostsError::OwnFileDamaged`] when a damaged line may have said so (saving it would
     /// change nothing); otherwise as [`KnownHosts::trust`].
     pub fn replace(
         &self,
@@ -499,13 +579,12 @@ impl KnownHosts {
         let name = target.savable_name()?;
         self.locked(|own| {
             let offered = HostKey::Plain(key.clone());
-            if matches!(
-                self.snapshot_with(Some(own))?
-                    .check(target, &offered, now)
-                    .verdict,
-                Verdict::Revoked { .. }
-            ) {
+            let snapshot = self.snapshot_with(Some(own))?;
+            if let Verdict::Revoked { .. } = snapshot.check(target, &offered, now).verdict {
                 return Err(KnownHostsError::KeyRevoked);
+            }
+            if !snapshot.own_damage(target, &offered).revoking.is_empty() {
+                return Err(KnownHostsError::OwnFileDamaged);
             }
             let contents = own.read()?.unwrap_or_default();
             let (mut kept, removed) = without_entries_for(&contents, &name);
@@ -533,6 +612,57 @@ impl KnownHosts {
                 Saved::Confirmed
             };
             Ok(Written { removed, saved })
+        })
+    }
+
+    /// The lines of Asya Connect's own file that cannot be read, for the user to look at before
+    /// [`KnownHosts::repair`].
+    ///
+    /// # Errors
+    /// As [`KnownHosts::snapshot`], for our own file.
+    pub fn damaged_lines(&self) -> Result<DamagedLines, KnownHostsError> {
+        let own = OwnFile::find(&self.own)?;
+        let contents = own.as_ref().map(OwnFile::read).transpose()?.flatten();
+        Ok(split_damaged(&contents.unwrap_or_default()).1)
+    }
+
+    /// Moves the damaged lines out of Asya Connect's own file into `known_hosts.damaged-<seconds>`
+    /// beside it, after the user saw and confirmed them, and leaves the rest as it is, under the
+    /// writers' lock. Hosts that no line names are then new again: what the lines said is forgotten, a
+    /// revocation too, and the interface says so before. The lines are on the disk in their new file
+    /// before they leave ours; nothing reads or deletes that file by itself.
+    ///
+    /// # Errors
+    /// [`KnownHostsError::DamageChangedMeanwhile`] when the lines are not those that were `shown`;
+    /// otherwise as [`KnownHosts::trust`].
+    pub fn repair(
+        &self,
+        shown: &DamagedLines,
+        now: SystemTime,
+    ) -> Result<Repaired, KnownHostsError> {
+        self.locked(|own| {
+            let contents = own.read()?.unwrap_or_default();
+            let (kept, damaged) = split_damaged(&contents);
+            if damaged.bytes != shown.bytes {
+                return Err(KnownHostsError::DamageChangedMeanwhile);
+            }
+            if damaged.count == 0 {
+                return Ok(Repaired {
+                    moved: 0,
+                    file: None,
+                    saved: Saved::Confirmed,
+                });
+            }
+            let (file, aside) = own.write_aside(&damaged.bytes, now)?;
+            let saved = match own.write(&kept)? {
+                Saved::Confirmed => aside,
+                Saved::Unconfirmed => Saved::Unconfirmed,
+            };
+            Ok(Repaired {
+                moved: damaged.count,
+                file: Some(file),
+                saved,
+            })
         })
     }
 
@@ -634,12 +764,40 @@ impl OwnFile {
     /// never share a temporary file. Returns whether the disk confirmed it.
     fn write(&self, contents: &[u8]) -> Result<Saved, KnownHostsError> {
         match self.folder.write(&self.name, contents, Replace::Existing) {
-            Ok(written) => Ok(match written.folder {
-                Synced::Done => Saved::Confirmed,
-                Synced::NotOffered | Synced::Failed => Saved::Unconfirmed,
-            }),
+            Ok(written) => Ok(saved(written.folder)),
             Err(error) => self.after_error(error, contents),
         }
+    }
+
+    /// Writes lines taken out of the file into a new one beside it, never over another.
+    fn write_aside(
+        &self,
+        lines: &[u8],
+        now: SystemTime,
+    ) -> Result<(PathBuf, Saved), KnownHostsError> {
+        let seconds = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let write = |attempt: u32| -> Result<(PathBuf, Saved), FsError> {
+            let suffix = match attempt {
+                0 => format!(".damaged-{seconds}"),
+                attempt => format!(".damaged-{seconds}-{attempt}"),
+            };
+            let name = self.name.with("", &suffix)?;
+            // With a temporary name of our own file, so that one a crash leaves is found.
+            let temporary = self.name.temporary()?;
+            let written = self
+                .folder
+                .write_through(&temporary, &name, lines, Replace::New)?;
+            Ok((self.folder.path().join(&name), saved(written.folder)))
+        };
+        for attempt in 0..1000 {
+            match write(attempt) {
+                Err(FsError::AlreadyExists) => {}
+                result => return result.map_err(|error| self.not_written(error)),
+            }
+        }
+        Err(self.not_written(FsError::AlreadyExists))
     }
 
     /// An error from replacing the file is not believed: the file says whether it was done. Where that
@@ -694,6 +852,13 @@ impl OwnFile {
             }
         }
         Ok(removed)
+    }
+}
+
+fn saved(folder: Synced) -> Saved {
+    match folder {
+        Synced::Done => Saved::Confirmed,
+        Synced::NotOffered | Synced::Failed => Saved::Unconfirmed,
     }
 }
 
@@ -785,6 +950,16 @@ enum Status {
     New,
     /// `HOST_CHANGED`.
     Changed,
+}
+
+/// The damaged lines of our own file, as one check sees them; of each kind at most
+/// [`MAX_REPORTED_SKIPPED`].
+#[derive(Debug, Default)]
+struct OwnDamage {
+    /// All of them.
+    all: Vec<SkippedLine>,
+    /// Those that may have revoked the key that is offered, for this host.
+    revoking: Vec<SkippedLine>,
 }
 
 impl Snapshot {
@@ -881,7 +1056,8 @@ impl Snapshot {
     /// name is accepted too. Two differences from OpenSSH, on the safe side: a revocation found
     /// under the bare host name also stops the connection, whatever is saved with the port (OpenSSH
     /// looks there only when nothing is, and asks then); and a host that nothing names is not new while
-    /// our own file has lines that cannot be read ([`Verdict::OwnFileDamaged`]).
+    /// our own file has lines that cannot be read ([`Verdict::OwnFileDamaged`]), nor is a key known while
+    /// one of them may have revoked it.
     #[must_use]
     pub fn check_with(
         &self,
@@ -906,10 +1082,12 @@ impl Snapshot {
                     },
                     None,
                     Vec::new(),
+                    &OwnDamage::default(),
                 );
             }
         }
-        let mut skipped = Vec::new();
+        let damage = self.own_damage(target, offered);
+        let mut skipped = damage.all.clone();
         let primary_name = target.lookup_name();
         let primary = self.collect(&primary_name, &mut skipped);
         let portless = target
@@ -933,6 +1111,7 @@ impl Snapshot {
                     },
                     None,
                     skipped,
+                    &damage,
                 );
             }
         }
@@ -956,6 +1135,7 @@ impl Snapshot {
                                     )),
                                     Some(CertificateOutcome::Accepted),
                                     skipped,
+                                    &damage,
                                 );
                             }
                             Err(problem) => {
@@ -985,7 +1165,45 @@ impl Snapshot {
                 _ => Verdict::Unknown,
             },
         };
-        self.finish(verdict, certificate_outcome, skipped)
+        self.finish(verdict, certificate_outcome, skipped, &damage)
+    }
+
+    /// Looks at every line of our own file, whatever host it names.
+    fn own_damage(&self, target: &Target, offered: &HostKey) -> OwnDamage {
+        let names: Vec<String> = std::iter::once(target.lookup_name())
+            .chain(target.portless_name())
+            .collect();
+        let authority = offered.certificate().map(HostCertificate::ca);
+        let mut damage = OwnDamage::default();
+        let ours = self
+            .files
+            .iter()
+            .filter(|file| file.source == Source::AsyaConnect);
+        for file in ours {
+            for (number, line) in raw_lines(&file.contents) {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                let Some(problem) = damage::problem(line) else {
+                    continue;
+                };
+                let skipped = SkippedLine {
+                    entry: EntryRef {
+                        source: file.source,
+                        path: file.path.clone(),
+                        line: number,
+                    },
+                    problem,
+                };
+                if damage.revoking.len() < MAX_REPORTED_SKIPPED
+                    && damage::may_revoke(line, &names, offered.public_key(), authority)
+                {
+                    damage.revoking.push(skipped.clone());
+                }
+                if damage.all.len() < MAX_REPORTED_SKIPPED {
+                    damage.all.push(skipped);
+                }
+            }
+        }
+        damage
     }
 
     fn finish(
@@ -993,6 +1211,7 @@ impl Snapshot {
         verdict: Verdict,
         certificate: Option<CertificateOutcome>,
         skipped: Vec<SkippedLine>,
+        damage: &OwnDamage,
     ) -> Check {
         let ours: Vec<SkippedLine> = skipped
             .iter()
@@ -1000,7 +1219,16 @@ impl Snapshot {
             .cloned()
             .collect();
         let verdict = match verdict {
-            Verdict::Unknown if !ours.is_empty() => Verdict::OwnFileDamaged { lines: ours },
+            Verdict::Known(_) | Verdict::Unknown if !damage.revoking.is_empty() => {
+                Verdict::OwnFileDamaged {
+                    lines: damage.revoking.clone(),
+                    revocation: true,
+                }
+            }
+            Verdict::Unknown if !ours.is_empty() => Verdict::OwnFileDamaged {
+                lines: ours,
+                revocation: false,
+            },
             verdict => verdict,
         };
         Check {
@@ -1107,6 +1335,11 @@ impl Snapshot {
                         comment: entry.comment(),
                         entry: place(number),
                     }),
+                    // No key that is offered, and no authority we accept, is of a type we do not know.
+                    Err(_)
+                        if file.source == Source::AsyaConnect
+                            && entry.marker().is_some()
+                            && damage::has_other_key_type(&entry) => {}
                     Err(problem) => skip(number, problem),
                 }
             }
@@ -1198,6 +1431,11 @@ impl KeyKind {
     }
 }
 
+/// Whether keys of this type, or certificates for them, are read.
+pub(crate) fn is_known_algorithm(name: &str) -> bool {
+    algorithm_kind(name).is_some()
+}
+
 /// The key type a host key algorithm name stands for, and whether it is a certificate
 /// algorithm (`sshkey_type_from_name`).
 fn algorithm_kind(name: &str) -> Option<(KeyKind, bool)> {
@@ -1224,6 +1462,39 @@ fn algorithm_kind(name: &str) -> Option<(KeyKind, bool)> {
         _ => return None,
     };
     Some((kind, is_cert))
+}
+
+/// A file's lines with their numbers and line ends, as [`lines`] counts them.
+fn raw_lines(contents: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    contents
+        .split_inclusive(|&byte| byte == b'\n')
+        .enumerate()
+        .map(|(index, line)| (index + 1, line))
+}
+
+/// The contents of our own file without its damaged lines, and those.
+fn split_damaged(contents: &[u8]) -> (Vec<u8>, DamagedLines) {
+    let mut kept = Vec::with_capacity(contents.len());
+    let mut damaged = DamagedLines::default();
+    for (number, raw) in raw_lines(contents) {
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let Some(problem) = damage::problem(line) else {
+            kept.extend_from_slice(raw);
+            continue;
+        };
+        damaged.count += 1;
+        damaged.bytes.extend_from_slice(line);
+        damaged.bytes.push(b'\n');
+        if damaged.lines.len() < MAX_SHOWN_DAMAGED {
+            let shown = &line[..line.len().min(MAX_SHOWN_LINE)];
+            damaged.lines.push(DamagedLine {
+                line: number,
+                problem,
+                text: String::from_utf8_lossy(shown).into_owned(),
+            });
+        }
+    }
+    (kept, damaged)
 }
 
 /// Takes `name` out of the entry lines (no marker) that name it; returns the contents without it and
@@ -1286,7 +1557,10 @@ fn without_name(hosts: &[u8], name: &str) -> Option<Vec<u8>> {
         excluded.append(&mut others);
         others = excluded;
     }
-    Some(others)
+    // At the start of a line these mean something else: a hash, which another host's name may have,
+    // a comment, a marker. No host is called so.
+    (!others.starts_with(b"|") && !others.starts_with(b"#") && !others.starts_with(b"@"))
+        .then_some(others)
 }
 
 fn append_line(
@@ -1320,6 +1594,8 @@ fn error_reason(error: &KnownHostsError) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use base64ct::{Base64, Encoding};
 
     use super::*;
 
@@ -1606,6 +1882,10 @@ mod tests {
             ("a.example.org,a.example.org", None),
             ("a.example.org,!c.example.org", None),
             ("a.example.org,", None),
+            // What is left would be a hash, a comment or a marker.
+            ("a.example.org,|1|c2FsdA==|aGFzaA==", None),
+            ("a.example.org,#b.example.org", None),
+            ("a.example.org,@revoked", None),
             // A pattern names others too, so the host is excluded from it.
             ("*.example.org", Some("!a.example.org,*.example.org")),
             (
@@ -1635,15 +1915,38 @@ mod tests {
     /// A damaged line of ours may have been the host's key, or said that the offered one is revoked.
     #[test]
     fn a_damaged_line_of_our_own_file_is_never_a_new_host() {
+        let revoked = |name: &str| format!("{name} a.example.org {ED}");
         for line in [
             "garbage".to_owned(),
-            format!("@revoke a.example.org {ED}"),
             format!("|1|bad|bad {ED}"),
+            format!("|1|AAAAAAAAAAAAAAAAAAAAAAAAAAA=|AAAAAAAAAAAA?AAAAAAAAAAAAAA= {ED}"),
+            // A changed byte in the marker makes it the name of a host.
+            revoked("?revoked"),
+            revoked("Arevoked"),
+            revoked("revoked"),
+            // In the key's type, its length, or its text.
+            format!(
+                "a.example.org {}",
+                ED.replacen("ssh-ed25519", "ssh-ed25518", 1)
+            ),
+            format!("a.example.org {}", ED.replacen("AAAAC3", "BAAAC3", 1)),
+            format!("a.example.org {}", ED.replacen("AAAAC3", "AA?AC3", 1)),
+            format!("a.example.org {}", &ED[..ED.len() - 8]),
+            // In the names: not printable, not ASCII, or nothing a name has.
+            format!("a.example\u{7f}org {ED}"),
+            format!("a.ex\u{e4}mple.org {ED}"),
+            format!("x1|c2FsdA==|aGFzaA== {ED}"),
+            format!("Ka.example.org]:2222 {ED}"),
+            format!("[a.example.org:2222 {ED}"),
+            format!("c.example.org,a@example.org {ED}"),
         ] {
             let text = format!("b.example.org {ED}\n{line}\n");
             let files = [(Source::AsyaConnect, text.as_str())];
             match verdict(&files, "a.example.org", 22, ED) {
-                Verdict::OwnFileDamaged { lines } => {
+                Verdict::OwnFileDamaged {
+                    lines,
+                    revocation: false,
+                } => {
                     assert_eq!(lines.len(), 1, "{line}");
                     assert_eq!(lines[0].entry.line, 2);
                 }
@@ -1678,9 +1981,224 @@ mod tests {
             22,
             ED,
         ) {
-            Verdict::OwnFileDamaged { lines } => assert_eq!(lines.len(), 1),
+            Verdict::OwnFileDamaged { lines, .. } => assert_eq!(lines.len(), 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// What `known_hosts` may hold is no damage, and does not stop new hosts.
+    #[test]
+    fn sound_lines_of_our_own_file_are_not_called_damaged() {
+        for line in [
+            format!("[b.example.org]:2222,!*.example.net,192.0.2.?,fe80::1%eth0 {ED} c"),
+            format!("|1|AAAAAAAAAAAAAAAAAAAAAAAAAAA=|AAAAAAAAAAAAAAAAAAAAAAAAAAA= {ED}"),
+            format!("b_1.example.org {ED} caf\u{e9} \u{1}"),
+            format!("@cert-authority *.example.net {EC}\r"),
+            format!("@revoked b.example.org {EC}"),
+            format!("b.example.org {}", future()),
+            format!("@revoked * {}", future()),
+            "# a comment".to_owned(),
+            "  ".to_owned(),
+        ] {
+            let files = [(Source::AsyaConnect, line.as_str())];
+            assert_eq!(
+                verdict(&files, "a.example.org", 22, ED),
+                Verdict::Unknown,
+                "{line}"
+            );
+        }
+        // A key of a later type for this very host is one all the same: another key is not new.
+        let text = format!("a.example.org {}\n", future());
+        let files = [(Source::AsyaConnect, text.as_str())];
+        assert!(matches!(
+            verdict(&files, "a.example.org", 22, ED),
+            Verdict::OwnFileDamaged {
+                revocation: false,
+                ..
+            }
+        ));
+        assert_eq!(split_damaged(text.as_bytes()).1.count, 0);
+    }
+
+    /// A whole key of a type this version does not know.
+    fn future() -> String {
+        let mut blob = Vec::new();
+        for field in [b"ssh-future".as_slice(), &[7; 32]] {
+            blob.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
+            blob.extend_from_slice(field);
+        }
+        format!("ssh-future {}", Base64::encode_string(&blob))
+    }
+
+    /// A damaged line that may have revoked the key stops a host that is known, too.
+    #[test]
+    fn a_damaged_revocation_stops_a_known_key() {
+        let broken = ED.replacen("AAAAC3", "AA?AC3", 1);
+        let known = format!("a.example.org {ED}\n");
+        let known_with_port = format!("[a.example.org]:2222 {ED}\n");
+        let too_long = format!(
+            "@revoked a.example.org {ED} {}",
+            "x".repeat(MAX_LINE_LENGTH)
+        );
+        for (line, stops) in [
+            // The key cannot be read, and the names match or cannot be read either.
+            (format!("@revoked a.example.org {broken}"), true),
+            (format!("@revoked *.example.org {broken}"), true),
+            (format!("@revoked a.ex\u{7f}mple.org {broken}"), true),
+            (format!("@revoked |1|bad|bad {broken}"), true),
+            ("@revoked a.example.org".to_owned(), true),
+            ("@revoked ".to_owned(), true),
+            (too_long, true),
+            // The names cannot be read, and the key is the one that is offered.
+            (format!("@revoked a.ex\u{7f}mple.org {ED}"), true),
+            // The marker cannot be read.
+            (format!("@revoke a.example.org {ED}"), true),
+            (format!("@cert-authoritx b.example.org {ED}"), true),
+            (format!("@revoked @revoked b.example.org {ED}"), true),
+            ("@revoked".to_owned(), true),
+            (format!("  @revoked\ta.example.org {ED}"), true),
+            // It is about another host or another key, or is no revocation.
+            (format!("@revoked b.example.org {broken}"), false),
+            (format!("@revoked a.ex\u{7f}mple.org {EC}"), false),
+            (format!("@cert-authority a.example.org {broken}"), false),
+            (format!("a.example.org {broken}"), false),
+            (format!("?revoked a.example.org {ED}"), false),
+        ] {
+            let line = line + "\n";
+            for (known, port) in [(&known, 22), (&known_with_port, 2222)] {
+                let files = [
+                    (Source::User, known.as_str()),
+                    (Source::AsyaConnect, line.as_str()),
+                ];
+                let shown = &line[..line.len().min(80)];
+                match verdict(&files, "a.example.org", port, ED) {
+                    Verdict::OwnFileDamaged {
+                        lines,
+                        revocation: true,
+                    } => {
+                        assert!(stops, "{shown}");
+                        assert_eq!(lines.len(), 1);
+                    }
+                    Verdict::Known(_) => assert!(!stops, "{shown}"),
+                    other => panic!("{shown}: {other:?}"),
+                }
+                // In somebody else's file it is skipped, as `ssh` does.
+                let files = [
+                    (Source::User, known.as_str()),
+                    (Source::User, line.as_str()),
+                ];
+                assert!(
+                    matches!(
+                        verdict(&files, "a.example.org", port, ED),
+                        Verdict::Known(_)
+                    ),
+                    "{shown}"
+                );
+            }
+        }
+    }
+
+    /// Typing the host's name does not pass over a revocation that cannot be read.
+    #[test]
+    fn a_key_that_may_be_revoked_is_not_saved_by_replacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("known_hosts");
+        for saved in ["", "a.example.org "] {
+            let saved = if saved.is_empty() {
+                String::new()
+            } else {
+                format!("{saved}{EC}\n")
+            };
+            let text = format!("{saved}@revoked a.example.org ssh-ed25519 AA?A\n");
+            fs::write(&own, &text).unwrap();
+            let store = KnownHosts::new(own.clone(), vec![], vec![]);
+            let target = Target::new("a.example.org", 22).unwrap();
+            let key = PublicKey::from_openssh(ED).unwrap();
+            assert!(matches!(
+                store.replace(&target, &key, SystemTime::now()),
+                Err(KnownHostsError::OwnFileDamaged)
+            ));
+            assert_eq!(fs::read_to_string(&own).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn damaged_lines_are_shown_and_moved_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("known_hosts");
+        let store = KnownHosts::new(own.clone(), vec![], vec![]);
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(5);
+        // Nothing there, nothing to do.
+        let none = store.damaged_lines().unwrap();
+        assert_eq!((none.count, none.lines.len()), (0, 0));
+        let done = store.repair(&none, now).unwrap();
+        assert_eq!(
+            (done.moved, done.file, done.saved),
+            (0, None, Saved::Confirmed)
+        );
+
+        let sound = format!("# mine\nb.example.org {ED}\r\n\n@revoked * {EC}\n");
+        let bad = format!("?revoked a.example.org {ED}");
+        let text = format!("# mine\n{bad}\nb.example.org {ED}\r\n\n@revoked * {EC}\ngarb\u{e4}ge");
+        fs::write(&own, &text).unwrap();
+        let shown = store.damaged_lines().unwrap();
+        assert_eq!(shown.count, 2);
+        assert_eq!(
+            shown
+                .lines
+                .iter()
+                .map(|line| (line.line, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, bad.as_str()), (6, "garb\u{e4}ge")]
+        );
+        assert!(!format!("{shown:?}").contains("example.org"));
+        // What was shown is what is moved, and nothing else.
+        assert!(matches!(
+            store.repair(&none, now),
+            Err(KnownHostsError::DamageChangedMeanwhile)
+        ));
+        assert_eq!(fs::read_to_string(&own).unwrap(), text);
+
+        // An earlier copy is not replaced.
+        fs::write(dir.path().join("known_hosts.damaged-5"), "earlier").unwrap();
+        let done = store.repair(&shown, now).unwrap();
+        assert_eq!(done.moved, 2);
+        let wanted = if cfg!(windows) {
+            Saved::Unconfirmed
+        } else {
+            Saved::Confirmed
+        };
+        assert_eq!(done.saved, wanted);
+        let file = done.file.unwrap();
+        assert_eq!(file.file_name().unwrap(), "known_hosts.damaged-5-1");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("{bad}\ngarb\u{e4}ge\n")
+        );
+        assert_eq!(fs::read_to_string(&own).unwrap(), sound);
+        assert_eq!(
+            fs::read(dir.path().join("known_hosts.damaged-5")).unwrap(),
+            b"earlier"
+        );
+
+        // New hosts are asked about as ever.
+        assert_eq!(store.damaged_lines().unwrap().count, 0);
+        let target = Target::new("a.example.org", 22).unwrap();
+        let key = PublicKey::from_openssh(ED).unwrap();
+        store.trust(&target, &key, now).unwrap();
+    }
+
+    /// However much damage there is, what is shown stays small, and all of it is moved.
+    #[test]
+    fn what_is_shown_of_the_damage_is_bounded() {
+        let long = "x".repeat(3 * MAX_SHOWN_LINE);
+        let text = format!("{long}\n").repeat(MAX_SHOWN_DAMAGED + 5);
+        let (kept, damaged) = split_damaged(text.as_bytes());
+        assert!(kept.is_empty());
+        assert_eq!(damaged.count, MAX_SHOWN_DAMAGED + 5);
+        assert_eq!(damaged.lines.len(), MAX_SHOWN_DAMAGED);
+        assert!(damaged.lines.iter().all(|l| l.text.len() == MAX_SHOWN_LINE));
+        assert_eq!(damaged.bytes, text.as_bytes());
     }
 
     #[test]

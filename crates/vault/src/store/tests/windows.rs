@@ -132,7 +132,7 @@ fn a_vault_file_another_program_holds_is_not_lost() {
         ),
         "{failed:?}"
     );
-    assert!(!paths.temp().exists() && !paths.backup_temp().exists());
+    assert_eq!(paths.temporaries(), Vec::<PathBuf>::new());
     drop(holder);
     assert_eq!(fs::read(&paths.main).unwrap(), b"one");
     save(&paths, &plan, &mut none(), &mut None).unwrap();

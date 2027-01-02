@@ -38,6 +38,15 @@ pub(crate) fn matches(host: &str, field: &[u8]) -> Result<bool, BadHash> {
     Ok(expected.as_bytes() == field)
 }
 
+/// Whether the hash in `field` (behind its last `|`) is one of SHA-1, whatever it is of. [`matches`]
+/// only compares it, so a damaged one is like another host's.
+pub(crate) fn has_whole_hash(field: &[u8]) -> bool {
+    let mut hash = [0u8; SHA1_LEN];
+    field.rsplit(|&b| b == b'|').next().is_some_and(|encoded| {
+        Base64::decode(encoded, &mut hash).is_ok_and(|hash| hash.len() == SHA1_LEN)
+    })
+}
+
 /// `host_hash`: the field OpenSSH writes for `host` with `salt`.
 ///
 /// HMAC takes keys of any length, so keying never fails in practice; the error is passed on

@@ -101,6 +101,12 @@ fn backup(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The temporary files of saves in `dir`.
+fn temporaries(dir: &Path) -> Vec<PathBuf> {
+    let paths = Paths::open(&dir.join("vault.asyc"), store::Folder::Existing).unwrap();
+    paths.temporaries()
+}
+
 /// Copies every file of `dir` into a new temporary folder: the folder as a crash would leave it.
 fn snapshot(dir: &Path) -> tempfile::TempDir {
     let copy = tempfile::tempdir().unwrap();
@@ -878,9 +884,7 @@ fn crash_while_replacing(change: WayIn, recovered: bool) {
                 "{why}"
             ),
         }
-        for leftover in ["vault.asyc.tmp", "vault.asyc.bak.tmp"] {
-            assert!(!snapshot.path().join(leftover).exists(), "{why}");
-        }
+        assert!(temporaries(snapshot.path()).is_empty(), "{why}");
     }
     assert!(saw_old && saw_new, "{change:?}, recovered {recovered}");
 }
@@ -1372,9 +1376,7 @@ fn a_failure_at_any_step_keeps_the_vault_usable() {
             }
             assert!(vault.is_dirty(), "{name}, {step:?}: changes kept");
             // No temporary file is left behind.
-            for leftover in ["vault.asyc.tmp", "vault.asyc.bak.tmp"] {
-                assert!(!dir.path().join(leftover).exists(), "{name}, {step:?}");
-            }
+            assert!(temporaries(dir.path()).is_empty(), "{name}, {step:?}");
             // The file on disk is complete: the old version or (failure after the rename) the new.
             // After a recovery, the damaged file may already be moved aside: then the backup
             // (the old version) is what a reopen finds.
@@ -1504,7 +1506,10 @@ fn opening_removes_what_an_interrupted_save_left() {
     vault.add("a", password(b"pa"), "").unwrap();
     vault.save().unwrap();
     drop(vault);
-    let leftovers = ["vault.asyc.tmp", "vault.asyc.bak.tmp"];
+    let leftovers = [
+        ".vault.asyc.0123456789abcdef.tmp",
+        ".vault.asyc.bak.0123456789abcdef.tmp",
+    ];
     for name in leftovers {
         fs::write(dir.path().join(name), b"half written").unwrap();
     }
@@ -1655,9 +1660,11 @@ fn put_back(dir: &Path) -> (PathBuf, Vec<u8>) {
 fn kept(vault: &Vault, wanted: &[u8]) -> (PathBuf, KeptReason) {
     let copies = vault.kept_copies().unwrap();
     assert_eq!(copies.len(), 1, "{copies:?}");
-    assert_eq!(fs::read(&copies[0]).unwrap(), wanted);
+    assert_eq!(fs::read(&copies[0].path).unwrap(), wanted);
+    assert_eq!(copies[0].size, wanted.len() as u64);
     let told = vault.kept_backup().unwrap();
-    assert_eq!(told.path, copies[0]);
+    assert_eq!(told.path, copies[0].path);
+    assert!(told.is_new);
     (told.path.clone(), told.reason)
 }
 
@@ -1694,8 +1701,8 @@ fn a_newer_backup_beside_an_older_vault_file_is_kept_at_open() {
     // It opens as a vault, and only it is removed.
     drop(open(&copy, PASSWORD).unwrap());
     assert_eq!(
-        opened.vault.kept_copies().unwrap(),
-        [copy.clone()],
+        opened.vault.kept_copies().unwrap().len(),
+        1,
         "its lock file is not one"
     );
     assert!(!opened.vault.remove_kept_copy(&path).unwrap());
@@ -1765,7 +1772,10 @@ fn a_backup_that_may_hold_more_is_kept_by_every_save() {
             let told = opened.kept_backup.unwrap();
             assert_eq!(fs::read(&told.path).unwrap(), theirs);
             assert_eq!(told.reason, reason);
-            assert_eq!(opened.vault.kept_copies().unwrap().len(), 2);
+            // The same bytes are kept once; the backup waits to be overwritten.
+            assert!(!told.is_new);
+            assert_eq!(opened.vault.kept_copies().unwrap().len(), 1);
+            assert_eq!(fs::read(backup(&path)).unwrap(), theirs);
         }
     }
 }
@@ -1820,6 +1830,7 @@ fn a_wrong_password_says_that_the_backup_is_newer_and_opens_nothing() {
                 error,
                 vault_generation: 2,
                 backup_generation: 4,
+                kept: None,
             } => assert!(is_expected(&error), "{error:?}"),
             other => panic!("{other:?}"),
         }
@@ -1879,8 +1890,9 @@ fn a_save_with_an_unknown_outcome_goes_on_from_either_version() {
             );
             assert!(vault.is_dirty());
             assert!(vault.keyring_update().is_none(), "{why}: not known yet");
-            let temp = dir.path().join("vault.asyc.tmp");
-            let new = fs::read(&temp).expect("the new version was not thrown away");
+            let temp = temporaries(dir.path());
+            assert_eq!(temp.len(), 1, "the new version was not thrown away");
+            let new = fs::read(&temp[0]).unwrap();
             fs::write(&path, if landed { &new } else { &old }).unwrap();
 
             // The version that landed has a slot whose key must be told of, also when the next save
@@ -1947,30 +1959,214 @@ fn after_an_unknown_outcome_another_version_is_still_noticed() {
     assert_eq!(fs::read(&path).unwrap(), b"theirs");
 }
 
-/// A sound vault opens whatever is in the place of its temporary files.
+/// Two saves in a row whose outcome nobody saw, and then any of the three versions is there: the next
+/// save goes on from it, and the keyring key of the version that landed is not lost.
 #[test]
-fn leftovers_that_cannot_be_removed_do_not_keep_the_vault_closed() {
-    for recovered in [false, true] {
+fn after_two_unknown_outcomes_any_of_the_versions_is_taken() {
+    for landed in [0, 1, 2] {
         let dir = tempfile::tempdir().unwrap();
-        let (path, vault) = prepared(dir.path(), recovered);
+        let (path, mut vault) = prepared(dir.path(), false);
+        let mut versions = vec![fs::read(&path).unwrap()];
+        let old = versions[0].clone();
+        let mut lose = |vault: &mut Vault| {
+            let mut new = Vec::new();
+            let error = vault
+                .save_with(&mut |step| {
+                    if step == IoStep::RenameVault {
+                        let temp = temporaries(dir.path());
+                        assert_eq!(temp.len(), 1, "an earlier one cannot land any more");
+                        new = fs::read(&temp[0]).unwrap();
+                        fs::remove_file(&path).unwrap();
+                        return Err(io::Error::other("no answer"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(matches!(error, VaultError::SaveUnknown { .. }), "{error:?}");
+            fs::write(&path, &old).unwrap();
+            versions.push(new);
+        };
+        vault.add_keyring_slot().unwrap();
+        vault.add("b", password(b"pb"), "").unwrap();
+        lose(&mut vault);
+        vault.replace_keyring_slot(&pw(PASSWORD)).unwrap();
+        vault.add("c", password(b"pc"), "").unwrap();
+        lose(&mut vault);
+        let generation = |bytes: &[u8]| {
+            crate::format::parse(bytes, Policy::TestVectors)
+                .unwrap()
+                .header
+                .generation
+        };
+        let numbers: Vec<u64> = versions.iter().map(|bytes| generation(bytes)).collect();
+        assert!(numbers[0] < numbers[1] && numbers[1] < numbers[2]);
+
+        fs::write(&path, &versions[landed]).unwrap();
+        let _ = vault
+            .save_with(&mut |_| Err(io::Error::other("full")))
+            .unwrap_err();
+        if landed == 0 {
+            assert!(vault.keyring_update().is_none());
+        } else {
+            let key = stored_keyring_key(&mut vault);
+            assert!(
+                unlock_bytes(
+                    &versions[landed],
+                    &Unlock::Keyring(&key),
+                    Policy::TestVectors
+                )
+                .is_ok(),
+                "{landed}"
+            );
+        }
+        vault.save().unwrap();
+        assert!(generation(&fs::read(&path).unwrap()) > numbers[2]);
+        assert!(temporaries(dir.path()).is_empty());
+        let key = (landed != 2).then(|| stored_keyring_key(&mut vault));
+        assert!(vault.keyring_update().is_none());
         drop(vault);
-        let temp = dir.path().join("vault.asyc.tmp");
-        fs::create_dir(&temp).unwrap();
-        let opened = open(&path, PASSWORD).unwrap();
-        assert_eq!(opened.recovery.is_some(), recovered);
-        assert!(
-            matches!(
-                opened.cleanup_error,
-                Some(VaultError::NotAFile(IoStep::RemoveStale))
-            ),
-            "{:?}",
-            opened.cleanup_error
+        let opened = match &key {
+            Some(key) => open_key(&path, key).unwrap(),
+            None => open(&path, PASSWORD).unwrap(),
+        };
+        assert_eq!(
+            passwords(&opened.vault),
+            model(&[("a", "pa"), ("b", "pb"), ("c", "pc")]),
+            "{landed}"
         );
-        assert_eq!(passwords(&opened.vault), model(&[("a", "pa")]));
-        drop(opened);
-        fs::remove_dir(&temp).unwrap();
-        assert!(open(&path, PASSWORD).unwrap().cleanup_error.is_none());
+        assert!(opened.kept_backup.is_none(), "{landed}");
     }
+}
+
+/// The program ends before it knows whether the save with the new keyring key landed: that key is gone,
+/// and the password opens whichever version is there.
+#[test]
+fn after_an_unknown_outcome_and_the_end_of_the_program_the_password_opens_the_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = prepared(dir.path(), false);
+    vault.add_keyring_slot().unwrap();
+    let mut new = Vec::new();
+    let _ = vault
+        .save_with(&mut |step| {
+            if step == IoStep::RenameVault {
+                new = fs::read(&temporaries(dir.path())[0]).unwrap();
+                fs::remove_file(&path).unwrap();
+                return Err(io::Error::other("no answer"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    drop(vault);
+    fs::write(&path, &new).unwrap();
+    let mut vault = reopen(&path);
+    assert!(vault.has_keyring_slot() && vault.keyring_update().is_none());
+    assert!(temporaries(dir.path()).is_empty());
+    // The way back to automatic unlock.
+    vault.replace_keyring_slot(&pw(PASSWORD)).unwrap();
+    vault.save().unwrap();
+    let key = stored_keyring_key(&mut vault);
+    drop(vault);
+    drop(open_key(&path, &key).unwrap());
+}
+
+/// After one opening with the old password the newest version is a kept copy, and the new password is
+/// still not just wrong.
+#[test]
+fn a_wrong_password_looks_at_the_kept_copies_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut vault) = create(dir.path());
+    let old = fs::read(&path).unwrap();
+    vault
+        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .unwrap();
+    vault.save().unwrap();
+    vault.add("a", password(b"pa"), "").unwrap();
+    vault.save().unwrap();
+    vault.add("b", password(b"pb"), "").unwrap();
+    vault.save().unwrap();
+    drop(vault);
+    let newer = fs::read(backup(&path)).unwrap();
+    fs::write(&path, &old).unwrap();
+    let (copy, _) = kept(&open(&path, PASSWORD).unwrap().vault, &newer);
+    assert!(!backup(&path).exists());
+
+    match open(&path, "new one").unwrap_err() {
+        VaultError::OlderThanBackup {
+            error,
+            vault_generation: 1,
+            backup_generation: 3,
+            kept: Some(found),
+        } => {
+            assert!(matches!(*error, VaultError::WrongPassword));
+            assert_eq!(found.path, copy);
+            assert_eq!(found.size, newer.len() as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The way out that the message names.
+    let opened = open(&copy, "new one").unwrap();
+    assert_eq!(passwords(&opened.vault), model(&[("a", "pa")]));
+    drop(opened);
+    // The latest of all is named: here the backup beside the vault file.
+    let mut latest = newer.clone();
+    set_generation(&mut latest, 9);
+    reseal(&mut latest);
+    fs::write(backup(&path), &latest).unwrap();
+    assert!(matches!(
+        open(&path, "new one"),
+        Err(VaultError::OlderThanBackup {
+            backup_generation: 9,
+            kept: None,
+            ..
+        })
+    ));
+}
+
+/// The program that keeps folders in step brings the same backup back after every save.
+#[test]
+fn the_same_backup_is_kept_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, newer) = put_back(dir.path());
+    let mut vault = open(&path, PASSWORD).unwrap().vault;
+    assert!(vault.kept_backup().unwrap().is_new);
+    let (copy, _) = kept(&vault, &newer);
+    for n in 0..3 {
+        fs::write(backup(&path), &newer).unwrap();
+        if n == 0 {
+            vault.set_notes("a", "n").unwrap();
+            vault.save().unwrap();
+            assert_ne!(fs::read(backup(&path)).unwrap(), newer);
+        } else {
+            drop(vault);
+            vault = open(&path, PASSWORD).unwrap().vault;
+        }
+        let told = vault.kept_backup().unwrap();
+        assert!(!told.is_new, "{n}");
+        assert_eq!(told.path, copy);
+        let copies = vault.kept_copies().unwrap();
+        assert_eq!(copies.len(), 1, "{n}");
+        assert_eq!(copies[0].size, newer.len() as u64);
+    }
+}
+
+/// The copies moved aside open with the old password after a change, and the caller is told of them.
+#[test]
+fn a_password_change_names_the_copies_that_keep_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = put_back(dir.path());
+    let mut vault = open(&path, PASSWORD).unwrap().vault;
+    let copies = vault
+        .change_password(&pw(PASSWORD), &pw("new one"), PARAMS)
+        .unwrap();
+    assert_eq!(copies, vault.kept_copies().unwrap());
+    assert_eq!(copies.len(), 1);
+    vault.save().unwrap();
+    drop(open(&copies[0].path, PASSWORD).unwrap());
+    assert!(vault.remove_kept_copy(&copies[0].path).unwrap());
+    let none = vault
+        .change_password(&pw("new one"), &pw(PASSWORD), PARAMS)
+        .unwrap();
+    assert!(none.is_empty());
 }
 
 #[test]
@@ -1989,7 +2185,7 @@ fn a_crash_while_creating_leaves_no_vault() {
     });
     assert!(result.is_err());
     assert!(!path.exists());
-    assert!(!dir.path().join("vault.asyc.tmp").exists());
+    assert!(temporaries(dir.path()).is_empty());
     assert!(matches!(open(&path, PASSWORD), Err(VaultError::NotFound)));
 }
 
