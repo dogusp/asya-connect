@@ -21,7 +21,8 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, VOLUME_NAME_DOS, 
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
     JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -46,10 +47,10 @@ use windows_sys::Win32::System::WindowsProgramming::{
 
 use crate::container::Container;
 use crate::layers::{
-    CONTAINER, DEFAULT_ACL, HANDLE_LIST, JOB, LPAC, Layers, NO_CHILDREN, PROCESS_ACL,
+    CONTAINER, DEFAULT_ACL, HANDLE_LIST, JOB, JOB_MEMORY, LPAC, Layers, NO_CHILDREN, PROCESS_ACL,
     SMALL_ENVIRONMENT, START_RESTRICTED, START_TOKEN, Shown, THREAD_ACL, TOKEN, UI_LIMITS,
 };
-use crate::lock::Line;
+use crate::lock::{Line, job_limits};
 use crate::pipe::{Direction, Pipe, pair};
 use crate::token;
 use crate::win::{
@@ -70,8 +71,25 @@ pub const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
     | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
+/// How many bytes a session may have committed, and a helper (`crates/sandbox/src/memory.rs`).
+pub const SESSION_MEMORY: usize = 4096 << 20;
+pub const HELPER_MEMORY: usize = 1024 << 20;
+
+/// The attack on that limit, and two questions about memory that it may not reach.
+pub const MEMORY: &str = "take more memory than a session may";
+pub const SECTIONS: &str = "take more in sections of its own";
+pub const MAPPED_SECTIONS: &str = "take more in sections of its own, and map them";
+
 /// A job without a name.
 pub fn job(limits: u32, ui_limits: u32) -> Result<OwnedHandle> {
+    job_with(limits, None, ui_limits)
+}
+
+/// The same, and its process may have so many bytes committed.
+fn job_with(mut limits: u32, memory: Option<usize>, ui_limits: u32) -> Result<OwnedHandle> {
+    if memory.is_some() {
+        limits |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    }
     // SAFETY: no attributes, so the handle cannot be inherited, and no name.
     let job = own(
         unsafe { CreateJobObjectW(null(), null()) },
@@ -84,6 +102,7 @@ pub fn job(limits: u32, ui_limits: u32) -> Result<OwnedHandle> {
         if limits & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0 {
             wanted.BasicLimitInformation.ActiveProcessLimit = 1;
         }
+        wanted.ProcessMemoryLimit = memory.unwrap_or(0);
         // SAFETY: the structure that belongs to this class, with its size.
         let ok = unsafe {
             SetInformationJobObject(
@@ -161,6 +180,8 @@ pub struct Program {
     /// Limits for windows also when the main process is in a job itself. Not in the design: it leaves
     /// them out there, as jobs are inside one another only if neither has such limits.
     pub always_ui_limits: bool,
+    /// What a worker may have committed, if the lock has that limit: a session's unless it is changed.
+    pub memory: usize,
 }
 
 /// What `start_and` does before the worker's first instruction.
@@ -173,6 +194,8 @@ pub struct Worker {
     pub tid: u32,
     pub channel: Pipe,
     job: Option<OwnedHandle>,
+    /// The limit its job was given.
+    memory: Option<usize>,
 }
 
 impl Program {
@@ -208,6 +231,7 @@ impl Program {
             start_token: None,
             breakaway: false,
             always_ui_limits: false,
+            memory: SESSION_MEMORY,
         };
         between()?;
         if layers.has(TOKEN) {
@@ -482,9 +506,11 @@ impl Program {
         let has = |name| layers.has(name);
         let (ours, theirs) = pair(Direction::Both, &self.user, true)?;
         let channel = Pipe::new(ours)?;
+        let memory = has(JOB_MEMORY).then_some(self.memory);
         let job = if has(JOB) {
-            Some(job(
+            Some(job_with(
                 JOB_LIMITS,
+                memory,
                 if has(UI_LIMITS) { ALL_UI_LIMITS } else { 0 },
             )?)
         } else {
@@ -519,6 +545,7 @@ impl Program {
             tid: started.tid,
             channel,
             job,
+            memory,
         };
         drop(theirs);
         self.runs_our_file(&worker.process)?;
@@ -685,6 +712,10 @@ impl Worker {
             say(
                 "in our job",
                 check(ok, "IsProcessInJob").map(|()| (inside != 0, String::new())),
+            );
+            say(
+                "our job's limits",
+                job_limits(raw(job), self.memory.as_slice()),
             );
         }
         for (name, result) in policies(raw(&self.process), layers) {

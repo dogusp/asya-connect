@@ -1,0 +1,46 @@
+[package]
+name = "windows-folder"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "W7: what can a locked worker do with a file it was handed, and does the main process notice (docs/PORT.md, section 3.3)?"
+
+# On its own, outside the product's workspace.
+[workspace]
+
+[[bin]]
+name = "windows-folder"
+path = "src/main.rs"
+
+[[bin]]
+name = "windows-folder-worker"
+path = "src/worker.rs"
+
+[dependencies]
+# The lock and the channel are W1's.
+windows-lock = { path = "../windows-lock" }
+
+# What `crates/broker/src/raw/windows_files.rs` needs, which is compiled in as it is, and our own.
+[dependencies.windows-sys]
+version = "=0.61.2"
+features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+]
+
+[profile.release]
+debug = false
+lto = true
+codegen-units = 1

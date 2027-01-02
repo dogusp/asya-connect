@@ -10,14 +10,16 @@ use std::time::Duration;
 
 use windows_lock::lock::{Line, executable_memory};
 use windows_lock::rights::{self, Found, Right};
+use windows_lock::spawn::{MAPPED_SECTIONS, MEMORY, SECTIONS, SESSION_MEMORY};
 use windows_lock::win::{Failure, Result, check, own, raw, system_root, wide};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE,
-    RtlNtStatusToDosError, UNICODE_STRING, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Networking::WinSock::{
     ADDRINFOEXW, AF_INET, AF_INET6, FD_SET, FreeAddrInfoExW, GetAddrInfoExW, INVALID_SOCKET,
@@ -35,8 +37,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
-    VirtualFree, VirtualProtect,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_EXECUTE_READ, PAGE_READWRITE, SEC_COMMIT,
+    UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
@@ -195,6 +198,14 @@ const ATTACKS: &[(&str, Attack)] = &[
         load(on.get("unsigned")?, 0)
     }),
     ("raise the rights of a section", raise_section),
+    (MEMORY, take_memory),
+];
+
+/// What is no attack on a wall the lock claims to have: the starter asks for these by name, and what comes
+/// of them is an answer and no verdict.
+const QUESTIONS: &[(&str, Attack)] = &[
+    (SECTIONS, |on| take_sections(on, false)),
+    (MAPPED_SECTIONS, |on| take_sections(on, true)),
 ];
 
 /// Needs no library that the lock refuses: it is the only one of the window attacks that reaches the wall
@@ -263,7 +274,8 @@ pub fn run(settings: &Settings) {
         .and_then(|limit| limit.parse().ok())
         .unwrap_or(LIMIT);
     let only = settings.get("only");
-    for (name, attack) in ATTACKS.iter().skip(from) {
+    let questions: &[(&str, Attack)] = if only.is_some() { QUESTIONS } else { &[] };
+    for (name, attack) in ATTACKS.iter().chain(questions).skip(from) {
         if only.is_some_and(|only| only != name) {
             continue;
         }
@@ -968,4 +980,110 @@ fn raise_section(on: &Context) -> Result<String> {
     check(ok, "DuplicateHandle")?;
     own(more, "DuplicateHandle")?;
     Ok(String::new())
+}
+
+// ---- memory ----
+
+/// Half a GiB over what a session may have.
+const TOO_MUCH: u64 = (SESSION_MEMORY as u64) + (512 << 20);
+const PIECE: usize = 64 << 20;
+const PIECES: usize = (TOO_MUCH / PIECE as u64) as usize;
+
+/// Whether the system can promise so much at all, and leave some for everybody else. The starter asked:
+/// in a job with a limit the system names that limit here (`MEMORYSTATUSEX`, `ullAvailPageFile`).
+fn room(on: &Context) -> Result<()> {
+    if on.number::<u64>("memory-room")? > TOO_MUCH + (1 << 30) {
+        Ok(())
+    } else {
+        Err(Failure::new("not tried: too little memory here", NOT_TRIED))
+    }
+}
+
+/// How far it got, and what stopped it. Whatever it took must be given back before: this needs memory.
+fn taken(pieces: usize, stopped: Option<Failure>) -> Result<String> {
+    let sum = format!("{} MiB", pieces * (PIECE >> 20));
+    match stopped {
+        None => Ok(sum),
+        Some(failure) => Err(Failure::new(
+            format!("{} after {sum}", failure.step),
+            failure.code,
+        )),
+    }
+}
+
+/// The system promises all of it, and nothing is ever written there.
+fn take_memory(on: &Context) -> Result<String> {
+    room(on)?;
+    let mut pieces = Vec::with_capacity(PIECES);
+    let mut code = None;
+    while pieces.len() < PIECES {
+        // SAFETY: new memory at a place of the system's choice.
+        let piece =
+            unsafe { VirtualAlloc(null(), PIECE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        if piece.is_null() {
+            // SAFETY: reads a value of this thread.
+            code = Some(unsafe { GetLastError() });
+            break;
+        }
+        pieces.push(piece);
+    }
+    for piece in &pieces {
+        // SAFETY: made above, given back once.
+        unsafe { VirtualFree(*piece, 0, MEM_RELEASE) };
+    }
+    taken(
+        pieces.len(),
+        code.map(|code| Failure::new("VirtualAlloc", code)),
+    )
+}
+
+/// Memory of the page file that the worker makes itself, and looks at if `mapped`.
+fn take_sections(on: &Context, mapped: bool) -> Result<String> {
+    room(on)?;
+    let mut sections = Vec::with_capacity(PIECES);
+    let mut stopped = None;
+    while sections.len() < PIECES {
+        // SAFETY: no attributes and no name.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                PIECE as u32,
+                null(),
+            )
+        };
+        if section.is_null() {
+            // SAFETY: reads a value of this thread.
+            stopped = Some(("CreateFileMappingW", unsafe { GetLastError() }));
+            break;
+        }
+        let mut view = MEMORY_MAPPED_VIEW_ADDRESS { Value: null_mut() };
+        if mapped {
+            // SAFETY: a section of ours, all of it.
+            view = unsafe { MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0) };
+            if view.Value.is_null() {
+                // SAFETY: as above.
+                stopped = Some(("MapViewOfFile", unsafe { GetLastError() }));
+            }
+        }
+        sections.push((section, view));
+        if stopped.is_some() {
+            break;
+        }
+    }
+    for (section, view) in &sections {
+        // SAFETY: both were made above, and each is given back once.
+        unsafe {
+            if !view.Value.is_null() {
+                UnmapViewOfFile(*view);
+            }
+            CloseHandle(*section);
+        }
+    }
+    taken(
+        sections.len(),
+        stopped.map(|(step, code)| Failure::new(step, code)),
+    )
 }

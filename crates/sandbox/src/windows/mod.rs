@@ -8,7 +8,7 @@
 //! **Nothing of this has been measured yet.** What rests on measurement W1
 //! (`research/p1/windows-lock`) is behind a function of its own, named `w1_...`.
 //!
-//! - In the main process: `program` (who may change the worker's program), `made` (the container
+//! - In the main process: `program` (who may change the programs that are started), `made` (the container
 //!   and the two tokens, made once), `spawn` (starting, watching and ending a worker) and
 //!   `inspect` (the system's word on its lock).
 //! - In the worker: `hygiene`, then `lock`, which uses `tries`.
@@ -34,5 +34,5 @@ pub use error::Error;
 pub(crate) use folder::{open_folder, received_folder};
 pub(crate) use hygiene::hygiene;
 pub(crate) use lock::{lock, support};
-pub use program::WorkerProgram;
+pub use program::{UnconfinedProgram, WorkerProgram};
 pub(crate) use spawn::{Worker, start};

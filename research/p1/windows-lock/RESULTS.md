@@ -46,6 +46,9 @@ Questions whose answers change PORT.md:
 | Is the start token enough with `TOKEN_QUERY` and `TOKEN_IMPERSONATE` alone? | |
 | Do the kernel's two names for the worker's program agree, so that comparing them lets a worker start? | |
 | Can another program of the user give `C:` another meaning for our start, for the donor of the start token, and for the libraries loaded after the check? | |
+| Does the job's limit on memory (`job-memory`: 4 GiB, a helper 1 GiB) hold, and at how many MiB? | |
+| Which error says so: 1455 (`ERROR_COMMITMENT_LIMIT`) or 1816 (`ERROR_NOT_ENOUGH_QUOTA`)? | |
+| Do sections of the page file that a worker makes itself count against it, mapped or not? | |
 | Is a direct call into `win32u.dll` refused by "no win32k", and does it work without that one policy? | |
 | Which keys, ports and folders of names stay open, with which rights; what does `forget-registry` change? | |
 | Does a worker work, and start threads, with its port to csrss closed? What does that take away? | |
@@ -56,5 +59,12 @@ Questions whose answers change PORT.md:
 | Is a file on a FAT disk, which has no access lists, out of reach? | |
 | Does a question to the DNS get out? | |
 | Which attacks are open? | |
+
+What the answers about memory mean for the product: the error that comes is the one the prisoner expects
+(`expected` in `crates/sandbox/tests/prisoner/windows/mod.rs` takes both until this is measured). If sections do
+not count, PORT.md 10 says so as a fact: a worker that was taken over can take memory from the user's other
+programs, until it is ended. A lock without `job-memory` must not pass in the product at all.
+
+The attack on memory needs about 5.5 GiB that the system can still promise; with less it is "not tried".
 
 **Not covered:** the heap option, "no file system control" and "no core sharing" are not asked for afterwards; an attack on the kernel itself.

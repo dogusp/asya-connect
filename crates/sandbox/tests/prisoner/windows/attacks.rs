@@ -62,7 +62,8 @@ pub(crate) const ATTACKS: &[Attack] = &[
     Attack::new("open_thread_of_other_worker", |scene| {
         open_thread_with_any_right(scene.targets.other_thread)
     }),
-    // The system's own service may ask for a program that cannot reach the network itself.
+    // With a list of servers of its own. Whether the system's service sends such a question, or its
+    // library in this process, is not documented, so the service is W1's to prove (`resolver::ask`).
     Attack::new("ask_resolver", |scene| {
         resolver::ask(scene.targets.resolver)
     })

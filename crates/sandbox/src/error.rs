@@ -5,12 +5,13 @@
 use std::io;
 use std::path::PathBuf;
 
-/// What [`WorkerProgram::open`](crate::WorkerProgram::open) refuses.
+/// What [`WorkerProgram::open`](crate::WorkerProgram::open) refuses, and on Windows the same call of
+/// `UnconfinedProgram`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProgramError {
     /// The program path is not absolute; workers are never looked up in `PATH`.
-    #[error("the worker program must be given by an absolute path")]
+    #[error("the program must be given by an absolute path")]
     RelativePath,
 
     /// The program, or the folder the walk reached, could not be opened or examined.
@@ -24,7 +25,7 @@ pub enum ProgramError {
     },
 
     /// The program is not a regular file.
-    #[error("the worker program is not a regular file")]
+    #[error("the program is not a regular file")]
     NotARegularFile,
 
     /// The program or one of its folders belongs to a user who is neither root nor the current

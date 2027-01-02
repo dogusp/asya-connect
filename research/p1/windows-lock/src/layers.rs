@@ -17,6 +17,7 @@ pub const TOKEN: &str = "token";
 pub const START_TOKEN: &str = "start-token";
 pub const START_RESTRICTED: &str = "start-restricted";
 pub const JOB: &str = "job";
+pub const JOB_MEMORY: &str = "job-memory";
 pub const UI_LIMITS: &str = "ui-limits";
 pub const NO_CHILDREN: &str = "no-children";
 pub const HANDLE_LIST: &str = "handle-list";
@@ -52,6 +53,10 @@ pub const PARTS: &[(&str, &str)] = &[
     (
         JOB,
         "job: ends with the main process, one process, dies on an unhandled exception",
+    ),
+    (
+        JOB_MEMORY,
+        "the job's limit on what its process may have committed: 4 GiB, a helper 1 GiB (needs job)",
     ),
     (
         UI_LIMITS,
@@ -223,6 +228,7 @@ const NEEDS: &[(&str, &str)] = &[
     (LPAC, CONTAINER),
     (START_TOKEN, TOKEN),
     (START_RESTRICTED, START_TOKEN),
+    (JOB_MEMORY, JOB),
     (UI_LIMITS, JOB),
     (DEFAULT_ACL, TOKEN),
     (FORGET_REGISTRY, START_TOKEN),

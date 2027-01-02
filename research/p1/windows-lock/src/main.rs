@@ -40,11 +40,13 @@ use windows_lock::container::Container;
 use windows_lock::csrss;
 use windows_lock::handles::Handle;
 use windows_lock::layers::{
-    CLOSE_CSRSS, CONTAINER, DEFAULT_ACL, EXTRAS, FORGET_REGISTRY, JOB, LPAC, Layers, MITIGATIONS,
-    NO_EXTENSION_POINTS, NO_WIN32K, PARTS,
+    CLOSE_CSRSS, CONTAINER, DEFAULT_ACL, EXTRAS, FORGET_REGISTRY, JOB, JOB_MEMORY, LPAC, Layers,
+    MITIGATIONS, NO_EXTENSION_POINTS, NO_WIN32K, PARTS,
 };
 use windows_lock::lock::Line;
-use windows_lock::spawn::{Program, job};
+use windows_lock::spawn::{
+    HELPER_MEMORY, MAPPED_SECTIONS, MEMORY, Program, SECTIONS, SESSION_MEMORY, job,
+};
 use windows_lock::win::{Failure, Result, Sid, check, describe, own, raw};
 use windows_lock::{token, win};
 use windows_sys::Win32::Security::{
@@ -634,6 +636,30 @@ fn questions_of_the_parts(bench: &Bench, layers: &Layers) -> bool {
                 |answer| said(&answer)
             )
         );
+    }
+
+    println!("\n== how much memory a worker gets, and what refuses more");
+    println!("  (a session may have 4096 MiB, a helper 1024; each tries 4608)");
+    for (name, memory, lock) in [
+        ("without a lock", SESSION_MEMORY, Layers::none()),
+        (
+            "without job-memory",
+            SESSION_MEMORY,
+            layers.less(JOB_MEMORY),
+        ),
+        ("a session with this lock", SESSION_MEMORY, layers.clone()),
+        ("a helper with this lock", HELPER_MEMORY, layers.clone()),
+    ] {
+        for what in [MEMORY, SECTIONS, MAPPED_SECTIONS] {
+            let answer = bench.attack_within(memory, &lock, "memory", what);
+            println!(
+                "  {name}: {what}: {}",
+                answer.map_or_else(
+                    |error| format!("not tried: {error}"),
+                    |answer| said(&answer)
+                )
+            );
+        }
     }
 
     println!("\n== what stays open after the registry and libraries were used before the lock");

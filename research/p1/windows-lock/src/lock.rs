@@ -6,7 +6,7 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DYNAMIC_CODE_BLOCKED, ERROR_NO_TOKEN,
+    ERROR_ACCESS_DENIED, ERROR_DYNAMIC_CODE_BLOCKED, ERROR_NO_TOKEN, HANDLE,
 };
 use windows_sys::Win32::Security::{
     IsTokenRestricted, RevertToSelf, TOKEN_QUERY, TokenCapabilities, TokenImpersonationLevel,
@@ -17,8 +17,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
 use windows_sys::Win32::System::JobObjects::{
-    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
@@ -32,10 +33,13 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::csrss;
 use crate::layers::{
-    CLOSE_CSRSS, CONTAINER, FORGET_REGISTRY, JOB, LPAC, Layers, START_TOKEN, TOKEN, UI_LIMITS,
+    CLOSE_CSRSS, CONTAINER, FORGET_REGISTRY, JOB, JOB_MEMORY, LPAC, Layers, START_TOKEN, TOKEN,
+    UI_LIMITS,
 };
 use crate::pipe::Pipe;
-use crate::spawn::{ALL_UI_LIMITS, JOB_LIMITS, policies, restricted_to};
+use crate::spawn::{
+    ALL_UI_LIMITS, HELPER_MEMORY, JOB_LIMITS, SESSION_MEMORY, policies, restricted_to,
+};
 use crate::token::{self, PROCESS_TOKEN};
 use crate::win::{Failure, Result, check, own, system_root};
 
@@ -294,7 +298,13 @@ fn facts(layers: &Layers, say: &mut dyn FnMut(Line)) {
         ));
     }
     if layers.has(JOB) {
-        say(Line::of("the job's limits", job_limits()));
+        // Here it is not known which of the two this worker is; the starter knows.
+        let memory: &[usize] = if layers.has(JOB_MEMORY) {
+            &[SESSION_MEMORY, HELPER_MEMORY]
+        } else {
+            &[]
+        };
+        say(Line::of("the job's limits", job_limits(null_mut(), memory)));
     }
     if layers.has(UI_LIMITS) {
         say(Line::of("the job's limits for windows", job_ui_limits()));
@@ -305,13 +315,16 @@ fn facts(layers: &Layers, say: &mut dyn FnMut(Line)) {
     }
 }
 
-fn job_limits() -> Result<(bool, String)> {
+/// The limits of a job, or with a null handle of the one this process is in, and whether they are those of
+/// a worker. Its memory must be one of `memory`, or have no limit if that is empty.
+pub fn job_limits(job: HANDLE, memory: &[usize]) -> Result<(bool, String)> {
     // SAFETY: all zero is a valid structure.
     let mut found: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the job this process is in; the structure that belongs to the class, with its size.
+    // SAFETY: a job of ours or the one this process is in; the structure that belongs to the class, with
+    // its size.
     let ok = unsafe {
         QueryInformationJobObject(
-            null_mut(),
+            job,
             JobObjectExtendedLimitInformation,
             (&raw mut found).cast(),
             size_of_val(&found) as u32,
@@ -320,12 +333,21 @@ fn job_limits() -> Result<(bool, String)> {
     };
     check(ok, "QueryInformationJobObject(extended limits)")?;
     let basic = &found.BasicLimitInformation;
-    let good = basic.LimitFlags == JOB_LIMITS && basic.ActiveProcessLimit == 1;
+    let limited = basic.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0;
+    let good = basic.LimitFlags & !JOB_OBJECT_LIMIT_PROCESS_MEMORY == JOB_LIMITS
+        && basic.ActiveProcessLimit == 1
+        && if memory.is_empty() {
+            !limited
+        } else {
+            limited && memory.contains(&found.ProcessMemoryLimit)
+        };
     Ok((
         good,
         format!(
-            "flags {:#x}, {} process",
-            basic.LimitFlags, basic.ActiveProcessLimit
+            "flags {:#x}, {} process, {} MiB for it",
+            basic.LimitFlags,
+            basic.ActiveProcessLimit,
+            found.ProcessMemoryLimit >> 20
         ),
     ))
 }

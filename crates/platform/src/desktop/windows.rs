@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use asya_connect_ipc::{Channel, PeerProcess};
-use asya_connect_sandbox::WorkerProgram;
+use asya_connect_sandbox::UnconfinedProgram;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{MissedTickBehavior, interval};
 use windows::Data::Xml::Dom::{XmlDocument, XmlElement};
@@ -67,19 +67,20 @@ const MAX_TOASTS: usize = 64;
 
 /// What the services need: on Windows, the program that shows the dialogs.
 #[derive(Debug, Clone)]
-pub struct DesktopParts(WorkerProgram);
+pub struct DesktopParts(UnconfinedProgram);
 
 impl DesktopParts {
     /// `program` is `asya-connect-dialogs.exe` beside the running program, opened and checked as the
-    /// worker's is, so that nobody can change it or put another in its place.
-    pub fn dialogs(program: WorkerProgram) -> Self {
+    /// worker's is, so that nobody can change it or put another in its place. It is not confined, which
+    /// its type says: a worker's program is not taken here.
+    pub fn dialogs(program: UnconfinedProgram) -> Self {
         Self(program)
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Desktop {
-    program: WorkerProgram,
+    program: UnconfinedProgram,
     dialogs: Arc<Semaphore>,
     windows: Windows,
     toasts: Arc<Toasts>,
@@ -274,7 +275,7 @@ impl Silence {
     }
 }
 
-fn start(program: &WorkerProgram) -> Result<(Channel, Helper), DesktopError> {
+fn start(program: &UnconfinedProgram) -> Result<(Channel, Helper), DesktopError> {
     let failed = |error: io::Error| {
         let code = error.raw_os_error().unwrap_or_default();
         DesktopError::with_code(DesktopFailure::NotStarted, i64::from(code))
@@ -284,8 +285,9 @@ fn start(program: &WorkerProgram) -> Result<(Channel, Helper), DesktopError> {
         // While the helper's end can be inherited nothing else may start, and the helper must not get
         // a worker's.
         let _starting = asya_connect_sandbox::starting();
-        // By the resolved path; and what a path leads to is not believed: the helper runs, and its
-        // channel is used, only if it is the file that was checked.
+        // By the resolved path; and what a path leads to is not believed: the helper runs, and
+        // something is sent to it, only if it is the file that was checked. It inherits its end of the
+        // channel before that, and a helper that never runs does nothing with it.
         raw::start_helper(program.start_path(), child.raw_handle(), |process| {
             program.runs_in(process).map_err(io::Error::other)
         })

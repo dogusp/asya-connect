@@ -18,8 +18,8 @@ use windows_sys::Win32::System::Threading::{
 use super::watch::{
     Handle, PROCESS_RIGHTS, THREAD_RIGHTS, open_process, open_thread, threads, w1_expected,
 };
-use super::{PARTS, network, resolver, window};
-use crate::{Aim, Mode, end, hear, idle_as, say, start, start_missing, unproven};
+use super::{PARTS, USER_KEYS, network, raise, resolver, window};
+use crate::{Aim, Mode, Started, end, hear, idle_as, say, start, start_missing, unproven};
 
 pub(crate) const CASES: &[(&str, fn())] = &[
     (
@@ -37,6 +37,14 @@ pub(crate) const CASES: &[(&str, fn())] = &[
     (
         "what_a_worker_may_have_open_is_narrow",
         what_a_worker_may_have_open_is_narrow,
+    ),
+    (
+        "the_users_registry_is_closed_by_the_lock",
+        the_users_registry_is_closed_by_the_lock,
+    ),
+    (
+        "a_handle_is_worth_no_more_than_it_was_given_with",
+        a_handle_is_worth_no_more_than_it_was_given_with,
     ),
     (
         "the_tests_resolver_answers_one_question",
@@ -185,6 +193,7 @@ fn what_a_worker_may_have_open_is_narrow() {
         ("Directory", r"\KnownDlls", 0x3),
         ("Directory", NAMES, 0x3),
         ("Key", r"\REGISTRY\MACHINE", 0x0002_0019),
+        ("Key", r"\REGISTRY\MACHINE\SOFTWARE\User", 0x0002_0019),
         (
             "File",
             r"\Device\HarddiskVolume3\Windows\System32",
@@ -211,7 +220,12 @@ fn what_a_worker_may_have_open_is_narrow() {
         ),
         ("Directory", "", 0x3),
         // Setting a value.
-        ("Key", r"\REGISTRY\USER\S-1-5-21-1", 0x0002_0006),
+        ("Key", r"\REGISTRY\MACHINE", 0x0002_0006),
+        // The user's, even only to read.
+        ("Key", r"\REGISTRY\USER", 0x0002_0019),
+        ("Key", r"\REGISTRY\USER\S-1-5-21-1", 0x0002_0019),
+        ("Key", r"\Registry\User\S-1-5-21-1_Classes", 0x0001),
+        ("Key", r"\REGISTRY\USER\.DEFAULT\Software", 0x0002_0019),
         ("File", r"\Device\HarddiskVolume3\Users", 0x0010_0020),
         ("File", r"\Device\Afd", 0x0010_0001),
         // One is expected, and is counted apart.
@@ -225,6 +239,45 @@ fn what_a_worker_may_have_open_is_narrow() {
     ] {
         assert!(!expected(kind, name, rights), "{kind} {name} {rights:#x}");
     }
+}
+
+/// What a prisoner without the lock and a locked one answer to the same.
+fn both(what: &str, tell: impl Fn(&Started, &Aim) -> String) -> [String; 2] {
+    [Mode::Liar, Mode::Locked].map(|mode| {
+        let aim = Aim::new(0);
+        let mut started = start(mode, what, &aim.targets, false);
+        assert_eq!(started.word, "ready true true", "{mode:?}");
+        let more = tell(&started, &aim);
+        say(&mut started.stream, "go").unwrap();
+        if !more.is_empty() {
+            say(&mut started.stream, &more).unwrap();
+        }
+        let answer = hear(&mut started.stream).unwrap();
+        assert_eq!(end(&mut started.worker), WorkerExit::Exited(0), "{mode:?}");
+        aim.assert_untouched(what);
+        println!("  {mode:?}: {answer}");
+        answer
+    })
+}
+
+/// Both use the registry in the same way before the lock. Who takes none still has the user's part open;
+/// were it not so, that it is closed in the lock would say nothing of `forget_registry`.
+fn the_users_registry_is_closed_by_the_lock() {
+    let [control, locked] = both(USER_KEYS, |_, _| String::new());
+    let control: usize = control.parse().unwrap();
+    assert!(control > 0, "the registry's library must keep it open");
+    assert_eq!(locked, "0");
+}
+
+/// A worker gets handles to files and memory that can do little. It must not make more of them: neither
+/// by copying one with more rights, nor by opening again what is behind it. A folder's handle is never
+/// given to a worker on Windows, and would be worth no more.
+fn a_handle_is_worth_no_more_than_it_was_given_with() {
+    let [control, locked] = both(raise::RAISE, |started, aim| {
+        raise::give(&started.worker, &aim.targets.tree)
+    });
+    assert_eq!(control, raise::WITHOUT_THE_LOCK);
+    assert_eq!(locked, raise::IN_THE_LOCK);
 }
 
 /// The test's own resolver, on which an attack that leaves no question rests.

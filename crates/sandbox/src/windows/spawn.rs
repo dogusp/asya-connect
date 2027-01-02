@@ -99,7 +99,8 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         memory: role.memory(),
         exit: None,
     };
-    // Before it gets anything: the start token, a right over its channel, and its first instruction.
+    // Before its first instruction, and before it gets the start token. Its end of the channel it has
+    // inherited already; nothing was sent on it, and a process that never runs reads nothing.
     program.w1_runs_in(&worker.process)?;
     if let Some(tokens) = &made.tokens {
         w1_give_start_token(&worker.thread, &tokens.start)

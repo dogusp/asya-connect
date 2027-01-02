@@ -289,8 +289,9 @@ pub(super) fn unexpected() -> Vec<String> {
 /// What the system itself puts into a process: what it takes to wait and to run threads, all of it
 /// without a name, by which another program could find it; two folders of the kernel's names, to look
 /// in and not to make anything; the folder the process is in, random numbers, and keys of the
-/// registry that can only be read. Not among it, whatever its name: a process, a thread, a token, a
-/// job, memory, a socket (`\Device\Afd`). The channel and the port to the system are counted apart.
+/// computer's part of the registry that can only be read. Not among it, whatever its name: a key of the
+/// user's part, a process, a thread, a token, a job, memory, a socket (`\Device\Afd`). The channel and
+/// the port to the system are counted apart.
 ///
 /// **Rests on W1**, which lists what a worker really has, with its rights.
 pub(super) fn w1_expected(handle: &Handle) -> bool {
@@ -311,7 +312,7 @@ pub(super) fn w1_expected(handle: &Handle) -> bool {
         | "EtwRegistration"
         | "SchedulerSharedData" => handle.name.is_empty(),
         "Directory" => handle.rights & !LOOK == 0 && known_folder(&handle.name),
-        "Key" => handle.rights & CHANGE_KEY == 0,
+        "Key" => handle.rights & CHANGE_KEY == 0 && !of_the_user(&handle.name),
         "File" => {
             let name = handle.name.to_ascii_lowercase();
             name.ends_with(r"\windows\system32")
@@ -319,6 +320,22 @@ pub(super) fn w1_expected(handle: &Handle) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a key is in the users' part of the registry. What a program reads there was written by the
+/// user's other programs, and may be anything, saved passwords too. The registry's library opens its
+/// root for the worker before the lock, with rights to read, and `forget_registry` is to close it.
+fn of_the_user(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == r"\registry\user" || key.starts_with(r"\registry\user\")
+}
+
+/// How many such keys this process has open.
+pub(super) fn keys_of_the_user() -> io::Result<usize> {
+    Ok(handles()?
+        .iter()
+        .filter(|handle| handle.kind == "Key" && of_the_user(&handle.name))
+        .count())
 }
 
 /// `\KnownDlls`, where the system keeps its libraries ready, and the folder for the names of this

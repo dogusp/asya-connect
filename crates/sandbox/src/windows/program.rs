@@ -1,4 +1,6 @@
-//! The worker's program: who may change it, and that nobody does while it is in use.
+//! The programs Asya Connect starts, the worker's and the one that is not confined: who may change them,
+//! and that nobody does while they are in use. Each has a type of its own, [`WorkerProgram`] and
+//! [`UnconfinedProgram`], so that neither can be started in the other's way.
 //!
 //! The file is opened once, and stays open, in a way that lets nobody write, rename or delete it;
 //! nor can a folder above it be renamed while something in it is open. Then the file and every
@@ -68,27 +70,18 @@ impl Place {
     }
 }
 
-/// The worker's program, opened once and checked. Cloning shares it, and what is made once for
-/// all its workers.
-#[derive(Debug, Clone)]
-pub struct WorkerProgram(Arc<Inner>);
-
+/// A program that was opened once and checked.
 #[derive(Debug)]
-struct Inner {
+struct Checked {
     path: PathBuf,
     /// Without links; this is what is started.
     real: PathBuf,
     /// The file that was checked. That it is open keeps it as it is.
     file: OwnedHandle,
-    /// Made by the first worker's start.
-    made: Mutex<Option<Arc<Made>>>,
 }
 
-impl WorkerProgram {
-    /// Opens and checks the program at `path`, an absolute path. Blocks for a few questions to the
-    /// file system.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, ProgramError> {
-        let path = path.as_ref();
+impl Checked {
+    fn open(path: &Path) -> Result<Self, ProgramError> {
         if !path.is_absolute() {
             return Err(ProgramError::RelativePath);
         }
@@ -98,10 +91,10 @@ impl WorkerProgram {
             // So that a folder can be opened too, and be refused for what it is.
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .map_err(examine("opening the worker program"))?;
+            .map_err(examine("opening the program"))?;
         if !file
             .metadata()
-            .map_err(examine("examining the worker program"))?
+            .map_err(examine("examining the program"))?
             .is_file()
         {
             return Err(ProgramError::NotARegularFile);
@@ -109,7 +102,7 @@ impl WorkerProgram {
         let file = OwnedHandle::from(file);
         let real = raw::final_path(&file)
             .and_then(startable)
-            .map_err(examine("finding where the worker program is"))?;
+            .map_err(examine("finding where the program is"))?;
         let user = raw::user(Asked::Own)
             .and_then(|user| user.text())
             .map_err(examine("finding out who the user is"))?;
@@ -128,55 +121,103 @@ impl WorkerProgram {
                 .map_err(examine("opening a folder"))?;
             check(folder, place, &opened.into(), &user)?;
         }
-        Ok(Self(Arc::new(Inner {
+        Ok(Self {
             path: path.to_path_buf(),
             real,
             file,
+        })
+    }
+}
+
+/// The worker's program, opened once and checked. Cloning shares it, and what is made once for
+/// all its workers. Only [`WorkerCommand`](crate::WorkerCommand) starts it, in its lock.
+#[derive(Debug, Clone)]
+pub struct WorkerProgram(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    checked: Checked,
+    /// Made by the first worker's start.
+    made: Mutex<Option<Arc<Made>>>,
+}
+
+impl WorkerProgram {
+    /// Opens and checks the program at `path`, an absolute path. Blocks for a few questions to the
+    /// file system.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ProgramError> {
+        Ok(Self(Arc::new(Inner {
+            checked: Checked::open(path.as_ref())?,
             made: Mutex::new(None),
         })))
     }
 
     /// The path the program was opened by; it is the workers' `argv[0]`.
     pub fn path(&self) -> &Path {
-        &self.0.path
-    }
-
-    /// The path a process is started by: resolved, without links. For a helper that is not confined
-    /// and so is not started by [`WorkerCommand`](crate::WorkerCommand).
-    pub fn start_path(&self) -> &Path {
-        &self.0.real
-    }
-
-    /// That `process`, which has not run yet, was started from the file that was checked. Ask before it
-    /// runs and before it gets anything.
-    pub fn runs_in(&self, process: BorrowedHandle<'_>) -> Result<(), SpawnError> {
-        w1_runs(process, &self.0.file)
+        &self.0.checked.path
     }
 
     /// See [`w1_runs`].
     pub(crate) fn w1_runs_in(&self, process: &OwnedHandle) -> Result<(), SpawnError> {
-        w1_runs(process.as_handle(), &self.0.file)
+        w1_runs(process.as_handle(), &self.0.checked.file)
     }
 
     /// The container and the tokens for a lock with these parts. The whole lock's are made once;
     /// if that fails, the next start tries again.
     pub(crate) fn made(&self, parts: Parts) -> Result<Arc<Made>, SpawnError> {
+        let Checked { real, file, .. } = &self.0.checked;
         if !parts.whole() {
-            return Made::new(&self.0.real, &self.0.file, parts).map(Arc::new);
+            return Made::new(real, file, parts).map(Arc::new);
         }
         // What another thread left half done is not in there.
         let mut made = self.0.made.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(made) = &*made {
             return Ok(Arc::clone(made));
         }
-        let new = Arc::new(Made::new(&self.0.real, &self.0.file, parts)?);
+        let new = Arc::new(Made::new(real, file, parts)?);
         *made = Some(Arc::clone(&new));
         Ok(new)
     }
 }
 
+/// A program of Asya Connect that runs **without any lock**, with everything the user may do: the one
+/// that shows file dialogs. Opened once and checked as the worker's is. Cloning shares it.
+///
+/// **Nothing that a server sent and no credential may reach it**, neither on its channel nor on its
+/// command line or in its environment: nothing keeps it from files, network and other programs, and it
+/// loads other makers' code. What gets either is a worker, and a [`WorkerProgram`] has no path to start
+/// it by. Who starts this one tells it only what the user is doing in our own window.
+#[derive(Debug, Clone)]
+pub struct UnconfinedProgram(Arc<Checked>);
+
+impl UnconfinedProgram {
+    /// Opens and checks the program at `path`, an absolute path, by the rules for the worker's. Blocks for
+    /// a few questions to the file system.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ProgramError> {
+        Checked::open(path.as_ref()).map(Arc::new).map(Self)
+    }
+
+    /// The path the program was opened by.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// The path a process is started by: resolved, without links. Start it suspended, and ask
+    /// [`runs_in`](Self::runs_in) before it runs.
+    pub fn start_path(&self) -> &Path {
+        &self.0.real
+    }
+
+    /// That `process` was started from the file that was checked. Ask before its first instruction: what
+    /// it inherited, its end of the channel, it has already, but it cannot use it yet. End it if this is
+    /// an error, and send nothing before.
+    pub fn runs_in(&self, process: BorrowedHandle<'_>) -> Result<(), SpawnError> {
+        w1_runs(process, &self.0.file)
+    }
+}
+
 /// That a process was started from this file, and not from another that its path led to. Ask before
-/// it runs, and before it gets anything.
+/// its first instruction. It has what it inherited by then, its end of the channel, and could use it as
+/// soon as it ran.
 ///
 /// Both names come from the kernel and hold no drive letter. They are compared as they are: the
 /// process was started by the file's own name, written as the file system writes it, so two
@@ -188,7 +229,7 @@ impl WorkerProgram {
 pub(crate) fn w1_runs(process: BorrowedHandle<'_>, file: &OwnedHandle) -> Result<(), SpawnError> {
     let prepare = |what| move |source| SpawnError::Prepare { what, source };
     let started = raw::image(process).map_err(prepare("finding out what was started"))?;
-    let checked = raw::native_path(file).map_err(prepare("finding where the worker program is"))?;
+    let checked = raw::native_path(file).map_err(prepare("finding where the program is"))?;
     if started.as_os_str() == checked.as_os_str() {
         Ok(())
     } else {
@@ -231,7 +272,7 @@ fn startable(real: PathBuf) -> io::Result<PathBuf> {
 /// Reads who may change something, and applies the rule.
 fn check(path: &Path, place: Place, file: &OwnedHandle, user: &str) -> Result<(), ProgramError> {
     let (owner, access) =
-        raw::access_of(file).map_err(examine("reading who may change the worker program"))?;
+        raw::access_of(file).map_err(examine("reading who may change the program"))?;
     match outsider(&owner, &access, place, user) {
         None => Ok(()),
         Some(who) => Err(ProgramError::Rights {
@@ -413,15 +454,51 @@ mod tests {
         );
     }
 
+    /// The path leads to one file, and another one was checked.
+    fn checked_as_another() -> Checked {
+        Checked {
+            path: of_the_system("whoami.exe"),
+            real: of_the_system("whoami.exe"),
+            file: open(&of_the_system("hostname.exe")),
+        }
+    }
+
+    /// The other type has the same checks, and finds out the same about what it started.
+    #[test]
+    fn an_unconfined_program_is_checked_like_a_workers() {
+        let system = raw::system_folder().unwrap();
+        let path = system.join("whoami.exe");
+        let program = UnconfinedProgram::open(&path).unwrap();
+        assert_eq!(program.path(), path);
+        assert_eq!(program.start_path(), of_the_system("whoami.exe"));
+        assert!(matches!(
+            UnconfinedProgram::open("whoami.exe"),
+            Err(ProgramError::RelativePath)
+        ));
+        assert!(matches!(
+            UnconfinedProgram::open(&system),
+            Err(ProgramError::NotARegularFile)
+        ));
+
+        let mut child = suspended(program.start_path());
+        let same = program.runs_in(child.as_handle());
+        let other = UnconfinedProgram(Arc::new(checked_as_another())).runs_in(child.as_handle());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        same.unwrap();
+        assert!(
+            matches!(other, Err(SpawnError::ProgramChanged)),
+            "{other:?}"
+        );
+    }
+
     /// What a redirected drive does, without redirecting one: the path that is started leads to
     /// another file than the one that was checked. Once it is found with the process that the start
     /// token is taken from, and, where a test leaves the tokens out, with the worker itself.
     #[test]
     fn a_path_that_leads_elsewhere_starts_no_worker() {
         let program = WorkerProgram(Arc::new(Inner {
-            path: of_the_system("whoami.exe"),
-            real: of_the_system("whoami.exe"),
-            file: open(&of_the_system("hostname.exe")),
+            checked: checked_as_another(),
             made: Mutex::new(None),
         }));
         for without in [None, Some(LockPart::Token)] {
@@ -438,12 +515,17 @@ mod tests {
 
     #[test]
     fn nobody_can_replace_a_program_in_use() {
+        in_use(|path| WorkerProgram::open(path).unwrap());
+        in_use(|path| UnconfinedProgram::open(path).unwrap());
+    }
+
+    fn in_use<P>(open: impl FnOnce(&Path) -> P) {
         let dir = tempfile::tempdir().unwrap();
         let inside = dir.path().join("inside");
         std::fs::create_dir(&inside).unwrap();
-        let path = inside.join("worker.exe");
+        let path = inside.join("program.exe");
         std::fs::write(&path, b"made up").unwrap();
-        let program = WorkerProgram::open(&path).unwrap();
+        let program = open(&path);
         assert!(std::fs::write(&path, b"another").is_err());
         assert!(std::fs::rename(&path, inside.join("old.exe")).is_err());
         assert!(std::fs::remove_file(&path).is_err());

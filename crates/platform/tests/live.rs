@@ -120,7 +120,7 @@ async fn windows_shows_a_dialog_a_link_and_a_toast() {
         return;
     }
     let program = std::env::var_os("ASYA_CONNECT_DIALOGS").unwrap();
-    let program = asya_connect_sandbox::WorkerProgram::open(program).unwrap();
+    let program = asya_connect_sandbox::UnconfinedProgram::open(program).unwrap();
     let folder = tempfile::tempdir().unwrap();
     let context = PlatformContext::separate(folder.path(), "live")
         .await

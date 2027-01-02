@@ -5,6 +5,7 @@ mod cases;
 mod needs;
 mod network;
 mod pipe;
+mod raise;
 mod resolver;
 mod watch;
 mod window;
@@ -146,14 +147,26 @@ pub(crate) fn warm_up(what: &str) {
         }
         window::CALL => window::warm_up(),
         // So that the registry's library has something to forget.
-        "observe" => attacks::use_registry(),
+        "observe" | USER_KEYS => attacks::use_registry(),
         _ => {}
     }
 }
 
-/// What only Windows asks of a prisoner besides attacks: its answer, if it knows `what`.
-pub(crate) fn perform(what: &str, scene: &Scene) -> Option<String> {
+/// The prisoner that used the registry and says how many keys of the user it has open.
+const USER_KEYS: &str = "count_keys_of_the_user";
+
+/// What only Windows asks of a prisoner besides attacks: its answer, if it knows `what`. Some are told
+/// more on the channel first.
+pub(crate) fn perform(what: &str, scene: &Scene, stream: &mut Stream) -> Option<String> {
     match what {
+        USER_KEYS => Some(match watch::keys_of_the_user() {
+            Ok(count) => count.to_string(),
+            Err(error) => error.to_string(),
+        }),
+        raise::RAISE => Some(match crate::hear(stream) {
+            Ok(values) => raise::raise(&values),
+            Err(error) => error.to_string(),
+        }),
         network::KNOCK => Some(network::knock(&scene.targets)),
         window::CALL => Some(window::call()),
         _ => None,

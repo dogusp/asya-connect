@@ -74,6 +74,9 @@ pub use support::{KernelSupport, ReducedIsolation, Support, UserNamespaceSupport
 /// Why [`lock`] did not lock the process. Each system has its own reasons; what they share is that
 /// the process must report the error and end.
 pub use sys::Error;
+/// The program that runs without a lock, which only Windows has: the dialogs helper.
+#[cfg(windows)]
+pub use sys::UnconfinedProgram;
 /// The worker's program, opened once and checked: nobody but the user and the system may be able
 /// to change it or to put another file in its place. Cloning is cheap.
 ///

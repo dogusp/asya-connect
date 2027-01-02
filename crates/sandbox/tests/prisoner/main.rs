@@ -288,7 +288,7 @@ mod prisoner {
             return Ok(0);
         }
         #[cfg(windows)]
-        if let Some(answer) = system::perform(what, &scene) {
+        if let Some(answer) = system::perform(what, &scene, stream) {
             say(stream, &answer)?;
             return Ok(0);
         }

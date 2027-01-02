@@ -13,8 +13,8 @@ use windows_lock::layers::{DEFAULT_ACL, Layers, PROCESS_ACL, THREAD_ACL};
 use windows_lock::lock::{Line, PATIENCE};
 use windows_lock::pipe::{Direction, Pipe, pair};
 use windows_lock::rights::{self, Found};
-use windows_lock::spawn::{Program, Worker, policy_flags};
-use windows_lock::win::{Descriptor, Failure, Result, describe, own, raw, wide};
+use windows_lock::spawn::{Program, SESSION_MEMORY, Worker, policy_flags};
+use windows_lock::win::{Descriptor, Failure, Result, check, describe, own, raw, wide};
 use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, ProcessExtensionPointDisablePolicy,
 };
@@ -405,15 +406,27 @@ impl Bench {
         Ok(Idle { worker, threads })
     }
 
-    /// One attack of the list, by its name.
+    /// One attack or question of the lists, by its name.
     pub fn attack_alone(
         &self,
         layers: &Layers,
         label: &str,
         name: &str,
     ) -> std::result::Result<Outcome, String> {
+        self.attack_within(SESSION_MEMORY, layers, label, name)
+    }
+
+    /// The same by a worker that may have so many bytes committed, if the lock limits that.
+    pub fn attack_within(
+        &self,
+        memory: usize,
+        layers: &Layers,
+        label: &str,
+        name: &str,
+    ) -> std::result::Result<Outcome, String> {
         let text = |failure: Failure| failure.to_string();
-        let program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
+        let mut program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
+        program.memory = memory;
         let other = self.idle(&program, "--mode=idle")?;
         let mut worker = program
             .spawn("--mode=attacks --preload=yes")
@@ -548,6 +561,10 @@ impl Bench {
                     .map(|thread| thread.text.clone()),
             ),
             ("clipboard", on.clipboard.then(|| "yes".to_owned())),
+            (
+                "memory-room",
+                Some(memory_room().map_err(text)?.to_string()),
+            ),
         ];
         let mut give = |name, handle: HANDLE, rights| -> std::result::Result<(), String> {
             all.push((
@@ -596,6 +613,21 @@ impl Bench {
 struct Idle {
     worker: Worker,
     threads: Vec<Line>,
+}
+
+/// How many bytes the system can still promise us. We are in no job that limits memory, unless whoever
+/// started us set that up.
+fn memory_room() -> Result<u64> {
+    let mut found = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: the structure this call fills, with its size.
+    check(
+        unsafe { GlobalMemoryStatusEx(&mut found) },
+        "GlobalMemoryStatusEx",
+    )?;
+    Ok(found.ullAvailPageFile)
 }
 
 /// The worker listens: somebody has to come.

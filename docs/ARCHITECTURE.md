@@ -1594,7 +1594,8 @@ On Windows and macOS each need has the system's own service behind the same inte
 
 The dialogs helper is started for one request and ends after it. It is not confined, holds no secret,
 and its answer is checked like a server's. It is started by its resolved path, and its file is
-checked before its first instruction. Our window is switched on again whenever the helper has ended,
+checked before its first instruction. Its program has a type of its own in the code
+(`UnconfinedProgram`), so that it is never mixed up with a worker's. Our window is switched on again whenever the helper has ended,
 and when its dialog has not answered for ten seconds; the user can give a dialog up at any time. Work in the background never shows a prompt, and a deletion removes only what the
 caller chose after reading it. On Windows and macOS all calls of the process to the store come one
 after the other, also one whose caller has stopped waiting; a call that waited in vain says that the

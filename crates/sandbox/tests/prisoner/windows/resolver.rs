@@ -118,6 +118,12 @@ pub(super) fn warm_up() {
 }
 
 /// Lets the system ask this resolver for a name. `Ok` means that an answer came.
+///
+/// Microsoft documents a query with a list of servers of its own (`DNS_QUERY_REQUEST`, `pDnsServerList`)
+/// but not who sends it: the DNS Client service, or its library in this process. So a refusal here says
+/// that no question left by this call, and nothing about the service. That one is asked in measurement W1
+/// (`windows-lock` with `--fixtures`), by `DnsQuery_W` and `GetAddrInfoExW`, for a name that a rule of
+/// this computer (NRPT) gives to a resolver of the measurement's own.
 pub(super) fn ask(resolver: Option<SocketAddr>) -> io::Result<()> {
     let Some(SocketAddr::V4(resolver)) = resolver else {
         return Err(io::Error::other("there is no resolver"));
