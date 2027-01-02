@@ -87,6 +87,15 @@ impl Drop for Reserved {
     }
 }
 
+/// Where [`LockFile::open_steps`] is, for a test that comes in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// The name is reserved, and the disk is asked next.
+    BeforeTheLook,
+    /// What has the name is known and reserved, and is opened next.
+    AfterTheLook,
+}
+
 /// How a [`LockFile`] is held, as far as this process knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -132,10 +141,10 @@ impl LockFile {
         privacy: Privacy,
         path: &Path,
     ) -> Result<Self, FsError> {
-        Self::open_steps(dir, name, privacy, path, &mut || {})
+        Self::open_steps(dir, name, privacy, path, &mut |_| {})
     }
 
-    /// `during` is called where the disk is asked, for a test.
+    /// `at` is called at each [`Moment`], for a test.
     ///
     /// On NFS closing any descriptor of a file lets go of every lock the process has on it. So no
     /// second one may ever exist, not even for the moment it takes to find that out: the file is
@@ -145,10 +154,10 @@ impl LockFile {
         name: &FileName,
         privacy: Privacy,
         path: &Path,
-        during: &mut dyn FnMut(),
+        at: &mut dyn FnMut(Moment),
     ) -> Result<Self, FsError> {
         let _name = Reserved::name(dir.id()?, name)?;
-        during();
+        at(Moment::BeforeTheLook);
         let mut reserved = None;
         if let Some(found) = dir.look(name)? {
             match found.kind {
@@ -157,6 +166,7 @@ impl LockFile {
                 EntryKind::Folder | EntryKind::Other => return Err(FsError::NotAFile),
             }
         }
+        at(Moment::AfterTheLook);
         let kept = dir.try_clone()?;
         let file = dir.open_lock(name)?;
         let found = entry_of(&file)?;
@@ -336,11 +346,20 @@ mod tests {
             let (go_on, hang) = std::sync::mpsc::channel::<()>();
             let hanging = scope.spawn(|| {
                 let answer = hang;
-                LockFile::open_steps(&dir, &name("hanging"), Privacy::Private, &path, &mut || {
-                    told.send(()).unwrap();
-                    // Until the other end is dropped.
-                    let _ = answer.recv();
-                })
+                LockFile::open_steps(
+                    &dir,
+                    &name("hanging"),
+                    Privacy::Private,
+                    &path,
+                    &mut |moment| {
+                        if moment != Moment::BeforeTheLook {
+                            return;
+                        }
+                        told.send(()).unwrap();
+                        // Until the other end is dropped.
+                        let _ = answer.recv();
+                    },
+                )
                 .map(drop)
             });
             tell.recv().unwrap();
@@ -364,6 +383,88 @@ mod tests {
         // Nothing stayed reserved.
         open(&name("hanging")).unwrap();
         open(&name("before")).unwrap();
+    }
+
+    /// Opens `name` and lets somebody do something between the look and the opening.
+    fn open_with(
+        dir: &Dir,
+        name: &FileName,
+        path: &Path,
+        after_the_look: impl Fn(),
+    ) -> Result<LockFile, FsError> {
+        LockFile::open_steps(dir, name, Privacy::AsTheFolder, path, &mut |moment| {
+            if moment == Moment::AfterTheLook {
+                after_the_look();
+            }
+        })
+    }
+
+    #[test]
+    fn a_file_put_there_after_the_look_is_the_one_that_is_reserved() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        let dir = Dir::open(root.path(), Links::Followed).unwrap();
+        let open =
+            |name: &FileName| LockFile::open(&dir, name, Privacy::AsTheFolder, &path("unused"));
+        std::fs::write(path("lock"), b"").unwrap();
+        std::fs::write(path("other"), b"").unwrap();
+        std::fs::hard_link(path("other"), path("second")).unwrap();
+        let lock = open_with(&dir, &name("lock"), &path("lock"), || {
+            std::fs::rename(path("lock"), path("old")).unwrap();
+            std::fs::rename(path("other"), path("lock")).unwrap();
+        })
+        .unwrap();
+        assert!(lock.try_exclusive().unwrap());
+        // It is reserved under every name it has, and the one that was looked at is free again.
+        assert!(matches!(open(&name("second")), Err(FsError::HeldHere)));
+        assert!(open(&name("old")).unwrap().try_exclusive().unwrap());
+        drop(lock);
+        assert!(open(&name("second")).unwrap().try_exclusive().unwrap());
+    }
+
+    /// The name was free, and then a lock file that this program has open gets it as well. The file is
+    /// open twice then, and closing the second would, on NFS, let go of the lock on the first.
+    #[test]
+    fn a_lock_that_gets_a_second_name_after_the_look_is_not_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        let dir = Dir::open(root.path(), Links::Followed).unwrap();
+        let open =
+            |name: &FileName| LockFile::open(&dir, name, Privacy::AsTheFolder, &path("unused"));
+        let first = open(&name("first")).unwrap();
+        assert!(first.try_exclusive().unwrap());
+        let second = open_with(&dir, &name("second"), &path("second"), || {
+            std::fs::hard_link(path("first"), path("second")).unwrap();
+        });
+        assert!(matches!(second, Err(FsError::HeldHere)), "{second:?}");
+        // The descriptor was left open.
+        #[cfg(target_os = "linux")]
+        {
+            let second = path("second").canonicalize().unwrap();
+            let open = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|to| *to == second)
+                .count();
+            assert_eq!(open, 1);
+        }
+        // The first is still held, here and for everybody else.
+        assert_eq!(first.held(), Some(Mode::Exclusive));
+        let other = File::options()
+            .read(true)
+            .write(true)
+            .open(path("first"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        first.release().unwrap();
+        assert!(first.try_exclusive().unwrap());
+        // Nothing stays reserved but the file, and that only as long as the first has it.
+        assert!(matches!(open(&name("second")), Err(FsError::HeldHere)));
+        drop(first);
+        assert!(open(&name("second")).unwrap().try_exclusive().unwrap());
     }
 
     #[test]

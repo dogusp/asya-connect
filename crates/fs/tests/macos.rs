@@ -151,6 +151,57 @@ fn a_shared_file_keeps_its_own_list_when_it_is_replaced() {
     assert_eq!(list(&path), before);
 }
 
+/// A list that forbids changing marks, rights and the list itself does not keep the owner from giving
+/// the new file its mode.
+#[test]
+fn a_list_that_forbids_changing_rights_goes_along_with_the_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    allow(&path, "everyone deny writeattr,writeextattr,writesecurity");
+    let before = list(&path);
+    let shared = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    let _ = shared
+        .write(&name("file"), b"new", Replace::Existing)
+        .unwrap();
+    assert_eq!(list(&path), before);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
+/// A file that nobody may remove cannot be replaced either. The new one got the same list, and must
+/// not stay behind for that; nor one that got such a list from the folder.
+#[test]
+fn a_list_that_forbids_removing_leaves_no_temporary_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    std::fs::write(&path, b"old").unwrap();
+    allow(&path, "everyone deny delete");
+    let before = list(&path);
+    let shared = Folder::open(root.path(), Privacy::AsTheFolder).unwrap();
+    for _ in 0..2 {
+        let result = shared.write(&name("file"), b"new", Replace::Existing);
+        assert!(matches!(result, Err(FsError::Denied(_))), "{result:?}");
+        assert_eq!(common::names(&shared), ["file"]);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(list(&path), before);
+
+    allow(root.path(), "everyone deny delete,file_inherit");
+    let result = shared.write(&name("other"), b"new", Replace::New);
+    assert!(matches!(result, Err(FsError::Denied(_))), "{result:?}");
+    assert_eq!(common::names(&shared), ["file"]);
+    // So that the folders of the test can be removed.
+    for path in [&path, root.path()] {
+        let status = Command::new("/bin/chmod").arg("-N").arg(path).status();
+        assert!(status.unwrap().success());
+    }
+}
+
 #[test]
 fn programs_of_the_system_and_of_administrators_can_be_started() {
     // `/Applications` can be written by the group `admin`.

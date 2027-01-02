@@ -44,9 +44,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileAttributeTagInfo, FileBasicInfo,
     FileFullDirectoryInfo, FileIdInfo, FileRemoteProtocolInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReOpenFile,
-    SetFileInformationByHandle, UnlockFileEx,
+    GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    ReOpenFile, SetFileInformationByHandle, UnlockFileEx,
 };
 use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -213,6 +213,31 @@ pub(crate) fn reopen(file: BorrowedHandle<'_>, access: u32, flags: u32) -> io::R
 }
 
 // Looking.
+
+/// Where an open file or folder is, without links, in the form `Path::canonicalize` gives
+/// (`\\?\C:\…`), which asks in the same way.
+pub(crate) fn path_of(file: BorrowedHandle<'_>) -> io::Result<PathBuf> {
+    let mut path = vec![0_u16; 512];
+    // A second time if it is longer, and a third if it was renamed in between.
+    for _ in 0..3 {
+        let room = u32::try_from(path.len()).unwrap_or(u32::MAX);
+        // SAFETY: the handle is open while borrowed, and `path` has room for `room` units; the call
+        // writes no more than that.
+        let length =
+            unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), room, 0) };
+        let length = length as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < path.len() {
+            path.truncate(length);
+            return Ok(OsString::from_wide(&path).into());
+        }
+        // Too little room: this is how much it takes, with the zero at the end.
+        path.resize(length + 1, 0);
+    }
+    Err(io::ErrorKind::InvalidFilename.into())
+}
 
 /// Asks for one of the fixed structures of `GetFileInformationByHandleEx`.
 ///

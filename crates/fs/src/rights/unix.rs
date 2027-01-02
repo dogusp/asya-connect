@@ -154,40 +154,100 @@ pub(super) fn own(file: &File, path: &Path) -> Result<(), FsError> {
 
 /// Gives the file that will replace `name` its group, its access list and its permission bits.
 pub(crate) fn keep(dir: &Dir, name: &FileName, new: &File) -> Result<(), FsError> {
-    let Some(old) = dir.stat_at(name)? else {
-        return Ok(());
-    };
-    if FileType::from_raw_mode(old.st_mode) != FileType::RegularFile {
-        return Ok(());
+    match old_rights(dir, name, &mut || {})? {
+        Some((old, list)) => give(&old, list.as_ref(), new),
+        None => Ok(()),
     }
-    // Only its list is read. One that the user may not read can still be replaced: then it is not
-    // known whether it has a list.
-    let list = dir.open_to_read(name).ok();
-    give(&old, list.as_ref(), new)
 }
 
-/// Gives `new` the rights of `old`. Nobody gets more than they had: what the group bits stand for is
-/// the group, or the list; where neither can be given to the new file, the bits are left out.
+/// The rights of the ordinary file `name`, and the file itself to read its list from. Both are of
+/// **one** file, also when another one is put there meanwhile: what counts is what was opened.
+///
+/// One that the user may not read can still be replaced. Then there is no open file, and it is not
+/// known whether it has a list.
+///
+/// `between` is called after the look, for a test.
+fn old_rights(
+    dir: &Dir,
+    name: &FileName,
+    between: &mut dyn FnMut(),
+) -> Result<Option<(Stat, Option<File>)>, FsError> {
+    let is_file = |stat: &Stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
+    // Looked at before it is opened, which is not without effect for a device.
+    let Some(seen) = dir.stat_at(name)?.filter(is_file) else {
+        return Ok(None);
+    };
+    between();
+    let Ok(file) = dir.open_to_read(name) else {
+        return Ok(Some((seen, None)));
+    };
+    let opened = retry_on_intr(|| fstat(&file)).map_err(failed)?;
+    Ok(is_file(&opened).then_some((opened, Some(file))))
+}
+
+/// Gives `new` the rights of `old`, whose list is read from `list`. Nobody gets more than they had.
 fn give(old: &Stat, list: Option<&File>, new: &File) -> Result<(), FsError> {
     let made = retry_on_intr(|| fstat(new)).map_err(failed)?;
     // The user may give a file only to a group they are in.
     let has_group = made.st_gid == old.st_gid
         || retry_on_intr(|| fchown(new, None, Some(Gid::from_raw(old.st_gid)))).is_ok();
     let has_list = match list {
-        // A list also says what the file's group may do, so it does not go to another group.
-        Some(list) if has_group => trust::carry_list(list.as_fd(), new.as_fd())?,
-        _ => false,
+        Some(list) => trust::carry_list(list.as_fd(), new.as_fd(), has_group)?,
+        None => false,
     };
-    let mut wanted = old.st_mode & 0o777;
-    if !has_list {
-        wanted &= !0o070;
-    }
+    let wanted = bits(old.st_mode, has_group, has_list);
     // Asked first, as a disk without rights refuses to change them, and they are the same there.
     let now = retry_on_intr(|| fstat(new)).map_err(failed)?;
     if now.st_mode & 0o777 != wanted {
         set_mode(new, wanted)?;
     }
     Ok(())
+}
+
+/// The permission bits for a file that replaces one with the mode `old`. `has_group`: it is of the
+/// same group; `has_list`: it has the same access list, or neither has one.
+fn bits(old: RawMode, has_group: bool, has_list: bool) -> RawMode {
+    let (owner, group, others) = (old & 0o700, old & 0o070, old & 0o007);
+    if !has_list {
+        // The group bits were the most the list gave anybody, and somebody in it may have been given
+        // less than the others are.
+        owner
+    } else if has_group {
+        owner | group | others
+    } else {
+        // Who is in the old group is one of the others now, and may have had less than they.
+        owner | (others & (group >> 3))
+    }
+}
+
+/// On Windows an empty folder above ours could be made a link while we look. Here that takes
+/// removing or renaming it, and nobody who could do that passes the check.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on Windows, where the system is asked"
+)]
+pub(super) fn is_there(_dir: &Dir, _path: &Path) -> Result<(), FsError> {
+    Ok(())
+}
+
+/// A new file whose access list may keep even its owner from removing it, still open so that the list
+/// can be changed. An old file's list, or the folder, can have given it that.
+#[derive(Debug)]
+pub(crate) struct Held(File);
+
+impl Held {
+    /// `None` for a file that can be removed, as nearly all can.
+    pub(crate) fn of(file: &File) -> Option<Self> {
+        if !trust::may_hold(file.as_fd()) {
+            return None;
+        }
+        file.try_clone().ok().map(Self)
+    }
+
+    /// Takes the list off and closes the file, which is still called `name` in `dir`.
+    pub(crate) fn let_go(self, _dir: &Dir, _name: &FileName) -> Result<(), FsError> {
+        trust::let_go(self.0.as_fd())
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +306,55 @@ mod tests {
     }
 
     #[test]
+    fn nobody_gets_more_than_they_had() {
+        for (old, without_group) in [
+            (0o664, 0o604),
+            (0o660, 0o600),
+            (0o644, 0o604),
+            // The group had less than the others: they are among the others now.
+            (0o604, 0o600),
+            (0o646, 0o604),
+            (0o667, 0o606),
+            (0o755, 0o705),
+        ] {
+            assert_eq!(bits(old, true, true), old, "{old:o}");
+            assert_eq!(bits(old, false, true), without_group, "{old:o}");
+            for has_group in [true, false] {
+                assert_eq!(bits(old, has_group, false), old & 0o700, "{old:o}");
+            }
+        }
+        for old in 0..=0o777 {
+            let new = bits(old, false, true);
+            let (group, others) = ((old >> 3) & 7, old & 7);
+            assert_eq!(new & 7 & !(group & others), 0, "{old:o}");
+            assert_eq!(new & 0o070, 0, "{old:o}");
+        }
+    }
+
+    /// Between the look and the opening another file is put there.
+    #[test]
+    fn the_rights_are_those_of_the_file_that_was_opened() {
+        let root = tempfile::tempdir().unwrap();
+        made(root.path(), "file", 0o666);
+        made(root.path(), "other", 0o600);
+        let dir = Dir::open(root.path(), crate::file::Links::Followed).unwrap();
+        let name = FileName::new("file").unwrap();
+        let (stat, list) = old_rights(&dir, &name, &mut || {
+            std::fs::rename(root.path().join("other"), root.path().join("file")).unwrap();
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(stat.st_mode & 0o777, 0o600);
+        assert_eq!(fstat(list.unwrap()).unwrap().st_ino, stat.st_ino);
+        // And when what is there then is no file, there is nothing to keep.
+        let found = old_rights(&dir, &name, &mut || {
+            std::fs::remove_file(root.path().join("file")).unwrap();
+            std::fs::create_dir(root.path().join("file")).unwrap();
+        });
+        assert!(found.unwrap().is_none());
+    }
+
+    #[test]
     fn the_group_goes_along_when_the_user_is_in_it() {
         let root = tempfile::tempdir().unwrap();
         let mut groups: Vec<u32> = rustix::process::getgroups()
@@ -264,14 +373,14 @@ mod tests {
         }
     }
 
-    /// Whether the old file has a list is not known, so its group bits are not trusted.
+    /// Whether the old file has a list is not known, so only what its owner may do is.
     #[test]
-    fn a_file_whose_list_is_not_known_gives_its_group_nothing() {
+    fn a_file_whose_list_is_not_known_gives_only_its_owner_rights() {
         let root = tempfile::tempdir().unwrap();
         let old = made(root.path(), "old", 0o664);
         let new = made(root.path(), "new", 0o600);
         give(&fstat(&old).unwrap(), None, &new).unwrap();
-        assert_eq!(fstat(&new).unwrap().st_mode & 0o777, 0o604);
+        assert_eq!(fstat(&new).unwrap().st_mode & 0o777, 0o600);
     }
 
     #[test]

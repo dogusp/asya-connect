@@ -33,7 +33,8 @@ pub struct Entry {
 ///
 /// Two names with the same identity are the same file **while it exists**; a number is given away
 /// again after a file is deleted. On FAT and exFAT, and through some network servers, the number is
-/// made up from where the entry lies, and changes when the disk is mounted again.
+/// made up from where the entry lies, and changes when the file is renamed or the disk is mounted
+/// again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId {
     pub(crate) volume: u64,

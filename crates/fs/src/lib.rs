@@ -52,7 +52,13 @@
 //!   checked; on Windows nothing is, as the server's users are not this computer's.
 //! - Replacing is one step on NFS and on SMB servers that can rename over a file. Another computer may
 //!   see the old file for some seconds more (NFS keeps what it knows, `acregmin`), or "stale" for one
-//!   it had open. On NFS a rename whose answer got lost can report an error though it was done.
+//!   it had open. A rename whose answer got lost is looked at, and is no error if it was done.
+//!   When the server cannot be asked either, the error ([`FsError::Unreachable`],
+//!   [`FsError::TwoNames`]) does not say that nothing happened: look again when it is back.
+//! - Replacing in a shared folder keeps the file's rights, the server's list on NFS 4 included. What an
+//!   SMB server keeps beside them is not seen on Linux, and the new file has what the folder gives.
+//! - A file that somebody else replaces in the moment of our own rename, with one of the same length
+//!   and time, is taken for ours on SMB and FAT, where a file's number does not stay.
 //! - Renaming without replacing: see [`Folder::rename_new`]. On Windows the server does it in one
 //!   step.
 //! - Synced means the server said so.

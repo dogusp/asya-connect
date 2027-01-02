@@ -5,22 +5,17 @@
 //! is read only if nobody but the user and the administrators can change its folder; otherwise it
 //! is reported as one that could not be read.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use asya_connect_fs::{Folder, FsError, Privacy, place_of};
+use asya_connect_fs::{Folder, Folders, FsError, Privacy, place_of};
 
 pub(crate) fn files() -> Vec<PathBuf> {
-    files_in(std::env::var_os("ProgramData"))
+    files_in(Folders::program_data())
 }
 
-/// None when the variable says nothing useful. It is the user's own to change; what it leads to is
-/// checked.
-fn files_in(program_data: Option<OsString>) -> Vec<PathBuf> {
-    let Some(folder) = program_data
-        .map(PathBuf::from)
-        .filter(|folder| folder.is_absolute())
-    else {
+/// None when the system does not say where the folder is.
+fn files_in(program_data: Option<PathBuf>) -> Vec<PathBuf> {
+    let Some(folder) = program_data else {
         return Vec::new();
     };
     let ssh = folder.join("ssh");
@@ -56,7 +51,6 @@ mod tests {
             ]
         );
         assert!(files_in(None).is_empty());
-        assert!(files_in(Some("ProgramData".into())).is_empty());
         // And this computer has such a folder.
         assert_eq!(files().len(), 2);
     }

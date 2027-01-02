@@ -63,13 +63,14 @@ pub enum FsError {
     #[error("another program is using the file: {0}")]
     InUse(#[source] io::Error),
     /// The disk or the server behind it does not answer: not this file is wrong, everything on it
-    /// is out of reach.
+    /// is out of reach. What was asked of a server may still have been done, or be done when it is back.
     #[error("the disk or its server cannot be reached: {0}")]
     Unreachable(#[source] io::Error),
     /// A rename by hard link stopped half-way, and what came of it could not be seen or taken back,
-    /// as when the server stopped answering: the file is complete, under its new name and, unless the
-    /// server still removes that, its old one.
-    #[error("the file is now under its old and its new name ({0}); remove one of them")]
+    /// as when the server stopped answering. The file is complete; it is called by its new name, its
+    /// old one or both, and a server that is back may still remove the old one. So
+    /// nothing is to be removed before it was looked at what is there.
+    #[error("the file is under its old name, its new one or both ({0}); look before removing any")]
     TwoNames(#[source] io::Error),
     /// Anything else the system reports.
     #[error(transparent)]

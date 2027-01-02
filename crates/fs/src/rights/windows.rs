@@ -24,17 +24,18 @@ use crate::volume;
 
 /// What lets somebody do more than add files of their own: remove and rename what is there, or give
 /// themselves every right.
-const TAKING_OVER: u32 = DELETE
-    | FILE_DELETE_CHILD
-    | FILE_WRITE_ATTRIBUTES
-    | FILE_WRITE_EA
-    | WRITE_DAC
-    | WRITE_OWNER
-    | GENERIC_WRITE
-    | GENERIC_ALL;
-/// What lets somebody change anything. In a file the two rights to add are those to write and to
-/// append.
-const CHANGING: u32 = TAKING_OVER | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+///
+/// Not among them: `FILE_WRITE_ATTRIBUTES` and `FILE_WRITE_EA`, which `C:\ProgramData` gives every
+/// user. They change the folder's times and marks. The first (and `FILE_ADD_FILE` just as well) is
+/// also all it takes to make a folder a junction, but only an **empty** one (`[MS-FSA]` 2.1.5.10.37,
+/// `FSCTL_SET_REPARSE_POINT`). A folder above an open one of ours is not empty, and stays so, as only
+/// these rights, here or on what is in it, could empty it; [`is_there`] sees that ours is really in it.
+const TAKING_OVER: u32 =
+    DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+/// What lets somebody change anything, for a folder that may well be empty and for a program. In a
+/// file the two rights to add are those to write and to append.
+const CHANGING: u32 =
+    TAKING_OVER | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
 
 /// The access list of a private file or folder: the user and the system itself, nobody else, and
 /// nothing from the folder above (`P`). What is made in the folder gets the same (`OICI`).
@@ -69,6 +70,17 @@ fn security_of(handle: BorrowedHandle<'_>) -> Result<Security, FsError> {
 /// Checks the private folder itself.
 pub(super) fn check(dir: &Dir, path: &Path) -> Result<(), FsError> {
     check_handle(dir.handle(), path, Role::Private)
+}
+
+/// Whether the open folder really is at `path`, which has no links in it. An empty folder on the way
+/// can have been made a junction to another folder of the user since the path was looked up; then the
+/// folders above that are checked would not be those that lead to the open one.
+pub(super) fn is_there(dir: &Dir, path: &Path) -> Result<(), FsError> {
+    if raw::path_of(dir.handle()).map_err(from_io)? == path {
+        Ok(())
+    } else {
+        Err(FsError::Link)
+    }
 }
 
 /// Checks a folder above it, or a program or a folder above that.
@@ -186,6 +198,30 @@ pub(crate) fn keep(dir: &Dir, name: &FileName, new: &File) -> Result<(), FsError
     };
     let new = with_rights(new.as_handle(), READ_CONTROL | WRITE_DAC)?;
     raw::set_list(new.as_handle(), &own, security.protected).map_err(from_io)
+}
+
+/// A new file whose access list may keep even its owner from removing it: an old file's list that
+/// denies "delete", in a folder that does not let the user remove whatever is in it.
+#[derive(Debug)]
+pub(crate) struct Held;
+
+impl Held {
+    /// Always one: whether it can be removed shows when it is tried. The file is not kept open, as
+    /// Windows settles its times when it is closed.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the same signature as on Linux and macOS, where few files are held"
+    )]
+    pub(crate) fn of(_file: &File) -> Option<Self> {
+        Some(Self)
+    }
+
+    /// Gives the file, which is still called `name` in `dir`, the list of a private one. Its owner may
+    /// always do that.
+    pub(crate) fn let_go(self, dir: &Dir, name: &FileName) -> Result<(), FsError> {
+        let file = dir.entry(name, READ_CONTROL | WRITE_DAC)?;
+        raw::set_private(file.as_handle(), &private_list(EntryKind::File)?).map_err(from_io)
+    }
 }
 
 /// A user or group (`SID`).
@@ -509,6 +545,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `C:\ProgramData` lets every user add, and change marks (`icacls`: `(CI)(WD,AD,WEA,WA)`), and what
+    /// is made in it takes that from there.
+    #[test]
+    fn what_windows_lets_everybody_do_in_program_data_is_fine_above_only() {
+        const MARKS: u32 = FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+        let list = |rights| {
+            let entries = [
+                entry(0, 0, ALL, &system()),
+                entry(0, INHERIT_ONLY_ACE, ALL, &Sid::creator_owner()),
+                entry(0, 0, READ, &users()),
+                entry(0, 0, rights, &users()),
+            ];
+            security(&system(), &entries)
+        };
+        for rights in [MARKS, MARKS | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY] {
+            assert_eq!(judge(&list(rights), &me(), Role::Above).unwrap(), None);
+            // A folder of ours can be empty, and then be made a junction with the first of the two.
+            for role in [Role::Private, Role::Program] {
+                assert_eq!(
+                    judge(&list(rights), &me(), role).unwrap(),
+                    Some(UnsafeWhy::OthersMayWrite)
+                );
+            }
+        }
+        // What could empty the folder counts, also together with them.
+        for rights in [DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER] {
+            assert_eq!(
+                judge(&list(MARKS | rights), &me(), Role::Above).unwrap(),
+                Some(UnsafeWhy::OthersMayWrite)
+            );
+        }
+    }
+
+    /// A folder on the way that is a junction now leads to a folder that is private as well, and is not
+    /// the one that was asked for.
+    #[test]
+    fn a_folder_reached_through_a_junction_is_not_there() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real").join("private")).unwrap();
+        let plain = |path: &Path| {
+            path.to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(plain(&root.join("way")))
+            .arg(plain(&root.join("real")))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let real = root.join("real").join("private");
+        is_there(&Dir::open(&real, Links::Refused).unwrap(), &real).unwrap();
+        let through = root.join("way").join("private");
+        let dir = Dir::open(&through, Links::Refused).unwrap();
+        assert!(matches!(is_there(&dir, &through), Err(FsError::Link)));
+        assert!(matches!(
+            crate::rights::check_private(&dir, &through, None),
+            Err(FsError::Link)
+        ));
+    }
+
+    /// An old file's list can forbid to remove the new one too.
+    #[test]
+    fn a_file_whose_list_forbids_it_can_be_let_go_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("folder");
+        std::fs::create_dir(&path).unwrap();
+        let dir = Dir::open(&path, Links::Followed).unwrap();
+        let name = FileName::new("file").unwrap();
+        let file = dir.create(&name, Privacy::AsTheFolder).unwrap();
+        let set = |handle: BorrowedHandle<'_>, text: &str| {
+            let handle = with_rights(handle, READ_CONTROL | WRITE_DAC).unwrap();
+            raw::set_private(handle.as_handle(), &Descriptor::from_text(text).unwrap()).unwrap();
+        };
+        // Everybody may do everything but remove, in the folder and with the file.
+        set(file.as_handle(), "D:P(D;;SD;;;WD)(A;;FA;;;WD)");
+        set(dir.handle(), "D:P(D;;DC;;;WD)(A;;FA;;;WD)");
+        drop(file);
+        assert!(matches!(dir.unlink(&name), Err(FsError::Denied(_))));
+        Held.let_go(&dir, &name).unwrap();
+        dir.unlink(&name).unwrap();
     }
 
     #[test]

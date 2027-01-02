@@ -6,13 +6,14 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{Entry, EntryKind, FileId, Rights, Signature, Volume};
+use crate::entry::{Entry, EntryKind, FileId, Rights, Signature, Volume, VolumeKind};
 use crate::error::FsError;
 use crate::file::{Dir, Doing, Links, entry_of, from_io};
 use crate::flush::{self, Synced};
 use crate::lock::LockFile;
 use crate::name::{FileName, RawName};
 use crate::retry::retry;
+use crate::rights::Held;
 use crate::{folders, replace, rights, volume};
 
 #[cfg(test)]
@@ -41,8 +42,9 @@ pub enum Privacy {
 pub enum Replace {
     /// Takes its place. In a folder opened [`Privacy::AsTheFolder`] the new file gets the old one's
     /// own rights: its group, its permission bits and its access list; on Windows the entries of its
-    /// access list that are its own. Where the user may not give the file to that group, or the list
-    /// cannot be carried over on Linux, the group gets no rights, so nobody gets more than before.
+    /// access list that are its own. Nobody gets more than before: where the user may not give the file
+    /// to that group, the group gets nothing and everybody else no more than it had; where the list is
+    /// not known or cannot be carried over (Linux), only the owner gets rights.
     Existing,
     /// Fails with [`FsError::AlreadyExists`].
     New,
@@ -209,9 +211,13 @@ impl Folder {
     /// Writes the file `name`, whole or not at all: into a new file beside it, which is flushed to the
     /// disk and then renamed, and the folder after it.
     ///
-    /// **After an error nothing has changed.** When this is stopped half-way, by a crash or a power
-    /// cut, `name` is the old file or the new one, whole; a file with a name of
-    /// [`FileName::temporary`] can be left over.
+    /// **After an error nothing has changed**, with one exception: a server that went away
+    /// ([`FsError::Unreachable`], [`FsError::TwoNames`]) may have done what it was asked, or do it when
+    /// it is back. Then `name` is the old file or the new one, whole, and has to be looked at again; after
+    /// [`FsError::TwoNames`] the temporary file can be left over too.
+    ///
+    /// When this is stopped half-way, by a crash or a power cut, `name` is the old file or the new one,
+    /// whole; a file with a name of [`FileName::temporary`] can be left over.
     ///
     /// A link called `name` is replaced, not followed. A folder there is [`FsError::NotAFile`].
     pub fn write(
@@ -256,12 +262,22 @@ impl Folder {
             file.signature()
         };
         let written = write();
+        let held = match self.privacy {
+            // It has the rights we gave it, and no others.
+            Privacy::Private => None,
+            Privacy::AsTheFolder => Held::of(&file.file),
+        };
         // Closed before it is renamed: Windows settles a file's times when it is closed. So they are
         // asked for after that.
         drop(file);
         let renamed = written.and_then(|written| {
             let ours = match self.look(temporary)? {
-                Some(now) if now.signature.id == written.id => now.signature,
+                Some(now)
+                    if now.signature.id == written.id
+                        || (now.signature.len == written.len && !self.numbers_stay()) =>
+                {
+                    now.signature
+                }
                 _ => written,
             };
             before(Step::Rename)?;
@@ -277,7 +293,7 @@ impl Folder {
                 if !matches!(error, FsError::TwoNames(_)) {
                     // It is ours and has not become `name`. What went wrong is the error that
                     // counts; a file that cannot be removed is a leftover, as after a crash.
-                    let _ = self.remove_file(temporary);
+                    self.discard(temporary, held);
                 }
                 return Err(error);
             }
@@ -289,21 +305,34 @@ impl Folder {
         // Renaming changes the file's entry, so it is looked at once more. Somebody may have been
         // there meanwhile: theirs is not to be taken for ours, or it would never be noticed.
         let signature = match self.look(name) {
-            Ok(Some(now)) if self.is_still(&ours, &now.signature) => now.signature,
+            Ok(Some(now)) => {
+                // The disk is asked only if it matters.
+                let numbers_stay = now.signature.id == ours.id || self.numbers_stay();
+                if is_same_version(&ours, &now.signature, numbers_stay) {
+                    now.signature
+                } else {
+                    ours
+                }
+            }
             _ => ours,
         };
         Ok(Written { signature, folder })
     }
 
-    /// Whether what is there after a rename is the version that was there before it.
-    fn is_still(&self, before: &Signature, now: &Signature) -> bool {
-        now.len == before.len
-            && now.modified == before.modified
-            && (now.id == before.id
-                // On FAT a file's number is where its entry is, which is another place now.
-                || self
-                    .volume()
-                    .is_ok_and(|volume| volume.rights == Rights::NotKept))
+    /// Removes the temporary file of a write that failed. If its access list forbids even that, the
+    /// list is taken off first; not before, as a server can have renamed the file without saying so,
+    /// and then the list is that of `name`.
+    fn discard(&self, temporary: &FileName, held: Option<Held>) {
+        if let (Err(FsError::Denied(_)), Some(held)) = (self.remove_file(temporary), held)
+            && held.let_go(&self.dir, temporary).is_ok()
+        {
+            let _ = self.remove_file(temporary);
+        }
+    }
+
+    /// Whether a file on this disk keeps its number when it is renamed.
+    fn numbers_stay(&self) -> bool {
+        self.volume().map_or(true, |volume| numbers_stay(&volume))
     }
 
     /// Makes the file `name` to write to, for callers that take the steps of a write themselves.
@@ -470,6 +499,19 @@ fn make_missing(path: &Path, privacy: Privacy) -> Result<(), FsError> {
         dir = retry(Doing::Reading, || dir.sub(&name))?;
     }
     Ok(())
+}
+
+/// Whether what is there after a rename is the version that was there before it.
+fn is_same_version(before: &Signature, now: &Signature, numbers_stay: bool) -> bool {
+    now.len == before.len
+        && now.modified == before.modified
+        && (now.id == before.id || !numbers_stay)
+}
+
+/// On FAT a file's number is where its entry is, which is another place after a rename. Some SMB servers
+/// make one up from the name, or have none and leave it to the client.
+fn numbers_stay(volume: &Volume) -> bool {
+    volume.rights != Rights::NotKept && volume.kind != VolumeKind::Smb
 }
 
 /// Removes an entry and what is in it. `depth`: how many folders may still be in each other; `left`:

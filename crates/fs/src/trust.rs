@@ -8,7 +8,8 @@
 mod sys;
 
 pub(crate) use sys::{
-    carry_list, clear_list, clear_list_of_path, group_administers, list_of, list_of_path,
+    carry_list, clear_list, clear_list_of_path, group_administers, let_go, list_of, list_of_path,
+    may_hold,
 };
 
 /// What an access list gives to anybody but the user.

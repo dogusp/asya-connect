@@ -216,6 +216,43 @@ fn what_somebody_else_wrote_is_not_taken_for_ours() {
     }
 }
 
+/// FAT makes a file's number from where its entry is, and some SMB servers make one up as well: our own
+/// save must not look like somebody else's there.
+#[test]
+fn only_some_disks_give_a_renamed_file_another_number() {
+    let stay = |kind, rights| {
+        numbers_stay(&Volume {
+            kind,
+            rights,
+            read_only: false,
+        })
+    };
+    assert!(stay(VolumeKind::Local, Rights::Kept));
+    assert!(stay(VolumeKind::Nfs, Rights::Unsure));
+    assert!(stay(VolumeKind::Fuse, Rights::Unsure));
+    assert!(!stay(VolumeKind::Local, Rights::NotKept));
+    for rights in [Rights::Kept, Rights::NotKept, Rights::Unsure] {
+        assert!(!stay(VolumeKind::Smb, rights));
+    }
+
+    let version = |file, len, modified| Signature {
+        id: FileId { volume: 1, file },
+        len,
+        modified,
+        changed: 0,
+    };
+    let ours = version(1, 10, 100);
+    for (now, same_disk_numbers, others) in [
+        (version(1, 10, 100), true, true),
+        (version(2, 10, 100), false, true),
+        (version(1, 11, 100), false, false),
+        (version(2, 10, 101), false, false),
+    ] {
+        assert_eq!(is_same_version(&ours, &now, true), same_disk_numbers);
+        assert_eq!(is_same_version(&ours, &now, false), others);
+    }
+}
+
 #[test]
 fn new_never_replaces_and_leaves_nothing() {
     let (root, folder) = prepared(Privacy::Private);

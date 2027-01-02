@@ -42,13 +42,34 @@ pub(crate) fn clear_list_of_path(path: &Path) -> Result<(), FsError> {
 
 /// Gives a new file the list of the one it replaces, in place of what it got from the folder. Always
 /// `true`: if it cannot be done that is an error, as an entry that forbids something would be lost.
-pub(crate) fn carry_list(old: BorrowedFd<'_>, new: BorrowedFd<'_>) -> Result<bool, FsError> {
+/// It names people and groups by themselves and says nothing of the file's own group, so it goes
+/// along whatever group that is.
+///
+/// Whatever the list forbids, the owner can still change the mode and the list: XNU grants them
+/// `KAUTH_VNODE_WRITE_SECURITY` before it reads the list (`vfs_subr.c`, `vnode_authorize_simple`).
+pub(crate) fn carry_list(
+    old: BorrowedFd<'_>,
+    new: BorrowedFd<'_>,
+    _same_group: bool,
+) -> Result<bool, FsError> {
     if raw::acl_of(old).map_err(from_io)?.is_empty() {
         clear_list(new)?;
     } else {
         raw::copy_acl(old, new).map_err(from_io)?;
     }
     Ok(true)
+}
+
+/// Whether the list of a file can keep even its owner from removing it: an entry that denies "delete"
+/// counts before what the folder allows (`vfs_subr.c`, `vnode_authorize_delete`). A list that cannot
+/// be read may.
+pub(crate) fn may_hold(file: BorrowedFd<'_>) -> bool {
+    !raw::acl_of(file).is_ok_and(|list| list.is_empty())
+}
+
+/// Takes the list off a file that [`may_hold`], without reading it first.
+pub(crate) fn let_go(file: BorrowedFd<'_>) -> Result<(), FsError> {
+    raw::remove_acl(file).map_err(from_io)
 }
 
 fn given(list: &[AclEntry]) -> Result<Given, FsError> {

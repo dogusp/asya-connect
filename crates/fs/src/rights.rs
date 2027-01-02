@@ -1,7 +1,8 @@
 //! Who besides the user can read, change or replace a file or folder.
 //!
 //! One file per system: `check` (one folder or program), `tighten` (a folder), `secure` (a file, by
-//! name), `check_lock_file` and `keep` (a replaced file's rights, for the new one).
+//! name), `check_lock_file`, `keep` (a replaced file's rights, for the new one) and `Held` (a new file
+//! whose rights keep even us from removing it).
 
 use std::path::Path;
 
@@ -16,7 +17,7 @@ mod sys;
 
 #[cfg(windows)]
 pub(crate) use sys::private_list;
-pub(crate) use sys::{check_path, keep, secure, tighten};
+pub(crate) use sys::{Held, check_path, keep, secure, tighten};
 
 /// What is being checked, which decides what others may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub(crate) fn check_private(dir: &Dir, path: &Path, home: Option<&Path>) -> Resu
     if home == Some(path) {
         return Ok(());
     }
+    sys::is_there(dir, path)?;
     for above in path.ancestors().skip(1) {
         check_path(above, Role::Above)?;
         if home == Some(above) {
