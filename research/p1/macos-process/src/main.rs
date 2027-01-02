@@ -23,6 +23,8 @@ use rustix::process::{Pid, Signal, WaitOptions, WaitStatus, kill_process, waitpi
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, Interest};
 
+use system::Way;
+
 /// A limit for everything the main process waits for.
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -64,10 +66,10 @@ impl Tally {
 }
 
 /// Starts a worker with a channel.
-fn start(arguments: &[&str], only_named: bool) -> io::Result<(Pid, UnixStream)> {
+fn start(arguments: &[&str], way: Way) -> io::Result<(Pid, UnixStream)> {
     let (ours, theirs) = UnixStream::pair()?;
     let theirs = system::out_of_the_way(theirs.into())?;
-    let pid = system::start(arguments, &[(theirs.as_fd(), system::CHANNEL)], only_named)?;
+    let pid = system::start(arguments, &[(theirs.as_fd(), system::CHANNEL)], way)?;
     ours.set_read_timeout(Some(LIMIT))?;
     Ok((pid, ours))
 }
@@ -142,9 +144,11 @@ fn one_life(locked: bool, warm: bool, lure: u16) -> io::Result<(Vec<String>, Ans
     let lure = lure.to_string();
     let locked = if locked { "locked" } else { "unlocked" };
     let warm = if warm { "warm" } else { "cold" };
-    let (pid, mut channel) = start(&["--life", locked, warm, &lure], true)?;
+    let (pid, mut channel) = start(&["--life", locked, warm, &lure], Way::Talking)?;
     // Kept until the worker has ended: what happens when it is not is a question for M3.
     let socket = connection()?;
+    // As `Keeper::copy` of stream/unix.rs does: the mode belongs to the socket, not to one descriptor of it.
+    rustix::io::ioctl_fionbio(&socket, true)?;
     let (mut order, mut answers) = (Vec::new(), Answers::new());
     let mut lines = BufReader::new(channel.try_clone()?);
     let mut line = String::new();
@@ -247,8 +251,8 @@ fn descriptors(tally: &mut Tally) -> io::Result<()> {
         OwnedFd::from_raw_fd(number)
     };
     let mut lists = Vec::new();
-    for only_named in [false, true] {
-        let (pid, mut channel) = start(&["--list"], only_named)?;
+    for way in [Way::Forgetful, Way::Product] {
+        let (pid, mut channel) = start(&["--list"], way)?;
         let mut list = String::new();
         channel.read_to_string(&mut list)?;
         collect(pid)?;
@@ -256,10 +260,14 @@ fn descriptors(tally: &mut Tally) -> io::Result<()> {
     }
     let number = forgotten.as_raw_fd().to_string();
     let text = format!("without the flag: {} | with it: {}", lists[0], lists[1]);
-    if lists[0].split(' ').any(|one| one == number) {
-        tally.judge("the worker's descriptors", lists[1] == "0 1 2 3", &text);
+    if lists[0].split([' ', ',']).any(|one| one == number) {
+        tally.judge(
+            "the worker's descriptors and folder",
+            lists[1] == "0 1 2 3, in /",
+            &text,
+        );
     } else {
-        tally.open("the worker's descriptors", &text);
+        tally.open("the worker's descriptors and folder", &text);
     }
     Ok(())
 }
@@ -292,11 +300,14 @@ fn watcher(pid: Pid) -> io::Result<Option<AsyncFd<OwnedFd>>> {
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
         Err(error) => return Err(error),
     };
+    readable_queue(queue).map(Some)
+}
+
+fn readable_queue(queue: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
     // Only for reading: a kqueue cannot be waited for to become writable.
     // SAFETY: the `AsyncFd` owns the queue, which always gives the same number.
-    let queue = unsafe { AsyncFd::register_with_interest(queue, Interest::READABLE) }
-        .map_err(|error| error.into_parts().1)?;
-    Ok(Some(queue))
+    unsafe { AsyncFd::register_with_interest(queue, Interest::READABLE) }
+        .map_err(|error| error.into_parts().1)
 }
 
 async fn ended(queue: &AsyncFd<OwnedFd>) -> io::Result<()> {
@@ -312,7 +323,7 @@ async fn ended(queue: &AsyncFd<OwnedFd>) -> io::Result<()> {
 async fn one_of_many(turn: usize, many: &mut Many) -> io::Result<()> {
     let role = if turn % 3 == 0 { "--stay" } else { "--quick" };
     let begun = Instant::now();
-    let (pid, channel) = start(&[role], true)?;
+    let (pid, channel) = start(&[role], Way::Talking)?;
     channel.set_nonblocking(true)?;
     let mut channel = tokio::net::UnixStream::from_std(channel)?;
     // Two of three are watched from the start, the third only when its channel has ended.
@@ -448,28 +459,49 @@ fn many(tally: &mut Tally) -> io::Result<()> {
         "ESRCH when it was to be watched",
         &format!("{} workers", many.gone),
     );
-    // PORT.md 5.4 collects once with WNOHANG when the event comes, or at once after ESRCH.
+    // The product asks again after the end was told (PORT.md 5.4), so these two are no longer questions of the
+    // design, but they say how often it is needed.
     let early = many.early_after_event;
-    let text = format!("{early} of {} had nothing to collect yet", many.told.len());
+    let text = format!("{early} of {}", many.told.len());
+    tally.note("nothing to collect yet right after the event", &text);
+    let text = format!("{} of {}", many.early_after_gone, many.gone);
+    tally.note("nothing to collect yet right after ESRCH", &text);
+    let longest = many.collected.iter().max().copied().unwrap_or_default();
+    let text = format!("{:.2} ms at most", longest.as_secs_f64() * 1000.0);
     tally.judge(
-        "one waitpid(WNOHANG) after the event is enough",
-        early == 0,
+        "asking again collects it soon",
+        longest < Duration::from_secs(1),
         &text,
     );
-    let early = many.early_after_gone;
-    let text = format!("{early} of {} had nothing to collect yet", many.gone);
-    if many.gone == 0 {
-        tally.note(
-            "one waitpid(WNOHANG) after ESRCH is enough",
-            "ESRCH never came",
-        );
-    } else {
-        tally.judge(
-            "one waitpid(WNOHANG) after ESRCH is enough",
-            early == 0,
-            &text,
-        );
-    }
+    runtime.block_on(ended_before(tally))
+}
+
+/// A worker that had ended before anybody watched it, and one that somebody else collected.
+async fn ended_before(tally: &mut Tally) -> io::Result<()> {
+    let (pid, _channel) = start(&["--quick"], Way::Talking)?;
+    collect(pid)?;
+    let none = matches!(watcher(pid), Ok(None));
+    let text = if none { "ESRCH" } else { "something else" };
+    tally.judge("watching a worker that was collected", none, text);
+    let again = waitpid(Some(pid), WaitOptions::NOHANG);
+    let gone = matches!(again, Err(Errno::CHILD));
+    let text = match again {
+        Err(error) => error.to_string(),
+        Ok(_) => "no error".to_owned(),
+    };
+    tally.judge("collecting it once more is ECHILD", gone, &text);
+    let queue = readable_queue(system::ended_already()?)?;
+    let begun = Instant::now();
+    let came = within(ended(&queue)).await;
+    let text = match &came {
+        Ok(()) => format!("after {:.2} ms", begun.elapsed().as_secs_f64() * 1000.0),
+        Err(error) => error.to_string(),
+    };
+    tally.judge(
+        "the queue that is ready at once (EVFILT_USER)",
+        came.is_ok(),
+        &text,
+    );
     Ok(())
 }
 
@@ -484,7 +516,7 @@ fn orphan(kind: &str) -> io::Result<(Option<Duration>, Option<u8>)> {
         system::out_of_the_way(end.into())?,
     );
     let handed = [(theirs.as_fd(), system::CHANNEL), (end.as_fd(), 4)];
-    let middle = system::start(&["--middle", kind], &handed, true)?;
+    let middle = system::start(&["--middle", kind], &handed, Way::Talking)?;
     drop((theirs, end));
     let mut number = [0; 4];
     let ready = readable(&life, LIMIT)?;
@@ -576,7 +608,7 @@ fn crashes(tally: &mut Tally) -> io::Result<()> {
         ("stack of a thread", &[libc::SIGSEGV, libc::SIGBUS]),
     ];
     for (kind, signals) in kinds {
-        let (pid, _channel) = start(&["--crash", kind], true)?;
+        let (pid, _channel) = start(&["--crash", kind], Way::Talking)?;
         let status = collect(pid)?;
         let right = status
             .exit_status()

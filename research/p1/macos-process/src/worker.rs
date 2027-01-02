@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::io::{self, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -86,8 +86,17 @@ fn no_debugger() -> io::Result<()> {
     done(unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) })
 }
 
-/// Rust's library gave every thread of its own a second stack before `main`, for its message about
-/// a stack that ran over; these handlers take over its place on it.
+/// Whether this thread has a second stack, which Rust's library gives every thread of its own. Without one the
+/// handlers below could not run when the first is used up, and the product makes one then.
+fn second_stack() -> io::Result<bool> {
+    let mut stack = MaybeUninit::<libc::stack_t>::uninit();
+    // SAFETY: nothing is set, and `stack` is a place for the answer, which is filled when the call worked.
+    unsafe {
+        done(libc::sigaltstack(std::ptr::null(), stack.as_mut_ptr()))?;
+        Ok(stack.assume_init().ss_flags & libc::SS_DISABLE == 0)
+    }
+}
+
 fn no_reports() -> io::Result<()> {
     for signal in CRASHES {
         let action = libc::sigaction {
@@ -115,6 +124,10 @@ fn hygiene() -> io::Result<()> {
 fn hygiene_and_lock() {
     if let Err(error) = hygiene() {
         println!("  hygiene: {error}");
+        leave(1);
+    }
+    if let Err(error) = system::limit_memory() {
+        println!("  the limit on memory: {error}");
         leave(1);
     }
     if let Err(error) = system::lock() {
@@ -146,7 +159,9 @@ pub fn list() -> ! {
     // SAFETY: named once in this role.
     let mut channel = UnixStream::from(unsafe { inherited(system::CHANNEL) });
     let text: Vec<String> = open.iter().map(c_int::to_string).collect();
-    let _ = channel.write_all(text.join(" ").as_bytes());
+    let folder = std::env::current_dir().is_ok_and(|folder| folder.as_os_str() == "/");
+    let place = if folder { "in /" } else { "in another folder" };
+    let _ = channel.write_all(format!("{}, {place}", text.join(" ")).as_bytes());
     leave(0)
 }
 
@@ -166,7 +181,7 @@ pub fn middle(kind: &str) -> ! {
         leave(1)
     };
     let handed = [(theirs.as_fd(), system::CHANNEL), (life.as_fd(), 4)];
-    if let Err(error) = system::start(&["--busy", kind], &handed, true) {
+    if let Err(error) = system::start(&["--busy", kind], &handed, system::Way::Talking) {
         println!("  starting the worker: {error}");
         leave(1);
     }
@@ -482,9 +497,21 @@ async fn within<T>(what: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         .unwrap_or_else(|_| Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)))
 }
 
+/// What `stream/unix.rs` asks of every connection before it is used. The main process made it non-blocking, so
+/// that the worker sets nothing.
+fn checked(socket: &OwnedFd) -> io::Result<String> {
+    use rustix::net::{AddressFamily, SocketType, getpeername, getsockname, sockopt};
+    let socket_file = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(socket)?.st_mode);
+    let right = socket_file == rustix::fs::FileType::Socket
+        && sockopt::socket_type(socket)? == SocketType::STREAM
+        && getsockname(socket)?.address_family() == AddressFamily::INET
+        && getpeername(socket)?.is_some()
+        && rustix::fs::fcntl_getfl(socket)?.contains(rustix::fs::OFlags::NONBLOCK);
+    same(right)
+}
+
 async fn talk(socket: OwnedFd) -> io::Result<String> {
     let socket = TcpStream::from(socket);
-    socket.set_nonblocking(true)?;
     let mut socket = tokio::net::TcpStream::from_std(socket)?;
     let mut answer = [0; 4];
     socket.write_all(b"ping").await?;
@@ -568,11 +595,32 @@ pub fn life(locked: bool, warm: bool, lure: u16) -> ! {
     report.say("use: no core file", worked(no_core()));
     report.say("use: at most 128 descriptors", worked(few_descriptors()));
     report.say("use: PT_DENY_ATTACH", worked(no_debugger()));
+    report.say(
+        "use: a second stack for the handlers",
+        second_stack().and_then(same),
+    );
     report.say("use: handlers for crashes", worked(no_reports()));
     if warm && let Err(error) = warm_up() {
         report.say("use: warm_up", Err(error));
     }
+    // From here on the product's order: memory, the parent, what is open, the lock.
+    let begun = Instant::now();
+    let limited = system::limit_memory().map(|size| {
+        let took = begun.elapsed().as_secs_f64() * 1000.0;
+        format!("the size was {size} MiB, found in {took:.2} ms")
+    });
+    report.say("use: the limit on memory", limited);
     let early = system::watch(parent);
+    let mut given = vec![0, 1, 2, system::CHANNEL];
+    given.extend(early.as_ref().ok().map(AsRawFd::as_raw_fd));
+    let stray = system::listed().and_then(|open| {
+        if open.iter().all(|fd| given.contains(fd)) {
+            Ok(String::new())
+        } else {
+            Err(io::Error::other(format!("{open:?} are open")))
+        }
+    });
+    report.say("use: only what was given is open, with the queue", stray);
     if locked && let Err(error) = system::lock() {
         report.say("NOT LOCKED", Err(io::Error::other(error)));
         leave(2);
@@ -629,6 +677,11 @@ pub fn life(locked: bool, warm: bool, lure: u16) -> ! {
 
     report.say("SOCKET", Ok(String::new()));
     let socket = receive_socket(&report.0);
+    let fine = match &socket {
+        Ok(socket) => checked(socket),
+        Err(_) => Err(io::Error::other("there is none")),
+    };
+    report.say("use: the questions about the socket handed over", fine);
     with_tokio(&mut report, socket);
     report.say("END", Ok(String::new()));
     leave(0)

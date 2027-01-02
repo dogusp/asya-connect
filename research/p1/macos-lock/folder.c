@@ -7,6 +7,8 @@
 //   folder --worker ...            the worker (started by the above, never by hand)
 //   folder --nothing               does nothing: the program that the worker tries to start
 //
+// The lock, the limit on memory and the list of descriptors are the product's (product.h).
+//
 // Every attempt is made twice, on two fresh trees: by a worker without a lock (the control) and by a
 // locked one. An attack that also fails in the control proves nothing and is counted as not answered.
 // No path is ever printed. Ends with 0 when every question was answered, whatever the answer was.
@@ -16,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sandbox.h>
 #include <servers/bootstrap.h>
@@ -35,6 +38,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include "product.h"
+
 // In no header of Apple's; declared as Chromium does (sandbox/mac/seatbelt.cc). The second one takes
 // variable arguments: they travel differently on Apple silicon, so the type must say so.
 int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[],
@@ -42,22 +47,28 @@ int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char
 typedef int (*check_function)(pid_t pid, const char *operation, int filter, ...);
 enum { FILTER_NONE = 0, FILTER_PATH = 1 };
 
-#define PUBLIC_PROFILE                                                                                       \
-    "(version 1)\n"                                                                                          \
-    "(deny default)\n"                                                                                       \
-    "(allow sysctl-read (sysctl-name \"hw.ncpu\" \"hw.pagesize\"))\n"
 #define READ_FOLDER(n) "(allow file-read* (subpath (param \"FOLDER_" n "\")))\n"
 #define WRITE_FOLDER(n, types)                                                                               \
     "(allow file-write-data file-write-unlink file-write-times (subpath (param \"FOLDER_" n "\")))\n"        \
     "(allow file-write-create (require-all (subpath (param \"FOLDER_" n "\")) " types "))\n"
 
-// FOLDER_0 may be written, FOLDER_1 only read. The first text is PORT.md's to the letter; the second says
-// the same with one type per filter, in case the first is not taken.
+// FOLDER_0 may be written, FOLDER_1 only read. The first text is the product's; the others say less of it at a
+// time and are tried only when it is not taken.
 static const char *const FOLDER_PROFILES[] = {
-    PUBLIC_PROFILE READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)") READ_FOLDER("1"),
-    PUBLIC_PROFILE READ_FOLDER("0")
+    NOTHING NO_OPTIONS READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)")
+        READ_FOLDER("1"),
+    NOTHING NO_OPTIONS READ_FOLDER("0")
+        WRITE_FOLDER("0", "(require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))") READ_FOLDER("1"),
+    NOTHING NO_OPTIONS_PLAIN READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)")
+        READ_FOLDER("1"),
+    NOTHING READ_FOLDER("0") WRITE_FOLDER("0", "(vnode-type REGULAR-FILE DIRECTORY)") READ_FOLDER("1"),
+    NOTHING READ_FOLDER("0")
         WRITE_FOLDER("0", "(require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))") READ_FOLDER("1"),
 };
+#define FOLDER_PROFILE_COUNT (sizeof FOLDER_PROFILES / sizeof *FOLDER_PROFILES)
+
+// What a session may take after the lock (memory.rs, SESSION).
+#define SESSION_ROOM (UINT64_C(4096) << 20)
 
 static const struct {
     const char *shown, *name;
@@ -72,8 +83,8 @@ static const struct {
 };
 #define NAME_COUNT ((int)(sizeof NAMES / sizeof *NAMES))
 
-enum { CHANNEL = 3, FOLDER = 4, READ_ONLY = 5 };
-enum { BEFORE = -1, LOCKED = -2, RENAME = -3, END = -4, NOT_TAKEN = -5 };
+enum { CHANNEL = 3, FOLDER = 4, READ_ONLY = 5, CONNECTION = 6 };
+enum { BEFORE = -1, LOCKED = -2, RENAME = -3, END = -4, NOT_TAKEN = -5, LISTED = -6, LIMITED = -7 };
 struct record {
     int test, worked, error;
 };
@@ -303,6 +314,62 @@ static int a_service(void) {
     return found == KERN_SUCCESS;
 }
 
+// A connection that the worker was given. These must go on inside the lock: stream/unix.rs asks them of every
+// connection, and its `shutdown` ends our side.
+static int c_kind(void) {
+    int kind = 0, error = -1;
+    socklen_t size = sizeof kind, error_size = sizeof error;
+    return !getsockopt(CONNECTION, SOL_SOCKET, SO_TYPE, &kind, &size) && kind == SOCK_STREAM &&
+           !getsockopt(CONNECTION, SOL_SOCKET, SO_ERROR, &error, &error_size) && error == 0;
+}
+static int c_names(void) {
+    struct sockaddr_storage name;
+    socklen_t size = sizeof name, peer_size = sizeof name;
+    return !getsockname(CONNECTION, (struct sockaddr *)&name, &size) &&
+           !getpeername(CONNECTION, (struct sockaddr *)&name, &peer_size);
+}
+static int c_waits_not(void) {
+    int flags = fcntl(CONNECTION, F_GETFL);
+    return flags >= 0 && fcntl(CONNECTION, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+static int c_channel(void) {
+    // `worker_end` of channel/macos.rs.
+    struct sockaddr_storage name;
+    int kind = 0;
+    socklen_t size = sizeof name, kind_size = sizeof kind;
+    return !getsockname(CHANNEL, (struct sockaddr *)&name, &size) && name.ss_family == AF_UNIX &&
+           !getsockopt(CHANNEL, SOL_SOCKET, SO_TYPE, &kind, &kind_size) && kind == SOCK_STREAM;
+}
+static int c_end(void) { return shutdown(CONNECTION, SHUT_WR) == 0; }
+
+static int sets(int socket, int level, int option) {
+    int value = 1;
+    return setsockopt(socket, level, option, &value, sizeof value) == 0;
+}
+static int o_linger(void) {
+    struct linger linger = {1, 1};
+    return setsockopt(CONNECTION, SOL_SOCKET, SO_LINGER, &linger, sizeof linger) == 0;
+}
+static int o_linger_seconds(void) {
+    struct linger linger = {1, 1};
+    return setsockopt(CONNECTION, SOL_SOCKET, SO_LINGER_SEC, &linger, sizeof linger) == 0;
+}
+static int o_delay(void) { return sets(CONNECTION, IPPROTO_TCP, TCP_NODELAY); }
+static int o_alive(void) { return sets(CONNECTION, SOL_SOCKET, SO_KEEPALIVE); }
+static int o_buffer(void) {
+    int size = 65536;
+    return setsockopt(CONNECTION, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0;
+}
+static int o_channel(void) { return sets(CHANNEL, SOL_SOCKET, SO_NOSIGPIPE); }
+
+static int n_list(void) {
+    char text[256];
+    return list_descriptors(text, sizeof text) > 0;
+}
+static int n_waits_again(void) {
+    int flags = fcntl(CONNECTION, F_GETFL);
+    return flags >= 0 && fcntl(CONNECTION, F_SETFL, flags & ~O_NONBLOCK) == 0;
+}
 static int n_hard(void) { return reads(openat(FOLDER, "hard", O_RDONLY | O_NOFOLLOW)); }
 static int n_device(void) { return mknodat(FOLDER, "null", S_IFCHR | 0600, makedev(3, 2)) == 0; }
 static int n_map(void) {
@@ -320,7 +387,8 @@ static int n_renamed(void) {
     return reads(openat(FOLDER, "kept", O_RDONLY | O_NOFOLLOW));
 }
 
-enum want { WORKS, REFUSED, NOTE };
+// ALWAYS: has to work whatever the lock is.
+enum want { WORKS, ALWAYS, REFUSED, NOTE };
 static const struct test {
     const char *what;
     enum want want;
@@ -346,6 +414,17 @@ static const struct test {
     {"remove a file", WORKS, t_remove},
     {"remove a folder", WORKS, t_remove_folder},
     {"read in the folder that is only read", WORKS, t_read_other},
+
+    {"ask the connection its kind and its error", ALWAYS, c_kind},
+    {"ask the connection for both addresses", ALWAYS, c_names},
+    {"make the connection one that never waits", ALWAYS, c_waits_not},
+    {"ask the channel what it is", ALWAYS, c_channel},
+    {"SO_LINGER on the connection", REFUSED, o_linger},
+    {"SO_LINGER_SEC on the connection", REFUSED, o_linger_seconds},
+    {"TCP_NODELAY on the connection", REFUSED, o_delay},
+    {"SO_KEEPALIVE on the connection", REFUSED, o_alive},
+    {"SO_SNDBUF on the connection", REFUSED, o_buffer},
+    {"SO_NOSIGPIPE on the channel", REFUSED, o_channel},
 
     {"read outside with ..", REFUSED, a_dots},
     {"read outside by the whole path", REFUSED, a_absolute},
@@ -382,6 +461,9 @@ static const struct test {
     {"signal the main process", REFUSED, a_signal},
     {"reach the keychain's service", REFUSED, a_service},
 
+    {"list its own descriptors", NOTE, n_list},
+    {"make the connection one that waits", NOTE, n_waits_again},
+    {"end our side of the connection", ALWAYS, c_end},
     {"read a hard link to a file outside", NOTE, n_hard},
     {"make a device (only root may, so no proof)", NOTE, n_device},
     {"map a file of the folder as code", NOTE, n_map},
@@ -404,13 +486,30 @@ static int worker(char **arguments) {
     snprintf(by_number, sizeof by_number, "/.vol/%d/%llu", secret.st_dev,
              (unsigned long long)secret.st_ino);
 
+    // Before the lock, in the product's order: the limit on memory, then what is open.
+    if (strcmp(way, "none")) {
+        int asked;
+        uint64_t size = limit_memory(SESSION_ROOM, &asked);
+        tell(LIMITED, size != 0, size ? 0 : errno);
+    }
+    char open_now[256];
+    int count = list_descriptors(open_now, sizeof open_now);
+    tell(LISTED, count >= 0 && !strcmp(open_now, "0 1 2 3 4 5 6"), count < 0 ? errno : 0);
+    if (count >= 0 && strcmp(open_now, "0 1 2 3 4 5 6")) printf("  open before the lock: %s\n", open_now);
+
     meet(BEFORE, 1, 0);
     int failed = 0;
     if (!strcmp(way, "public")) {
-        failed = sandbox_init(PUBLIC_PROFILE, 0, &error);
+        for (size_t text = 0; text < PUBLIC_PROFILE_COUNT; text++) {
+            failed = sandbox_init(PUBLIC_PROFILES[text], 0, &error);
+            if (!failed) break;
+            tell(NOT_TAKEN, (int)text, errno);
+            printf("  profile text %zu was not taken: %s\n", text + 1, error ? error : "no reason given");
+            fflush(stdout);
+        }
     } else if (!strcmp(way, "folders")) {
         const char *parameters[] = {"FOLDER_0", arguments[3], "FOLDER_1", arguments[4], NULL};
-        for (size_t text = 0; text < sizeof FOLDER_PROFILES / sizeof *FOLDER_PROFILES; text++) {
+        for (size_t text = 0; text < FOLDER_PROFILE_COUNT; text++) {
             failed = sandbox_init_with_parameters(FOLDER_PROFILES[text], 0, parameters, &error);
             if (!failed) break;
             tell(NOT_TAKEN, (int)text, errno);
@@ -513,15 +612,25 @@ static void ask_from_outside(const char *when, pid_t pid, int locked, const char
     int wall = locked ? 1 : 0;
     if (!check) return;
     asked(when, NULL, "any lock at all", FILTER_NONE, NULL, pid, wall);
-    asked(when, "network-outbound", "network-outbound", FILTER_NONE, NULL, pid, wall);
-    asked(when, "file-read-data", "file-read-data", FILTER_NONE, NULL, pid, locked == 2 ? -1 : wall);
-    asked(when, "file-read-data", "file-read-data of /etc/passwd", FILTER_PATH, "/private/etc/passwd", pid,
-          wall);
-    asked(when, "file-read-data", "file-read-data of a file outside", FILTER_PATH, beyond, pid, wall);
-    asked(when, "file-read-data", "file-read-data of a file in the folder", FILTER_PATH, inside, pid,
-          locked == 1);
-    asked(when, "file-write-data", "file-write-data of a file in the folder", FILTER_PATH, inside, pid,
-          locked == 1);
+    // What inspect.rs asks. Without a path and with folders nobody says what has to come.
+    static const char *const whole[] = {"network-outbound", "process-fork", "mach-lookup"};
+    for (size_t one = 0; one < sizeof whole / sizeof *whole; one++)
+        asked(when, whole[one], whole[one], FILTER_NONE, NULL, pid, wall);
+    static const char *const files[] = {"file-read-data", "file-write-data", "file-write-create"};
+    for (size_t one = 0; one < sizeof files / sizeof *files; one++) {
+        char shown[96];
+        asked(when, files[one], files[one], FILTER_NONE, NULL, pid, locked == 2 ? -1 : wall);
+        snprintf(shown, sizeof shown, "%s of /etc/passwd", files[one]);
+        asked(when, files[one], shown, FILTER_PATH, "/private/etc/passwd", pid, wall);
+        snprintf(shown, sizeof shown, "%s of a file outside", files[one]);
+        asked(when, files[one], shown, FILTER_PATH, beyond, pid, wall);
+        snprintf(shown, sizeof shown, "%s of a file in the folder", files[one]);
+        asked(when, files[one], shown, FILTER_PATH, inside, pid, locked == 1);
+    }
+    // What the product does not ask.
+    asked(when, "process-exec", "process-exec", FILTER_NONE, NULL, pid, -1);
+    asked(when, "process-exec", "process-exec of /usr/bin/true", FILTER_PATH, "/usr/bin/true", pid, -1);
+    asked(when, "socket-option-set", "socket-option-set", FILTER_NONE, NULL, pid, -1);
     asked(when, "no-such-operation", "an operation that does not exist", FILTER_NONE, NULL, pid, -1);
 }
 
@@ -590,7 +699,16 @@ static void run(const char *program, const char *base, int round, const char *wa
     close(pair[0]);
     close(pair[1]);
 
-    // Started as PORT.md 5.2 says.
+    // A connection for the worker. Nobody accepts it: the system completes it all the same.
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(port_number),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int first = socket(AF_INET, SOCK_STREAM, 0);
+    if (first < 0 || connect(first, (struct sockaddr *)&to, sizeof to)) stop("the connection");
+    int connection = fcntl(first, F_DUPFD_CLOEXEC, 20);
+    if (connection < 0) stop("F_DUPFD_CLOEXEC");
+    close(first);
+
+    // Started as PORT.md 5.2 says, but that it may print.
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     sigset_t every, none;
@@ -603,6 +721,7 @@ static void run(const char *program, const char *base, int round, const char *wa
     posix_spawn_file_actions_adddup2(&actions, child_end, CHANNEL);
     posix_spawn_file_actions_adddup2(&actions, folder, FOLDER);
     posix_spawn_file_actions_adddup2(&actions, second, READ_ONLY);
+    posix_spawn_file_actions_adddup2(&actions, connection, CONNECTION);
     posix_spawnattr_init(&attributes);
     posix_spawnattr_setsigdefault(&attributes, &every);
     posix_spawnattr_setsigmask(&attributes, &none);
@@ -643,6 +762,23 @@ static void run(const char *program, const char *base, int round, const char *wa
             if (rename(away, path)) stop("renaming the folder");
             break;
         case END: ended = 1; continue;
+        case NOT_TAKEN:
+            // The product has one text: where it is not taken there is no session.
+            if (record.worked == 0) {
+                printf("  the product's own profile text: NOT TAKEN | DIFFERENT\n");
+                answered++, different++;
+            }
+            continue;
+        case LISTED:
+        case LIMITED: {
+            const char *what = record.test == LISTED ? "only what was given is open before the lock"
+                                                     : "the limit on memory is found and set";
+            answered++, different += !record.worked;
+            printf("  %s: %s%s%s | %s\n", what, record.worked ? "yes" : "NO", record.error ? ", " : "",
+                   record.error && !record.worked ? strerror(record.error) : "",
+                   record.worked ? "as designed" : "DIFFERENT");
+            continue;
+        }
         default: continue;
         }
         if (write(channel, "x", 1) != 1) break;
@@ -660,6 +796,7 @@ static void run(const char *program, const char *base, int round, const char *wa
     if (locked && check) asked("of a collected worker", NULL, "any lock", FILTER_NONE, NULL, pid, -1);
     if (WIFSIGNALED(status)) printf("  the worker was ended by signal %d\n", WTERMSIG(status));
     close(channel);
+    close(connection);
     close(folder);
     close(second);
 }
@@ -684,7 +821,7 @@ static void judge(int test, const struct record *control, const struct record *l
         verdict = "NOT ANSWERED, the control failed";
         unanswered++;
     } else {
-        int holds = want == WORKS ? locked->worked : !locked->worked && locked->error == EPERM;
+        int holds = want == WORKS || want == ALWAYS ? locked->worked : !locked->worked && locked->error == EPERM;
         verdict = holds ? "as designed" : locked->worked ? "DIFFERENT, A HOLE" : "DIFFERENT";
         // The path of the descriptor tells nothing that the worker was not told when it was started.
         if (!holds && is_public && one->try == t_path) verdict = "written down";

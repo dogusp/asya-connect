@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the two probes and tries every way. Run on a Mac, in this folder; needs Apple's command line tools.
+# Builds the three probes and tries every way. Run on a Mac, in this folder; needs Apple's command line tools.
 # What it says also goes to results/raw/macos-lock.txt, without the names of the user and the computer.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -38,6 +38,7 @@ everything() {
     name=$(basename "$sdk" .sdk)
     clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" probe.c -o "$program/probe-$name"
     clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" folder.c -o "$program/folder-$name"
+    clang -Wall -Wextra -Wno-deprecated-declarations -isysroot "$sdk" "$minimum" room.c -o "$program/room-$name"
     for way in none pure own parameters exec; do
       echo "== $name, $way"
       "$program/probe-$name" "$way" || echo "  the main process ended with $?"
@@ -45,6 +46,13 @@ everything() {
     for way in public folders; do
       echo "== $name, folder in /tmp, $way"
       folder_probe "$program/folder-$name" "$made" "$way" 0
+    done
+  done
+  # The limit on memory: a session's 4,096 MiB and a helper's 1,024, in the product's numbers.
+  for megabytes in 4096 1024; do
+    for way in free limited locked; do
+      echo "== $name, room for $megabytes MiB, $way"
+      "$program/room-$name" "$way" "$megabytes" || { echo "  it ended with $?"; unanswered=$((unanswered + 1)); }
     done
   done
   # From here on with the newest SDK alone: what follows is about names, places and the signature.
@@ -68,7 +76,7 @@ everything() {
     echo "== $name, signed bundle with the hardened runtime, $way"
     folder_probe "$bundle/Contents/MacOS/folder" "$made" "$way" 0
   done
-  echo "== $runs runs of the folder probe, $unanswered of them with a question that was not answered"
+  echo "== $runs runs of the folder probe and those about memory; not answered in full: $unanswered"
   [ "$unanswered" -eq 0 ]
 }
 

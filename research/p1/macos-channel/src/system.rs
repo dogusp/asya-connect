@@ -117,6 +117,40 @@ pub fn send_many(
     usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
+/// What a look sees.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub bytes: usize,
+    pub cut: bool,
+    /// How much of the room for control messages the kernel says it used.
+    pub control: usize,
+}
+
+/// The look itself (`MSG_PEEK`), with 8 bytes of room for control messages: what `descriptors_wait` rests on.
+pub fn look(socket: BorrowedFd<'_>) -> io::Result<Seen> {
+    let mut control = [0_u64; 1];
+    let mut byte = 0_u8;
+    let mut data = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the message points at the places above, with their true lengths.
+    let (got, message) = unsafe {
+        let mut message: libc::msghdr = MaybeUninit::zeroed().assume_init();
+        message.msg_iov = &mut data;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = 8;
+        let got = libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_PEEK);
+        (got, message)
+    };
+    Ok(Seen {
+        bytes: usize::try_from(got).map_err(|_| io::Error::last_os_error())?,
+        cut: message.msg_flags & libc::MSG_CTRUNC != 0,
+        control: message.msg_controllen as usize,
+    })
+}
+
 /// What a careless receiver gets.
 pub struct Careless {
     pub bytes: usize,

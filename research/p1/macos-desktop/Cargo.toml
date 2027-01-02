@@ -1,0 +1,63 @@
+[package]
+name = "p1-macos-desktop"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "P1, M6: panels, notifications and the lock of the screen for an ad-hoc signed bundle on macOS"
+
+# Standalone: not part of the product's workspace.
+[workspace]
+
+# The versions of the product's Cargo.lock (2027-01-02), so that its calls are what is measured.
+[dependencies]
+block2 = "=0.6.2"
+core-foundation = { version = "=0.10.1", default-features = false, features = ["link"] }
+dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "block2", "libc", "objc2"] }
+libc = "=0.2.192"
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "libc",
+    "NSApplication",
+    "NSGraphics",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSBundle",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSRange",
+    "NSSet",
+    "NSString",
+    "NSURL",
+    "objc2-core-foundation",
+] }
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationSettings",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }

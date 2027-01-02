@@ -1,4 +1,4 @@
-//! The framing of PORT.md 4.1 as a worker and the main process would use it on macOS.
+//! The framing of PORT.md 4.1 as a worker and the main process use it on macOS (`crates/ipc/src/channel/macos.rs`).
 //!
 //! A frame: `u16` 0xA5C0, `u8` how many descriptors, `u8` 0, `u32` how many bytes, all little-endian,
 //! then the bytes. The descriptors travel with the frame's first byte.
@@ -21,8 +21,8 @@ pub const MOST_BYTES: usize = 65_536;
 pub const MOST_HANDLES: usize = 4;
 /// What may wait to be written: four of the largest frames.
 const MOST_WAITING: usize = 4 * (HEADER + MOST_BYTES);
-/// Room for more descriptors than the kernel lets anybody send at once.
-const ROOM: usize = rustix::cmsg_space!(ScmRights(512));
+/// Room for all descriptors that one message can carry.
+const ROOM: usize = rustix::cmsg_space!(ScmRights(254));
 /// The buffers of both ends.
 pub const SOCKET_BUFFER: usize = 256 * 1024;
 
@@ -81,6 +81,31 @@ pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((one, two))
 }
 
+/// Room in which not even the head of a control message fits (12 bytes).
+#[repr(C, align(8))]
+struct NoRoom([MaybeUninit<u8>; 8]);
+
+/// Whether descriptors wait beside the next bytes: the product's `descriptors_wait`, to the letter. It takes nothing,
+/// and nothing may enter this process through it.
+pub fn descriptors_wait(socket: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut room = NoRoom([MaybeUninit::uninit(); 8]);
+    let mut control = RecvAncillaryBuffer::new(&mut room.0);
+    let mut byte = [0];
+    loop {
+        match recvmsg(
+            socket,
+            &mut [IoSliceMut::new(&mut byte)],
+            &mut control,
+            RecvFlags::PEEK,
+        ) {
+            Ok(seen) => return Ok(seen.flags.contains(ReturnFlags::CTRUNC)),
+            Err(Errno::INTR) => {}
+            Err(Errno::CONNRESET) => return Ok(false),
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+}
+
 /// Reads what is there, with room for every descriptor that can come. `None`: nothing is there.
 fn receive(
     socket: BorrowedFd<'_>,
@@ -99,6 +124,8 @@ fn receive(
             Ok(got) => break got,
             Err(Errno::INTR) => {}
             Err(Errno::AGAIN) => return Ok(None),
+            // The other side closed with something of ours unread: nothing more comes.
+            Err(Errno::CONNRESET) => return Ok(Some(0)),
             Err(error) => return Err(error.into()),
         }
     };
@@ -118,6 +145,8 @@ fn receive(
 
 #[derive(Default)]
 pub struct Reader {
+    /// The main process's side, which takes no descriptors and looks before every read.
+    refuses: bool,
     header: [u8; HEADER],
     header_got: usize,
     handles: Vec<OwnedFd>,
@@ -126,15 +155,42 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub fn of_the_main_process() -> Self {
+        Self {
+            refuses: true,
+            ..Self::default()
+        }
+    }
+
+    fn receive(
+        &self,
+        socket: BorrowedFd<'_>,
+        bytes: &mut [u8],
+        handles: &mut Vec<OwnedFd>,
+    ) -> Result<Option<usize>, Error> {
+        if self.refuses {
+            match descriptors_wait(socket) {
+                Ok(false) => {}
+                Ok(true) => return Err(Error::Broken("descriptors wait, and none is taken")),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        receive(socket, bytes, handles)
+    }
+
     /// Reads on. `None`: the frame is not complete yet. May be called again at any time, so giving up
     /// waiting in between loses nothing.
     pub fn read(&mut self, socket: BorrowedFd<'_>) -> Result<Option<Packet>, Error> {
         while self.header_got < HEADER {
             let mut came = Vec::new();
             let begun = self.header_got > 0;
-            let Some(got) = receive(socket, &mut self.header[self.header_got..], &mut came)? else {
+            let mut piece = [0; HEADER];
+            let room = HEADER - self.header_got;
+            let Some(got) = self.receive(socket, &mut piece[..room], &mut came)? else {
                 return Ok(None);
             };
+            self.header[self.header_got..self.header_got + got].copy_from_slice(&piece[..got]);
             if got == 0 {
                 return Err(if begun {
                     Error::Broken("an end inside a header")
@@ -153,7 +209,11 @@ impl Reader {
         }
         while self.bytes_got < self.bytes.len() {
             let mut came = Vec::new();
-            let Some(got) = receive(socket, &mut self.bytes[self.bytes_got..], &mut came)? else {
+            // Lent out for the call, which needs the reader itself.
+            let mut bytes = std::mem::take(&mut self.bytes);
+            let got = self.receive(socket, &mut bytes[self.bytes_got..], &mut came);
+            self.bytes = bytes;
+            let Some(got) = got? else {
                 return Ok(None);
             };
             if got == 0 {
@@ -164,7 +224,9 @@ impl Reader {
             }
             self.bytes_got += got;
         }
+        let refuses = self.refuses;
         let whole = std::mem::take(self);
+        self.refuses = refuses;
         Ok(Some(Packet {
             bytes: whole.bytes,
             handles: whole.handles,

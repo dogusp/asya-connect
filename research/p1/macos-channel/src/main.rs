@@ -17,8 +17,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -338,7 +338,13 @@ fn survival(tally: &mut Tally, folder: &Path) -> Answer {
                 }
             }
             let text = format!("{} of {ROUNDS} whole{why}", ROUNDS - lost);
-            tally.judge(&format!("{kind:?}, {way}"), lost == 0, &text);
+            let what = format!("{kind:?}, {way}");
+            if keeps || !matches!(kind, Kind::Tcp | Kind::Local) {
+                tally.judge(&what, lost == 0, &text);
+            } else {
+                // The product never does this: it keeps a connection until the worker says `Took`.
+                tally.note(&what, &text);
+            }
         }
     }
     Ok(())
@@ -558,7 +564,9 @@ fn too_many(tally: &mut Tally) -> Answer {
             }
         }
     }
-    tally.note("the most in one message", &format!("{most}; {refused}"));
+    // The room of every read of the product is for 254.
+    let text = format!("{most}; {refused}");
+    tally.judge("the most in one message is 254", most == 254, &text);
     if most < 100 {
         tally.open(
             "the attacks with many descriptors",
@@ -811,11 +819,278 @@ fn gone(option: &str) -> Answer {
     }
 }
 
-// ---- 5. A large piece of memory on its way while memory is used -----------------------------------------------------
+// ---- 5. The look of the main process --------------------------------------------------------------------------------------
+
+/// Whether the other end of a pipe is gone: every descriptor of it, those on their way too.
+fn all_closed(reader: &io::PipeReader, limit: Duration) -> io::Result<bool> {
+    let limit = Timespec {
+        tv_sec: limit.as_secs() as i64,
+        tv_nsec: limit.subsec_nanos().into(),
+    };
+    let mut wait = [PollFd::new(reader, PollFlags::IN)];
+    Ok(poll(&mut wait, Some(&limit))? > 0)
+}
+
+fn looks(tally: &mut Tally) -> Answer {
+    println!(
+        "== 5. Looking (MSG_PEEK, 8 bytes of room) before a read: does a descriptor ever come in?"
+    );
+    for count in [0, 1, 254] {
+        for bytes in [&b"x"[..], &b""[..]] {
+            if count == 0 && bytes.is_empty() {
+                continue;
+            }
+            let shown = if bytes.is_empty() {
+                "no byte"
+            } else {
+                "a byte"
+            };
+            let what = format!("{count} descriptors with {shown}");
+            let (near, far) = channel::pair()?;
+            let (reader, writer) = io::pipe()?;
+            let sent = if count == 0 {
+                rustix::net::send(&near, bytes, rustix::net::SendFlags::empty())
+                    .map_err(io::Error::from)
+            } else {
+                system::send_many(near.as_fd(), bytes, writer.as_raw_fd(), count)
+            };
+            drop(writer);
+            if let Err(error) = sent {
+                // Then nobody can do it, and the look need not see it.
+                tally.note(&what, &format!("the kernel does not send this: {error}"));
+                continue;
+            }
+            if count > 0 && all_closed(&reader, Duration::ZERO)? {
+                tally.note(
+                    &what,
+                    "the kernel took the message and dropped the descriptors",
+                );
+                continue;
+            }
+            let before = system::open_numbers();
+            // Twice: a look must change nothing.
+            let seen = [system::look(far.as_fd()), system::look(far.as_fd())];
+            let waits = channel::descriptors_wait(far.as_fd());
+            let entered = system::close_new(&before);
+            let show = |seen: &io::Result<system::Seen>| match seen {
+                Ok(seen) => format!(
+                    "{} bytes, MSG_CTRUNC {}, control {}",
+                    seen.bytes, seen.cut, seen.control
+                ),
+                Err(error) => error.to_string(),
+            };
+            let text = format!("{} | again: {}", show(&seen[0]), show(&seen[1]));
+            let right = matches!(waits, Ok(waits) if waits == (count > 0));
+            tally.judge(&what, right, &text);
+            tally.judge(
+                "  came in through the look",
+                entered == 0,
+                &entered.to_string(),
+            );
+            if count > 0 {
+                let result = next(&mut Reader::of_the_main_process(), &far);
+                let (right, text) = broken(result);
+                tally.judge("  the main process's reader", right, &text);
+                let entered = system::close_new(&before);
+                tally.judge("  came in through that", entered == 0, &entered.to_string());
+                drop((near, far));
+                let closed = all_closed(&reader, LIMIT)?;
+                let text = if closed {
+                    "yes"
+                } else {
+                    "NO, they stay open in the kernel"
+                };
+                tally.judge("  closed with the channel", closed, text);
+            }
+        }
+    }
+
+    // Bytes first, descriptors after them: nobody can put them under a read that was looked at already.
+    let (near, far) = channel::pair()?;
+    let (_reader, writer) = io::pipe()?;
+    rustix::net::send(&near, b"abc", rustix::net::SendFlags::empty())?;
+    let first = channel::descriptors_wait(far.as_fd())?;
+    system::send_many(near.as_fd(), b"d", writer.as_raw_fd(), 1)?;
+    rustix::net::send(&near, b"efg", rustix::net::SendFlags::empty())?;
+    let got = system::receive_carelessly(far.as_fd(), &mut [0; 64], 4)?;
+    let second = channel::descriptors_wait(far.as_fd())?;
+    let text = format!(
+        "looked: {first}; the read after it: {} bytes, {} descriptors; looked again: {second}",
+        got.bytes,
+        got.handles.len()
+    );
+    let right = !first && got.bytes == 3 && got.handles.is_empty() && second;
+    tally.judge(
+        "descriptors sent between the look and the read",
+        right,
+        &text,
+    );
+    let got = system::receive_carelessly(far.as_fd(), &mut [0; 64], 4)?;
+    let text = format!("{} bytes, {} descriptor", got.bytes, got.handles.len());
+    tally.note("a read where descriptors and then more bytes wait", &text);
+    Ok(())
+}
+
+// ---- 6. Closing what a worker spoiled ------------------------------------------------------------------------------------
+
+/// What `SO_LINGER` is set to. macOS counts it in hundredths of a second, so this is two seconds.
+const LINGER: Duration = Duration::from_secs(200);
+/// A close that took less waited for nothing.
+const AT_ONCE: Duration = Duration::from_millis(500);
+
+/// Asks for the last close to wait, and makes the socket one that waits: both belong to the socket, whoever has
+/// it.
+fn spoil(socket: &TcpStream) -> io::Result<()> {
+    sockopt::set_socket_linger(socket, Some(LINGER))?;
+    socket.set_nonblocking(false)
+}
+
+/// What `raw::Closer` does right before its close.
+fn put_back(socket: &TcpStream) -> io::Result<()> {
+    sockopt::set_socket_linger(socket, None)?;
+    Ok(rustix::io::ioctl_fionbio(socket, true)?)
+}
+
+/// A connection with more written than its server takes, and the server's end, which never reads.
+fn overfull() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let socket = TcpStream::connect(listener.local_addr()?)?;
+    let (server, _) = listener.accept()?;
+    sockopt::set_socket_send_buffer_size(&socket, 16 * 1024)?;
+    socket.set_nonblocking(true)?;
+    let block = vec![0; 64 * 1024];
+    loop {
+        match (&socket).write(&block) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((socket, server))
+}
+
+/// How long it takes to close what is given; `None`: longer than the limit. On a thread, so that nothing here hangs.
+fn closing_takes(what: impl Send + 'static) -> Option<Duration> {
+    let (sender, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let begun = Instant::now();
+        drop(what);
+        let _ = sender.send(begun.elapsed());
+    });
+    done.recv_timeout(Duration::from_secs(10)).ok()
+}
+
+fn waited(took: Option<Duration>) -> String {
+    took.map_or_else(
+        || "more than 10 s".to_owned(),
+        |took| format!("{:.1} ms", took.as_secs_f64() * 1000.0),
+    )
+}
+
+fn closing(tally: &mut Tally) -> Answer {
+    println!(
+        "== 6. Closing a connection whose worker asked for SO_LINGER of 2 s and left data that nobody takes"
+    );
+    let at_once = |took: Option<Duration>| took.is_some_and(|took| took < AT_ONCE);
+
+    let (socket, server) = overfull()?;
+    spoil(&socket)?;
+    let control = closing_takes(socket);
+    drop(server);
+    let text = waited(control);
+    if at_once(control) {
+        tally.open(
+            "closed as it is (the control)",
+            &format!("{text}, so nothing waits here"),
+        );
+        return Ok(());
+    }
+    tally.note("closed as it is (the control)", &text);
+
+    let (socket, _server) = overfull()?;
+    spoil(&socket)?;
+    put_back(&socket)?;
+    let took = closing_takes(socket);
+    tally.judge(
+        "both settings put back before the close",
+        at_once(took),
+        &waited(took),
+    );
+
+    // The worker has the same socket, and may be quick.
+    let (socket, _server) = overfull()?;
+    spoil(&socket)?;
+    put_back(&socket)?;
+    sockopt::set_socket_linger(&socket, Some(LINGER))?;
+    let took = closing_takes(socket);
+    tally.judge(
+        "SO_LINGER set again between that and the close",
+        at_once(took),
+        &waited(took),
+    );
+
+    let (socket, _server) = overfull()?;
+    spoil(&socket)?;
+    put_back(&socket)?;
+    spoil(&socket)?;
+    let took = closing_takes(socket);
+    tally.note("both set again between that and the close", &waited(took));
+
+    let (socket, _server) = overfull()?;
+    let worker = socket.try_clone()?;
+    spoil(&worker)?;
+    let took = closing_takes(socket);
+    tally.judge(
+        "closed while the worker still has it",
+        at_once(took),
+        &waited(took),
+    );
+    put_back(&worker)?;
+
+    let (socket, mut server) = overfull()?;
+    server.write_all(&[0; 1000])?;
+    readable(socket.as_fd())?;
+    spoil(&socket)?;
+    let took = closing_takes(socket);
+    tally.note(
+        "with bytes of the server that nobody took, too",
+        &waited(took),
+    );
+
+    // A spoiled connection in the channel, which the main process never takes out.
+    let (near, far) = channel::pair()?;
+    let (socket, _server) = overfull()?;
+    spoil(&socket)?;
+    system::send_many(far.as_fd(), b"x", socket.as_raw_fd(), 1)?;
+    drop(socket);
+    let begun = Instant::now();
+    rustix::net::shutdown(&near, rustix::net::Shutdown::Write)?;
+    let took = Some(begun.elapsed());
+    tally.judge(
+        "ending our side of a channel that holds one",
+        at_once(took),
+        &waited(took),
+    );
+    readable(far.as_fd())?;
+    let end = Reader::default().read(far.as_fd());
+    let right = matches!(end, Err(Error::Closed));
+    let text = if right {
+        "yes".to_owned()
+    } else {
+        format!("{end:?}")
+    };
+    tally.judge("  the worker sees the end at once", right, &text);
+    drop(far);
+    let took = closing_takes(near);
+    tally.note("the last close of that channel", &waited(took));
+    Ok(())
+}
+
+// ---- 7. A large piece of memory on its way while memory is used -----------------------------------------------------
 
 fn pressure(tally: &mut Tally) -> Answer {
     println!(
-        "== 5. The largest framebuffer, sent, unmapped and closed, while the sender uses other memory"
+        "== 7. The largest framebuffer, sent, unmapped and closed, while the sender uses other memory"
     );
     println!("  (256 MiB on the way, 512 MiB used: no more, as this is somebody's computer)");
     const LENGTH: usize = 256 << 20;
@@ -874,7 +1149,7 @@ fn everything(folder: &Path) -> i32 {
     }
     let before = system::in_flight();
     type Part<'a> = Box<dyn Fn(&mut Tally) -> Answer + 'a>;
-    let parts: [(&str, Part<'_>); 5] = [
+    let parts: [(&str, Part<'_>); 7] = [
         (
             "survival",
             Box::new(|tally: &mut Tally| survival(tally, folder)),
@@ -888,6 +1163,8 @@ fn everything(folder: &Path) -> i32 {
             "not reading",
             Box::new(|tally: &mut Tally| waiting(tally, folder)),
         ),
+        ("the look", Box::new(looks)),
+        ("closing", Box::new(closing)),
         ("memory", Box::new(pressure)),
     ];
     for (name, part) in &parts {
@@ -895,7 +1172,7 @@ fn everything(folder: &Path) -> i32 {
             tally.open(name, &format!("stopped: {error:?}"));
         }
     }
-    println!("== 6. In the whole system");
+    println!("== 8. In the whole system");
     std::thread::sleep(Duration::from_millis(200));
     match (before, system::in_flight()) {
         (Ok(before), Ok(after)) => {

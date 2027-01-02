@@ -1,0 +1,16 @@
+[package]
+name = "p1-macos-keychain"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "P1, M5: the entries of an ad-hoc signed program in a file-based keychain of macOS"
+
+# Standalone: not part of the product's workspace.
+[workspace]
+
+# The versions of the product's Cargo.lock (2027-01-02), so that its calls are what is measured.
+[dependencies]
+core-foundation = { version = "=0.10.1", default-features = false, features = ["link"] }
+libc = "=0.2.192"
+security-framework = { version = "=3.7.0", default-features = false }

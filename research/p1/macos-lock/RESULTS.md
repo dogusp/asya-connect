@@ -29,14 +29,18 @@ services of the clipboard and the keychain are refused ("Operation not permitted
 - **Not measured here:** an Intel Mac, a signed bundle, a folder the worker may use (SFTP, a drive in RDP),
   another program of the user reading the worker's memory. They are tests of the worker when it is written.
 
-## With a folder, and asked from outside
+## As the product does it
 
-**Not measured yet.** `folder.c` is written and has not been built (2027-01-02). It answers PORT.md's M1: the
-profile of a session with folders, and `sandbox_check` as the main process will call it. `./run.sh` runs it
-after the probe above.
+**Not measured yet.** `folder.c` and `room.c` are written and have not been built (2027-01-02). They answer
+PORT.md's M1 and do what `crates/sandbox/src/macos` does, to the letter (`product.h`): the text of the lock with
+its rule about socket options, the limit on memory found by asking the kernel, the list of what is open before the lock,
+and `sandbox_check` with every name the main process asks for. `./run.sh` runs them after the probe above; it
+opens no window.
 
 Every attempt is made by a worker without a lock first (the control), then by a locked one, each on a tree of
-its own. The worker gets one folder it may write and one it may only read, as descriptors and as parameters.
+its own. The worker gets one folder it may write, one it may only read, and a connection.
+
+### The lock
 
 | Run | Needed for the work works | Attacks refused | `sandbox_check` |
 | --- | --- | --- | --- |
@@ -51,9 +55,32 @@ its own. The worker gets one folder it may write and one it may only read, as de
 | signed bundle, hardened runtime | | | |
 | Intel (GitHub's `macos-15-intel`) | | | |
 
+| Question | Answer | What it means for the product |
+| --- | --- | --- |
+| Is the product's own profile text taken? | | "NOT TAKEN": no session starts at all. The lines after it say which other wording is taken; `m1_profile` gets that one |
+| Does it refuse `SO_LINGER`, `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_SNDBUF`? | | A hole: a worker can make a `close` of the main process wait. Only the closing threads (`raw::Closer`) stand against it then, and the sentence "the lock allows no `SO_LINGER`" goes |
+| Do asking for options and names, never waiting, and ending our side still work in it? | | If not, `stream/unix.rs` and `channel/macos.rs` cannot check what they were given: the checks move before the lock, or the rule is narrowed |
+| Is the descriptors' list what was given, and nothing else? | | Another number: the system's library keeps something open, and `lock` refuses every worker with `LeftOpen` |
+| Does `sandbox_check` know every name, and say 0 before the lock and 1 after it? | | -1: the name does not exist there, and every worker is ended. Then `m1_inspect` loses that name or asks for it in another way |
+| What does it say about a file without a path, when there is a folder? | | Only written down: the product does not ask this of a worker with folders |
+| Do `process-exec` and `socket-option-set` get a clear 1? | | If yes, `m1_inspect` can ask for them too |
+
+### The limit on memory
+
+| Role | Found at, in how many questions and milliseconds | Small, large and threads | How far `malloc` and `mmap` go |
+| --- | --- | --- | --- |
+| no limit (the control) | | | |
+| session, 4,096 MiB | | | |
+| helper, 1,024 MiB | | | |
+
+- **Less than 2,816 MiB (session) or 700 (helper)**: an honest worker would end for want of memory. `SESSION`
+  or `HELPER` in `memory.rs` grows by what the allocator keeps for itself.
+- **More than the limit**: it does not hold, and PORT.md section 10 has to say so.
+- **The limit is not taken**: `m1_limit_memory` fails and no session starts; there is no second way yet.
+
 Written down without a right answer: a hard link to a file outside, mapping a file of the folder as code, the
-folder renamed meanwhile, `sandbox_check` of an unknown operation, of `file-read-data` without a path, and of
-a worker that ended.
+folder renamed meanwhile, `sandbox_check` of an unknown operation and of a worker that ended, and a worker that lists
+its descriptors inside the lock.
 
 **Not covered:** making a device needs root even without a lock, so its refusal proves nothing here. A folder
 that macOS guards itself (Documents, Desktop, Downloads, another disk) would ask the user in a window, so
