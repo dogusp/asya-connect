@@ -3,4 +3,7 @@
   <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>never-gateway</Name><Url>192.0.2.1</Url><RDP><GatewayHostname>gw.example.com</GatewayHostname></RDP></Connection>
   <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>ok-entity</Name><Url>192.0.2.2</Url><Password>hunter2&amp;11</Password></Connection>
   <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>never-port</Name><Url>192.0.2.3:0</Url></Connection>
+  <Connection><ConnectionType>SSHShell</ConnectionType><Name>never-gateway-object</Name><Terminal><Host>192.0.2.4</Host><SSHGateway><Host>gw.example.com</Host></SSHGateway></Terminal></Connection>
+  <Connection><ConnectionType>SSHShell</ConnectionType><Name>never-list</Name><Url>192.0.2.5</Url><JumpHosts><string>bastion.example.com</string></JumpHosts></Connection>
+  <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>never-unnamed</Name><Url>192.0.2.6</Url><RDP><GatewayUsageMethod>1</GatewayUsageMethod></RDP></Connection>
 </ArrayOfConnection>

@@ -14,7 +14,11 @@
 //! format 2.6) is reported and the connection imported without it. A file encrypted as a whole
 //! cannot be read at all without its password ([`ImportError::NeedsPassword`]).
 //!
-//! Settings marked `Inherit…="True"` take the value of the folder above, as in mRemoteNG; a
+//! Settings marked `Inherit…="True"` take the value of the folder above, as in mRemoteNG, whose
+//! nodes directly under the root inherit nothing and use their own values
+//! (`ConnectionInfoInheritance.InheritanceActive`). Where a folder does not have the attribute at
+//! all, a node uses its own value too: a file without it says nothing about the folder, and a
+//! tunnel or a gateway would be lost without a word. A
 //! password shared that way is one found secret, named after the folder that holds it. An
 //! `SSHTunnelConnectionName` names the SSH connection to go through. However many connections
 //! inherit a value, it is opened, cleaned and compared once.
@@ -121,14 +125,64 @@ fn attribute_of(setting: &str) -> &str {
 }
 
 /// A setting's value after inheritance, and the name of the node it comes from: one for all the
-/// nodes that inherit it, with what was made of it.
+/// nodes that inherit it, with what was made of it. A value may be 64 KiB, and 100,000 nodes may
+/// inherit it, so whatever looks at all of it does so once.
 struct Value<'t> {
     text: &'t str,
+    /// Without the spaces at its ends.
+    trimmed: &'t str,
     origin: &'t str,
+    /// The gateway it names, once it was read.
+    gateway: OnceCell<Result<RdpGateway, SkipReason>>,
+    /// What these PuTTY options hold, once they were looked through.
+    options: OnceCell<PuttyOptions>,
     /// The password it holds, once it was opened.
     opened: OnceCell<Result<Rc<RawSecret>, CredentialProblem>>,
     /// The notes it holds, once they were cleaned.
     notes: OnceCell<CleanNotes>,
+}
+
+impl<'t> Value<'t> {
+    fn new(text: &'t str, origin: &'t str) -> Self {
+        Self {
+            text,
+            trimmed: text.trim(),
+            origin,
+            gateway: OnceCell::new(),
+            options: OnceCell::new(),
+            opened: OnceCell::new(),
+            notes: OnceCell::new(),
+        }
+    }
+}
+
+/// What the arguments of PuTTY say about the way to the server.
+#[derive(Clone, Copy)]
+enum PuttyOptions {
+    /// A command to connect through (`-proxycmd`).
+    Proxy,
+    /// A saved session (`-load`), where a proxy may be.
+    Session,
+    Other,
+}
+
+impl PuttyOptions {
+    fn of(options: &str) -> Self {
+        // PuTTY drops the quotes around and inside its arguments.
+        let options = options.replace('"', "");
+        let has = |name: &str| {
+            options
+                .split_whitespace()
+                .any(|option| option.trim_start_matches('-').eq_ignore_ascii_case(name))
+        };
+        if has("proxycmd") {
+            Self::Proxy
+        } else if has("load") {
+            Self::Session
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// The settings of one node after inheritance.
@@ -140,18 +194,15 @@ impl<'t> Resolved<'t> {
         let origin = node.attribute("Name").unwrap_or("");
         let mut resolved = HashMap::new();
         for &(setting, inherit) in INHERITED {
-            let value = if node.attribute(inherit).and_then(dotnet_bool) == Some(true) {
-                parent.and_then(|p| p.0.get(setting)).map(Rc::clone)
-            } else {
-                node.attribute(attribute_of(setting)).map(|text| {
-                    Rc::new(Value {
-                        text,
-                        origin,
-                        opened: OnceCell::new(),
-                        notes: OnceCell::new(),
-                    })
-                })
-            };
+            let inherits = node.attribute(inherit).and_then(dotnet_bool) == Some(true);
+            let above = parent
+                .filter(|_| inherits)
+                .and_then(|parent| parent.0.get(setting))
+                .map(Rc::clone);
+            let value = above.or_else(|| {
+                node.attribute(attribute_of(setting))
+                    .map(|text| Rc::new(Value::new(text, origin)))
+            });
             if let Some(value) = value {
                 resolved.insert(setting, value);
             }
@@ -164,11 +215,11 @@ impl<'t> Resolved<'t> {
         self.0
             .get(setting)
             .map(|value| &**value)
-            .filter(|value| !value.text.trim().is_empty())
+            .filter(|value| !value.trimmed.is_empty())
     }
 
     fn get(&self, setting: &str) -> Option<&str> {
-        self.value(setting).map(|value| value.text.trim())
+        self.value(setting).map(|value| value.trimmed)
     }
 
     /// The description as notes.
@@ -499,12 +550,14 @@ fn skip_all(builder: &mut Builder, node: &Element<'_>, reason: &SkipReason) {
 
 /// The protocol of a node: by name, or by its number in mRemoteNG's list.
 fn protocol(text: &str) -> Option<Protocol> {
-    match text.trim().to_ascii_uppercase().as_str() {
-        "RDP" | "0" => Some(Protocol::Rdp),
-        "VNC" | "1" => Some(Protocol::Vnc),
-        "SSH2" | "3" => Some(Protocol::Ssh),
-        _ => None,
-    }
+    [
+        ("RDP", "0", Protocol::Rdp),
+        ("VNC", "1", Protocol::Vnc),
+        ("SSH2", "3", Protocol::Ssh),
+    ]
+    .into_iter()
+    .find(|(name, number, _)| text.eq_ignore_ascii_case(name) || text == *number)
+    .map(|(_, _, protocol)| protocol)
 }
 
 fn connection(
@@ -668,24 +721,32 @@ fn gateway(
     resolved: &Resolved<'_>,
     draft: &mut Draft,
 ) -> Result<Option<RdpGateway>, SkipReason> {
-    let host = resolved.get("RDGatewayHostname");
-    let Some(method) = resolved.get("RDGatewayUsageMethod") else {
-        return Ok(None);
-    };
+    let host = resolved.value("RDGatewayHostname");
+    // mRemoteNG uses no gateway unless the file says so.
+    let method = resolved.get("RDGatewayUsageMethod").unwrap_or("Never");
     // By name, or by its number as .NET reads one too.
-    let detect = match method.to_ascii_lowercase().as_str() {
-        "never" | "0" => return Ok(None),
-        "always" | "1" => false,
-        "detect" | "2" => true,
-        // Without a host there is no gateway to go through.
-        _ if host.is_none() => return Ok(None),
-        _ => {
-            return Err(SkipReason::GatewayUse {
-                value: Label::new(method),
-            });
+    let is = |name: &str, number: &str| method.eq_ignore_ascii_case(name) || method == number;
+    let detect = is("detect", "2");
+    if is("never", "0") {
+        if host.is_some() {
+            draft.not_carried("RDGatewayHostname", NotCarriedReason::Off);
         }
-    };
-    let gateway = build::gateway(host.ok_or(SkipReason::GatewayMissing)?)?;
+        return Ok(None);
+    }
+    if !detect && !is("always", "1") {
+        // Without a host there is no gateway to go through.
+        if host.is_none() {
+            return Ok(None);
+        }
+        return Err(SkipReason::GatewayUse {
+            value: Label::new(method),
+        });
+    }
+    let host = host.ok_or(SkipReason::GatewayMissing)?;
+    let gateway = host
+        .gateway
+        .get_or_init(|| build::gateway(host.trimmed))
+        .clone()?;
     if detect {
         draft.note(Note::Adjusted(Adjustment::GatewayAlways));
     }
@@ -741,23 +802,18 @@ fn ssh(resolved: &Resolved<'_>, draft: &mut Draft) -> Result<(), SkipReason> {
     {
         draft.not_carried("PuttySession", NotCarriedReason::KeptElsewhere);
     }
-    if let Some(options) = resolved.get("SSHOptions") {
-        // Arguments of PuTTY, which drops the quotes around and inside them.
-        let options = options.replace('"', "");
-        let has = |name: &str| {
-            options
-                .split_whitespace()
-                .any(|option| option.trim_start_matches('-').eq_ignore_ascii_case(name))
-        };
-        if has("proxycmd") {
-            return Err(SkipReason::RouteNotSupported {
-                setting: Label::new("SSHOptions"),
-            });
-        }
-        let reason = if has("load") {
-            NotCarriedReason::KeptElsewhere
-        } else {
-            NotCarriedReason::NotSupported
+    if let Some(value) = resolved.value("SSHOptions") {
+        let options = value
+            .options
+            .get_or_init(|| PuttyOptions::of(value.trimmed));
+        let reason = match options {
+            PuttyOptions::Proxy => {
+                return Err(SkipReason::RouteNotSupported {
+                    setting: Label::new("SSHOptions"),
+                });
+            }
+            PuttyOptions::Session => NotCarriedReason::KeptElsewhere,
+            PuttyOptions::Other => NotCarriedReason::NotSupported,
         };
         draft.not_carried("SSHOptions", reason);
     }
@@ -1119,6 +1175,81 @@ mod tests {
                 setting: Label::new(setting),
                 reason: NotCarriedReason::KeptElsewhere
             }));
+        }
+    }
+
+    #[test]
+    fn a_route_marked_inherited_where_nothing_is_inherited_is_the_nodes_own() {
+        let bastion = node("Name=\"bastion\" Hostname=\"192.0.2.9\" Protocol=\"SSH2\"");
+        let routes = node(
+            "Name=\"ssh\" Hostname=\"192.0.2.1\" Protocol=\"SSH2\" \
+             SSHTunnelConnectionName=\"bastion\" InheritSSHTunnelConnectionName=\"True\"",
+        ) + &node(
+            "Name=\"rdp\" Hostname=\"192.0.2.2\" Protocol=\"RDP\" \
+             RDGatewayUsageMethod=\"Always\" InheritRDGatewayUsageMethod=\"True\" \
+             RDGatewayHostname=\"gw.example.com\" InheritRDGatewayHostname=\"True\"",
+        ) + &node(
+            "Name=\"vnc\" Hostname=\"192.0.2.3\" Protocol=\"VNC\" \
+             VNCProxyType=\"ProxySocks5\" InheritVNCProxyType=\"True\"",
+        ) + &node(
+            "Name=\"putty\" Hostname=\"192.0.2.4\" Protocol=\"SSH2\" \
+             SSHOptions=\"-proxycmd nc\" InheritSSHOptions=\"True\"",
+        );
+        for (place, nodes) in [
+            ("under the root", format!("{bastion}{routes}")),
+            (
+                "in a folder without the attributes",
+                format!("{bastion}<Node Name=\"F\" Type=\"Container\">{routes}</Node>"),
+            ),
+        ] {
+            let import = import(file(DEFAULT_PASSWORD, "", &nodes).as_bytes(), None).unwrap();
+            let [jump, ssh, rdp] = &import.connections[..] else {
+                panic!("{place}: {:?}", import.connections)
+            };
+            assert_eq!(
+                ssh.connection.jump,
+                OrFolder::some(jump.connection.id),
+                "{place}"
+            );
+            let Settings::Rdp(rdp) = &rdp.connection.settings else {
+                panic!()
+            };
+            assert!(rdp.gateway.is_some(), "{place}");
+            let skipped: Vec<&str> = import.skipped.iter().map(|s| s.item.as_str()).collect();
+            assert_eq!(skipped, ["vnc", "putty"], "{place}");
+        }
+        // A folder that says "none" is another matter.
+        let none = format!(
+            "{bastion}<Node Name=\"F\" Type=\"Container\" SSHTunnelConnectionName=\"\">{}</Node>",
+            node(
+                "Name=\"ssh\" Hostname=\"192.0.2.1\" Protocol=\"SSH2\" \
+                 SSHTunnelConnectionName=\"bastion\" InheritSSHTunnelConnectionName=\"True\""
+            )
+        );
+        let import = import(file(DEFAULT_PASSWORD, "", &none).as_bytes(), None).unwrap();
+        assert!(import.connections[1].connection.jump.named().is_none());
+    }
+
+    #[test]
+    fn a_gateway_that_is_named_and_not_used_is_said() {
+        for method in [
+            "",
+            "RDGatewayUsageMethod=\"Never\"",
+            "RDGatewayUsageMethod=\"0\"",
+        ] {
+            let nodes = node(&format!(
+                "Name=\"A\" Hostname=\"192.0.2.1\" Protocol=\"RDP\" \
+                 RDGatewayHostname=\"gw.example.com\" {method}"
+            ));
+            let import = import(file(DEFAULT_PASSWORD, "", &nodes).as_bytes(), None).unwrap();
+            assert_eq!(
+                import.connections[0].notes,
+                [Note::NotCarried {
+                    setting: Label::new("RDGatewayHostname"),
+                    reason: NotCarriedReason::Off,
+                }],
+                "{method}"
+            );
         }
     }
 

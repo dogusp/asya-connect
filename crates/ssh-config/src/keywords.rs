@@ -85,6 +85,8 @@ pub(crate) enum Value {
     Port(u16),
     /// `ProxyJump`: `None` for `none`, else the value with its hops checked.
     Jump(Option<String>),
+    /// A count, or a time in seconds; `None` for a time of `none`.
+    Number(Option<u32>),
     /// Checked, not carried.
     Other,
 }
@@ -395,16 +397,23 @@ fn read(
         Kind::Multi(table) => multistate(name, args, table),
         Kind::Time => {
             let value = non_empty_single(args, name)?;
-            if value != "none" && convtime(value).is_none() {
-                return Err(LineError::from("invalid time value.".to_owned()));
-            }
-            other(name)
+            // `convtime` gives no more than an `int` holds, so every time fits.
+            let seconds = match value {
+                "none" => None,
+                _ => Some(
+                    convtime(value)
+                        .and_then(|seconds| u32::try_from(seconds).ok())
+                        .ok_or_else(|| LineError::from("invalid time value.".to_owned()))?,
+                ),
+            };
+            set(name, Value::Number(seconds))
         }
         Kind::Int => {
             let value = single(args, name)?;
-            strtonum(value, 0, i64::from(i32::MAX))
+            let number = strtonum(value, 0, i64::from(i32::MAX))
+                .and_then(|number| u32::try_from(number).ok())
                 .ok_or_else(|| LineError::quoting("integer value is invalid", value))?;
-            other(name)
+            set(name, Value::Number(Some(number)))
         }
         Kind::Text => {
             let value = non_empty_single(args, name)?;
@@ -678,7 +687,7 @@ fn read(
                     return Err(LineError::quoting("invalid domain", arg));
                 }
             }
-            other(name)
+            set(name, Value::List(args.clone()))
         }
         Kind::PermittedCnames => {
             if args.is_empty() {

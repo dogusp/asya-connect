@@ -4,9 +4,9 @@
 //! Nothing outside the document is ever reached and nothing grows without bound. A document
 //! type declaration is refused outright, so no entity can be declared, expanded ("billion
 //! laughs") or fetched (XXE); the only references read are XML's five predefined entities and
-//! character references. Depth, element count, attributes (per element and together) and value
-//! lengths are capped by [`crate::limits`]. Values hold whatever characters the file has, as
-//! data; the readers check each one with the model's types.
+//! character references. Depth, element count, attributes (per element and together), value
+//! lengths and the bytes the whole tree takes (`Used::take`) are capped by [`crate::limits`].
+//! Values hold whatever characters the file has, as data; the readers check each one with the model's types.
 //!
 //! The tree borrows from the document wherever a value stands in it as it is ([`Piece`]), so it
 //! is not a second copy of the file, and a value that had to be copied (a reference in it, line
@@ -23,7 +23,7 @@ use quick_xml::reader::Reader;
 use crate::error::{ImportError, XmlProblem};
 use crate::limits::{
     MAX_FILE_BYTES, MAX_VALUE_BYTES, MAX_XML_ATTRIBUTES, MAX_XML_DEPTH, MAX_XML_ELEMENTS,
-    MAX_XML_TOTAL_ATTRIBUTES,
+    MAX_XML_TOTAL_ATTRIBUTES, MAX_XML_TREE_BYTES,
 };
 use crate::text::{Piece, within};
 
@@ -54,11 +54,45 @@ impl Element<'_> {
     }
 }
 
+/// What an allocation costs beside what is in it.
+const ALLOCATION: usize = 16;
+
 /// What the whole document has used of its bounds.
 #[derive(Default)]
 struct Used {
     elements: usize,
     attributes: usize,
+    bytes: usize,
+}
+
+impl Used {
+    /// Takes `bytes` of memory from what the tree may have. An element's lists are cut to what is in
+    /// them once it is complete, so the finished tree takes what is counted; a list still growing
+    /// may take up to twice its part, which only the elements open at the moment have
+    /// ([`MAX_XML_DEPTH`] at most).
+    fn take(&mut self, bytes: usize) -> Result<(), XmlProblem> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_XML_TREE_BYTES {
+            return Err(XmlProblem::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// Takes what a name takes beside the document.
+    fn take_name(&mut self, name: &Cow<'_, str>) -> Result<(), XmlProblem> {
+        match name {
+            Cow::Borrowed(_) => Ok(()),
+            Cow::Owned(name) => self.take(name.capacity() + ALLOCATION),
+        }
+    }
+}
+
+/// How many bytes a value takes beside the document.
+fn copied(value: &Piece<'_>) -> usize {
+    match value {
+        Piece::Borrowed(_) => 0,
+        Piece::Owned(text) => text.capacity() + ALLOCATION,
+    }
 }
 
 /// The line, from 1, of a byte offset.
@@ -127,7 +161,8 @@ fn read(text: &str, root_text: usize) -> Result<Element<'_>, ImportError> {
                 }
             }
             Event::End(_) => {
-                let done = stack.pop().ok_or_else(|| fail(XmlProblem::NotWellFormed))?;
+                let mut done = stack.pop().ok_or_else(|| fail(XmlProblem::NotWellFormed))?;
+                done.children.shrink_to_fit();
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(done),
                     None => root = Some(done),
@@ -135,11 +170,11 @@ fn read(text: &str, root_text: usize) -> Result<Element<'_>, ImportError> {
             }
             Event::Text(t) => {
                 let more = Piece::from_cow(text, t.xml10_content());
-                push_text(&mut stack, more, root_text).map_err(fail)?;
+                push_text(&mut stack, more, root_text, &mut used).map_err(fail)?;
             }
             Event::CData(c) => {
                 let more = Piece::from_cow(text, c.xml10_content());
-                push_text(&mut stack, more, root_text).map_err(fail)?;
+                push_text(&mut stack, more, root_text, &mut used).map_err(fail)?;
             }
             Event::GeneralRef(r) => {
                 let resolved = match r.resolve_char_ref() {
@@ -149,7 +184,7 @@ fn read(text: &str, root_text: usize) -> Result<Element<'_>, ImportError> {
                 };
                 let mut buffer = [0u8; 4];
                 let more = Piece::copy(resolved.encode_utf8(&mut buffer));
-                push_text(&mut stack, more, root_text).map_err(fail)?;
+                push_text(&mut stack, more, root_text, &mut used).map_err(fail)?;
             }
             Event::Decl(_) | Event::PI(_) | Event::Comment(_) => {}
             Event::Eof => break,
@@ -190,10 +225,13 @@ fn open<'t>(
     if stack.is_empty() && has_root {
         return Err(XmlProblem::NotWellFormed);
     }
+    // Its place in the list it is in, and the lists it may have itself.
+    used.take(size_of::<Element<'_>>() + 2 * ALLOCATION)?;
     let mut element = Element {
         name: name_in(text, start.local_name().as_ref()),
         ..Element::default()
     };
+    used.take_name(&element.name)?;
     // An attribute twice is found with a set: the parser's own check compares each name with all
     // the ones before it.
     let mut names: HashSet<Cow<'t, str>> = HashSet::new();
@@ -223,8 +261,11 @@ fn open<'t>(
         if value.len() > MAX_VALUE_BYTES {
             return Err(XmlProblem::TooLarge);
         }
+        used.take(size_of::<(Cow<'_, str>, Piece<'_>)>() + copied(&value))?;
+        used.take_name(&key)?;
         element.attributes.push((key, value));
     }
+    element.attributes.shrink_to_fit();
     Ok(element)
 }
 
@@ -234,6 +275,7 @@ fn push_text<'t>(
     stack: &mut [Element<'t>],
     more: Piece<'t>,
     root_text: usize,
+    used: &mut Used,
 ) -> Result<(), XmlProblem> {
     let limit = if stack.len() == 1 {
         root_text
@@ -245,8 +287,9 @@ fn push_text<'t>(
             if element.text.len().saturating_add(more.len()) > limit {
                 return Err(XmlProblem::TooLarge);
             }
+            let before = copied(&element.text);
             element.text.append(more);
-            Ok(())
+            used.take(copied(&element.text).saturating_sub(before))
         }
         None if more.trim().is_empty() => Ok(()),
         None => Err(XmlProblem::NotWellFormed),
@@ -344,6 +387,21 @@ mod tests {
             problem(&format!("<a>{fine}<b x=''/></a>")),
             XmlProblem::TooLarge
         );
+    }
+
+    #[test]
+    fn the_bytes_of_the_tree_are_counted_and_its_lists_cut() {
+        let root = parse("<a><b x='1' y='2' z='3'><c/></b><b/><b/></a>").unwrap();
+        assert_eq!(root.children.capacity(), 3);
+        assert_eq!(root.children[0].attributes.capacity(), 3);
+        assert_eq!(root.children[0].children.capacity(), 1);
+        let mut used = Used::default();
+        used.take(MAX_XML_TREE_BYTES).unwrap();
+        assert_eq!(used.take(1), Err(XmlProblem::TooLarge));
+        assert_eq!(used.take(usize::MAX), Err(XmlProblem::TooLarge));
+        // What stands in the document as it is takes nothing beside it; a copy takes its size.
+        assert_eq!(copied(&Piece::Borrowed("plain")), 0);
+        assert!(copied(&Piece::copy("plain")) >= 5);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use asya_connect_ssh_config::{
     AlgorithmList, ConfigError, LocalContext, MAX_HOST_LEN, MAX_HOST_NAMES, MemoryFiles, Power,
-    Query, SshConfig, Unevaluated,
+    Query, SshConfig, Undecided, Unevaluated,
 };
 
 const USER: &str = "/h/.ssh/config";
@@ -461,6 +461,215 @@ fn canonicalisation_is_reported_as_not_evaluated() {
             argument: "yes".to_owned(),
         }]
     );
+}
+
+/// The settings of undecided blocks for `host`, as `setting?criterion`.
+fn undecided(text: &str, host: &str) -> Vec<String> {
+    let host = import(text).resolve(&Query::new(host)).unwrap();
+    let shown = |item: &Undecided| format!("{}?{}", item.keyword, item.criterion);
+    host.undecided.iter().map(shown).collect()
+}
+
+#[test]
+fn a_route_in_a_block_that_was_not_decided_is_reported() {
+    for (text, expected) in [
+        (
+            "Match exec \"at-home\"\n  ProxyJump b.example.org\n",
+            "proxyjump?exec",
+        ),
+        (
+            "Match host h !exec \"at-home\"\n  ProxyCommand nc %h %p\n",
+            "proxycommand?exec",
+        ),
+        (
+            "Match localnetwork 192.0.2.0/24\n  RevokedHostKeys /r\n",
+            "revokedhostkeys?localnetwork",
+        ),
+        // Values around it change nothing.
+        (
+            "Match version OpenSSH_9*\n  User u\n  Port 1\n  ProxyJump b.example.org\nHost *\n  Port 2\n",
+            "proxyjump?version",
+        ),
+        // `ssh` takes the first: which one is meant cannot be told.
+        (
+            "Match exec x\n  ProxyJump b.example.org\nHost *\n  ProxyJump c.example.org\n",
+            "proxyjump?exec",
+        ),
+        // Canonical names decide which blocks apply.
+        (
+            "Match exec x\n  CanonicalizeHostname yes\n",
+            "canonicalizehostname?exec",
+        ),
+    ] {
+        assert_eq!(undecided(text, "h"), [expected], "{text}");
+    }
+}
+
+#[test]
+fn what_an_undecided_block_cannot_change_is_not_reported() {
+    for text in [
+        // Another criterion says no, before or after the one not evaluated.
+        "Match host other exec x\n  ProxyJump b.example.org\n",
+        "Match exec x host other\n  ProxyJump b.example.org\n",
+        "Match exec x !host h\n  ProxyJump b.example.org\n",
+        // A line before it set the way.
+        "ProxyJump c.example.org\nMatch exec x\n  ProxyJump b.example.org\n",
+        "ProxyCommand nc %h %p\nMatch exec x\n  ProxyJump b.example.org\n",
+        "ProxyJump none\nMatch exec x\n  ProxyJump b.example.org\n",
+        // It has none.
+        "Match exec x\n  ProxyJump none\n  ProxyCommand none\n  RevokedHostKeys none\n",
+        "Match exec x\n  CanonicalizeHostname no\n  CanonicalDomains example.org\n",
+        // The next block starts afresh.
+        "Match exec x\n  User u\nHost other\n  ProxyJump b.example.org\n",
+    ] {
+        assert!(undecided(text, "h").is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_block_included_from_an_undecided_one_is_not_decided_either() {
+    let config = SshConfig::from_bundle(
+        "Match exec x\n  Include /i/way\nHost h\n  User u\n",
+        MemoryFiles::new().with_file(
+            "/i/way",
+            "Host other\n  ProxyCommand nc %h %p\nHost h\n  ProxyJump b.example.org\n",
+            0,
+            0o644,
+        ),
+        local(),
+    )
+    .unwrap();
+    let host = config.resolve(&Query::new("h")).unwrap();
+    assert_eq!(
+        host.undecided,
+        [Undecided {
+            keyword: "proxyjump",
+            criterion: "exec",
+        }]
+    );
+    assert_eq!(host.proxy, asya_connect_ssh_config::Proxy::Direct);
+    assert_eq!(host.user, "u", "the including file's block is its own");
+}
+
+#[test]
+fn a_route_behind_a_value_of_an_undecided_block_is_reported() {
+    for (setting, later) in [
+        ("Tag vpn", "Match tagged vpn"),
+        ("User deploy", "Match user deploy"),
+        ("HostName db.example.org", "Match host *.example.org"),
+        ("HostName %h.example.org", "Match host h.example.org"),
+        ("SessionType none", "Match sessiontype none"),
+        ("Tag vpn", "Match !tagged \"\""),
+        // The final pass matches `Host` against the name.
+        (
+            "HostName db.example.org",
+            "Match final host h\nHost *.example.org",
+        ),
+    ] {
+        let text = format!("Match exec x\n  {setting}\n{later}\n  ProxyJump b.test\n");
+        assert_eq!(undecided(&text, "h"), ["proxyjump?exec"], "{text}");
+        // Set before, it is what it is.
+        let value = setting.split_once(' ').unwrap().0;
+        let text = format!("{value} default\n{text}");
+        assert!(undecided(&text, "h").is_empty(), "{text}");
+    }
+    // More values than are tried: any later line may apply.
+    let many: String = (0..40)
+        .map(|i| format!("Match exec c{i}\n  Tag t{i}\n"))
+        .collect();
+    let text = format!("{many}Match tagged t39\n  ProxyJump b.test\n");
+    assert_eq!(undecided(&text, "h"), ["proxyjump?exec"]);
+}
+
+#[test]
+fn a_route_of_a_canonical_name_is_reported() {
+    let text = "CanonicalizeHostname yes\nCanonicalDomains example.org example.com\n\
+                Host *.example.com\n  ProxyJump b.test\nHost other.test\n  ProxyJump c.test\n";
+    assert_eq!(undecided(text, "h"), ["proxyjump?canonicalizehostname"]);
+    // No name of this one is in a block with a route, and an address is not looked up.
+    assert!(undecided(&text.replace("*.example.com", "x.example.com"), "h").is_empty());
+    assert!(undecided(text, "192.0.2.1").is_empty());
+}
+
+#[test]
+fn an_include_that_was_not_read_is_reported_only_where_it_applies() {
+    let config = import("Host a\n  Include a.conf\nHost b\n  Include ${X}/b.conf\n");
+    for (host, argument) in [("a", "a.conf"), ("b", "${X}/b.conf")] {
+        assert_eq!(
+            config.resolve(&Query::new(host)).unwrap().unevaluated,
+            [Unevaluated {
+                criterion: "include".to_owned(),
+                argument: argument.to_owned(),
+            }]
+        );
+    }
+    let other = config.resolve(&Query::new("c")).unwrap();
+    assert!(other.unevaluated.is_empty());
+    // Where its block may apply, it may matter.
+    let host = import("Match exec x\n  Include a.conf\n")
+        .resolve(&Query::new("c"))
+        .unwrap();
+    assert_eq!(host.unevaluated.len(), 2);
+}
+
+#[test]
+fn includes_that_did_not_come_along_are_counted() {
+    let count = |text: &str| {
+        let files = MemoryFiles::new().with_file("/h/.ssh/here", "Include gone\n", 0, 0o644);
+        SshConfig::from_bundle(text, files, local())
+            .unwrap()
+            .includes_not_read()
+    };
+    assert_eq!(count("Include here\n"), 1, "what an included file includes");
+    assert_eq!(
+        count("Include gone ${X}/a %h/b\nHost a\n  Include /x/*\n"),
+        3
+    );
+    assert_eq!(count("Host a\n"), 0);
+    // The user's own: `ssh` reads the same files.
+    let own = users_own(MemoryFiles::new().with_file(USER, "Include gone ${X}\n", 1000, 0o600));
+    assert_eq!(own.unwrap().includes_not_read(), 0);
+}
+
+#[test]
+fn keep_alives_are_read_as_ssh_keeps_them() {
+    for (text, interval, count) in [
+        ("", None, None),
+        (
+            "ServerAliveInterval 30\nServerAliveCountMax 5\n",
+            Some(30),
+            Some(5),
+        ),
+        (
+            "ServerAliveInterval 1m30s\nServerAliveInterval 5\n",
+            Some(90),
+            None,
+        ),
+        (
+            "ServerAliveInterval 0\nServerAliveInterval 5\n",
+            Some(0),
+            None,
+        ),
+        // `none` is the value of "not set": a later line still counts.
+        ("ServerAliveInterval none\n", Some(0), None),
+        (
+            "ServerAliveInterval none\nServerAliveInterval 5\n",
+            Some(5),
+            None,
+        ),
+        (
+            "ServerAliveCountMax 2147483647\n",
+            None,
+            Some(2_147_483_647),
+        ),
+        ("Host other\n  ServerAliveInterval 30\n", None, None),
+        ("Match exec x\n  ServerAliveInterval 30\n", None, None),
+    ] {
+        let host = import(text).resolve(&Query::new("h")).unwrap();
+        assert_eq!(host.server_alive_interval, interval, "{text}");
+        assert_eq!(host.server_alive_count_max, count, "{text}");
+        assert!(host.unsupported.is_empty(), "{text}");
+    }
 }
 
 #[test]

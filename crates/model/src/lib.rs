@@ -41,6 +41,7 @@ mod id;
 mod jump;
 pub mod names;
 mod order;
+mod path;
 mod powers;
 #[cfg(feature = "proptest")]
 pub mod strategies;
@@ -64,6 +65,7 @@ pub use jump::{
 };
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
+pub use path::PathSystem;
 pub use powers::{
     ConnectApprovals, ConnectionPowers, HopPower, JumpPower, Powers, PowersDigest, Recipient,
     TunnelPower, TunnelReach,

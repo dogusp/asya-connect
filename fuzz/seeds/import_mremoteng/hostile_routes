@@ -8,6 +8,17 @@
   <Node Type="Connection" Name="never-proxy" Hostname="192.0.2.4" Protocol="VNC" VNCProxyType="ProxySocks5" VNCProxyIP="192.0.2.99" />
   <Node Type="Connection" Name="never-proxycmd" Hostname="192.0.2.5" Protocol="SSH2" SSHOptions="-proxycmd &quot;nc %host %port&quot;" />
   <Node Type="Connection" Name="never-gateway-use" Hostname="192.0.2.6" Protocol="RDP" RDGatewayUsageMethod="Perhaps" RDGatewayHostname="gw.example.com" />
+  <Node Type="Connection" Name="never-top-tunnel" Hostname="192.0.2.9" Protocol="SSH2" SSHTunnelConnectionName="nowhere" InheritSSHTunnelConnectionName="True" />
+  <Node Type="Connection" Name="never-top-gateway" Hostname="192.0.2.10" Protocol="RDP" RDGatewayUsageMethod="Always" InheritRDGatewayUsageMethod="True" InheritRDGatewayHostname="True" />
+  <Node Type="Connection" Name="never-top-proxy" Hostname="192.0.2.11" Protocol="VNC" VNCProxyType="ProxySocks5" InheritVNCProxyType="True" />
+  <Node Type="Connection" Name="never-top-proxycmd" Hostname="192.0.2.12" Protocol="SSH2" SSHOptions="-proxycmd nc" InheritSSHOptions="True" />
+  <Node Type="Container" Name="Silent" InheritSSHTunnelConnectionName="True" InheritSSHOptions="True">
+    <Node Type="Connection" Name="never-silent-tunnel" Hostname="192.0.2.13" Protocol="SSH2" SSHTunnelConnectionName="nowhere" InheritSSHTunnelConnectionName="True" />
+    <Node Type="Connection" Name="never-silent-proxycmd" Hostname="192.0.2.14" Protocol="SSH2" SSHOptions="-proxycmd nc" InheritSSHOptions="True" />
+  </Node>
+  <Node Type="Container" Name="None" SSHTunnelConnectionName="">
+    <Node Type="Connection" Name="ok-folder-has-none" Hostname="192.0.2.15" Protocol="SSH2" SSHTunnelConnectionName="nowhere" InheritSSHTunnelConnectionName="True" />
+  </Node>
   <Node Type="Connection" Name="never-telnet" Hostname="192.0.2.7" Protocol="Telnet" />
   <Node Type="Connection" Name="ok-commands" Hostname="192.0.2.8" Protocol="RDP" PreExtApp="calc" PostExtApp="calc" OpeningCommand="calc" StartProgram="calc" Password="not Base64!" />
 </mrng:Connections>

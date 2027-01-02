@@ -136,6 +136,11 @@ fn tunnels() -> impl Strategy<Value = Vec<Tunnel>> {
     })
 }
 
+/// A path of a file as each system writes it, most of them valid.
+fn file_path() -> impl Strategy<Value = String> {
+    "(~/|/|[A-Za-z]:[/\\\\])[\\PC\"'\\\\#]{1,30}"
+}
+
 fn ssh_sign_in() -> impl Strategy<Value = SshSignIn> {
     prop_oneof![
         credential_name().prop_map(SshSignIn::Credential),
@@ -143,7 +148,7 @@ fn ssh_sign_in() -> impl Strategy<Value = SshSignIn> {
             .prop_filter_map("valid role", |t| VaultRole::new(t).ok())
             .prop_map(|role| SshSignIn::VaultCertificate { role }),
         Just(SshSignIn::Agent),
-        "~/[\\PC]{1,30}"
+        file_path()
             .prop_filter_map("valid path", |t| KeyPath::new(t).ok())
             .prop_map(SshSignIn::KeyFile),
         Just(SshSignIn::Ask),
@@ -152,7 +157,7 @@ fn ssh_sign_in() -> impl Strategy<Value = SshSignIn> {
 
 fn host_key_files() -> impl Strategy<Value = Vec<HostKeyFile>> {
     vec(
-        "(~/|/)[\\PC\"'\\\\#]{1,30}".prop_filter_map("valid path", |t| HostKeyFile::new(t).ok()),
+        file_path().prop_filter_map("valid path", |t| HostKeyFile::new(t).ok()),
         0..4,
     )
 }
@@ -293,10 +298,8 @@ fn rdp_settings() -> impl Strategy<Value = RdpSettings> {
 }
 
 fn vnc_settings() -> impl Strategy<Value = VncSettings> {
-    let ca_file = option::of(
-        "(~/|/)[\\PC\"'\\\\#]{1,30}"
-            .prop_filter_map("valid path", |t| CertificateFile::new(t).ok()),
-    );
+    let ca_file =
+        option::of(file_path().prop_filter_map("valid path", |t| CertificateFile::new(t).ok()));
     (
         or_folder(option::of(credential_name())),
         any::<[bool; 5]>(),

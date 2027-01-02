@@ -249,8 +249,18 @@ pub enum FieldProblem {
     #[error("This is not a valid id (a UUID such as 0193b2c4-…).")]
     InvalidId,
     /// A path that is neither absolute nor starts with `~/`.
-    #[error("Enter a full path, starting with / or ~/.")]
+    #[error("Enter a full path, starting with / or ~/, or with a drive letter as in C:\\.")]
     NotAbsolutePath,
+    /// A path that starts with two separators: of another computer, or of a device. Opening one
+    /// on Windows signs in to that computer.
+    #[error("Enter the path of a file on this computer: it cannot start with \\\\ or //.")]
+    NetworkPath,
+    /// A full path of Windows, about to be used on Linux or macOS ([`crate::PathSystem`]).
+    #[error("This is a path on a Windows computer; it means nothing on this one.")]
+    WindowsPath,
+    /// A path of Linux or macOS, about to be used on Windows ([`crate::PathSystem`]).
+    #[error("This is a path on a Linux or macOS computer; it means nothing on this one.")]
+    UnixPath,
     /// A screen side outside what the protocol allows.
     #[error("Use a size from {min} to {max} pixels.")]
     ScreenSizeOutOfRange {

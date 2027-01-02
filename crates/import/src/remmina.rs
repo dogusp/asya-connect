@@ -42,7 +42,7 @@ use crate::report::{
     SkipReason,
 };
 use crate::secret::{RawSecret, SecretKind};
-use crate::text::{CleanNotes, check_files, decode, flag, int, split_host_port};
+use crate::text::{CleanNotes, check_files, decode, flag, int, split_host_port, uses_way};
 use crate::{Import, InputFile};
 
 /// Remmina's key for saved passwords, from `remmina.pref`. Wiped when dropped.
@@ -165,9 +165,11 @@ struct TunnelKey {
 
 /// Brings a profile from before Remmina 1.4 to today's names, as Remmina does when it loads one
 /// (`upgrade_sshkeys_202001` in `remmina_file.c`): `ssh_enabled` and the `ssh_` settings were
-/// those of the tunnel, and of the connection too for SSH. Two things are done differently, so
-/// that nothing is lost: an SFTP profile keeps its own settings as an SSH one does, and an SSH
-/// profile without a `server` has its own host in `ssh_server`, which then is no tunnel.
+/// those of the tunnel, and of the connection too for SSH. Three things are done differently, so
+/// that nothing is lost: an SFTP profile keeps its own settings as an SSH one does, an SSH
+/// profile without a `server` has its own host in `ssh_server`, which then is no tunnel, and an old
+/// `ssh_enabled` that is off does not switch off a tunnel that today's `ssh_tunnel_enabled`
+/// switches on, as Remmina lets it.
 fn upgrade(group: &mut Group, is_ssh: bool) {
     let own_host = is_ssh && group.get("server").is_none() && group.get("ssh_server").is_some();
     if own_host {
@@ -183,7 +185,7 @@ fn upgrade(group: &mut Group, is_ssh: bool) {
         }
         return;
     }
-    let tunnel = !own_host && group.get("ssh_enabled").and_then(flag) == Some(true);
+    let tunnel = !own_host && group.get("ssh_enabled").is_some_and(uses_way);
     for setting in [
         "stricthostkeycheck",
         "kex_algorithms",
@@ -212,8 +214,6 @@ fn upgrade(group: &mut Group, is_ssh: bool) {
     }
     if tunnel {
         group.copy("ssh_enabled", "ssh_tunnel_enabled");
-    } else {
-        group.remove("ssh_tunnel_enabled");
     }
 }
 
@@ -309,7 +309,9 @@ impl Reader<'_> {
                 draft.not_carried(key, NotCarriedReason::Command);
             }
         }
-        let tunnel = (group.get("ssh_tunnel_enabled").and_then(flag) == Some(true))
+        let tunnel = group
+            .get("ssh_tunnel_enabled")
+            .is_some_and(uses_way)
             .then(|| self.tunnel(group, &draft));
         if let Some(tunnel) = tunnel {
             draft.jump = Some(JumpRef::Draft(tunnel?));
@@ -975,6 +977,61 @@ mod tests {
         let off = profile(&old.replace("ssh_enabled=1", "ssh_enabled=0"));
         assert_eq!(off.connections.len(), 1);
         assert_eq!(off.connections[0].connection.jump, OrFolder::Folder);
+    }
+
+    #[test]
+    fn key_files_of_windows_are_carried_and_those_of_other_computers_are_not() {
+        for (path, kept) in [
+            (r"C:\keys\id", true),
+            (r"\\server.example.com\share\id", false),
+            ("//server.example.com/share/id", false),
+        ] {
+            let import = profile(&format!(
+                "[remmina]\nname=x\nprotocol=SSH\nserver=192.0.2.1\nssh_auth=1\n\
+                 ssh_tunnel_enabled=0\nssh_privatekey={path}\n"
+            ));
+            let Settings::Ssh(ssh) = &import.connections[0].connection.settings else {
+                panic!("SSH")
+            };
+            assert_eq!(
+                matches!(&ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(p)) if p.as_str() == path),
+                kept,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tunnel_is_off_only_when_the_profile_says_so() {
+        let text = |switches: &str| {
+            format!(
+                "[remmina]\nname=Desk\nprotocol=RDP\nserver=192.0.2.1\n\
+                 ssh_tunnel_server=bastion.example.com\n{switches}"
+            )
+        };
+        for on in ["1", "true", "TRUE", "yes", "on", "2"] {
+            for (key, old) in [("ssh_tunnel_enabled", ""), ("ssh_enabled", "")]
+                .into_iter()
+                .chain([("ssh_tunnel_enabled", "ssh_enabled=0\n")])
+            {
+                let import = profile(&text(&format!("{key}={on}\n{old}")));
+                assert_eq!(import.connections.len(), 2, "{key}={on} {old}");
+                assert!(
+                    import.connections[1].connection.jump.named().is_some(),
+                    "{key}={on} {old}"
+                );
+            }
+        }
+        for off in [
+            "",
+            "ssh_tunnel_enabled=0\n",
+            "ssh_tunnel_enabled=false\n",
+            "ssh_enabled=0\n",
+        ] {
+            let import = profile(&text(off));
+            assert_eq!(import.connections.len(), 1, "{off}");
+            assert!(import.connections[0].connection.jump.named().is_none());
+        }
     }
 
     #[test]

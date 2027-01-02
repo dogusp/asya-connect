@@ -33,13 +33,19 @@ Only `host` is required. Every other column may be left out, and every field may
 | `user` | The user name to sign in as | asked when connecting |
 | `folder` | Where the connection goes, a path whose parts are separated by `/`: `Production/Web` | the top of the place the import goes into |
 | `domain` | The Windows domain (RDP only; on other rows it is left out with a note) | none |
-| `key_file` | SSH only (on other rows it is left out with a note): the path of a private key, absolute (`/home/alice/.ssh/id_ed25519`) or in the home folder (`~/.ssh/id_ed25519`) | the sign-in is asked |
+| `key_file` | SSH only (on other rows it is left out with a note): the path of a private key, in the home folder (`~/.ssh/id_ed25519`) or a full one of Linux, macOS or Windows (`/home/alice/.ssh/id_ed25519`, `C:\Users\alice\.ssh\id_ed25519`) | the sign-in is asked |
 | `credential` | The name of a credential in the user's vault, which the connection signs in with once the user has allowed it (see below) | none |
 | `notes` | Free text; it may span lines | none |
-| `jump` | The `name` of another row, an SSH connection to go through (any protocol may go through one) | a direct connection |
+| `jump`, or `jump_host` | The `name` of another row, an SSH connection to go through (any protocol may go through one) | a direct connection |
 | `password` | A password in clear text (see below) | none |
 
-Any other column is passed over, and the import lists its name.
+Any other column is passed over, and the import lists its name. One that says how the server is
+reached is not passed over in silence: where a column that is not in the table has `proxy`,
+`gateway`, `jump`, `tunnel`, `vpn` or `bastion` in its name (`proxyjump`, `proxy_command`, `RD Gateway`), a
+row with a value in it is **skipped**, as the connection would otherwise go directly to a server
+that is not meant to be reached so. Empty, `0`, `false`, `no`, `none`, `off`, `never` and `direct` are
+no such value, and a column whose name ends in `port`, `user`, `username`, `domain` or `password` says
+nothing of its own.
 
 ## What the import does with it
 
@@ -53,14 +59,14 @@ Any other column is passed over, and the import lists its name.
   have the name a `jump` gives and one of them is skipped, the other is not taken for it: which
   one was meant cannot be told.
 - **A field that is not valid** (a user name with shell characters, a key path that is not
-  absolute or in the home folder) is left out with a note, and the connection is imported
+  a full one or in the home folder, or is on another computer, such as `\\server\share\id`) is left out with a note, and the connection is imported
   without it.
 - **`credential`** names an entry of the vault that the file's writer did not make: the import
   lists the name, and Asya Connect asks before it is used for the row's server. A key file is asked
   about in the same way (ARCHITECTURE section 10.3).
 - **One way to sign in**: a row with a `credential` uses that, whatever else it holds; one with a
-  `key_file` and no `credential` uses the key. A `password` beside either is not used, and the
-  import says so.
+  `key_file` and no `credential` uses the key. A `key_file` beside a `credential`, and a `password`
+  beside either, is not used, and the import says so.
 - **`password`**: a file with passwords in clear text is read, and the import warns that it
   holds them. Each password is offered for the user's vault under a credential name (one per
   user and password, however many rows use it); the connection then refers to that name. A

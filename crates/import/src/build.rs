@@ -175,10 +175,9 @@ pub(crate) enum JumpRef {
 impl JumpRef {
     /// The connection of the file named `raw`.
     pub(crate) fn named(raw: &str) -> Self {
-        if raw.len() <= MAX_RAW_NAME_BYTES {
-            Self::Name(raw.to_owned())
-        } else {
-            Self::NotFound(Label::jump(raw))
+        match raw_name(raw) {
+            (name, true) => Self::Name(name),
+            (_, false) => Self::NotFound(Label::jump(raw)),
         }
     }
 }
@@ -400,8 +399,8 @@ impl Draft {
         });
     }
 
-    /// How many bytes of text it holds, its secrets apart.
-    pub(crate) fn text_len(&self) -> usize {
+    /// How many bytes it takes: itself, its notes and its text, its secrets apart.
+    pub(crate) fn kept_len(&self) -> usize {
         let text = |value: Option<&str>| value.map_or(0, str::len);
         let host = |host: &Host| match host {
             Host::Name(name) => name.len(),
@@ -432,14 +431,15 @@ impl Draft {
             Some(JumpRef::NotFound(label) | JumpRef::NotImported(label)) => label.len(),
             Some(JumpRef::Draft(_)) | None => 0,
         };
-        self.label.len()
+        size_of::<Self>()
+            + self.label.len()
             + self.fallback_name.len()
             + host(&self.host)
             + text(self.user.as_ref().map(UserName::as_str))
             + text(self.notes_text.as_ref().map(Notes::as_str))
             + settings
             + jump
-            + self.notes.text_len()
+            + self.notes.kept_len()
     }
 }
 
@@ -479,7 +479,7 @@ pub(crate) struct Builder {
     by_path: HashMap<(Option<usize>, String), usize>,
     drafts: Vec<Draft>,
     secrets: SecretPool,
-    /// How many bytes of text the folders and drafts hold ([`MAX_KEPT_BYTES`]).
+    /// How many bytes the folders and drafts take ([`MAX_KEPT_BYTES`]).
     kept_bytes: usize,
     skipped: Vec<Skipped>,
     skipped_unlisted: usize,
@@ -527,7 +527,10 @@ impl Builder {
         } else {
             (Label::new(name), name)
         };
-        if key.len() <= MAX_RAW_NAME_BYTES && !key.trim().is_empty() {
+        // A name longer than any that is looked at is no jump host's either ([`JumpRef::named`]);
+        // one that is only padded with spaces is.
+        let (key, whole) = raw_name(key);
+        if whole && !key.trim().is_empty() {
             self.skipped_names.insert(name_key(key.trim()));
         }
         self.list_skipped(item, reason);
@@ -541,7 +544,7 @@ impl Builder {
         );
     }
 
-    /// Takes `bytes` of text from what the import may hold.
+    /// Takes `bytes` from what the import may hold.
     fn keep(&mut self, bytes: usize) -> Result<(), SkipReason> {
         let kept = self.kept_bytes.saturating_add(bytes);
         if kept > MAX_KEPT_BYTES {
@@ -572,7 +575,7 @@ impl Builder {
         let (raw, _) = raw_name(name);
         let (name, name_notes) = clean_name(&raw, "");
         let text = notes.notes.as_ref().map_or(0, |n| n.as_str().len());
-        self.keep(name.as_str().len() + text)?;
+        self.keep(size_of::<ImportedFolder>() + name.as_str().len() + text)?;
         let taken = self.taken.entry(parent).or_default();
         let Some((name, renamed)) = unique_name(&name, taken) else {
             return Err(SkipReason::TooMany);
@@ -722,7 +725,7 @@ impl Builder {
                 Err(problem) => draft.credential_not_imported(role, problem),
             }
         }
-        if let Err(reason) = self.keep(draft.text_len()) {
+        if let Err(reason) = self.keep(draft.kept_len()) {
             self.skip_connection(&draft.label, "", reason);
             return None;
         }
@@ -1028,15 +1031,56 @@ mod tests {
     #[test]
     fn the_text_of_an_import_is_bounded() {
         let mut builder = Builder::new();
-        builder.kept_bytes = MAX_KEPT_BYTES - 100;
+        let small = connection(&builder, "small");
+        builder.kept_bytes = MAX_KEPT_BYTES - small.kept_len() - 100;
         let mut big = connection(&builder, "big");
         big.set_notes(&CleanNotes::new(&"x".repeat(200)));
         assert_eq!(builder.add(big), None);
-        let small = connection(&builder, "small");
         assert_eq!(builder.add(small), Some(0));
         let import = builder.finish();
         assert_eq!(import.skipped[0].reason, SkipReason::TooMuchText);
         assert_eq!(import.connections.len(), 1);
+    }
+
+    #[test]
+    fn what_has_no_text_takes_room_too() {
+        let mut builder = Builder::new();
+        let mut draft = connection(&builder, "x");
+        let empty = draft.kept_len();
+        assert!(empty > size_of::<Draft>());
+        for field in [Field::Notes, Field::ProxyCommand] {
+            draft.note(Note::MayHoldSecret { field });
+        }
+        assert!(draft.kept_len() >= empty + 2 * size_of::<Note>());
+        let kept = draft.kept_len();
+        builder.add(draft);
+        assert!(builder.kept_bytes >= kept);
+        let before = builder.kept_bytes;
+        builder
+            .new_folder(None, "f", &CleanNotes::default())
+            .unwrap();
+        assert!(builder.kept_bytes > before + size_of::<ImportedFolder>());
+    }
+
+    #[test]
+    fn a_skipped_jump_host_is_known_by_a_padded_name_too() {
+        // Two connections of one name, one of them skipped: which was meant cannot be told,
+        // however many spaces are around the skipped one's.
+        let mut builder = Builder::new();
+        let padded = format!("{}bastion", " ".repeat(2 * MAX_RAW_NAME_BYTES));
+        builder.skip_connection(&padded, "", SkipReason::NoHost);
+        builder.add(connection(&builder, "bastion"));
+        for name in ["bastion", &padded] {
+            let mut web = connection(&builder, "web");
+            web.jump = Some(JumpRef::named(name));
+            builder.add(web);
+        }
+        let import = builder.finish();
+        assert_eq!(import.connections.len(), 1);
+        assert_eq!(import.skipped.len(), 3);
+        for skipped in &import.skipped[1..] {
+            assert!(matches!(skipped.reason, SkipReason::JumpAmbiguous { .. }));
+        }
     }
 
     #[test]

@@ -35,6 +35,13 @@ pub const MAX_XML_ATTRIBUTES: usize = 1024;
 /// own, however short it is.
 pub const MAX_XML_TOTAL_ATTRIBUTES: usize = 1_000_000;
 
+/// The most bytes one XML document takes in memory while it is read, beside the file itself: each
+/// element and attribute with its own overhead, and every value that had to be copied. They are
+/// counted as the tree grows, so a file of nothing but tiny parts is refused long before it is
+/// read in. Reckoned from the sizes of the parts, a full file of real connections takes about
+/// 40 MiB as mRemoteNG writes it, and about 80 MiB as Remote Desktop Manager does.
+pub const MAX_XML_TREE_BYTES: usize = 128 * 1024 * 1024;
+
 /// The longest single value (an attribute, an element's text, an INI or CSV value, a JSON
 /// string), in bytes. Every value the model keeps is far shorter; this bounds what is held while
 /// reading. One text is longer: the whole encrypted list of an mRemoteNG file with full-file
@@ -48,12 +55,9 @@ pub const MAX_KEYS: usize = 4096;
 /// its settings cannot all be told.
 pub const MAX_ENTRY_FIELDS: usize = 4096;
 
-/// The most fields read of all the entries of one Remote Desktop Manager file together.
+/// The most fields, and objects with fields in them, read of all the entries of one Remote Desktop
+/// Manager file together.
 pub const MAX_TOTAL_FIELDS: usize = 1_000_000;
-
-/// The longest path of a Remote Desktop Manager field (`RDP/UserName`) kept, in bytes; the rest
-/// is cut. No field that is read is as long.
-pub const MAX_FIELD_PATH_BYTES: usize = 256;
 
 /// The longest name looked at for a connection, a folder or a jump host, in bytes: four times
 /// the longest name the model keeps. A longer one is cut to its first
@@ -74,9 +78,9 @@ pub const MAX_SECRETS: usize = 10_000;
 /// The most bytes all the secrets of one import hold together: half of a vault's file.
 pub const MAX_SECRETS_BYTES: usize = 32 * 1024 * 1024;
 
-/// The most bytes of text the connections and notes of one import hold together. An inherited
-/// or shared value (an mRemoteNG folder's description, an `ssh_config` `Host *` block) is
-/// written once in the file and kept by every connection that uses it, so a small file could
+/// The most bytes the connections, folders and notes of one import take together, each with its
+/// text. An inherited or shared value (an mRemoteNG folder's description, an `ssh_config`
+/// `Host *` block) is written once in the file and kept by every connection that uses it, so a small file could
 /// otherwise become gigabytes. A connection past it is skipped and reported.
 pub const MAX_KEPT_BYTES: usize = 256 * 1024 * 1024;
 

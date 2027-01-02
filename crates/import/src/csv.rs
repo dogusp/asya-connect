@@ -4,10 +4,12 @@
 //! The first line names the columns, in any order and case: `host` is required; `name`,
 //! `protocol` (`ssh`, `rdp` or `vnc`; SSH when empty), `port`, `user`, `folder` (a path, its
 //! parts split by `/`), `domain` (RDP), `key_file` (SSH: the path of a private key),
-//! `credential` (the name of a credential in the user's vault), `notes`, `jump` (the name of
-//! another row, an SSH connection to go through) and `password` are read; any other column is
-//! reported and passed over. Fields are separated by commas, or by semicolons or tabs when the
-//! first line has no comma; a field in double quotes may hold separators, line breaks and
+//! `credential` (the name of a credential in the user's vault), `notes`, `jump` or `jump_host`
+//! (the name of another row, an SSH connection to go through) and `password` are read. Any other
+//! column is reported and passed over; but a row that says in one of them that it goes through a
+//! proxy, a gateway, a tunnel or the like (`is_way`) is skipped. Fields are separated by commas,
+//! or by semicolons or tabs when the first line has no comma; a field in double quotes may hold
+//! separators, line breaks and
 //! doubled quotes. A UTF-8 or UTF-16 byte order mark is read.
 //!
 //! A `password` column is read as a found secret, never as part of a connection, and the
@@ -33,7 +35,7 @@ use crate::report::{
     CredentialProblem, CredentialRole, FileNote, Label, NotCarriedReason, SkipReason,
 };
 use crate::secret::{RawSecret, SecretKind};
-use crate::text::{CleanNotes, Piece, check_size, decode};
+use crate::text::{CleanNotes, Piece, check_size, decode, uses_way};
 
 /// The most columns a row may have.
 const MAX_COLUMNS: usize = 256;
@@ -69,11 +71,34 @@ impl Column {
             "key_file" => Self::KeyFile,
             "credential" => Self::Credential,
             "notes" => Self::Notes,
-            "jump" => Self::Jump,
+            "jump" | "jump_host" | "jumphost" => Self::Jump,
             "password" => Self::Password,
             _ => return None,
         })
     }
+}
+
+/// Whether a column that is not read says how the server is reached (`proxyjump`,
+/// `proxy_command`, `gateway`): by any of these words in its name, unless it says only how to sign in
+/// there or on which port.
+fn is_way(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    let title = title.trim();
+    let has = ["proxy", "gateway", "jump", "tunnel", "vpn", "bastion"]
+        .iter()
+        .any(|word| title.contains(word));
+    let detail = ["port", "user", "username", "domain", "password"]
+        .iter()
+        .any(|end| title.ends_with(end));
+    has && !detail
+}
+
+/// Whether a field of such a column says that the row goes that way.
+fn says_way(field: &str) -> bool {
+    uses_way(field)
+        && !["no", "none", "off", "never", "direct"]
+            .iter()
+            .any(|off| field.trim().eq_ignore_ascii_case(off))
 }
 
 /// The rows of a CSV text (RFC 4180, with LF line ends allowed too), read one at a time.
@@ -220,10 +245,21 @@ pub fn import(bytes: &[u8]) -> Result<Import, ImportError> {
     }
     let mut columns: Vec<Option<Column>> = Vec::with_capacity(row.len());
     let mut builder = Builder::new();
-    for title in &row {
+    // First, so that no number of unknown columns leaves it out.
+    if row
+        .iter()
+        .any(|title| Column::from_header(title) == Some(Column::Password))
+    {
+        builder.file_note(FileNote::PasswordsInClearText);
+    }
+    let mut ways: Vec<(usize, Label)> = Vec::new();
+    for (at, title) in row.iter().enumerate() {
         let column = Column::from_header(title);
         if column.is_some() && columns.contains(&column) {
             return Err(ImportError::DuplicateColumn);
+        }
+        if column.is_none() && is_way(title) {
+            ways.push((at, Label::new(title.trim())));
         }
         if column.is_none() && !title.trim().is_empty() {
             builder.file_note(FileNote::NotRead {
@@ -234,9 +270,6 @@ pub fn import(bytes: &[u8]) -> Result<Import, ImportError> {
     }
     if !columns.contains(&Some(Column::Host)) {
         return Err(ImportError::MissingColumn { column: "host" });
-    }
-    if columns.contains(&Some(Column::Password)) {
-        builder.file_note(FileNote::PasswordsInClearText);
     }
     let mut count = 0usize;
     while rows.next_into(&mut row)? {
@@ -254,7 +287,16 @@ pub fn import(bytes: &[u8]) -> Result<Import, ImportError> {
                 .and_then(|at| row.get(at))
                 .map_or("", |field| &**field)
         };
-        if let Err(reason) = add_row(&mut builder, &get) {
+        let way = ways
+            .iter()
+            .find(|(at, _)| row.get(*at).is_some_and(|field| says_way(field)));
+        let added = match way {
+            Some((_, setting)) => Err(SkipReason::RouteNotSupported {
+                setting: setting.clone(),
+            }),
+            None => add_row(&mut builder, &get),
+        };
+        if let Err(reason) = added {
             builder.skip_connection(get(Column::Name).trim(), get(Column::Host).trim(), reason);
         }
     }
@@ -297,10 +339,16 @@ fn add_row<'r>(builder: &mut Builder, exact: &dyn Fn(Column) -> &'r str) -> Resu
     if !key_file.is_empty() {
         if protocol == Protocol::Ssh {
             let path = draft.typed(Field::KeyFile, key_file, KeyPath::new);
-            if let (Some(path), Settings::Ssh(ssh)) = (path, &mut draft.settings)
-                && ssh.sign_in == OrFolder::Folder
-            {
-                ssh.sign_in = OrFolder::Own(SshSignIn::KeyFile(path));
+            let mut beside = false;
+            if let (Some(path), Settings::Ssh(ssh)) = (path, &mut draft.settings) {
+                if ssh.sign_in == OrFolder::Folder {
+                    ssh.sign_in = OrFolder::Own(SshSignIn::KeyFile(path));
+                } else {
+                    beside = true;
+                }
+            }
+            if beside {
+                draft.not_carried("key_file", NotCarriedReason::OtherSignIn);
             }
         } else {
             draft.not_carried("key_file", NotCarriedReason::NotSupported);
@@ -470,6 +518,94 @@ mod tests {
             import.connections[2].connection.jump.named().copied(),
             id("web")
         );
+    }
+
+    #[test]
+    fn a_jump_host_may_be_called_one() {
+        for title in ["jump_host", "Jump Host", "jump-host", "JumpHost"] {
+            let text = format!("name,host,{title}\nweb,192.0.2.2,bastion\nbastion,192.0.2.1,\n");
+            let import = import(text.as_bytes()).unwrap();
+            assert_eq!(
+                import.connections[0].connection.jump.named(),
+                Some(&import.connections[1].connection.id),
+                "{title}"
+            );
+        }
+        assert_eq!(
+            import(b"host,jump,jump_host\n192.0.2.1,,\n").unwrap_err(),
+            ImportError::DuplicateColumn
+        );
+    }
+
+    #[test]
+    fn a_row_that_goes_a_way_that_is_not_read_is_skipped() {
+        for title in [
+            "proxyjump",
+            "Proxy Jump",
+            "proxy_command",
+            "gateway",
+            "RD Gateway Host",
+            "proxy",
+            "ssh tunnel",
+            "VPN",
+            "bastion",
+        ] {
+            let text =
+                format!("name,host,{title}\na,192.0.2.1,x\nb,192.0.2.2,\nc,192.0.2.3,none\n");
+            let import = import(text.as_bytes()).unwrap();
+            assert_eq!(import.connections.len(), 2, "{title}");
+            assert_eq!(
+                import.skipped,
+                [Skipped {
+                    item: Label::new("a"),
+                    reason: SkipReason::RouteNotSupported {
+                        setting: Label::new(title)
+                    },
+                }]
+            );
+        }
+        // How to sign in there says nothing when no gateway is named.
+        let import = import(b"host,gateway,gateway_port\n192.0.2.1,,443\n").unwrap();
+        assert_eq!(import.connections.len(), 1);
+    }
+
+    #[test]
+    fn key_files_of_windows_are_carried_and_those_of_other_computers_are_not() {
+        let import = import(
+            b"host,key_file\n192.0.2.1,C:\\Users\\alice\\.ssh\\id\n\
+              192.0.2.2,\\\\server.example.com\\share\\id\n",
+        )
+        .unwrap();
+        let Settings::Ssh(ssh) = &import.connections[0].connection.settings else {
+            panic!("SSH")
+        };
+        assert!(
+            matches!(&ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(p)) if p.as_str() == r"C:\Users\alice\.ssh\id")
+        );
+        let Settings::Ssh(ssh) = &import.connections[1].connection.settings else {
+            panic!("SSH")
+        };
+        assert_eq!(ssh.sign_in, OrFolder::Folder);
+        assert!(matches!(
+            &import.connections[1].notes[0],
+            Note::Dropped {
+                field: Field::KeyFile,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_key_file_beside_a_credential_is_said() {
+        let import =
+            import(b"host,credential,key_file\n192.0.2.1,office,~/.ssh/id\n192.0.2.2,,~/.ssh/id\n")
+                .unwrap();
+        let note = Note::NotCarried {
+            setting: Label::new("key_file"),
+            reason: NotCarriedReason::OtherSignIn,
+        };
+        assert!(import.connections[0].notes.contains(&note));
+        assert!(!import.connections[1].notes.contains(&note));
     }
 
     #[test]

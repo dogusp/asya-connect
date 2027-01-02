@@ -16,3 +16,8 @@
 "[2001:db8::1]"
 "alice:x@"
 "gateway"
+"jump_host"
+"proxyjump"
+"proxy_command"
+"tunnel"
+"vpn"

@@ -43,9 +43,11 @@ impl NoteList {
         self.left_out = self.left_out.saturating_add(count);
     }
 
-    /// How many bytes of text the notes hold.
-    pub(crate) fn text_len(&self) -> usize {
-        self.kept.iter().flatten().map(Note::text_len).sum()
+    /// How many bytes the notes take: the room of each and its text.
+    pub(crate) fn kept_len(&self) -> usize {
+        let room: usize = self.kept.iter().map(Vec::capacity).sum();
+        let text: usize = self.kept.iter().flatten().map(Note::text_len).sum();
+        room * size_of::<Note>() + text
     }
 
     /// The notes, at most [`MAX_NOTES_PER_ITEM`]: when there are more, the last one counts the

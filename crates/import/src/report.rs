@@ -8,7 +8,7 @@ use std::fmt;
 
 use asya_connect_model::{ConnectionRef, CredentialName, Field, FieldProblem, sanitize_line};
 
-use crate::limits::MAX_LABEL_CHARS;
+use crate::limits::{MAX_LABEL_CHARS, MAX_RAW_NAME_BYTES};
 
 /// Text quoted from an imported file for a report: every character a one-line field refuses
 /// (control, direction-changing and invisible characters) replaced with U+FFFD, and cut at
@@ -34,6 +34,11 @@ impl Label {
     /// report never quotes it.
     #[must_use]
     pub fn address(text: &str) -> Self {
+        // Many connections may share one value of 64 KiB, which is no address: nothing of it is
+        // quoted, and it is not looked through for each of them.
+        if text.len() > MAX_RAW_NAME_BYTES {
+            return Self("…".to_owned());
+        }
         Self::new(without_sign_in(text))
     }
 
@@ -41,6 +46,9 @@ impl Label {
     /// an address with a password (`user:password@host`) is cut as [`Label::address`] cuts it.
     #[must_use]
     pub fn jump(text: &str) -> Self {
+        if text.len() > MAX_RAW_NAME_BYTES {
+            return Self("…".to_owned());
+        }
         match text.rsplit_once('@') {
             Some((sign_in, host)) if sign_in.contains(':') => Self::new(host),
             _ => Self::new(text),
@@ -259,6 +267,12 @@ impl Note {
             | Self::CredentialNotImported { .. } => Weight::Decide,
             Self::NotCarried { reason, .. } => reason.weight(),
             Self::Renamed { .. } | Self::Dropped { .. } | Self::Adjusted(_) => Weight::Changed,
+            // What was not read or looked up may have held a jump host.
+            Self::Unevaluated { criterion, .. }
+                if matches!(criterion.as_str(), "include" | "canonicalizehostname") =>
+            {
+                Weight::Decide
+            }
             Self::Unevaluated { .. } | Self::Expanded { .. } => Weight::Explained,
             Self::Repeated { .. } | Self::More { .. } => Weight::Rest,
         }
@@ -298,7 +312,7 @@ pub enum NotCarriedReason {
     /// Asya Connect has no such setting.
     NotSupported,
     /// Asya Connect does not carry it from this format yet: SSH certificate files, and the agent,
-    /// X11 and port forwardings and the keep-alives of an `ssh_config`.
+    /// X11 and port forwardings of an `ssh_config`.
     NotYet,
     /// A command run on this computer or the server (pre-connection scripts, start programs):
     /// never imported.
@@ -314,6 +328,8 @@ pub enum NotCarriedReason {
     /// system's own gateway settings), which the import cannot see: a proxy or a gateway may be
     /// among them.
     KeptElsewhere,
+    /// The file also names a credential to sign in with, and that is what the connection does.
+    OtherSignIn,
     /// The file has it switched off (a gateway's address without the setting that uses it).
     Off,
 }
@@ -322,7 +338,7 @@ impl NotCarriedReason {
     fn weight(self) -> Weight {
         match self {
             Self::KeptElsewhere => Weight::Decide,
-            Self::Command | Self::AlwaysChecked => Weight::Changed,
+            Self::Command | Self::AlwaysChecked | Self::OtherSignIn => Weight::Changed,
             Self::NotYet => Weight::Explained,
             Self::NotSupported | Self::Unknown | Self::Appearance | Self::Off => Weight::Rest,
         }
@@ -503,6 +519,15 @@ pub enum SkipReason {
         /// What is wrong with it.
         problem: FieldProblem,
     },
+    /// An `ssh_config` sets its jump host, its `ProxyCommand` or its list of revoked keys (or the
+    /// name that decides them) in a block that was not decided: whether `ssh` would use it
+    /// cannot be told, and a connection without it may go another way than the file says.
+    Undecided {
+        /// The setting (`proxyjump`).
+        setting: Label,
+        /// The criterion the block hangs on (`exec`).
+        criterion: Label,
+    },
     /// It goes through a proxy or a gateway of a kind Asya Connect does not have or does not read
     /// from this format.
     RouteNotSupported {
@@ -529,7 +554,7 @@ pub enum SkipReason {
     },
     /// The import already holds [`crate::limits::MAX_ITEMS`] items.
     TooMany,
-    /// The import already holds [`crate::limits::MAX_KEPT_BYTES`] of text.
+    /// The import already takes [`crate::limits::MAX_KEPT_BYTES`].
     TooMuchText,
     /// The folder it is in is more than [`crate::limits::MAX_FOLDER_DEPTH`] deep.
     TooDeep,
@@ -577,6 +602,12 @@ pub enum FileNote {
     CredentialsNotOpened {
         /// Why.
         problem: CredentialProblem,
+    },
+    /// An `ssh_config` includes files that did not come with it: the hosts they name are missing,
+    /// and what they say about the others is noted there ([`Note::Unevaluated`]).
+    IncludesNotRead {
+        /// How many `Include` paths.
+        count: usize,
     },
     /// Columns or settings of the whole file that are not read.
     NotRead {

@@ -8,6 +8,12 @@
 //! apply is decided per pass, exactly as `ssh` decides it while reading: `Host` and `Match`
 //! switch the following lines on or off, an `Include` reads its files with the including
 //! line's state and restores it after each file, a value set once is not replaced.
+//!
+//! What `ssh` decides with a command, the network or its version is not decided here
+//! ([`Applies::Maybe`]): such a block's values are not taken, but a setting in it that `ssh`
+//! might use and that must not be lost (a jump host, a command to connect through, a list of
+//! revoked keys) is reported ([`Undecided`]), and so is one behind a later line that only such
+//! a value would make apply ([`Possible`]).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +27,7 @@ use crate::files::{FileContent, FileData, FileProvider, MAX_FILES, MAX_INCLUDE_D
 use crate::keywords::{self, Directive, LineError, MAX_HOSTS_FILES, MAX_KEY_FILES, Value};
 use crate::lexer::{Args, Lexed, lex};
 use crate::pattern::{Budget, OverBudget, match_hostname, match_pattern, match_pattern_list};
-use crate::{ConfigError, LocalContext, Unevaluated};
+use crate::{ConfigError, LocalContext, Undecided, Unevaluated};
 
 /// How many bytes of configuration one pass may walk, counting a file each time it is
 /// included: real configurations are a few KiB; this stops a file included hundreds of
@@ -311,7 +317,104 @@ pub(crate) struct TopFile {
 struct Flags {
     user: bool,
     check: bool,
-    never_match: bool,
+    /// Whether the line that included the file applies: no line of the file applies more than
+    /// that (`SSHCONF_NEVERMATCH`).
+    outer: Applies,
+}
+
+/// Whether the lines after a `Host` or `Match` apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Applies {
+    No,
+    /// `ssh` may say yes or no: it hangs on this criterion, which is not evaluated here.
+    Maybe(&'static str),
+    Yes,
+}
+
+impl Applies {
+    /// Both have to apply.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::No, _) | (_, Self::No) => Self::No,
+            (Self::Maybe(criterion), _) | (_, Self::Maybe(criterion)) => Self::Maybe(criterion),
+            (Self::Yes, Self::Yes) => Self::Yes,
+        }
+    }
+}
+
+impl From<bool> for Applies {
+    fn from(applies: bool) -> Self {
+        if applies { Self::Yes } else { Self::No }
+    }
+}
+
+/// How many values [`Possible`] tries against a later line.
+const MAX_POSSIBLE: usize = 16;
+
+/// The values a setting would have if blocks that were not decided applied, each with the
+/// criterion it hangs on. A later line that only matches one of them is not decided either.
+#[derive(Debug, Default)]
+struct Possible {
+    values: Vec<(String, &'static str)>,
+    /// It may have any value: there were too many, or one cannot be told.
+    any: Option<&'static str>,
+}
+
+impl Possible {
+    fn add(&mut self, value: String, criterion: &'static str) {
+        if self.values.iter().any(|(known, _)| *known == value) {
+            return;
+        }
+        if self.values.len() < MAX_POSSIBLE {
+            self.values.push((value, criterion));
+        } else {
+            self.any.get_or_insert(criterion);
+        }
+    }
+
+    /// The criterion behind the first value that `test` takes.
+    fn find(
+        &self,
+        mut test: impl FnMut(&str) -> Result<bool, ConfigError>,
+    ) -> Result<Option<&'static str>, ConfigError> {
+        for (value, criterion) in &self.values {
+            if test(value)? {
+                return Ok(Some(*criterion));
+            }
+        }
+        Ok(self.any)
+    }
+}
+
+/// One criterion of a `Match` line about `value`: `state` stays when it holds, hangs on a
+/// possible value when only that makes it hold, and is no otherwise.
+fn criterion(
+    state: &mut Applies,
+    negate: bool,
+    value: &str,
+    possible: &Possible,
+    budget: &mut Budget,
+    test: impl Fn(&str, &mut Budget) -> Result<bool, OverBudget>,
+) -> Result<(), ConfigError> {
+    let mut holds = |value: &str| -> Result<bool, ConfigError> {
+        Ok(test(value, budget).map_err(too_complex)? != negate)
+    };
+    if holds(value)? || *state == Applies::No {
+        // A line that failed already stays as it is.
+        return Ok(());
+    }
+    *state = match possible.find(holds)? {
+        Some(criterion) => state.and(Applies::Maybe(criterion)),
+        None => Applies::No,
+    };
+    Ok(())
+}
+
+/// The name of a criterion that is not evaluated, if `name` is one.
+fn not_evaluated(name: &str) -> Option<&'static str> {
+    ["localnetwork", "version", "exec"]
+        .into_iter()
+        .find(|known| *known == name)
 }
 
 /// Where `ProxyJump` stands.
@@ -347,13 +450,23 @@ pub(crate) struct Options {
     pub(crate) ignore_unknown: Option<String>,
     pub(crate) session_type: Option<String>,
     pub(crate) canonicalize_host_name: Option<String>,
+    /// `CanonicalDomains` (`none` as written).
+    pub(crate) canonical_domains: Option<Vec<String>>,
+    /// `ServerAliveInterval` in seconds.
+    pub(crate) server_alive_interval: Option<u32>,
+    /// `ServerAliveInterval none` was read: no keep-alive unless a later line sets one, as `ssh`
+    /// keeps `none` and "not set" alike.
+    pub(crate) server_alive_none: bool,
+    pub(crate) server_alive_count_max: Option<u32>,
     /// Other known keywords set by an applying line.
     pub(crate) set: BTreeSet<&'static str>,
     /// Unknown and unsupported keywords on applying lines.
     pub(crate) unknown: BTreeSet<String>,
     /// `Match` criteria not evaluated, and `Include`s not read, in the order met.
     pub(crate) unevaluated: Vec<Unevaluated>,
-    /// The same, for finding repeats.
+    /// Settings that must not be lost in blocks that were not decided, one per keyword.
+    pub(crate) undecided: Vec<Undecided>,
+    /// The same as `unevaluated`, for finding repeats.
     seen: BTreeSet<(String, String)>,
 }
 
@@ -368,6 +481,13 @@ impl Options {
                 criterion: criterion.to_owned(),
                 argument: argument.to_owned(),
             });
+        }
+    }
+
+    /// Reports a setting of a block that was not decided, once per keyword.
+    fn undecided(&mut self, keyword: &'static str, criterion: &'static str) {
+        if self.undecided.iter().all(|item| item.keyword != keyword) {
+            self.undecided.push(Undecided { keyword, criterion });
         }
     }
 }
@@ -385,6 +505,11 @@ pub(crate) struct Resolution<'a> {
     /// `Match final` was seen.
     pub(crate) want_final_pass: bool,
     pub(crate) options: Options,
+    /// Other names the host may have, as undecided blocks and `CanonicalizeHostname` give them.
+    possible_hosts: Possible,
+    possible_users: Possible,
+    possible_tags: Possible,
+    possible_sessions: Possible,
     visits: usize,
     bytes: usize,
 }
@@ -423,6 +548,10 @@ impl<'a> Resolution<'a> {
             final_pass: false,
             want_final_pass: false,
             options,
+            possible_hosts: Possible::default(),
+            possible_users: Possible::default(),
+            possible_tags: Possible::default(),
+            possible_sessions: Possible::default(),
             visits: 0,
             bytes: 0,
         }
@@ -433,11 +562,11 @@ impl<'a> Resolution<'a> {
         self.visits = 0;
         self.bytes = 0;
         for top in tops {
-            let mut active = true;
+            let mut active = Applies::Yes;
             let flags = Flags {
                 user: top.user,
                 check: top.check,
-                never_match: false,
+                outer: Applies::Yes,
             };
             self.read_file(&top.path, flags, &mut active, 0)?;
         }
@@ -445,8 +574,29 @@ impl<'a> Resolution<'a> {
     }
 
     /// The final pass (`Match final`, `CanonicalizeHostname`): the host name settled, the
-    /// files read again with `Host` lines matched against it.
-    pub(crate) fn final_pass(&mut self, tops: &[TopFile], host: &str) -> Result<(), ConfigError> {
+    /// files read again with `Host` lines matched against it. With `canonicalize`, `ssh` might
+    /// have settled on the name in one of the `CanonicalDomains` instead.
+    pub(crate) fn final_pass(
+        &mut self,
+        tops: &[TopFile],
+        host: &str,
+        canonicalize: bool,
+    ) -> Result<(), ConfigError> {
+        const CANONICAL: &str = "canonicalizehostname";
+        // `ssh` looks no address up.
+        if canonicalize && host.parse::<std::net::IpAddr>().is_err() {
+            if let Some((_, criterion)) = self.possible_hosts.values.first() {
+                // One of those names, in any of the domains.
+                self.possible_hosts.any.get_or_insert(*criterion);
+            }
+            let domains = self.options.canonical_domains.clone().unwrap_or_default();
+            for domain in domains {
+                if !domain.eq_ignore_ascii_case("none") {
+                    let name = crate::normalise_host(&format!("{host}.{domain}"));
+                    self.possible_hosts.add(name, CANONICAL);
+                }
+            }
+        }
         self.host = host.to_owned();
         self.options.host_name = Some(host.to_owned());
         self.final_pass = true;
@@ -458,7 +608,7 @@ impl<'a> Resolution<'a> {
         &mut self,
         path: &Path,
         flags: Flags,
-        active: &mut bool,
+        active: &mut Applies,
         depth: usize,
     ) -> Result<bool, ConfigError> {
         if depth > MAX_INCLUDE_DEPTH {
@@ -484,38 +634,37 @@ impl<'a> Resolution<'a> {
         path: &Path,
         line: &Line,
         flags: Flags,
-        active: &mut bool,
+        active: &mut Applies,
         depth: usize,
     ) -> Result<(), ConfigError> {
         let error = |reason: LineError| syntax(path, line.number, reason);
         match &line.directive {
             Directive::Host(patterns) => {
-                *active = false;
-                for pattern in patterns.iter() {
-                    if pattern.is_empty() {
-                        return Err(error("keyword host empty argument".into()));
+                let empty = || error("keyword host empty argument".into());
+                if flags.outer == Applies::No {
+                    if patterns.first().is_some_and(str::is_empty) {
+                        return Err(empty());
                     }
-                    if flags.never_match {
-                        break;
-                    }
-                    let (negated, pattern) = match pattern.strip_prefix('!') {
-                        Some(rest) => (true, rest),
-                        None => (false, pattern),
-                    };
-                    if match_pattern(self.host.as_bytes(), pattern.as_bytes(), self.budget)
-                        .map_err(too_complex)?
-                    {
-                        if negated {
-                            *active = false;
-                            break;
-                        }
-                        *active = true;
-                    }
+                    *active = Applies::No;
+                    return Ok(());
                 }
+                let budget = &mut *self.budget;
+                let mut holds = |host: &str| host_line(patterns, host, budget, &empty);
+                let value = if holds(&self.host)? {
+                    Applies::Yes
+                } else if self.final_pass {
+                    // The final pass matches the settled name, which may be another one.
+                    self.possible_hosts
+                        .find(holds)?
+                        .map_or(Applies::No, Applies::Maybe)
+                } else {
+                    Applies::No
+                };
+                *active = flags.outer.and(value);
             }
             Directive::Match(args) => {
                 let value = self.match_line(path, line.number, args)?;
-                *active = !flags.never_match && value;
+                *active = flags.outer.and(value);
             }
             Directive::Include(args) => {
                 self.include(path, line.number, args, flags, active, depth)?;
@@ -524,7 +673,7 @@ impl<'a> Resolution<'a> {
                 keyword: "refuseconnection",
                 value: Value::List(words),
             } => {
-                if *active {
+                if *active == Applies::Yes {
                     let message = words.first().unwrap_or_default().to_owned();
                     return Err(ConfigError::RefuseConnection(Some(crate::excerpt(
                         &message,
@@ -536,19 +685,19 @@ impl<'a> Resolution<'a> {
                     ));
                 }
             }
-            Directive::Set { keyword, value } => {
-                if *active {
-                    self.set(keyword, value, flags).map_err(error)?;
-                }
-            }
+            Directive::Set { keyword, value } => match *active {
+                Applies::Yes => self.set(keyword, value, flags).map_err(error)?,
+                Applies::Maybe(criterion) => self.may_set(keyword, value, criterion),
+                Applies::No => {}
+            },
             Directive::Ignored => {}
             Directive::Unsupported(keyword) => {
-                if *active {
+                if *active == Applies::Yes {
                     self.options.unknown.insert((*keyword).to_owned());
                 }
             }
             Directive::Unknown(keyword) => {
-                if *active {
+                if *active == Applies::Yes {
                     let ignored = match self.options.ignore_unknown.as_deref() {
                         Some(list) => {
                             match_pattern_list(keyword, list, true, self.budget)
@@ -592,6 +741,23 @@ impl<'a> Resolution<'a> {
             "canonicalizehostname" => {
                 first(&mut options.canonicalize_host_name);
                 options.set.insert(keyword);
+            }
+            "canonicaldomains" => {
+                if let (None, Value::List(domains)) = (&options.canonical_domains, value) {
+                    options.canonical_domains = Some(domains.to_vec());
+                }
+                options.set.insert(keyword);
+            }
+            "serveraliveinterval" => match value {
+                Value::Number(Some(seconds)) => {
+                    options.server_alive_interval.get_or_insert(*seconds);
+                }
+                _ => options.server_alive_none = true,
+            },
+            "serveralivecountmax" => {
+                if let Value::Number(Some(count)) = value {
+                    options.server_alive_count_max.get_or_insert(*count);
+                }
             }
             "port" => {
                 if let (None, Value::Port(port)) = (options.port, value) {
@@ -660,6 +826,66 @@ impl<'a> Resolution<'a> {
         Ok(())
     }
 
+    /// A value on a line that may apply. It is not taken; one that `ssh` would take here and that
+    /// must not be lost is reported, also when a later line sets another (which of the two is
+    /// meant cannot be told), and one that later lines are matched against is remembered.
+    fn may_set(&mut self, keyword: &'static str, value: &Value, criterion: &'static str) {
+        let options = &mut self.options;
+        match (keyword, value) {
+            ("proxyjump", Value::Jump(Some(_)))
+                if options.proxy_command.is_none() && options.jump_host.is_none() =>
+            {
+                options.undecided(keyword, criterion);
+            }
+            ("proxycommand", Value::Text(command))
+                if options.proxy_command.is_none() && !command.eq_ignore_ascii_case("none") =>
+            {
+                options.undecided(keyword, criterion);
+            }
+            ("revokedhostkeys", Value::List(files))
+                if options.revoked_host_keys.is_none()
+                    && files
+                        .first()
+                        .is_some_and(|first| !first.eq_ignore_ascii_case("none")) =>
+            {
+                options.undecided(keyword, criterion);
+            }
+            // The name `ssh` would look up decides which blocks apply.
+            ("canonicalizehostname", Value::Text(value))
+                if options.canonicalize_host_name.is_none()
+                    && !matches!(value.as_str(), "no" | "false") =>
+            {
+                options.undecided(keyword, criterion);
+            }
+            ("canonicaldomains", _) if options.canonical_domains.is_none() => {
+                options.undecided(keyword, criterion);
+            }
+            ("hostname", Value::Text(name)) if options.host_name.is_none() => {
+                let mut tokens = Tokens::default();
+                tokens.remote_host.clone_from(&self.host);
+                match expand(name, TokenSet::HostName, &tokens, &|_| None) {
+                    Ok(name) => self
+                        .possible_hosts
+                        .add(crate::normalise_host(&name), criterion),
+                    Err(_) => {
+                        self.possible_hosts.any.get_or_insert(criterion);
+                    }
+                }
+            }
+            ("user", Value::Text(user)) if options.user.is_none() => {
+                self.possible_users.add(user.clone(), criterion);
+            }
+            ("tag", Value::Text(tag)) if options.tag.is_none() => {
+                self.possible_tags.add(tag.clone(), criterion);
+            }
+            ("sessiontype", Value::Text(kind)) if options.session_type.is_none() => {
+                self.possible_sessions
+                    .add(session_type(Some(kind)).to_owned(), criterion);
+            }
+            _ => {}
+        }
+    }
+
     /// The tokens of `expand_match_exec_or_include_path`, as the pass stands.
     fn path_tokens(&self) -> Result<Tokens, ConfigError> {
         let host = self.match_host()?;
@@ -701,12 +927,17 @@ impl<'a> Resolution<'a> {
         }
     }
 
-    /// `match_cfg_line`. `Ok(true)` when the block applies.
+    /// `match_cfg_line`: whether the block applies.
     #[allow(
         clippy::too_many_lines,
         reason = "one arm per criterion, in the order of readconf.c"
     )]
-    fn match_line(&mut self, path: &Path, number: usize, args: &Args) -> Result<bool, ConfigError> {
+    fn match_line(
+        &mut self,
+        path: &Path,
+        number: usize,
+        args: &Args,
+    ) -> Result<Applies, ConfigError> {
         let error = |reason: LineError| syntax(path, number, reason);
         let host = self.match_host()?;
         let ruser = self
@@ -714,7 +945,8 @@ impl<'a> Resolution<'a> {
             .user
             .clone()
             .unwrap_or_else(|| self.local.user.clone());
-        let mut result = true;
+        let known = Possible::default();
+        let mut state = Applies::Yes;
         let mut attributes = 0usize;
         let mut index = 0;
         while let Some(token) = args.get(index) {
@@ -725,11 +957,6 @@ impl<'a> Resolution<'a> {
             let (negate, attribute) = match token.strip_prefix('!') {
                 Some(rest) => (true, rest),
                 None => (false, token),
-            };
-            let criterion = |matched: bool, result: &mut bool| {
-                if matched == negate {
-                    *result = false;
-                }
             };
             if attribute.eq_ignore_ascii_case("all") {
                 let next = args.get(index);
@@ -749,10 +976,7 @@ impl<'a> Resolution<'a> {
                 if index < args.len() {
                     return Err(error("keyword match extra arguments at end of line".into()));
                 }
-                if result {
-                    result = !negate;
-                }
-                return Ok(result);
+                return Ok(state.and(Applies::from(!negate)));
             }
             attributes += 1;
             if attribute.eq_ignore_ascii_case("canonical")
@@ -761,7 +985,7 @@ impl<'a> Resolution<'a> {
                 if attribute.eq_ignore_ascii_case("final") && !self.final_pass {
                     self.want_final_pass |= !negate;
                 }
-                criterion(self.final_pass, &mut result);
+                state = state.and(Applies::from(self.final_pass != negate));
                 continue;
             }
             const WITH_EQUALS: &[&str] = &[
@@ -806,51 +1030,70 @@ impl<'a> Resolution<'a> {
             let budget = &mut *self.budget;
             match name.as_str() {
                 "host" => criterion(
-                    match_hostname(&host, argument, budget).map_err(too_complex)? == 1,
-                    &mut result,
-                ),
+                    &mut state,
+                    negate,
+                    &host,
+                    &self.possible_hosts,
+                    budget,
+                    |host, budget| Ok(match_hostname(host, argument, budget)? == 1),
+                )?,
                 "originalhost" => criterion(
-                    match_hostname(&self.original_host, argument, budget).map_err(too_complex)?
-                        == 1,
-                    &mut result,
-                ),
+                    &mut state,
+                    negate,
+                    &self.original_host,
+                    &known,
+                    budget,
+                    |host, budget| Ok(match_hostname(host, argument, budget)? == 1),
+                )?,
                 "user" => criterion(
-                    match_pattern_list(&ruser, argument, false, budget).map_err(too_complex)? == 1,
-                    &mut result,
-                ),
+                    &mut state,
+                    negate,
+                    &ruser,
+                    &self.possible_users,
+                    budget,
+                    |user, budget| Ok(match_pattern_list(user, argument, false, budget)? == 1),
+                )?,
                 "localuser" => criterion(
-                    match_pattern_list(&self.local.user, argument, false, budget)
-                        .map_err(too_complex)?
-                        == 1,
-                    &mut result,
-                ),
+                    &mut state,
+                    negate,
+                    &self.local.user,
+                    &known,
+                    budget,
+                    |user, budget| Ok(match_pattern_list(user, argument, false, budget)? == 1),
+                )?,
                 "tagged" | "command" => {
-                    let value = if name == "tagged" {
-                        self.options.tag.clone().unwrap_or_default()
+                    let (value, possible) = if name == "tagged" {
+                        (
+                            self.options.tag.as_deref().unwrap_or_default(),
+                            &self.possible_tags,
+                        )
                     } else {
                         // Asya Connect gives no command on the command line.
-                        String::new()
-                    };
-                    let matched = if value.is_empty() {
-                        argument.is_empty()
-                    } else {
-                        match_pattern_list(&value, argument, false, budget).map_err(too_complex)?
-                            == 1
-                    };
-                    criterion(matched, &mut result);
-                }
-                "sessiontype" => {
-                    let value = match self.options.session_type.as_deref() {
-                        Some("subsystem") => "subsystem",
-                        Some("none") => "none",
-                        _ => "shell",
+                        ("", &known)
                     };
                     criterion(
-                        match_pattern_list(value, argument, false, budget).map_err(too_complex)?
-                            == 1,
-                        &mut result,
-                    );
+                        &mut state,
+                        negate,
+                        value,
+                        possible,
+                        budget,
+                        |value, budget| {
+                            if value.is_empty() {
+                                Ok(argument.is_empty())
+                            } else {
+                                Ok(match_pattern_list(value, argument, false, budget)? == 1)
+                            }
+                        },
+                    )?;
                 }
+                "sessiontype" => criterion(
+                    &mut state,
+                    negate,
+                    session_type(self.options.session_type.as_deref()),
+                    &self.possible_sessions,
+                    budget,
+                    |kind, budget| Ok(match_pattern_list(kind, argument, false, budget)? == 1),
+                )?,
                 "localnetwork" | "version" | "exec" => {
                     if name == "localnetwork" {
                         check_cidr_list(argument).map_err(error)?;
@@ -863,9 +1106,11 @@ impl<'a> Resolution<'a> {
                     // Not evaluated: it needs the network, the client's version or a command
                     // run. When it would decide the block, the block is taken as not applying
                     // and the criterion is reported.
-                    if result {
-                        self.options.unevaluated(&name, argument);
-                        result = false;
+                    if state == Applies::Yes
+                        && let Some(criterion) = not_evaluated(&name)
+                    {
+                        self.options.unevaluated(criterion, argument);
+                        state = Applies::Maybe(criterion);
                     }
                 }
                 _ => {
@@ -879,7 +1124,7 @@ impl<'a> Resolution<'a> {
         if attributes == 0 {
             return Err(error("One or more attributes required for Match".into()));
         }
-        Ok(result)
+        Ok(state)
     }
 
     /// `Include`.
@@ -889,7 +1134,7 @@ impl<'a> Resolution<'a> {
         number: usize,
         args: &Args,
         flags: Flags,
-        active: &mut bool,
+        active: &mut Applies,
         depth: usize,
     ) -> Result<(), ConfigError> {
         for arg in args.iter() {
@@ -907,15 +1152,17 @@ impl<'a> Resolution<'a> {
             let expanded = expand(arg, TokenSet::Files, &tokens, &environment)?;
             if missing.get() {
                 // `ssh` skips the line ("Unable to expand user config file").
-                self.options.unevaluated("include", arg);
+                if *active != Applies::No {
+                    self.options.unevaluated("include", arg);
+                }
                 continue;
             }
             let pattern = include_pattern(&expanded, flags.user)
                 .map_err(|reason| syntax(path, number, reason))?;
             let matches = self.files.glob(&pattern, &self.local.include_home)?;
-            if matches.is_empty() && !self.files.trusted() {
+            if matches.is_empty() && !self.files.trusted() && *active != Applies::No {
                 // An imported configuration brings only its own files: what it would read
-                // from this computer is not read, and said so.
+                // from this computer is not read, and said so where it may have mattered.
                 self.options.unevaluated("include", arg);
             }
             let outer = *active;
@@ -927,7 +1174,7 @@ impl<'a> Resolution<'a> {
                 let inner = Flags {
                     user: flags.user,
                     check: true,
-                    never_match: flags.never_match || !outer,
+                    outer,
                 };
                 let opened = self.read_file(found, inner, active, depth + 1)?;
                 if !opened {
@@ -943,6 +1190,42 @@ impl<'a> Resolution<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether a `Host` line's patterns take `host`: one of them does and no negated one before the
+/// end of the line. `empty` is the error for an empty pattern, met only when `ssh` reaches it.
+fn host_line(
+    patterns: &Args,
+    host: &str,
+    budget: &mut Budget,
+    empty: &impl Fn() -> ConfigError,
+) -> Result<bool, ConfigError> {
+    let mut matched = false;
+    for pattern in patterns.iter() {
+        if pattern.is_empty() {
+            return Err(empty());
+        }
+        let (negated, pattern) = match pattern.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        if match_pattern(host.as_bytes(), pattern.as_bytes(), budget).map_err(too_complex)? {
+            if negated {
+                return Ok(false);
+            }
+            matched = true;
+        }
+    }
+    Ok(matched)
+}
+
+/// What `Match sessiontype` is matched against for a `SessionType`.
+fn session_type(configured: Option<&str>) -> &'static str {
+    match configured {
+        Some("subsystem") => "subsystem",
+        Some("none") => "none",
+        _ => "shell",
     }
 }
 
@@ -971,6 +1254,8 @@ pub(crate) struct StaticWalk<'a> {
     pub(crate) count: usize,
     /// Bytes walked so far, a file counted each time it is included.
     pub(crate) bytes: usize,
+    /// `Include` paths of a configuration the user did not write that none of its files has.
+    pub(crate) not_read: usize,
 }
 
 impl StaticWalk<'_> {
@@ -1013,11 +1298,19 @@ impl StaticWalk<'_> {
                     return Err(syntax(path, line.number, "keyword include empty argument"));
                 }
                 if arg.contains('%') || arg.contains("${") {
+                    // Such a configuration sees no variables, so this one is never read.
+                    if arg.contains("${") && !self.files.trusted() {
+                        self.not_read += 1;
+                    }
                     continue;
                 }
                 let pattern = include_pattern(arg, user)
                     .map_err(|reason| syntax(path, line.number, reason))?;
-                for found in self.files.glob(&pattern, &self.local.include_home)?.iter() {
+                let matches = self.files.glob(&pattern, &self.local.include_home)?;
+                if matches.is_empty() && !self.files.trusted() {
+                    self.not_read += 1;
+                }
+                for found in matches.iter() {
                     self.count += 1;
                     if self.count > MAX_FILES {
                         return Err(ConfigError::TooManyFiles);

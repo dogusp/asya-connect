@@ -86,3 +86,7 @@
 "x[1"
 "${A=B}"
 "${HOME}"
+"ServerAliveInterval"
+"ServerAliveCountMax"
+"CanonicalDomains"
+"1m30s"

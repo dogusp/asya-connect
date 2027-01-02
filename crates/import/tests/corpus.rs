@@ -9,6 +9,7 @@
 
 #![allow(
     clippy::panic,
+    clippy::unwrap_used,
     reason = "the helpers stop the test at the file that failed"
 )]
 

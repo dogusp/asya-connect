@@ -104,3 +104,8 @@
 "xterm-256color"
 "0000041f"
 "tsv://MS Terminal Services Plugin.1.Farm"
+"~/"
+"C:\\"
+"C:/"
+"\\\\"
+"//"

@@ -543,12 +543,12 @@ they open no file, reach no network, log nothing and run nothing.
 
 | Format | Read | Not read (the import says so) |
 | --- | --- | --- |
-| `~/.ssh/config` | every concrete `Host` name, resolved by `crates/ssh-config` as `ssh` would: `HostName`, `Port`, `User` (empty when it is the local user), the first `IdentityFile` by path (home written `~/`), `ProxyJump`, `ProxyCommand`, and the host-key settings (`HostKeyAlias`, the known-hosts files, `RevokedHostKeys`) | patterns; the keywords `crates/ssh-config` reads but does not carry (`NOT_CARRIED`: agent and X11 forwarding, forwardings, algorithms…); a host-key setting a connection cannot hold; unevaluated `Match` criteria, which are listed |
+| `~/.ssh/config` | every concrete `Host` name, resolved by `crates/ssh-config` as `ssh` would: `HostName`, `Port`, `User` (empty when it is the local user), the first `IdentityFile` by path (home written `~/`), `ProxyJump`, `ProxyCommand`, the keep-alives (`ServerAliveInterval`, `ServerAliveCountMax`), and the host-key settings (`HostKeyAlias`, the known-hosts files, `RevokedHostKeys`) | patterns; the keywords `crates/ssh-config` reads but does not carry (`NOT_CARRIED`: agent and X11 forwarding, forwardings, algorithms…); a host-key setting a connection cannot hold; unevaluated `Match` criteria and includes that did not come along, which are listed (a host whose way depends on one is skipped) |
 | `.rdp` (one connection per file, named after it) | UTF-16LE with its byte order mark, or UTF-8; `full address`, `alternate full address`, `server port`, `username`, `domain`, the gateway (`gatewayusagemethod` 1, or 2 always used; 0 and 4 are none; 3 is the system's own setting, which the report names), the screen, `use multimon`, clipboard, sound, printers, smart cards, drives as a chosen folder | `password 51` (DPAPI, one Windows account), commands and RemoteApp, the redirections Asya Connect lacks, unknown settings (each listed), display and performance settings (one note); a signature is not checked |
 | Remmina `.remmina` (one connection per file) and `remmina.pref` | SSH, SFTP (as SSH), RDP, VNC; `group` as folders; SSH sign-in (password, identity file with passphrase, agent); the SSH tunnel as a jump host shared by the profiles whose tunnels are the same in everything, sign-in and command included; profiles from before Remmina 1.4; RDP and VNC settings; passwords (3DES-CBC under `remmina.pref`'s `secret`) | SPICE, X2Go, web, commands, local sockets (`unix://`); an RDP proxy or a VNC repeater (the profile is skipped); passwords kept in the desktop keyring (`.`) |
 | mRemoteNG `confCons.xml`, format 2.6 to 2.9 (mRemoteNG 1.75 and later) | folders, RDP, VNC and SSH-2 connections, inheritance, `SSHTunnelConnectionName` as the jump host; passwords (AES-256-GCM, PBKDF2-HMAC-SHA1) under mRemoteNG's built-in password or the user's; full-file encryption with the user's password | Telnet, rlogin, raw, SSH-1, web, PowerShell and the other protocols; a VNC proxy or PuTTY's `-proxycmd` (the connection is skipped); passwords under a Windows (DPAPI) key, Twofish, Serpent, CCM, EAX, or the encryption of files older than 2.6 (the connections are imported without them) |
-| Remote Desktop Manager `.rdm` (XML) and its JSON form | `RDPConfigured`, `SSHShell` and `VNC` entries, `Group` folders and paths, `Url`/`Host`, user, domain, description, a password in clear text, `CredentialConnectionID` to a `Credential` entry; `Terminal/Host`, `Terminal/HostPort`, `VNC/Host`, `VNC/Port` and `RDP/UserName` from exported files (Devolutions publishes no schema) | `SafePassword` (encrypted by a scheme Devolutions does not document), files encrypted with a master key (refused with a hint to export without one), other entry types; an entry with a gateway, proxy or jump host that is not switched off (skipped); unknown fields listed |
-| CSV (`docs/import-csv.md`) | a header row naming `host` and any of `name`, `protocol`, `port`, `user`, `folder`, `domain`, `key_file`, `credential`, `notes`, `jump`, `password`; RFC 4180 quoting; comma, or semicolon or tab | other columns (listed) |
+| Remote Desktop Manager `.rdm` (XML) and its JSON form | `RDPConfigured`, `SSHShell` and `VNC` entries, `Group` folders and paths, `Url`/`Host`, user, domain, description, a password in clear text, `CredentialConnectionID` to a `Credential` entry; `Terminal/Host`, `Terminal/HostPort`, `VNC/Host`, `VNC/Port` and `RDP/UserName` from exported files (Devolutions publishes no schema) | `SafePassword` (encrypted by a scheme Devolutions does not document), files encrypted with a master key (refused with a hint to export without one), other entry types; an entry with a gateway, proxy, tunnel, VPN or jump host that is not switched off, at any depth and in lists too (skipped); unknown fields listed |
+| CSV (`docs/import-csv.md`) | a header row naming `host` and any of `name`, `protocol`, `port`, `user`, `folder`, `domain`, `key_file`, `credential`, `notes`, `jump` (or `jump_host`), `password`; RFC 4180 quoting; comma, or semicolon or tab | other columns (listed); a row with a value in one that names a proxy, gateway, tunnel or the like (skipped) |
 
 - **Credentials** found in a file (mRemoteNG, Remmina and RDM passwords, Remmina key
   passphrases, a CSV `password` column) are never part of a connection and never written to a
@@ -573,17 +573,18 @@ they open no file, reach no network, log nothing and run nothing.
   bytes it handed over.
 - **Bounds** (`crates/import/src/limits.rs`): 16 MiB per file, 10,000 files and 64 MiB per
   import; 100,000 items and 32 folder levels (a source's limits); XML 48 levels deep, 1,000,000
-  elements and as many attributes, 1,024 attributes per element; 64 KiB per value (the encrypted
+  elements and as many attributes, 1,024 attributes per element, and 128 MiB for the tree they
+  become, counted while it grows; 64 KiB per value (the encrypted
   list of an mRemoteNG file: a whole file); 4,096 keys per `.rdp` or Remmina file and per Remote
-  Desktop Manager entry, 1,000,000 fields per Remote Desktop Manager file; JSON nesting by
+  Desktop Manager entry, 1,000,000 fields and objects per Remote Desktop Manager file; JSON nesting by
   `serde_json`'s limit of 128; 10,000 secrets (what a vault holds) of at most 16 KiB, 32 MiB
   together; 64 notes per item, 512 about the file and 10,000 skipped items listed, the rest
   counted; mRemoteNG's key derivation 1,000 to 50,000 rounds per value (its own range) and 2^25
   rounds per import in all, after which the remaining passwords are reported, not opened.
   **A value many connections share is read once**: mRemoteNG's inherited values, a Remote Desktop
   Manager credential and a tunnel are held once, a found secret is looked up by a keyed hash and
-  then compared exactly, and all the text that connections do keep for themselves is at most
-  256 MiB; a connection past it is skipped. CSV is read row by row and JSON entry by entry, so no
+  then compared exactly, and all that connections, folders and notes do keep for themselves, their own
+  size with their text, is at most 256 MiB; a connection past it is skipped. CSV is read row by row and JSON entry by entry, so no
   second copy of the file is built. When an item has more notes than are kept, the ones the user
   has to decide about stay, then what was changed, then the rest. XML is read by `quick-xml` with
   any document type declaration refused, so no entity can be declared, expanded or fetched; only
@@ -609,6 +610,19 @@ they open no file, reach no network, log nothing and run nothing.
   sessions, Windows' own gateway setting) cannot be known, and the report tells the user to look
   there. A `ProxyCommand` is imported switched off (10.3); until the user approved it the
   connection is not opened at all, not directly either.
+  **Where the file does not say for certain, the connection is skipped too**: a host of an
+  `ssh_config` for which a `Match` that is not evaluated (`exec`, `localnetwork`, `version`, or one
+  that follows from another such block) would set the way or the list of revoked keys; a Remote
+  Desktop Manager field nobody documents whose name, or the name of any object it is in, says
+  gateway, proxy, jump, tunnel or VPN; an mRemoteNG value marked as inherited where no folder above
+  has it is the connection's own; and a Remmina tunnel is off only where the profile says so, an
+  old `ssh_enabled` that is off switching off no newer `ssh_tunnel_enabled`. An `Include` that did
+  not come along may hold anything: the report says so first, and names the hosts it stands in.
+- **Paths of files** (a key, lists of host keys) are carried as they are written, with a drive
+  letter too (`C:\…`): the file does not say which system it is from, and the path is refused only
+  when it is used on a system where it means nothing. One of another computer or a device
+  (`\\server\…`, `//server/…`, `\\?\…`) is left out with a note, and a list of revoked keys there
+  skips the connection (10.3).
 - **Jump hosts of `ssh_config`** become one connection per way: `ProxyJump root@bastion:2200`
   beside a `Host bastion` with another user and port makes a second jump host, named
   `root@bastion:2200`, and a hop reached through different hops before it is a connection for
@@ -658,6 +672,18 @@ they open no file, reach no network, log nothing and run nothing.
     the bounds of secrets, notes and skipped items); then the user picks what to import.
   The helper needs no network and no files: Landlock with no file access, seccomp, and it ends
   when it has answered.
+  - **Its memory is limited by the system as well**, so that a mistake in a bound above ends the
+    helper and not the user's session: 1 GiB more than it has at its start, over the roughly
+    700 MiB that the bounds add up to at their worst (the files 64, one of them decoded 16, its tree
+    up to twice 128 while it grows, what is kept 256, secrets 32, the answer being written). Set
+    before the first byte is read, and no import where it cannot be set. Linux: `RLIMIT_AS`, hard
+    and soft, at the size the process has (`/proc/self/statm`) and 1 GiB. Windows:
+    `JOB_OBJECT_LIMIT_PROCESS_MEMORY` with `ProcessMemoryLimit` 1 GiB in the worker's job, set by
+    the main process before the helper runs; it counts committed memory. macOS: `RLIMIT_AS` too,
+    which the kernel enforces for every new mapping (`vm_map_enter` in xnu); as its count includes
+    the system's shared libraries, which are gigabytes, the limit is the size `task_info` gives
+    and 1 GiB, and setting it lower than that size fails. A helper that reaches the limit ends, and the import
+    fails with "The file could not be read".
 
 ### 3.4 Local state (`crates/state`, 2026-12-22)
 
@@ -850,7 +876,9 @@ where OpenSSH's answer depends on how it was built: a keyword 10.6 does not know
 not refused (Fedora adds `GSSAPIKexAlgorithms`), algorithm names are checked as lists,
 forwarding specifications by their arguments. `Match exec`, `localnetwork` and `version` are
 never run or looked up: a block they would decide does not apply, and the criterion is
-reported. Jump hops are resolved as `ssh` runs them: the first through its own
+reported. Where such a block, or one that follows from it, would set how the server is reached
+(`ProxyJump`, `ProxyCommand`), its revoked keys or whether names are made canonical, the host says so
+(`ResolvedHost::undecided`), and no import makes a connection of it. Jump hops are resolved as `ssh` runs them: the first through its own
 configuration, each later one as `ssh -J <earlier hops> <hop>`, so its own `ProxyJump` and
 `ProxyCommand` do not apply; their host and user are checked, so a chain `ssh` would refuse on
 connecting is refused here at once. `ssh -G` is the oracle:
@@ -1727,6 +1755,7 @@ nothing in `crates/` depends on the interface toolkit).
 | An imported file gives its connections powers or names one of the user's credentials (2027-01-02, from the review of the imports) | the two rows below hold for every imported connection, also one in the user's own source: the user chose the file, not each setting in it. The import marks both on each connection (`ImportedConnection::approvals`, 3.3), and the core must (1) record no approval when it writes an import: that alone says it was not typed by the user, so a crash at any moment never leaves it trusted; (2) use none of its powers before the user allowed them for that digest; (3) give none of the credentials its file names, sign-in or gateway, nor a HashiCorp Vault role, to its service, host and port before the user allowed it; (4) take "import" itself as neither answer, though the import screen may ask both at once, listing each. A credential the user kept from the file for that connection (`assign_credential`) is the user's own choice and is recorded as allowed for it |
 | A connection file turns on settings that act on the user's computer, in any source (2026-12-22, from the review of `crates/sources`; every source since 2027-01-02) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP folder, printer, smart card and microphone sharing, the VNC clipboard and certificate authority file, and commands are **powers**: a connection uses them only after the user approved them locally, whatever source it is in, since a route crosses sources and a file in the user's own source may come from an import or another program. What the user typed in Asya Connect's own editor is approved by saving it there; whatever arrives in another way has no approval and is asked about. Approvals are keyed by (source, connection id, digest of exactly those settings, as they come out with the folder's defaults) and asked again whenever the digest changes; until then the connection's tunnels start by hand. Opening a connection needs the approval of every jump host on its way too: `Effective::approvals` (`crates/model/src/powers.rs`) gives all of them and is the only way the core asks. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
 | A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a connection, in any source, uses a credential name that the user did not choose for it in the editor with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
+| A connection file names a key, a list of host keys or a certificate authority on a server of its writer's (`\\server\share\id`), and Windows signs in to that server with the user's account to open it (2027-01-02) | such paths, and those of devices (`\\?\`, `\\.\`), are refused when a source or an import is read, on every system, as the same file goes to Windows next (`crates/model/src/path.rs`). Whoever opens a path first asks whether it means something on this system (`usable_on(PathSystem::HERE)`), which refuses `C:\…` on Linux and macOS and `/…` on Windows in words that say so. What is left is a drive letter the user has given to a network folder: that is the user's own choice of server |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |

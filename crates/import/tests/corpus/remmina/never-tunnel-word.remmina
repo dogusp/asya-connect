@@ -1,0 +1,6 @@
+[remmina]
+name=never-tunnel-word
+protocol=RDP
+server=192.0.2.1
+ssh_tunnel_enabled=yes
+ssh_tunnel_server=-oProxyCommand=calc

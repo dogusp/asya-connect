@@ -1,0 +1,7 @@
+[remmina]
+name=never-tunnel-old-off
+protocol=RDP
+server=192.0.2.1
+ssh_tunnel_enabled=1
+ssh_enabled=0
+ssh_tunnel_server=-oProxyCommand=calc

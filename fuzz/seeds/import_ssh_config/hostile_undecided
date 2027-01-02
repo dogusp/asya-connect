@@ -1,0 +1,47 @@
+Include never-came-along.conf
+Match host never-away exec "at-home --network office"
+    ProxyJump ok-bastion
+Match host never-command !exec "at-home"
+    ProxyCommand nc -X 5 -x proxy.example.com:1080 %h %p
+Match localnetwork 192.0.2.0/24 host never-revoked
+    RevokedHostKeys /etc/ssh/revoked
+Match exec "on-vpn"
+    Tag vpn
+    HostName never-tagged.internal.example.com
+Match tagged vpn host never-*,ok-bastion originalhost never-tagged
+    ProxyJump ok-bastion
+Match host *.internal.example.com originalhost never-named
+    ProxyJump ok-bastion
+Host never-two-ways
+    HostName 192.0.2.10
+Match originalhost never-two-ways version OpenSSH_9*
+    ProxyJump ok-bastion
+Host never-two-ways
+    ProxyJump ok-other
+Host never-canonical
+    CanonicalizeHostname yes
+    CanonicalDomains corp.example.com
+Host never-canonical.corp.*
+    ProxyJump ok-bastion
+Host ok-bastion
+    HostName 192.0.2.1
+Host ok-other
+    HostName 192.0.2.2
+Host ok-settled
+    HostName 192.0.2.3
+    ProxyJump ok-bastion
+Match originalhost ok-settled exec "at-home"
+    ProxyJump ok-other
+Host never-away
+    HostName 192.0.2.4
+Host never-command
+    HostName 192.0.2.5
+Host never-revoked
+    HostName 192.0.2.6
+Host never-tagged
+    HostName 192.0.2.7
+Host never-named
+    HostName 192.0.2.8
+Host never-behind-away
+    HostName 192.0.2.9
+    ProxyJump never-away

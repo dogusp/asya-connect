@@ -200,6 +200,25 @@ fn compare_with(ours: &ResolvedHost, theirs: &BTreeMap<String, String>, context:
         }
         Proxy::Jump(_) => assert!(theirs.contains_key("proxyjump"), "{context}"),
     }
+    let (interval, count) = (ours.server_alive_interval, ours.server_alive_count_max);
+    assert_eq!(
+        count.unwrap_or(3).to_string(),
+        theirs["serveralivecountmax"],
+        "serveralivecountmax {context}"
+    );
+    // Debian's `ssh` has another default with `BatchMode`.
+    if interval.is_some()
+        || !ours
+            .unsupported
+            .iter()
+            .any(|keyword| keyword == "batchmode")
+    {
+        assert_eq!(
+            interval.unwrap_or(0).to_string(),
+            theirs["serveraliveinterval"],
+            "serveraliveinterval {context}"
+        );
+    }
     // OpenSSH 10.6 always prints this line, `none` when unset; the OpenSSH of Ubuntu 26.04
     // (the CI host) leaves it out when unset. A missing line therefore means unset.
     assert_eq!(
@@ -1022,6 +1041,10 @@ mod generated {
             ("SendEnv", "LANG"),
             ("IdentityFile", "~/.ssh/id_x"),
             ("CanonicalizeHostname", "no"),
+            ("ServerAliveInterval", "1m30s"),
+            ("ServerAliveInterval", "0"),
+            ("ServerAliveInterval", "none"),
+            ("ServerAliveCountMax", "7"),
         ];
         (
             prop::sample::select(SETTINGS),

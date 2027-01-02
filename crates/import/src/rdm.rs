@@ -20,9 +20,12 @@
 //! anywhere in the file, also of an entry that is not imported, makes the report say that the
 //! file holds passwords in clear text.
 //!
-//! As the field list is open, an entry can name a gateway, a proxy or a jump host in a way this
-//! reader does not carry: such an entry is skipped ([`SkipReason::RouteNotSupported`]), never
-//! imported as a direct connection.
+//! As the field list is open, an entry can name a gateway, a proxy, a jump host, a tunnel or a VPN
+//! in a way this reader does not carry: such an entry is skipped
+//! ([`SkipReason::RouteNotSupported`]), never imported as a direct connection. What says so is any
+//! field with such a word in its name or in the name of an object around it, at any depth and in
+//! lists too, unless the file says that it is not used. A gateway that is used and not named skips
+//! the entry as well ([`SkipReason::GatewayMissing`]).
 //!
 //! The JSON is read entry by entry, straight into the few fields an entry has, within the bounds
 //! of [`crate::limits`]; values that stand in the file as they are are not copied.
@@ -41,18 +44,16 @@ use serde::de::{
 use crate::Import;
 use crate::build::Builder;
 use crate::error::ImportError;
-use crate::limits::{
-    MAX_ENTRY_FIELDS, MAX_FIELD_PATH_BYTES, MAX_ITEMS, MAX_TOTAL_FIELDS, MAX_VALUE_BYTES,
-};
+use crate::limits::{MAX_ENTRY_FIELDS, MAX_ITEMS, MAX_TOTAL_FIELDS, MAX_VALUE_BYTES};
 use crate::report::{
-    CredentialProblem, CredentialRole, FileNote, Label, NotCarriedReason, SkipReason,
+    CredentialProblem, CredentialRole, FileNote, Label, NotCarriedReason, Note, SkipReason,
 };
 use crate::secret::{RawSecret, SecretKind};
 use crate::text::{CleanNotes, Piece, check_size, cut, decode, split_host_port};
 use crate::xml::{self, Element};
 
-/// How deep nested fields are read (`RDP/UserName` is two).
-const MAX_FIELD_DEPTH: usize = 4;
+/// How many bytes of a field's path are put together to name it; a label is shorter.
+const MAX_SHOWN_PATH_BYTES: usize = 512;
 
 /// Fields that only keep RDM's own bookkeeping, passed over without a note.
 const BOOKKEEPING: &[&str] = &[
@@ -76,28 +77,29 @@ const BOOKKEEPING: &[&str] = &[
     "credentials",
 ];
 
-/// Fields that say how the server is reached, by the end of their names. Devolutions publishes no
-/// list: these are the names of the settings in the programs Remote Desktop Manager starts (Remote
-/// Desktop's gateway, a proxy, a jump host).
-const ROUTES: &[&str] = &[
-    "gatewayhostname",
-    "gatewayhost",
-    "proxyhost",
-    "proxyhostname",
-    "proxyserver",
-    "proxycommand",
-    "proxyurl",
-    "jumphost",
-    "jumphostname",
-    "jumpconnectionid",
+/// The words in a name that say how the server is reached. Devolutions publishes no list of its
+/// fields; these are what the programs Remote Desktop Manager starts call it.
+const WAYS: &[&str] = &[GATEWAY, PROXY, "jump", "tunnel", "vpn"];
+const GATEWAY: &str = "gateway";
+const PROXY: &str = "proxy";
+
+/// What stands after the word in a field that says how to sign in to a gateway or a proxy, or on
+/// which port: it does not say that there is one. Of the other ways every field says so.
+const DETAILS: &[&str] = &[
+    "port",
+    "user",
+    "username",
+    "domain",
+    "password",
+    "safepassword",
+    "credentialssource",
+    "credentialconnectionid",
+    "profileusagemethod",
 ];
 
-/// Fields that say whether a gateway or a proxy beside them is used, by the end of their names.
-const ROUTE_USES: &[&str] = &["gatewayusagemethod", "proxymode", "proxytype"];
-
-/// The values that say it is not. Of numbers only 0 says so for both: 4 is "no gateway" for a
-/// gateway, and may be SOCKS 4 for a proxy.
-const ROUTE_OFF: &[&str] = &[
+/// The values that say a way is not used. Of numbers only 0 says so for all: 4 is "no gateway" for
+/// a gateway, and may be SOCKS 4 for a proxy.
+const WAY_OFF: &[&str] = &[
     "0",
     "never",
     "none",
@@ -108,35 +110,27 @@ const ROUTE_OFF: &[&str] = &[
     "false",
 ];
 
-/// What decides about a route: the fields around it, what its name starts with, and whether it
-/// is a gateway or a proxy.
-type RouteUse = (String, String, &'static str);
-
-/// The use that the field `path` belongs to, when its name ends with one of `ends`; `None` in it
-/// for a jump host, which no other field switches off.
-fn route_use(path: &str, ends: &[&'static str]) -> Option<Option<RouteUse>> {
-    let name = leaf(path).to_ascii_lowercase();
-    let (start, end) = ends
-        .iter()
-        .find_map(|&end| name.strip_suffix(end).map(|start| (start, end)))?;
-    let kind = ["gateway", "proxy"]
-        .into_iter()
-        .find(|kind| end.starts_with(*kind));
-    Some(kind.map(|kind| (parent(path).to_ascii_lowercase(), start.to_owned(), kind)))
-}
-
-/// Fields read by [`connection`], by the last part of their path: no note is needed for them.
+/// Fields read by [`connection`] and [`read`]: no note is needed for them.
 const READ: &[&str] = &[
-    "description",
-    "url",
-    "host",
-    "port",
-    "hostport",
-    "username",
-    "domain",
-    "password",
-    "safepassword",
-    "credentialconnectionid",
+    "Description",
+    "Url",
+    "Host",
+    "RDP/Host",
+    "Terminal/Host",
+    "VNC/Host",
+    "Port",
+    "HostPort",
+    "RDP/Port",
+    "Terminal/Port",
+    "Terminal/HostPort",
+    "VNC/Port",
+    "Username",
+    "RDP/UserName",
+    "Terminal/Username",
+    "VNC/Username",
+    "Domain",
+    "RDP/Domain",
+    "CredentialConnectionID",
 ];
 
 /// Fields that hold a command.
@@ -148,7 +142,8 @@ const COMMANDS: &[&str] = &[
     "beforeconnectmacro",
 ];
 
-/// How many fields the entries of a file may still hold together.
+/// How many fields, and objects with fields in them, the entries of a file may still hold
+/// together.
 struct Budget {
     left: Cell<usize>,
     /// A bound was passed: the file is refused.
@@ -163,6 +158,13 @@ impl Budget {
         }
     }
 
+    /// Takes one from what is left.
+    fn take(&self) -> Result<(), ImportError> {
+        let left = self.left.get().checked_sub(1).ok_or_else(|| self.pass())?;
+        self.left.set(left);
+        Ok(())
+    }
+
     /// Notes that a bound was passed.
     fn pass(&self) -> ImportError {
         self.passed.set(true);
@@ -170,10 +172,266 @@ impl Budget {
     }
 }
 
-/// One entry's fields, by path (`RDP/UserName`).
+/// A field's or an object's own name, cheap to copy.
+#[derive(Clone)]
+enum Name<'t> {
+    /// As it stands in the file.
+    File(&'t str),
+    /// With an escape undone.
+    Copy(Rc<str>),
+}
+
+impl<'t> From<Cow<'t, str>> for Name<'t> {
+    fn from(name: Cow<'t, str>) -> Self {
+        match name {
+            Cow::Borrowed(name) => Self::File(name),
+            Cow::Owned(name) => Self::Copy(name.into()),
+        }
+    }
+}
+
+impl std::ops::Deref for Name<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::File(name) => name,
+            Self::Copy(name) => name,
+        }
+    }
+}
+
+/// An object in an entry that has fields of its own (`RDP`): one for all of them, so that no
+/// field holds the names around it.
+struct Group<'t> {
+    outer: Option<Rc<Group<'t>>>,
+    name: Name<'t>,
+    way: Option<GroupWay<'t>>,
+    /// It is, or is in, the entry's `MetaInformation`.
+    information: bool,
+}
+
+/// What a group's name, or that of one around it, says about the way to the server.
+struct GroupWay<'t> {
+    /// The group around it whose name has the word; `None` when it is this one.
+    of: Option<Rc<Group<'t>>>,
+    /// That name up to the word, in lower case.
+    start: Rc<str>,
+    word: &'static str,
+    /// The word ends this group's own name: its fields say what they say about the way itself.
+    whole: bool,
+}
+
+/// What decides together about one way: the object it is described in, and the name up to the word
+/// (`sshgateway`), in lower case.
+type About = (usize, Rc<str>);
+
+/// Where the last of the [`WAYS`] in `name` ends, and which one it is.
+fn way_word(name: &str) -> Option<(usize, &'static str)> {
+    // In the ASCII letters only, so every place in it is the same place in `name`.
+    let name = name.to_ascii_lowercase();
+    WAYS.iter()
+        .filter_map(|&word| name.rfind(word).map(|at| (at + word.len(), word)))
+        .max_by_key(|&(end, _)| end)
+}
+
+/// The object `group`, as part of an [`About`]; only compared within one entry, whose fields keep
+/// every one of them. Two objects of the same name are two.
+fn place_of(group: Option<&Rc<Group<'_>>>) -> usize {
+    group.map_or(0, |group| Rc::as_ptr(group).addr())
+}
+
+/// A name up to `end`, in lower case.
+fn start_of(name: &str, end: usize) -> Rc<str> {
+    name.get(..end).unwrap_or(name).to_ascii_lowercase().into()
+}
+
+/// Where a field is in its entry.
+#[derive(Clone)]
+struct Place<'t> {
+    group: Option<Rc<Group<'t>>>,
+    name: Name<'t>,
+}
+
+/// What a field says about the way to the server.
+struct Way<'p> {
+    about: About,
+    word: &'static str,
+    /// What its name says after the word; `None` when there are other names between.
+    rest: Option<&'p str>,
+}
+
+impl Way<'_> {
+    fn rest_is(&self, names: &[&str]) -> bool {
+        self.rest
+            .is_some_and(|rest| names.iter().any(|name| rest.eq_ignore_ascii_case(name)))
+    }
+
+    /// Whether it says if the gateway or the proxy is used.
+    fn is_use(&self) -> bool {
+        match self.word {
+            GATEWAY => self.rest_is(&["usagemethod"]),
+            PROXY => self.rest_is(&["mode", "type"]),
+            _ => false,
+        }
+    }
+
+    /// Whether it says nothing about there being a way.
+    fn is_detail(&self) -> bool {
+        match self.word {
+            GATEWAY | PROXY => self.rest_is(DETAILS),
+            // Windows' jump lists are menus.
+            "jump" => self.rest_is(&["list", "lists"]),
+            _ => false,
+        }
+    }
+
+    /// Whether `value` says that it is not used.
+    fn is_off(&self, value: &str) -> bool {
+        WAY_OFF.iter().any(|off| value.eq_ignore_ascii_case(off))
+            || (self.word == GATEWAY && self.is_use() && value == "4")
+    }
+}
+
+impl<'t> Place<'t> {
+    /// The object of this name, for the fields in it.
+    fn into_group(self) -> Rc<Group<'t>> {
+        let outer = self.group;
+        let way = match way_word(&self.name) {
+            Some((end, word)) => Some(GroupWay {
+                of: None,
+                start: start_of(&self.name, end),
+                word,
+                whole: end == self.name.len(),
+            }),
+            None => outer.as_ref().and_then(|outer| {
+                let way = outer.way.as_ref()?;
+                Some(GroupWay {
+                    of: Some(Rc::clone(way.of.as_ref().unwrap_or(outer))),
+                    start: Rc::clone(&way.start),
+                    word: way.word,
+                    whole: false,
+                })
+            }),
+        };
+        let information = match &outer {
+            Some(outer) => outer.information,
+            None => self.name.eq_ignore_ascii_case("MetaInformation"),
+        };
+        Rc::new(Group {
+            outer,
+            name: self.name,
+            way,
+            information,
+        })
+    }
+
+    /// Whether this is the field at `path` (`RDP/UserName`), without case.
+    fn is(&self, path: &str) -> bool {
+        let mut names = path.rsplit('/');
+        if !names
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&self.name))
+        {
+            return false;
+        }
+        let mut group = self.group.as_deref();
+        loop {
+            match (names.next(), group) {
+                (None, None) => return true,
+                (Some(name), Some(at)) if name.eq_ignore_ascii_case(&at.name) => {
+                    group = at.outer.as_deref();
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// What the field says about the way to the server, if it says anything.
+    fn way(&self) -> Option<Way<'_>> {
+        if let Some((end, word)) = way_word(&self.name) {
+            return Some(Way {
+                about: (place_of(self.group.as_ref()), start_of(&self.name, end)),
+                word,
+                rest: self.name.get(end..),
+            });
+        }
+        let group = self.group.as_ref()?;
+        let way = group.way.as_ref()?;
+        let of = way.of.as_ref().unwrap_or(group);
+        Some(Way {
+            about: (place_of(Some(of)), Rc::clone(&way.start)),
+            word: way.word,
+            rest: way.whole.then_some(&*self.name),
+        })
+    }
+
+    /// The path, to name the field in a report.
+    fn label(&self) -> Label {
+        let mut names: Vec<&str> = vec![&self.name];
+        let mut group = self.group.as_deref();
+        while let Some(at) = group {
+            names.push(&at.name);
+            group = at.outer.as_deref();
+        }
+        let mut path = String::new();
+        for name in names.into_iter().rev() {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(cut(name, MAX_SHOWN_PATH_BYTES));
+            if path.len() > MAX_SHOWN_PATH_BYTES {
+                break;
+            }
+        }
+        Label::new(&path)
+    }
+
+    /// Whether RDM keeps a password it encrypted itself here.
+    fn is_sealed(&self) -> bool {
+        ends_with(&self.name, "safepassword")
+    }
+}
+
+/// Whether `name` ends with `end`, without case.
+fn ends_with(name: &str, end: &str) -> bool {
+    name.len()
+        .checked_sub(end.len())
+        .and_then(|at| name.get(at..))
+        .is_some_and(|last| last.eq_ignore_ascii_case(end))
+}
+
+/// A field that is set.
+struct FieldValue<'t> {
+    place: Place<'t>,
+    value: Piece<'t>,
+    /// It is one of a list, so none of the fields that are read.
+    listed: bool,
+}
+
+impl FieldValue<'_> {
+    /// Whether it holds a password or a passphrase in clear text. A name that only ends with the
+    /// word may also be a switch (`PromptForPassword`).
+    fn is_clear_secret(&self) -> bool {
+        let value = self.value.trim();
+        let switch = || {
+            ["true", "false"]
+                .iter()
+                .any(|v| value.eq_ignore_ascii_case(v))
+        };
+        !value.is_empty()
+            && !self.place.is_sealed()
+            && ["password", "passphrase"].iter().any(|word| {
+                self.place.name.eq_ignore_ascii_case(word)
+                    || (ends_with(&self.place.name, word) && !switch())
+            })
+    }
+}
+
+/// One entry's fields, at any depth.
 #[derive(Default)]
 struct Entry<'t> {
-    fields: Vec<(Cow<'t, str>, Piece<'t>)>,
+    fields: Vec<FieldValue<'t>>,
     /// It has more fields than [`MAX_ENTRY_FIELDS`]; the rest was not kept.
     too_many: bool,
 }
@@ -189,53 +447,62 @@ impl<'t> Entry<'t> {
         paths.iter().find_map(|path| {
             self.fields
                 .iter()
-                .find(|(p, _)| p.eq_ignore_ascii_case(path))
-                .map(|(_, v)| &**v)
-                .filter(|v| !v.trim().is_empty())
+                .find(|field| !field.listed && field.place.is(path))
+                .map(|field| &*field.value)
+                .filter(|value| !value.trim().is_empty())
         })
     }
 
-    /// The fields that are not empty and whose last part is `name`.
-    fn leaves<'e>(&'e self, name: &'e str) -> impl Iterator<Item = &'e str> {
+    /// Whether it has a password that RDM encrypted itself.
+    fn has_sealed(&self) -> bool {
         self.fields
             .iter()
-            .filter(move |(path, value)| {
-                leaf(path).eq_ignore_ascii_case(name) && !value.trim().is_empty()
-            })
-            .map(|(path, _)| &**path)
+            .any(|field| field.place.is_sealed() && !field.value.trim().is_empty())
     }
 
-    /// The setting that says the entry goes through a gateway, a proxy or a jump host, if one
-    /// does. A gateway or a proxy is passed over only when every field beside it that says
-    /// whether it is used says that it is not.
-    fn route(&self) -> Option<&str> {
-        let mut off: HashMap<RouteUse, bool> = HashMap::new();
-        for (path, value) in &self.fields {
-            let value = value.trim();
-            let Some(Some(about)) = route_use(path, ROUTE_USES) else {
-                continue;
-            };
-            if value.is_empty() {
-                continue;
-            }
-            let says_off = ROUTE_OFF.iter().any(|off| value.eq_ignore_ascii_case(off))
-                || (about.2 == "gateway" && value == "4");
-            *off.entry(about).or_insert(true) &= says_off;
+    /// Why the entry is not a direct connection, if it says that it is not. A gateway or a proxy is
+    /// passed over only when every field beside it that says whether it is used says that it is
+    /// not.
+    fn route(&self) -> Option<SkipReason> {
+        let ways = || {
+            self.fields.iter().filter_map(|field| {
+                let value = field.value.trim();
+                let way = field.place.way().filter(|_| !value.is_empty())?;
+                Some((field, way, value))
+            })
+        };
+        let mut off: HashMap<About, bool> = HashMap::new();
+        for (_, way, value) in ways().filter(|(_, way, _)| way.is_use()) {
+            let says_off = way.is_off(value);
+            *off.entry(way.about).or_insert(true) &= says_off;
         }
-        self.fields.iter().find_map(|(path, value)| {
-            let value = value.trim();
-            let set = !value.is_empty() && !value.eq_ignore_ascii_case("false") && value != "0";
-            let about = route_use(path, ROUTES).filter(|_| set)?;
-            let unused = about.is_some_and(|about| off.get(&about) == Some(&true));
-            (!unused).then_some(&**path)
-        })
+        let not_supported = |field: &FieldValue<'_>| SkipReason::RouteNotSupported {
+            setting: field.place.label(),
+        };
+        let named = ways().find(|(_, way, value)| {
+            !way.is_use()
+                && !way.is_detail()
+                && !way.is_off(value)
+                && off.get(&way.about) != Some(&true)
+        });
+        if let Some((field, ..)) = named {
+            return Some(not_supported(field));
+        }
+        // It is used, and where it is was not said.
+        ways()
+            .find(|(_, way, value)| way.is_use() && !way.is_off(value))
+            .map(|(field, way, _)| match way.word {
+                GATEWAY => SkipReason::GatewayMissing,
+                _ => not_supported(field),
+            })
     }
 
     /// Adds a field, within the bounds.
     fn push(
         &mut self,
-        path: Cow<'t, str>,
+        place: Place<'t>,
         value: Piece<'t>,
+        listed: bool,
         budget: &Budget,
     ) -> Result<(), ImportError> {
         if value.len() > MAX_VALUE_BYTES {
@@ -245,59 +512,48 @@ impl<'t> Entry<'t> {
             self.too_many = true;
             return Ok(());
         }
-        let Some(left) = budget.left.get().checked_sub(1) else {
-            return Err(budget.pass());
-        };
-        budget.left.set(left);
-        self.fields.push((path, value));
+        budget.take()?;
+        self.fields.push(FieldValue {
+            place,
+            value,
+            listed,
+        });
         Ok(())
     }
 
     fn from_xml(element: &'t Element<'_>, budget: &Budget) -> Result<Self, ImportError> {
+        /// As deep as the document: [`crate::limits::MAX_XML_DEPTH`].
         fn walk<'t>(
             entry: &mut Entry<'t>,
             element: &'t Element<'_>,
-            prefix: &str,
-            depth: usize,
+            group: Option<&Rc<Group<'t>>>,
             budget: &Budget,
         ) -> Result<(), ImportError> {
             for child in &element.children {
-                let path = join(prefix, Cow::Borrowed(&*child.name));
-                if child.children.is_empty() {
-                    entry.push(path, Piece::Borrowed(child.text()), budget)?;
-                } else if depth < MAX_FIELD_DEPTH {
-                    walk(entry, child, &path, depth + 1, budget)?;
+                if entry.too_many {
+                    return Ok(());
                 }
+                let place = Place {
+                    group: group.cloned(),
+                    name: Name::File(&child.name),
+                };
+                let text = child.text();
+                if child.children.is_empty() {
+                    entry.push(place, Piece::Borrowed(text), false, budget)?;
+                    continue;
+                }
+                if !text.trim().is_empty() {
+                    entry.push(place.clone(), Piece::Borrowed(text), false, budget)?;
+                }
+                budget.take()?;
+                walk(entry, child, Some(&place.into_group()), budget)?;
             }
             Ok(())
         }
         let mut entry = Self::default();
-        walk(&mut entry, element, "", 1, budget)?;
+        walk(&mut entry, element, None, budget)?;
         Ok(entry)
     }
-}
-
-/// The last part of a field's path.
-fn leaf(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-/// A field's path without its last part.
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
-/// `prefix/name`, cut at [`MAX_FIELD_PATH_BYTES`]; no field that is read is as long.
-fn join<'t>(prefix: &str, name: Cow<'t, str>) -> Cow<'t, str> {
-    if prefix.is_empty() && name.len() <= MAX_FIELD_PATH_BYTES {
-        return name;
-    }
-    let name = cut(&name, MAX_FIELD_PATH_BYTES);
-    if prefix.is_empty() {
-        return Cow::Owned(name.to_owned());
-    }
-    let path = format!("{prefix}/{name}");
-    Cow::Owned(cut(&path, MAX_FIELD_PATH_BYTES).to_owned())
 }
 
 /// Reads a Remote Desktop Manager export, XML or JSON.
@@ -323,7 +579,7 @@ fn read(entries: &[Entry<'_>]) -> Import {
     let mut builder = Builder::new();
     if entries
         .iter()
-        .any(|entry| entry.leaves("Password").next().is_some())
+        .any(|entry| entry.fields.iter().any(FieldValue::is_clear_secret))
     {
         builder.file_note(FileNote::PasswordsInClearText);
     }
@@ -384,7 +640,7 @@ impl<'e> Credential<'e> {
             password: entry
                 .exact(&["Credentials/Password"])
                 .map(|password| Rc::new(RawSecret::new(password))),
-            sealed: entry.leaves("SafePassword").next().is_some(),
+            sealed: entry.has_sealed(),
         }
     }
 }
@@ -518,8 +774,8 @@ impl<'de> Visitor<'de> for List<'_> {
             let mut entry = Entry::default();
             let value = ValueSeed {
                 entry: &mut entry,
-                path: Cow::Borrowed(""),
-                depth: 0,
+                at: None,
+                listed: false,
                 budget: self.0,
             };
             if seq.next_element_seed(value)?.is_none() {
@@ -533,24 +789,24 @@ impl<'de> Visitor<'de> for List<'_> {
     }
 }
 
-/// Reads one value into the entry: an object's fields under their paths, down to
-/// [`MAX_FIELD_DEPTH`], and a text, a number or a truth value as the text it is. Lists, `null` and
-/// what is deeper are passed over. The entry itself is the value of the empty path; one that is
-/// no object has no fields.
+/// Reads one value into the entry: an object's fields at their places, those of a list at the
+/// list's own place, and a text, a number or a truth value as the text it is. `null` is no value.
+/// How deep they nest is bounded by the JSON reader. An entry that is no object has no fields.
 struct ValueSeed<'e, 'de, 'b> {
     entry: &'e mut Entry<'de>,
-    path: Cow<'de, str>,
-    depth: usize,
+    /// `None` for the entry itself.
+    at: Option<Place<'de>>,
+    listed: bool,
     budget: &'b Budget,
 }
 
 impl<'de> ValueSeed<'_, 'de, '_> {
     fn push<E: serde::de::Error>(self, value: Piece<'de>) -> Result<(), E> {
-        if self.depth == 0 {
+        let Some(place) = self.at else {
             return Ok(());
-        }
+        };
         self.entry
-            .push(self.path, value, self.budget)
+            .push(place, value, self.listed, self.budget)
             .map_err(E::custom)
     }
 }
@@ -603,20 +859,44 @@ impl<'de> Visitor<'de> for ValueSeed<'_, 'de, '_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(())
+        loop {
+            let more = match &self.at {
+                Some(_) if !self.entry.too_many => seq
+                    .next_element_seed(ValueSeed {
+                        entry: &mut *self.entry,
+                        at: self.at.clone(),
+                        listed: true,
+                        budget: self.budget,
+                    })?
+                    .is_some(),
+                _ => seq.next_element::<IgnoredAny>()?.is_some(),
+            };
+            if !more {
+                return Ok(());
+            }
+        }
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let group = match self.at {
+            Some(place) => {
+                self.budget.take().map_err(A::Error::custom)?;
+                Some(place.into_group())
+            }
+            None => None,
+        };
         while let Some(Key(key)) = map.next_key_seed(KeySeed)? {
-            if self.depth >= MAX_FIELD_DEPTH || self.entry.too_many {
+            if self.entry.too_many {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
             map.next_value_seed(ValueSeed {
                 entry: &mut *self.entry,
-                path: join(&self.path, key),
-                depth: self.depth + 1,
+                at: Some(Place {
+                    group: group.clone(),
+                    name: key.into(),
+                }),
+                listed: self.listed,
                 budget: self.budget,
             })?;
         }
@@ -643,10 +923,8 @@ fn connection(
     if entry.too_many {
         return Err(SkipReason::TooManyFields);
     }
-    if let Some(setting) = entry.route() {
-        return Err(SkipReason::RouteNotSupported {
-            setting: Label::new(setting),
-        });
+    if let Some(reason) = entry.route() {
+        return Err(reason);
     }
     let folder = builder.folder_path(entry.get(&["Group"]).unwrap_or("").split('\\'))?;
     let address = match protocol {
@@ -712,38 +990,48 @@ fn connection(
             draft.credential_not_imported(CredentialRole::SignIn, CredentialProblem::Undocumented);
         }
     }
-    if entry.leaves("SafePassword").next().is_some() {
+    if entry.has_sealed() {
         draft.credential_not_imported(CredentialRole::SignIn, CredentialProblem::Undocumented);
     }
     if entry
-        .leaves("Password")
-        .any(|path| !path.eq_ignore_ascii_case("Password"))
+        .fields
+        .iter()
+        .any(|field| field.is_clear_secret() && (field.listed || !field.place.is("Password")))
     {
         draft.credential_not_imported(CredentialRole::SignIn, CredentialProblem::UnknownUse);
     }
-    let mut seen: HashSet<String> = HashSet::new();
-    for (path, value) in &entry.fields {
+    let mut seen: HashSet<(usize, String)> = HashSet::new();
+    for field in &entry.fields {
+        let place = &field.place;
+        let name = place.name.to_ascii_lowercase();
         // Of a field named twice the first is read, as everywhere in an entry.
-        if !seen.insert(path.to_ascii_lowercase()) || value.trim().is_empty() {
+        if !seen.insert((place_of(place.group.as_ref()), name.clone()))
+            || field.value.trim().is_empty()
+        {
             continue;
         }
-        let name = leaf(path).to_ascii_lowercase();
-        let top = path.split('/').next().unwrap_or(path).to_ascii_lowercase();
-        if READ.contains(&name.as_str())
-            || (BOOKKEEPING.contains(&top.as_str()) && !path.contains('/'))
-            || top == "metainformation"
+        if (!field.listed && READ.iter().any(|path| place.is(path)))
+            || field.is_clear_secret()
+            || place.is_sealed()
+            || match &place.group {
+                Some(group) => group.information,
+                None => BOOKKEEPING.contains(&name.as_str()),
+            }
         {
             continue;
         }
         let reason = if COMMANDS.contains(&name.as_str()) {
             NotCarriedReason::Command
-        } else if ROUTES.iter().any(|route| name.ends_with(route)) {
-            // Only a route that is switched off gets here.
+        } else if place.way().is_some_and(|way| !way.is_detail()) {
+            // Only a way that is not used gets here.
             NotCarriedReason::Off
         } else {
             NotCarriedReason::Unknown
         };
-        draft.not_carried(path, reason);
+        draft.note(Note::NotCarried {
+            setting: place.label(),
+            reason,
+        });
     }
     builder.add(draft);
     Ok(())
@@ -756,7 +1044,6 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::*;
-    use crate::Note;
 
     #[test]
     fn an_xml_export_is_read() {
@@ -872,7 +1159,7 @@ mod tests {
     fn json_values_are_read_as_the_text_they_are() {
         let import = json(
             r#"{"Name":"a\u0062c","Url":"192.0.2.1","Port":3390,"Username":"\u0061lice",
-                "Nested":{"One":{"Two":{"Three":{"Four":"too deep"},"Seen":true}}},
+                "Nested":{"One":{"Two":{"Three":{"Four":"deep"},"Seen":true}}},
                 "List":[1,[2],{"x":3}],"Nothing":null,"Half":1.5},
                7, [1], null, "text", {"Name":"b","Url":"192.0.2.2","Port":3389.0}"#,
         );
@@ -887,7 +1174,8 @@ mod tests {
             })
         };
         assert!(said("Nested/One/Two/Seen") && said("Half"));
-        assert!(!said("Nested/One/Two/Three/Four") && !said("List") && !said("Nothing"));
+        assert!(said("Nested/One/Two/Three/Four") && said("List") && said("List/x"));
+        assert!(!said("Nothing"));
         let reasons: Vec<&SkipReason> = import.skipped.iter().map(|s| &s.reason).collect();
         assert_eq!(reasons.len(), 5);
         assert_eq!(reasons[..4], [&SkipReason::NoHost; 4]);
@@ -974,6 +1262,27 @@ mod tests {
             // Said twice, and not the same.
             r#""GatewayHostname":"gw.example.com","GatewayUsageMethod":"0","gatewayusagemethod":"1""#,
             r#""ProxyHost":"proxy.example.com","ProxyMode":"None","ProxyType":"Socks5""#,
+            // The word is in a name around the field's own, which alone says "host".
+            r#""Proxy":{"Host":"proxy.example.com"}"#,
+            r#""Terminal":{"SSHGateway":{"Host":"gw.example.com","Port":22}}"#,
+            r#""Terminal":{"SSHGateway":{"Server":{"Host":"gw.example.com"}},"ProxyMode":"None"}"#,
+            r#""Jump":{"Host":"bastion"},"Host":"192.0.2.1""#,
+            r#""VPN":{"Name":"office"}"#,
+            r#""VPN":{"UserName":"alice"}"#,
+            r#""UseVpn":true"#,
+            r#""TunnelEntry":"7""#,
+            r#""Gateway":"gw.example.com""#,
+            r#""Proxy":{"Type":"None","Host":"a"},"Proxy":{"Host":"proxy.example.com"}"#,
+            // Said off beside it, which may be about another one.
+            r#""Proxy":{"Host":"proxy.example.com"},"ProxyMode":"None""#,
+            // Lists, and objects deeper than any field that is read.
+            r#""JumpHosts":["bastion"]"#,
+            r#""Terminal":{"Way":[{"GatewayHost":"gw.example.com"}]}"#,
+            r#""JumpHosts":[[{"Host":"bastion"}]]"#,
+            r#""A":{"B":{"C":{"D":{"E":{"ProxyHost":"proxy.example.com"}}}}}"#,
+            r#""Vpn":{"B":{"C":{"D":{"E":{"F":1}}}}}"#,
+            // A proxy that is used, and not said where.
+            r#""ProxyMode":"Custom""#,
         ] {
             let import = json(&format!(r#"{{"Name":"a","Url":"192.0.2.1",{route}}}"#));
             assert!(import.connections.is_empty(), "{route}");
@@ -988,10 +1297,62 @@ mod tests {
             r#""GatewayHostname":"gw.example.com","GatewayUsageMethod":4"#,
             r#""ProxyHost":"proxy.example.com","ProxyMode":"None""#,
             r#""ProxyHost":"""#,
+            r#""Proxy":{"Mode":"None","Host":"proxy.example.com"}"#,
+            r#""Proxy":{"ProxyMode":"None","Server":{"Host":"proxy.example.com"}}"#,
+            r#""JumpHosts":[],"Vpn":{},"TunnelHost":null,"Gateway":"""#,
+            r#""VPN":{"Mode":"None","Enabled":false}"#,
+            r#""UseProxy":false,"ProxyPort":8080,"GatewayCredentialsSource":"Same""#,
+            r#""ShowInJumpList":true"#,
         ] {
             let import = json(&format!(r#"{{"Name":"a","Url":"192.0.2.1",{unused}}}"#));
             assert_eq!(import.connections.len(), 1, "{unused}");
         }
+    }
+
+    #[test]
+    fn a_gateway_that_is_used_and_not_named_skips_the_entry() {
+        for on in [
+            r#""GatewayUsageMethod":"Always""#,
+            r#""RDP":{"GatewayUsageMethod":1,"GatewayHostname":" "}"#,
+            r#""Gateway":{"UsageMethod":"Detect","Port":443}"#,
+        ] {
+            let import = json(&format!(r#"{{"Name":"a","Url":"192.0.2.1",{on}}}"#));
+            assert!(import.connections.is_empty(), "{on}");
+            assert_eq!(import.skipped[0].reason, SkipReason::GatewayMissing, "{on}");
+        }
+    }
+
+    #[test]
+    fn a_field_of_another_place_is_not_read_for_one_that_is() {
+        let import = json(
+            r#"{"Name":"a","Url":"192.0.2.1","Other":{"Host":"192.0.2.9","Port":1,"UserName":"b"},
+                "Host":["192.0.2.8"],"RDP/UserName":"c"}"#,
+        );
+        let c = &import.connections[0];
+        assert_eq!(c.connection.host, Host::parse("192.0.2.1").unwrap());
+        assert_eq!(c.connection.port, None);
+        assert!(c.connection.user.named().is_none());
+        for setting in ["Other/Host", "Other/Port", "Other/UserName", "Host"] {
+            assert!(
+                c.notes.contains(&Note::NotCarried {
+                    setting: Label::new(setting),
+                    reason: NotCarriedReason::Unknown,
+                }),
+                "{setting}: {:?}",
+                c.notes
+            );
+        }
+    }
+
+    #[test]
+    fn a_way_that_is_off_is_said() {
+        let import = json(
+            r#"{"Name":"a","Url":"192.0.2.1","Gateway":{"UsageMethod":0,"Host":"gw.example.com"}}"#,
+        );
+        assert!(import.connections[0].notes.contains(&Note::NotCarried {
+            setting: Label::new("Gateway/Host"),
+            reason: NotCarriedReason::Off,
+        }));
     }
 
     #[test]
@@ -1000,6 +1361,10 @@ mod tests {
             r#"{"ConnectionType":"Credential","ID":"1","Credentials":{"Password":"hunter2"}}"#,
             r#"{"ConnectionType":"WebBrowser","Name":"w","Password":"hunter2"}"#,
             r#"{"ConnectionType":"SSHShell","Terminal":{"Host":"192.0.2.1","Password":"hunter2"}}"#,
+            r#"{"Url":"192.0.2.1","PrivateKeyPassphrase":"hunter2"}"#,
+            r#"{"Url":"192.0.2.1","A":{"B":{"C":{"D":{"E":{"AdminPassword":"hunter2"}}}}}}"#,
+            r#"{"Url":"192.0.2.1","Keys":[{"passphrase":"hunter2"}]}"#,
+            r#"{"Url":"192.0.2.1","GatewayPassword":"hunter2"}"#,
         ] {
             let import = json(entry);
             assert!(
@@ -1014,11 +1379,13 @@ mod tests {
                 }));
             }
         }
-        assert!(
-            json(r#"{"Url":"192.0.2.1","Password":" "}"#)
-                .file_notes
-                .is_empty()
-        );
+        for none in [
+            r#"{"Url":"192.0.2.1","Password":" "}"#,
+            r#"{"Url":"192.0.2.1","PromptForPassword":true}"#,
+            r#"{"Url":"192.0.2.1","RDP":{"SafePassword":"AAAA"}}"#,
+        ] {
+            assert!(json(none).file_notes.is_empty(), "{none}");
+        }
     }
 
     #[test]

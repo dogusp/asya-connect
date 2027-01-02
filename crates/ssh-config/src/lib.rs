@@ -27,7 +27,10 @@
 //! - **Nothing runs.** `ProxyCommand` is reported ([`Proxy::Command`]) and never run, as an
 //!   imported connection carries it switched off; `Match exec`, `localnetwork` and `version`
 //!   are not evaluated: when one would decide a block, the block does not apply and the
-//!   criterion is reported in [`ResolvedHost::unevaluated`] so the interface can say so.
+//!   criterion is reported in [`ResolvedHost::unevaluated`] so the interface can say so. A jump
+//!   host, a `ProxyCommand` or a `RevokedHostKeys` in such a block is reported too
+//!   ([`ResolvedHost::undecided`]): without it the host might be reached another way than
+//!   `ssh` reaches it.
 //! - **Tokens** (`%h`, `%r`, `%C`…, `${VAR}`) and `~` are expanded where OpenSSH expands them
 //!   ([`ssh_config(5)` "TOKENS"]); host names are normalised as `ssh` does.
 //! - **ProxyJump** is resolved into the full chain of hops as `ssh` runs it: the first hop
@@ -606,6 +609,18 @@ pub struct Unevaluated {
     pub argument: String,
 }
 
+/// A setting of a block that `ssh` may or may not apply ([`ResolvedHost::undecided`]), at a
+/// place where it would take it: no line before it set another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Undecided {
+    /// The setting, in lower case: `proxyjump`, `proxycommand` (neither when it says `none`),
+    /// `revokedhostkeys`, or `canonicalizehostname` and `canonicaldomains`, whose name decides
+    /// which other blocks apply.
+    pub keyword: &'static str,
+    /// What the block hangs on: a criterion as in [`Unevaluated`].
+    pub criterion: &'static str,
+}
+
 /// Everything resolved for one host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHost {
@@ -639,8 +654,19 @@ pub struct ResolvedHost {
     /// key lists, as `asya_connect_hostkeys::KnownHosts::with_revoked_host_keys` reads them; a file
     /// that is set but cannot be read stops the connection, as in OpenSSH.
     pub revoked_host_keys: Vec<PathBuf>,
+    /// `ServerAliveInterval` in seconds, if set: how long the server may be quiet before it is
+    /// asked for a sign of life. 0 (also for `none`) never asks, which is `ssh`'s default.
+    pub server_alive_interval: Option<u32>,
+    /// `ServerAliveCountMax`, if set: how many of those may go unanswered (`ssh`'s default is 3).
+    pub server_alive_count_max: Option<u32>,
     /// `Match` criteria that were not evaluated for this host.
     pub unevaluated: Vec<Unevaluated>,
+    /// Settings that must not be lost and that `ssh` may use for this host: they stand in a block
+    /// that hangs on a criterion that was not evaluated, and are not taken. With one of them,
+    /// [`ResolvedHost::proxy`] and [`ResolvedHost::revoked_host_keys`] are not the whole truth.
+    /// What an `Include` that was not read would say is not known: that it was not read is in
+    /// [`ResolvedHost::unevaluated`].
+    pub undecided: Vec<Undecided>,
     /// Every value in which a `%` token, a `${VAR}` or `~` was expanded, in the order resolved
     /// (`HostName`, `User`, then the files).
     pub expansions: Vec<Expansion>,
@@ -773,8 +799,6 @@ pub const NOT_CARRIED: &[&str] = &[
     "requiredrsasize",
     "securitykeyprovider",
     "sendenv",
-    "serveralivecountmax",
-    "serveraliveinterval",
     "sessiontype",
     "setenv",
     "stdinnull",
@@ -825,6 +849,7 @@ pub struct SshConfig {
     allowance: Arc<Allowance>,
     tops: Vec<TopFile>,
     host_names: Vec<String>,
+    includes_not_read: usize,
     local: LocalContext,
 }
 
@@ -1071,6 +1096,7 @@ impl SshConfig {
             local: &local,
             count: 0,
             bytes: 0,
+            not_read: 0,
         };
         for top in &tops {
             walk.walk(top, &mut |file| {
@@ -1093,13 +1119,24 @@ impl SshConfig {
                 Ok(())
             })?;
         }
+        let includes_not_read = walk.not_read;
         Ok(Self {
             files: Arc::new(files),
             allowance: Arc::new(Allowance::new(TOTAL_STEPS, TOTAL_WALK)),
             tops,
             host_names,
+            includes_not_read,
             local,
         })
+    }
+
+    /// How many `Include` paths of a configuration the user did not write name none of the files
+    /// it came with ([`SshConfig::from_text`], [`SshConfig::from_bundle`]), whether or not a host
+    /// needs them: the hosts they would name are not in [`SshConfig::host_names`]. Paths with
+    /// `%` tokens depend on the host and are not counted.
+    #[must_use]
+    pub fn includes_not_read(&self) -> usize {
+        self.includes_not_read
     }
 
     /// The concrete host names of the `Host` lines (no patterns, no negations), in order, for
@@ -1196,12 +1233,17 @@ impl SshConfig {
             .as_deref()
             .is_some_and(|value| !matches!(value, "no" | "false"));
         if resolution.want_final_pass || canonicalize {
-            resolution.final_pass(&self.tops, &host_name)?;
+            resolution.final_pass(&self.tops, &host_name, canonicalize)?;
         }
         let mut options = resolution.options;
         if canonicalize && let Some(value) = options.canonicalize_host_name.clone() {
             // `CanonicalizeHostname` looks names up in DNS, which is not done here.
             options.unevaluated("canonicalizehostname", &value);
+        } else {
+            // Nothing is looked up, so the domains decide nothing.
+            options
+                .undecided
+                .retain(|item| item.keyword != "canonicaldomains");
         }
 
         let port = options.port.unwrap_or(DEFAULT_PORT);
@@ -1421,7 +1463,12 @@ impl SshConfig {
             ca_signature_algorithms,
             strict_host_key_checking,
             revoked_host_keys,
+            server_alive_interval: options
+                .server_alive_interval
+                .or(options.server_alive_none.then_some(0)),
+            server_alive_count_max: options.server_alive_count_max,
             unevaluated,
+            undecided: options.undecided,
             expansions,
             unsupported,
             powers,

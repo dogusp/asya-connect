@@ -123,7 +123,7 @@ enabled = true
 | `sign_in` | string | the folder's | `ask` (every time, nothing saved), `credential`, `vault-certificate` (a certificate signed by HashiCorp Vault / OpenBao), `agent` (the user's ssh-agent), `key-file`. Absent: what the folder says, and `ask` when no folder says it. |
 | `credential` | string | | The credential's name, 1 to 128 characters, one line. Required with `sign_in = "credential"`. |
 | `vault_role` | string | | The SSH role that signs: 1 to 128 of `A–Z a–z 0–9 . _ -`, not only dots. Required with `vault-certificate`. |
-| `key_file` | string | | The private key's path, starting with `/` or `~/`, 1 to 1,024 characters. Required with `key-file`. Only the path is kept; the key stays where it is. |
+| `key_file` | string | | The private key's path (see Paths), 1 to 1,024 characters. Required with `key-file`. Only the path is kept; the key stays where it is. |
 | `terminal_type` | string | `"xterm-256color"` | What the server is told the terminal is (`TERM`): 1 to 64 of `A–Z a–z 0–9 . _ + -`, starting with a letter or a digit. |
 | `start_folder` | string | the home folder | The folder on the server the Files pane starts in: 1 to 1,024 characters, one line, in the server's own writing (`/srv/www`, or `projects` below the home folder). It is only ever given to the server. |
 | `keep_alive` | integer | `30` | Ask a silent server every so many seconds whether it is there: 1 to 3,600, or `0` for never. |
@@ -132,7 +132,7 @@ enabled = true
 | `forward_x11` | boolean | `false` | Forward X11 windows. |
 | `proxy_command` | string | | A `ProxyCommand` kept from an import, 1 to 1,024 characters, one line. **It never runs because a file says so**: it is a power (see Powers). A command that looks like it holds a secret (`sshpass -p`, `-pw`, `--password`) loads with a warning. |
 | `host_key_alias` | string | | `HostKeyAlias`: the name the server's key is looked up and saved under instead of the host's, 1 to 255 characters, without case. No whitespace and none of `` @ ? * # [ ] \| ' " \ , ! ``, which mean something else in a `known_hosts` line. |
-| `user_known_hosts` | array of strings | OpenSSH's files | `UserKnownHostsFile`: the files of trusted keys read, each path starting with `/` or `~/`, 1 to 1,024 characters. An empty array means none (`none` in an `ssh_config`), which is not the same as leaving the key out. |
+| `user_known_hosts` | array of strings | OpenSSH's files | `UserKnownHostsFile`: the files of trusted keys read, each a path (see Paths), 1 to 1,024 characters. An empty array means none (`none` in an `ssh_config`), which is not the same as leaving the key out. |
 | `global_known_hosts` | array of strings | OpenSSH's files | `GlobalKnownHostsFile`: the same. |
 | `revoked_host_keys` | array of strings | none | `RevokedHostKeys`: files of revoked keys, paths as above. One that cannot be read stops the connection. |
 | `tunnels` | array of tables | none | At most 32, see below. |
@@ -197,7 +197,25 @@ the path of the shared folder are each user's own and have no keys.
 | `clipboard` | boolean | `false` | Share the clipboard. |
 | `shared` | boolean | `true` | Let others who are connected stay (the shared flag of RFC 6143, 7.3.1). |
 | `require_encryption` | boolean | `false` | Connect only when the session is encrypted, by VNC itself or by a jump host; without it the user is asked once per server. |
-| `ca_file` | string | the system's authorities | A PEM file of the certificate authorities that vouch for the server: a path starting with `/` or `~/`, 1 to 1,024 characters. It is a power (see Powers). |
+| `ca_file` | string | the system's authorities | A PEM file of the certificate authorities that vouch for the server: a path (see Paths), 1 to 1,024 characters. It is a power (see Powers). |
+
+### Paths
+
+`ssh.key_file`, the three lists of host-key files and `vnc.ca_file` name files of the computer the
+connection is opened on:
+
+- a path below the home folder, starting with `~/`, which every system understands: the one to use
+  in a shared source;
+- a full path of Linux or macOS, starting with `/`;
+- a full path of Windows with its drive letter, `C:\…` or `C:/…`, with no other colon in it. In TOML a
+  `\` stands as it is between single quotes: `key_file = 'C:\keys\id_ed25519'`.
+
+A path is kept as it is written. One of another system does not make the file invalid: it is refused
+when it is about to be used, and the user is told that it means nothing on this computer.
+
+A path that starts with two separators in any mix (`\\server\share`, `//server/share`, `\\?\…`,
+`\\.\…`), or with `~/` and another separator, is **invalid on every system**: to open such a path
+Windows signs in to the server it names with the user's own account.
 
 ### Hosts
 

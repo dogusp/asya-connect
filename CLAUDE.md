@@ -163,6 +163,8 @@ project's open tasks (see "Tracking"): they are the plan. M0 (decisions and meas
   share one working tree, and:
   - an agent touches only the files of its own area, and never runs `git add`, `git commit`,
     `git push`, `git stash`, `reset --hard`, `checkout` or `clean` in the shared tree;
+  - outside the repository too: each agent keeps its scratch files in a folder of its own, named after its
+    part, and deletes only that folder (2027-01-02, after one agent's clean-up removed others' files);
   - the main session stages by path only, never `git add -A`, `git add .` or `git commit -a`,
     and reads `git diff --cached` before every commit.
 - **`.claude/settings.json` and `.claude/hooks/` run code** on the machine of anyone who opens the

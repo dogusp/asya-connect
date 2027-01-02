@@ -1,8 +1,9 @@
 //! An imported `ssh_config` is written by whoever sent it (ARCHITECTURE 3.3): turning it into
 //! connections must never panic, hang or grow without bound, and what it gives must hold
 //! together through all that is done with an import ([`import_common::settle`]): jump chains one
-//! connection per hop, implied jump hosts, `ProxyCommand` kept switched off. The reader itself is fuzzed by `ssh_config_parse`;
-//! this target fuzzes the import on top of it. Nothing on this computer is read.
+//! connection per hop, implied jump hosts, `ProxyCommand` kept switched off, no host whose way was
+//! not decided. The reader itself is fuzzed by `ssh_config_parse`; this target fuzzes the import
+//! on top of it. Nothing on this computer is read.
 #![no_main]
 
 #[path = "import_common.rs"]

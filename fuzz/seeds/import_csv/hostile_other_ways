@@ -1,0 +1,9 @@
+name,protocol,host,jump_host,proxy command,RD Gateway,gateway_port,key_file,credential
+ok-bastion,ssh,192.0.2.1,,,,,,
+ok-behind,ssh,192.0.2.2,ok-bastion,,,,,
+ok-none,ssh,192.0.2.3,,none,no,443,,
+ok-two-sign-ins,ssh,192.0.2.4,,,,,~/.ssh/id_ed25519,office
+never-missing,ssh,192.0.2.5,nowhere,,,,,
+never-command,ssh,192.0.2.6,,nc -X 5 -x proxy.example.com:1080 %h %p,,,,
+never-gateway,rdp,192.0.2.7,,,gw.example.com,443,,
+never-behind-command,ssh,192.0.2.8,never-command,,,,,

@@ -8,14 +8,20 @@
 //! happens, in `src/secret.rs` and `src/note_list.rs`. The limits here are several times what the
 //! data needs, and far below what it took when values were copied for every connection.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers stop the test at the value that is not there"
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use asya_connect_import::limits::{MAX_FILE_BYTES, MAX_ITEMS, MAX_SECRETS};
+use asya_connect_import::limits::{MAX_FILE_BYTES, MAX_ITEMS, MAX_SECRETS, MAX_XML_TREE_BYTES};
 use asya_connect_import::{
-    CredentialProblem, ImportError, InputFile, Note, csv, mremoteng, rdm, rdp, ssh_config,
+    CredentialProblem, ImportError, InputFile, Note, XmlProblem, csv, mremoteng, rdm, rdp,
+    ssh_config,
 };
 use asya_connect_ssh_config::{LocalContext, SshConfig};
 
@@ -300,6 +306,94 @@ fn an_xml_file_of_countless_elements_stays_bounded() {
     let taken = measure(|| rdm::import(text.as_bytes()).unwrap());
     assert!(taken.result.connections.is_empty());
     assert!(taken.peak <= elements * 400, "{}", taken.peak);
+}
+
+#[test]
+fn an_xml_file_of_nested_elements_with_attributes_stays_bounded() {
+    // Each element in another one, so each has a list of its own for what is in it, and one for its
+    // attribute. A list that is not cut to what is in it has room for four: about 600 bytes more each.
+    let depth = 40;
+    let nest = format!("{}{}", "<a b=\"\">".repeat(depth), "</a>".repeat(depth));
+    let nests = 5_000;
+    let text = format!("<Connections>{}</Connections>", nest.repeat(nests));
+    let taken = measure(|| mremoteng::import(text.as_bytes(), None).unwrap());
+    assert!(taken.result.connections.is_empty());
+    assert!(taken.peak <= depth * nests * 320, "{}", taken.peak);
+    // As many as the largest file holds: refused, before the memory is taken.
+    let text = full("<Connections>", &nest, "</Connections>");
+    for read in [
+        |text: &[u8]| mremoteng::import(text, None),
+        |text: &[u8]| rdm::import(text),
+    ] {
+        let taken = measure(|| read(text.as_bytes()));
+        assert!(matches!(
+            taken.result,
+            Err(ImportError::Xml {
+                problem: XmlProblem::TooLarge,
+                ..
+            })
+        ));
+        assert!(taken.peak <= 2 * MAX_XML_TREE_BYTES, "{}", taken.peak);
+    }
+}
+
+#[test]
+fn what_xml_values_are_copied_for_is_counted() {
+    // A reference in a value makes it a copy; here each is as long as one may be.
+    let value = format!("&amp;{}", "x".repeat(LONG));
+    let part = format!("<a b=\"{value}\">{value}</a>");
+    let text = full("<Connections>", &part, "</Connections>");
+    let taken = measure(|| rdm::import(text.as_bytes()).unwrap());
+    assert!(taken.peak <= 4 * text.len(), "{}", taken.peak);
+}
+
+#[test]
+fn fields_deep_in_remote_desktop_manager_entries_share_their_path() {
+    // 1,000 fields under ten names of 1,000 bytes each: with a path of its own, each would take
+    // 10,000 bytes.
+    let name = "n".repeat(1000);
+    let open = format!("{{\"{name}\":").repeat(10);
+    let fields: String = (0..1000).map(|i| format!(",\"f{i}\":1")).collect();
+    let entry = format!(
+        "{{\"Name\":\"n\",\"Url\":\"192.0.2.1\",\"deep\":{open}{{\"f\":1{fields}}}{}}}",
+        "}".repeat(10)
+    );
+    let text = format!("{{\"Connections\":[{}]}}", vec![entry; 10].join(","));
+    let taken = measure(|| rdm::import(text.as_bytes()).unwrap());
+    assert_eq!(taken.result.connections.len(), 10);
+    assert!(taken.peak <= 6 * MIB, "{}", taken.peak);
+}
+
+/// Objects, lists and long names cost a file few bytes: what they take is bounded all the same.
+#[test]
+fn a_json_file_of_objects_and_lists_stays_bounded() {
+    for (start, part, end) in [
+        ("{\"Connections\":[{", "\"a\":{\"b\":1},", "\"c\":1}]}"),
+        ("{\"Connections\":[", "{\"a\":{\"b\":1}},", "{}]}"),
+        ("{\"Connections\":[{\"a\":[", "1,", "1]}]}"),
+        ("{\"Connections\":[{\"a\":[", "{\"b\":[1]},", "1]}]}"),
+    ] {
+        let text = full(start, part, end);
+        let taken = measure(|| rdm::import(text.as_bytes()));
+        assert!(taken.peak <= 128 * MIB, "{part}: {}", taken.peak);
+        match taken.result {
+            Ok(import) => assert!(import.connections.is_empty(), "{part}"),
+            Err(error) => assert_eq!(error, ImportError::TooLarge, "{part}"),
+        }
+    }
+}
+
+#[test]
+fn putty_options_that_many_connections_inherit_are_looked_through_once() {
+    // Each look takes a copy without the quotes: for every connection, 300 MB.
+    let long = format!("-C {}", "x ".repeat(LONG / 2));
+    let text = mremoteng_folder(
+        &format!("Name=\"F\" SSHOptions=\"{long}\""),
+        "InheritSSHOptions=\"True\"",
+    );
+    let taken = measure(|| mremoteng::import(text.as_bytes(), None).unwrap());
+    assert_eq!(taken.result.connections.len(), SHARING);
+    shares("options", &taken, &text);
 }
 
 #[test]

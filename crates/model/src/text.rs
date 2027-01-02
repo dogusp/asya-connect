@@ -361,7 +361,7 @@ text_type!(
     /// a secret from then on.
     KeyPath,
     Rule::line(1024),
-    extra = check_key_path
+    extra = crate::path::check
 );
 
 text_type!(
@@ -396,15 +396,16 @@ text_type!(
 
 text_type!(
     /// The path of a file of trusted or revoked host keys (`UserKnownHostsFile`,
-    /// `GlobalKnownHostsFile`, `RevokedHostKeys`): absolute, or starting with `~/`, 1 to 1,024
-    /// characters on one line.
+    /// `GlobalKnownHostsFile`, `RevokedHostKeys`): a full path as Linux, macOS (`/…`) or Windows
+    /// (`C:\…`, `C:/…`) writes it, or one starting with `~/`, 1 to 1,024 characters on one line.
+    /// Never one of another computer (`\\server\…`).
     ///
     /// As with a [`KeyPath`], a shared source could name any file of the user's: whoever reads it
     /// does so only after the user approved the connection's powers ([`crate::Powers`]), opens it
     /// so that a FIFO or a device cannot block, and reads at most a bounded size.
     HostKeyFile,
     Rule::line(1024),
-    extra = check_key_path
+    extra = crate::path::check
 );
 
 text_type!(
@@ -444,14 +445,14 @@ text_type!(
 );
 
 text_type!(
-    /// The path of a file of certificate authorities (PEM) on this computer: absolute, or
-    /// starting with `~/`, 1 to 1,024 characters on one line.
+    /// The path of a file of certificate authorities (PEM) on this computer, written as that of a
+    /// [`HostKeyFile`].
     ///
     /// The authorities in it vouch for the server, so it is a power ([`crate::Powers`]) as the
     /// files of host keys are, and read under the same conditions as a [`HostKeyFile`].
     CertificateFile,
     Rule::line(1024),
-    extra = check_key_path
+    extra = crate::path::check
 );
 
 fn check_terminal_type(text: &str) -> Result<(), FieldProblem> {
@@ -501,14 +502,6 @@ fn check_role(text: &str) -> Result<(), FieldProblem> {
         });
     }
     Ok(())
-}
-
-fn check_key_path(text: &str) -> Result<(), FieldProblem> {
-    if text.starts_with('/') || text.starts_with("~/") {
-        Ok(())
-    } else {
-        Err(FieldProblem::NotAbsolutePath)
-    }
 }
 
 #[cfg(test)]

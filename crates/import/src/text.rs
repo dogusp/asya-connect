@@ -215,9 +215,21 @@ pub(crate) fn int(text: &str) -> Option<i64> {
     text.trim().parse().ok()
 }
 
-/// A number that is not 0, as `1`/`0` switches are written (Remmina, `.rdp`).
+/// A switch of a Remmina profile, as `remmina_file_get_int` reads it: a word with a small `t` at
+/// its start is on, as is any number but 0. `None` for anything else, which Remmina takes as off.
 pub(crate) fn flag(text: &str) -> Option<bool> {
+    if text.starts_with('t') {
+        return Some(true);
+    }
     int(text).map(|n| n != 0)
+}
+
+/// Whether a switch sends the connection another way than directly: on, unless it is empty or says
+/// `0` or `false`. What a program makes of any other word is no reason to go around the way the
+/// user set.
+pub(crate) fn uses_way(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !text.eq_ignore_ascii_case("false") && int(text) != Some(0)
 }
 
 /// Free text made into a connection's or folder's notes once, for every item that uses it.
@@ -384,6 +396,23 @@ mod tests {
         assert_eq!(flag("0"), Some(false));
         assert_eq!(flag(" 2"), Some(true));
         assert_eq!(flag("x"), None);
+        assert_eq!(flag("true"), Some(true));
+        assert_eq!(flag("false"), None);
+        for off in ["", " ", "0", " 00", "false", "FALSE "] {
+            assert!(!uses_way(off), "{off:?}");
+        }
+        for on in [
+            "1",
+            "true",
+            "TRUE",
+            "yes",
+            "on",
+            "-1",
+            "x",
+            "99999999999999999999",
+        ] {
+            assert!(uses_way(on), "{on:?}");
+        }
     }
 
     #[test]

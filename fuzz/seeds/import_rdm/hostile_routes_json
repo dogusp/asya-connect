@@ -7,5 +7,12 @@
  {"ConnectionType":"SSHShell","Name":"never-jump-beside-proxy","Terminal":{"Host":"192.0.2.4","SshJumpHost":"192.0.2.99","ProxyMode":"None"}},
  {"ConnectionType":"SSHShell","Name":"ok-nested","Terminal":{"Host":"192.0.2.5","Password":"hunter2-10","AfterConnectMacro":"calc"}},
  {"ConnectionType":"RDPConfigured","Name":"ok-off","Url":"192.0.2.6","GatewayHostname":"gw.example.com","GatewayUsageMethod":"NoneDirect"},
+ {"ConnectionType":"SSHShell","Name":"never-proxy-object","Host":"192.0.2.7","Proxy":{"Host":"proxy.example.com","Port":1080}},
+ {"ConnectionType":"SSHShell","Name":"never-ssh-gateway","Terminal":{"Host":"192.0.2.8","SSHGateway":{"Host":"gw.example.com"}}},
+ {"ConnectionType":"SSHShell","Name":"never-list","Host":"192.0.2.9","Terminal":{"JumpHosts":[{"Host":"bastion.example.com"}]}},
+ {"ConnectionType":"SSHShell","Name":"never-deep","Host":"192.0.2.10","A":{"B":{"C":{"D":{"E":{"ProxyHost":"proxy.example.com"}}}}}},
+ {"ConnectionType":"RDPConfigured","Name":"never-vpn","Url":"192.0.2.11","VPN":{"Application":"Office","Mode":"AlwaysConnect"}},
+ {"ConnectionType":"RDPConfigured","Name":"never-gateway-unnamed","Url":"192.0.2.12","RDP":{"GatewayUsageMethod":"Always"}},
+ {"ConnectionType":"RDPConfigured","Name":"ok-other-host","Url":"192.0.2.13","Web":{"Host":"192.0.2.99","AdminPassword":"hunter2-16"}},
  7, null, [], "text"
 ]}

@@ -1503,6 +1503,52 @@ revoked_host_keys = []
             error("vnc", "ca_file = \"ca.pem\""),
             invalid("vnc", "ca_file", FieldProblem::NotAbsolutePath)
         );
+        assert_eq!(
+            error("vnc", "ca_file = '\\\\server.example.com\\share\\ca.pem'"),
+            invalid("vnc", "ca_file", FieldProblem::NetworkPath)
+        );
+    }
+
+    #[test]
+    fn paths_of_windows_are_kept_as_written_and_of_other_computers_refused() {
+        let text = |path: &str| {
+            format!(
+                "format = 1\nid = \"0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0d\"\nname = \"web\"\n\
+                 protocol = \"ssh\"\nhost = \"192.0.2.1\"\n\n[ssh]\nsign_in = \"key-file\"\n\
+                 key_file = '{path}'\nuser_known_hosts = ['{path}']\n"
+            )
+        };
+        for path in [r"C:\Users\alice\.ssh\id_ed25519", "D:/keys/id_ed25519"] {
+            let parsed = parse_connection(text(path).as_bytes(), MAX).unwrap();
+            let Settings::Ssh(ssh) = &parsed.value.settings else {
+                panic!("SSH");
+            };
+            assert!(
+                matches!(&ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(p)) if p.as_str() == path)
+            );
+            let written = render_connection(&parsed.value, None);
+            assert_eq!(
+                parse_connection(written.as_bytes(), MAX).unwrap().value,
+                parsed.value
+            );
+        }
+        for path in [
+            r"\\server.example.com\share\id",
+            "//server.example.com/share/id",
+            r"\\?\C:\id",
+            r"\\.\pipe\x",
+        ] {
+            assert!(
+                matches!(
+                    parse_connection(text(path).as_bytes(), MAX),
+                    Err(FileError::Invalid {
+                        problem: FieldProblem::NetworkPath,
+                        ..
+                    })
+                ),
+                "{path}"
+            );
+        }
     }
 
     #[test]
