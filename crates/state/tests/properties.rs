@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_model::strategies::{connection_id, source_id};
-use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
+use asya_connect_model::{ConnectionId, ConnectionIndex, Powers, PowersDigest, SourceId};
 use asya_connect_sources::ItemPath;
 use asya_connect_state::{
-    Bell, ConnectionKey, CursorShape, DownloadFolder, DownloadPath, FontSize, MAX_RECENT,
+    Bell, ConnectionKey, CursorShape, DownloadFolder, FontSize, FullPath, MAX_RECENT,
     MAX_WINDOW_SIDE, NameClash, Overrides, SchemeName, Scrollback, Store, TreeState, WindowState,
 };
 use proptest::collection::{btree_set, vec};
@@ -27,6 +27,14 @@ use proptest::prelude::*;
 
 fn time() -> impl Strategy<Value = SystemTime> {
     (0_u64..=4_102_444_800_000).prop_map(|millis| UNIX_EPOCH + Duration::from_millis(millis))
+}
+
+fn powers() -> impl Strategy<Value = Powers> {
+    asya_connect_model::strategies::connection().prop_map(|connection| {
+        connection
+            .effective(&[])
+            .powers(SourceId::generate(), &ConnectionIndex::default())
+    })
 }
 
 fn digest() -> impl Strategy<Value = PowersDigest> {
@@ -50,7 +58,7 @@ fn overrides() -> impl Strategy<Value = Overrides> {
         Just(DownloadFolder::Downloads),
         Just(DownloadFolder::AskEveryTime),
         "[\\PC]{1,200}".prop_filter_map("a full path", |text| {
-            DownloadPath::new(PathBuf::from(format!("{}{text}", common::ROOT)))
+            FullPath::new(PathBuf::from(format!("{}{text}", common::ROOT)))
                 .ok()
                 .map(DownloadFolder::Folder)
         }),
@@ -149,7 +157,7 @@ proptest! {
         two in source_id(),
         connection in connection_id(),
         o in overrides(),
-        d in digest(),
+        p in powers(),
         rows in btree_set(item_path(), 1..10),
         when in time(),
     ) {
@@ -158,11 +166,11 @@ proptest! {
         let mine = ConnectionKey::new(one, connection);
         let theirs = ConnectionKey::new(two, connection);
         store.save_overrides(mine, &o).unwrap();
-        store.approve(mine, &d, when).unwrap();
+        store.approve(mine, &p, when).unwrap();
         store.record_opened(mine, when).unwrap();
         store.save_tree(one, &TreeState::from_expanded(rows).unwrap()).unwrap();
         prop_assert_eq!(store.overrides(theirs).unwrap(), Overrides::default());
-        prop_assert!(!store.is_approved(theirs, &d).unwrap());
+        prop_assert!(!store.is_approved(theirs, &p.digest()).unwrap());
         prop_assert_eq!(store.approval(theirs).unwrap(), None);
         prop_assert_eq!(store.tree(two).unwrap(), None);
         prop_assert!(store.recent().unwrap().iter().all(|r| r.key != theirs));
@@ -172,26 +180,31 @@ proptest! {
         store.withdraw(theirs).unwrap();
         store.forget_source(two).unwrap();
         prop_assert_eq!(store.overrides(mine).unwrap(), o);
-        prop_assert!(store.is_approved(mine, &d).unwrap());
+        prop_assert!(store.is_approved(mine, &p.digest()).unwrap());
     }
 
     #[test]
     fn an_approval_for_one_digest_never_answers_for_another(
         source in source_id(),
         connection in connection_id(),
-        approved in digest(),
+        powers in powers(),
         asked in digest(),
         when in time(),
     ) {
+        let approved = powers.digest();
         prop_assume!(approved != asked);
         let store = store();
         let key = ConnectionKey::new(source, connection);
-        store.approve(key, &approved, when).unwrap();
+        store.approve(key, &powers, when).unwrap();
         prop_assert!(store.is_approved(key, &approved).unwrap());
         prop_assert!(!store.is_approved(key, &asked).unwrap());
         let approval = store.approval(key).unwrap().unwrap();
         prop_assert_eq!(approval.digest, approved);
         prop_assert_eq!(approval.approved, when);
+        // What was approved is known, unless it is not kept.
+        if let Some(what) = approval.what {
+            prop_assert!(powers.changes_since(&what).is_empty());
+        }
     }
 
     #[test]

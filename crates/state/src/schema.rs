@@ -135,9 +135,79 @@ CREATE TABLE certificate_targets (
 ) STRICT, WITHOUT ROWID;
 ";
 
+/// Version 3 (2027-01-02): each user's choices for remote screens; what an approval was given for,
+/// gone with the approval; VNC servers allowed without encryption and what is allowed for everything;
+/// the limits of certificates that were told and what is asked only once; the key of the SSH agent
+/// that a server took last, by the SHA-256 of its public half. Hosts are as in `credential_targets`.
+const V3: &str = r"
+CREATE TABLE remote_overrides (
+    source BLOB NOT NULL CHECK (length(source) = 16),
+    connection BLOB NOT NULL CHECK (length(connection) = 16),
+    picture TEXT CHECK (picture IN ('automatic', 'best', 'least-data')),
+    frame_limit INTEGER CHECK (frame_limit IN (15, 30)),
+    wallpaper INTEGER CHECK (wallpaper IN (0, 1)),
+    window_contents INTEGER CHECK (window_contents IN (0, 1)),
+    animations INTEGER CHECK (animations IN (0, 1)),
+    shadows INTEGER CHECK (shadows IN (0, 1)),
+    monitors TEXT CHECK (monitors IN ('one', 'all', 'chosen')),
+    monitor_names TEXT CHECK (length(CAST(monitor_names AS BLOB)) BETWEEN 1 AND 8208),
+    shared_folder BLOB CHECK (length(shared_folder) BETWEEN 1 AND 4096),
+    shared_read_only INTEGER CHECK (shared_read_only IN (0, 1)),
+    colors TEXT CHECK (colors IN ('all', '256')),
+    draw_pointer INTEGER CHECK (draw_pointer IN (0, 1)),
+    CHECK ((monitors IS 'chosen') = (monitor_names IS NOT NULL)),
+    CHECK ((shared_folder IS NULL) = (shared_read_only IS NULL)),
+    PRIMARY KEY (source, connection)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE approved_powers (
+    source BLOB NOT NULL,
+    connection BLOB NOT NULL,
+    powers BLOB NOT NULL CHECK (length(powers) BETWEEN 1 AND 32768),
+    PRIMARY KEY (source, connection),
+    FOREIGN KEY (source, connection) REFERENCES approvals (source, connection) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE unencrypted_servers (
+    host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    allowed_ms INTEGER NOT NULL,
+    PRIMARY KEY (host, port)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE allowances (
+    name TEXT PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+    allowed_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE limits_seen (
+    digest BLOB PRIMARY KEY CHECK (length(digest) = 32),
+    seen_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE asked_once (
+    name TEXT PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+    asked_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE agent_successes (
+    host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    used_ms INTEGER NOT NULL,
+    PRIMARY KEY (host, port)
+) STRICT, WITHOUT ROWID;
+";
+
+/// The most bytes of `approved_powers.powers`. Longer ones are not kept; the digest is.
+pub(crate) const MAX_POWERS_BYTES: usize = 32_768;
+/// The most bytes of `remote_overrides.monitor_names`, one name per line.
+#[cfg(test)]
+pub(crate) const MAX_MONITORS_BYTES: usize = 8_208;
+
 /// The statements that take a database from each version to the next: index 0 from an empty
 /// file to version 1, and so on.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// The schema version this build writes and reads.
 // The list is a handful of entries long; its length always fits.

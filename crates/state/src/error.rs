@@ -90,26 +90,14 @@ pub enum InvalidValue {
     /// A pane width above [`crate::MAX_WINDOW_SIDE`] pixels.
     #[error("the pane width must be at most {} pixels", crate::MAX_WINDOW_SIDE)]
     PaneWidth,
-    /// A font size outside [`crate::FontSize::MIN`] to [`crate::FontSize::MAX`] points.
-    #[error(
-        "a font size must be {} to {} points",
-        crate::FontSize::MIN,
-        crate::FontSize::MAX
-    )]
-    FontSize,
-    /// A scrollback above [`crate::Scrollback::MAX`] lines.
-    #[error("the scrollback must be at most {} lines", crate::Scrollback::MAX)]
-    Scrollback,
-    /// A colour scheme's name that is empty, too long or not one plain line.
-    #[error(
-        "a colour scheme's name must be 1 to {} characters on one line",
-        crate::SchemeName::MAX_CHARS
-    )]
-    SchemeName,
-    /// A download folder that is not an absolute path of at most 4,096 bytes without NUL (on
-    /// Windows also one that is not valid Unicode).
-    #[error("a download folder must be a full path of at most 4,096 bytes")]
-    DownloadFolder,
+    /// A folder this system can name and the store cannot keep: on Windows, one whose name is not
+    /// valid Unicode.
+    #[error("the folder's name cannot be kept; choose another folder")]
+    Folder,
+    /// No monitor, more than [`crate::MAX_MONITORS`], or a name that is no plain line of at most
+    /// [`crate::MAX_MONITOR_NAME`] characters.
+    #[error("choose 1 to {} monitors", crate::MAX_MONITORS)]
+    Monitors,
     /// More expanded rows than [`crate::MAX_EXPANDED`] for one source.
     #[error(
         "at most {} rows of a source can be kept expanded",

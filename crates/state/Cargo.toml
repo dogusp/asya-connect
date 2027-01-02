@@ -14,6 +14,8 @@ asya-connect-model = { path = "../model" }
 # The place of a row in a source's tree (`ItemPath`), so the tree state uses the sources' own
 # rule for item paths instead of a copy of it.
 asya-connect-sources = { path = "../sources" }
+# The values a connection can have a choice of its own of, with the bounds they have in the settings.
+asya-connect-settings = { path = "../settings" }
 # SQLite with the amalgamation bundled (ARCHITECTURE sections 3.4 and 9); `limits` for
 # `sqlite3_limit`, which bounds what a database written by something else makes SQLite allocate.
 rusqlite = { workspace = true, features = ["bundled", "limits"] }

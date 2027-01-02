@@ -19,7 +19,7 @@ use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
 use asya_connect_state::{
     ConnectionKey, Damage, Journal, MAX_DAMAGED_COPIES, Opened, SCHEMA_VERSION, StateError, Store,
 };
-use common::{folder, sibling};
+use common::{folder, powers, sibling};
 
 fn open(path: &Path) -> Opened {
     Store::open(path).unwrap()
@@ -30,7 +30,7 @@ fn key() -> ConnectionKey {
 }
 
 fn digest() -> PowersDigest {
-    PowersDigest::from_bytes([9; 32])
+    powers(9).digest()
 }
 
 /// The names in a folder, sorted.
@@ -52,7 +52,7 @@ fn a_new_store_is_made_with_its_folder_and_uses_the_write_ahead_log() {
     let store = opened.store;
     assert_eq!(store.journal(), Journal::WriteAheadLog);
     assert_eq!(store.path(), Some(fs::canonicalize(&path).unwrap()));
-    store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
+    store.approve(key(), &powers(9), UNIX_EPOCH).unwrap();
     for suffix in ["-wal", "-shm"] {
         assert!(sibling(&path, suffix).is_file(), "{suffix}");
     }
@@ -65,8 +65,8 @@ fn what_is_written_is_there_after_reopening() {
     let (approved, withdrawn) = (key(), key());
     {
         let store = open(&path).store;
-        store.approve(approved, &digest(), UNIX_EPOCH).unwrap();
-        store.approve(withdrawn, &digest(), UNIX_EPOCH).unwrap();
+        store.approve(approved, &powers(9), UNIX_EPOCH).unwrap();
+        store.approve(withdrawn, &powers(9), UNIX_EPOCH).unwrap();
         store.withdraw(withdrawn).unwrap();
         store.record_opened(approved, UNIX_EPOCH).unwrap();
     }
@@ -90,7 +90,7 @@ fn expect_recovery(path: &Path, damage: Damage) -> PathBuf {
     // The fresh store works and is empty.
     let key = key();
     assert!(!opened.store.is_approved(key, &digest()).unwrap());
-    opened.store.approve(key, &digest(), UNIX_EPOCH).unwrap();
+    opened.store.approve(key, &powers(9), UNIX_EPOCH).unwrap();
     assert!(opened.store.is_approved(key, &digest()).unwrap());
     assert!(
         opened
@@ -134,7 +134,7 @@ fn a_database_with_a_corrupt_page_is_moved_aside() {
         let store = open(&path).store;
         for _ in 0..200 {
             store.record_opened(key(), UNIX_EPOCH).unwrap();
-            store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
+            store.approve(key(), &powers(9), UNIX_EPOCH).unwrap();
         }
     }
     assert!(
@@ -311,7 +311,7 @@ fn times_survive_a_reopen_to_the_millisecond() {
     let path = root.path().join("state.sqlite");
     let when = UNIX_EPOCH + Duration::from_millis(1_766_400_123_456);
     let key = key();
-    open(&path).store.approve(key, &digest(), when).unwrap();
+    open(&path).store.approve(key, &powers(9), when).unwrap();
     let approval = open(&path).store.approval(key).unwrap().unwrap();
     assert_eq!(approval.approved, when);
 }
@@ -343,7 +343,7 @@ fn a_damaged_database_another_process_has_open_is_left_alone() {
     let path = root.path().join("state.sqlite");
     let first = open(&path).store;
     let key = key();
-    first.approve(key, &digest(), UNIX_EPOCH).unwrap();
+    first.approve(key, &powers(9), UNIX_EPOCH).unwrap();
     // A second name for the file makes it damaged for whoever opens it next.
     let other_name = root.path().join("elsewhere");
     fs::hard_link(&path, &other_name).unwrap();
@@ -374,7 +374,7 @@ fn processes_share_the_lock_file_and_a_folder_there_is_refused() {
         let store = open(Path::new(&common::var(common::PATH))).store;
         let key = key_from(&common::var(common::VALUE));
         match role.as_str() {
-            "approver" => store.approve(key, &digest(), UNIX_EPOCH).unwrap(),
+            "approver" => store.approve(key, &powers(9), UNIX_EPOCH).unwrap(),
             "checker" => assert!(!store.is_approved(key, &digest()).unwrap()),
             other => panic!("{other}"),
         }

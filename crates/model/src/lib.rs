@@ -22,14 +22,17 @@
 //! - the order of the tree ([`natural_cmp`]) and the field-by-field comparison of the conflict
 //!   screen ([`Connection::differences`], [`Connection::take`]);
 //! - the settings that act on the user's own computer ([`Effective::powers`]), which every
-//!   connection uses only after the user approved them, their digest ([`PowersDigest`]), and all
-//!   the approvals one connect needs ([`Effective::approvals`]).
+//!   connection uses only after the user approved them, their digest ([`PowersDigest`]), what is
+//!   different since they were approved ([`Powers::changes_since`]), and all the approvals one
+//!   connect needs ([`Effective::approvals`]);
+//! - what saving in Asya Connect's own editor allows ([`TypedChange`], [`TypedFolder`]).
 //!
 //! **No secret lives here.** A connection names its credential ([`CredentialName`]) or a key
 //! file's path ([`KeyPath`]); there is no field that holds a password, a passphrase, a private key
 //! or a token, so no source file can carry one written by Asya Connect (CLAUDE.md, "Credentials are
 //! referenced, not copied"; the test `no_secrets` proves it field by field).
 
+mod approved;
 mod connection;
 mod effective;
 mod error;
@@ -39,17 +42,20 @@ mod host;
 mod host_keys;
 mod id;
 mod jump;
+mod limits;
 pub mod names;
 mod order;
 mod path;
 mod powers;
-#[cfg(feature = "proptest")]
+// For our own tests too, which have it as a development dependency.
+#[cfg(any(test, feature = "proptest"))]
 pub mod strategies;
 mod text;
 mod typed;
 mod unicode_tables;
 mod unread;
 
+pub use approved::{Difference, PowerKind, PowersChange, TunnelDifference, WasApproved};
 pub use connection::{
     Connection, Forward, KeepAlive, KeyboardLayout, MAX_TUNNELS, Protocol, RdpGateway, RdpScreen,
     RdpSettings, RdpShare, ScreenSize, Settings, SshSettings, SshSignIn, Tunnel, TunnelStart,
@@ -65,6 +71,7 @@ pub use jump::{
     ConnectionIndex, ConnectionRef, CurrentError, JumpError, JumpHop, MAX_JUMP_HOPS, NotLoaded,
     RouteHop, SourceConnections, jump_chain,
 };
+pub use limits::LimitsDigest;
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
 pub use powers::{
@@ -79,5 +86,5 @@ pub use text::{
     VaultAddress, VaultMount, VaultNamespace, VaultRole, is_plain_line, looks_like_secret,
     sanitize_line,
 };
-pub use typed::{AllowedBySaving, TypedChange};
+pub use typed::{AllowedBySaving, ByFolder, TypedChange, TypedFolder};
 pub use unread::{NotCurrent, Unread, UnreadPart};

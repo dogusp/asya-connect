@@ -9,14 +9,23 @@
 //!   source and the current row ([`WindowState`], [`TreeState`], [`TreeRow`]);
 //! - **per-user overrides** of a connection's appearance and habits ([`Overrides`]: font size,
 //!   colours, cursor, scrollback, bell, copy on select, the paste question, hidden files, the
-//!   download folder, name clashes), which never go into the connection's file (DESIGN "The M2
+//!   download folder, name clashes) and of a remote screen ([`RemoteOverrides`]: picture, effects,
+//!   monitors, the folder it shares), which never go into the connection's file (DESIGN "The M2
 //!   screens");
-//! - **switches** that hold for all connections ([`Switch`]: the line-break paste question);
+//! - **switches** that hold for all connections ([`Switch`]: the line-break paste question, the
+//!   question at each use of the SSH agent). They are here and not in the settings, as switching one
+//!   off is a permission, and a settings file may come from elsewhere;
 //! - **approvals of powers** keyed by (source, connection id, digest) ([`Store::approve`],
-//!   ARCHITECTURE section 10.3), with the time and Withdraw;
+//!   ARCHITECTURE section 10.3), with the time, what they were given for, and Withdraw;
 //! - **credentials allowed for a service, host and port**, and the HashiCorp Vault roles that may
 //!   sign a certificate for one ([`Store::allow_credential`],
-//!   [`SentCredential`](asya_connect_model::SentCredential), ARCHITECTURE section 10.3).
+//!   [`SentCredential`](asya_connect_model::SentCredential), ARCHITECTURE section 10.3). This is the
+//!   only place that says so: an entry of the vault does not;
+//! - **VNC servers allowed without encryption** ([`Store::allow_unencrypted`]) and what is allowed for
+//!   everything ([`Allowance`]: weaker isolation);
+//! - **the one list** of all that is allowed ([`Store::allowed`]), to look through, withdraw and undo;
+//! - **what was told or asked once** ([`Once`], [`Store::limits_seen`]) and the key of the SSH agent
+//!   that a server took last ([`Store::agent_key_that_worked`]), which allow nothing.
 //!
 //! Everything about a connection is keyed by [`ConnectionKey`], (source's local id, connection
 //! id), never by the id alone. Not here, by the documents: the list of sources with their local
@@ -43,21 +52,30 @@
 //!
 //! **Threads**: every method blocks ([`Store`]); call it off the interface thread.
 
+mod allowed;
 mod error;
 mod file;
 mod path_bytes;
+mod remote;
 mod schema;
 mod store;
 mod values;
 
+pub use allowed::{MAX_AGENT_SUCCESSES, MAX_LIMITS_SEEN};
 pub use error::{Damage, InvalidValue, IoStep, StateError};
 pub use file::{MAX_DAMAGED_COPIES, default_path};
 pub use schema::SCHEMA_VERSION;
 pub use store::{BUSY_TIMEOUT, Journal, MAX_VALUE_BYTES, Opened, Recovery, Store};
 pub use values::{
-    Approval, Bell, ConnectionKey, CredentialUse, CursorShape, DownloadFolder, DownloadPath,
-    FontSize, MAX_EXPANDED, MAX_FOLDER_BYTES, MAX_RECENT, MAX_WINDOW_SIDE, NameClash, Overrides,
-    RecentConnection, SchemeName, Scrollback, Switch, TreeRow, TreeState, WindowState,
+    Allowance, AllowedItem, Approval, ChosenMonitors, ConnectionKey, CredentialUse, FrameLimit,
+    MAX_EXPANDED, MAX_MONITOR_NAME, MAX_MONITORS, MAX_RECENT, MAX_WINDOW_SIDE, Monitors, Once,
+    Overrides, RecentConnection, RemoteOverrides, SharedFolder, Switch, TreeRow, TreeState,
+    UnencryptedServer, VncColors, WindowState,
+};
+// A choice of a connection's own is another value of a setting.
+pub use asya_connect_settings::{
+    Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, Picture, SchemeName,
+    Scrollback,
 };
 
 #[cfg(test)]

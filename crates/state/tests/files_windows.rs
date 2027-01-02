@@ -19,14 +19,14 @@ use std::time::UNIX_EPOCH;
 use asya_connect_fs::{Folder, Privacy};
 use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
 use asya_connect_state::{ConnectionKey, Damage, IoStep, StateError, Store};
-use common::{folder, sibling};
+use common::{folder, powers, sibling};
 
 fn key() -> ConnectionKey {
     ConnectionKey::new(SourceId::generate(), ConnectionId::generate())
 }
 
 fn digest() -> PowersDigest {
-    PowersDigest::from_bytes([9; 32])
+    powers(9).digest()
 }
 
 /// Gives everybody (`S-1-1-0`, whose name depends on the language) rights to a folder.
@@ -84,7 +84,7 @@ fn what_others_could_write_to_is_not_believed() {
             Store::open(&path)
                 .unwrap()
                 .store
-                .approve(planted, &digest(), UNIX_EPOCH)
+                .approve(planted, &powers(9), UNIX_EPOCH)
                 .unwrap();
             let file = sibling(&path, suffix);
             if !suffix.is_empty() {
@@ -120,7 +120,7 @@ fn a_folder_others_can_read_becomes_private_with_everything_in_it() {
     everybody(&dir, "R");
     let path = dir.join("state.sqlite");
     let store = Store::open(&path).unwrap().store;
-    store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
+    store.approve(key(), &powers(9), UNIX_EPOCH).unwrap();
     for file in [
         dir.clone(),
         path.clone(),
@@ -163,7 +163,7 @@ fn a_junction_to_the_folder_is_the_same_store() {
         Store::open(&again.join("state.sqlite")).unwrap_err(),
         StateError::AlreadyOpen
     ));
-    store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
+    store.approve(key(), &powers(9), UNIX_EPOCH).unwrap();
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn a_path_longer_than_260_characters_works() {
     let path = dir.join("state.sqlite");
     let key = key();
     let store = Store::open(&path).unwrap().store;
-    store.approve(key, &digest(), UNIX_EPOCH).unwrap();
+    store.approve(key, &powers(9), UNIX_EPOCH).unwrap();
     drop(store);
     let store = Store::open(&path).unwrap().store;
     assert!(store.is_approved(key, &digest()).unwrap());
@@ -197,7 +197,7 @@ fn a_file_another_program_holds_is_an_error_and_not_damage() {
     Store::open(&path)
         .unwrap()
         .store
-        .approve(key, &digest(), UNIX_EPOCH)
+        .approve(key, &powers(9), UNIX_EPOCH)
         .unwrap();
     let holder = OpenOptions::new()
         .read(true)

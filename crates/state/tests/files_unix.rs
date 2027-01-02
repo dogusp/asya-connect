@@ -17,7 +17,7 @@ use std::time::UNIX_EPOCH;
 
 use asya_connect_model::{ConnectionId, PowersDigest, SourceId};
 use asya_connect_state::{ConnectionKey, Damage, IoStep, Opened, StateError, Store};
-use common::{folder, sibling};
+use common::{folder, powers, sibling};
 
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
@@ -32,7 +32,7 @@ fn key() -> ConnectionKey {
 }
 
 fn digest() -> PowersDigest {
-    PowersDigest::from_bytes([9; 32])
+    powers(9).digest()
 }
 
 /// A new folder no one else can write to, whatever the umask of the tests is.
@@ -62,7 +62,7 @@ fn a_new_store_is_private() {
     assert_eq!(mode(&root.path().join("asya-connect")), 0o700);
     assert_eq!(mode(&path), 0o600);
     assert_eq!(mode(&sibling(&path, ".lock")), 0o600);
-    store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
+    store.approve(key(), &powers(9), UNIX_EPOCH).unwrap();
     // SQLite gives its own files the database file's mode.
     for suffix in ["-wal", "-shm"] {
         assert_eq!(mode(&sibling(&path, suffix)), 0o600, "{suffix}");
@@ -99,7 +99,7 @@ fn what_others_could_write_to_is_not_believed() {
             let planted = key();
             open(&path)
                 .store
-                .approve(planted, &digest(), UNIX_EPOCH)
+                .approve(planted, &powers(9), UNIX_EPOCH)
                 .unwrap();
             let file = sibling(&path, suffix);
             if !suffix.is_empty() {
@@ -194,7 +194,7 @@ fn a_linked_database_is_never_opened() {
     let key = key();
     open(&planted)
         .store
-        .approve(key, &digest(), UNIX_EPOCH)
+        .approve(key, &powers(9), UNIX_EPOCH)
         .unwrap();
     let path = root.path().join("state.sqlite");
     symlink(&planted, &path).unwrap();
@@ -232,5 +232,5 @@ fn a_link_to_the_folder_is_the_same_store() {
         StateError::AlreadyOpen
     ));
     // The refused second open took nothing from the first.
-    store.approve(key(), &digest(), UNIX_EPOCH).unwrap();
+    store.approve(key(), &powers(9), UNIX_EPOCH).unwrap();
 }

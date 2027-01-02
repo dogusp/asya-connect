@@ -54,8 +54,8 @@ pub use format::{
 pub use location::{create_default_source, default_location};
 pub use names::{CONNECTION_SUFFIX, FOLDER_FILE, ItemPath, MAX_PATH_BYTES, stem_for};
 pub use source::{
-    Change, ConnectionItem, Deleted, FolderItem, Item, LEFTOVER_AGE, Limits, MAX_PROBLEMS,
-    MAX_UNSHOWN_LISTED, Placed, Restored, Saved, Source, SourceState, Swept, Unshown,
+    AllowedByFolder, Change, ConnectionItem, Deleted, FolderItem, Item, LEFTOVER_AGE, Limits,
+    MAX_PROBLEMS, MAX_UNSHOWN_LISTED, Placed, Restored, Saved, Source, SourceState, Swept, Unshown,
 };
 pub use watch::{Notice, POLL_INTERVAL, WatchMethod, Watcher, describe_volume};
 

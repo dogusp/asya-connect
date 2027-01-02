@@ -24,8 +24,8 @@ use asya_connect_model::{
 };
 use asya_connect_sources::ItemPath;
 use asya_connect_state::{
-    Bell, ConnectionKey, CursorShape, DownloadFolder, NameClash, SCHEMA_VERSION, Store, Switch,
-    TreeRow, WindowState,
+    Allowance, Bell, ConnectionKey, CursorShape, DownloadFolder, FrameLimit, Monitors, NameClash,
+    Once, Picture, SCHEMA_VERSION, Store, Switch, TreeRow, VncColors, WindowState,
 };
 use common::folder;
 
@@ -157,6 +157,79 @@ INSERT INTO certificate_targets VALUES
      1767312000000);
 ";
 
+/// What version 3 added, frozen on 2027-01-02. Never edited.
+const V3_FROZEN: &str = r"
+CREATE TABLE remote_overrides (
+    source BLOB NOT NULL CHECK (length(source) = 16),
+    connection BLOB NOT NULL CHECK (length(connection) = 16),
+    picture TEXT CHECK (picture IN ('automatic', 'best', 'least-data')),
+    frame_limit INTEGER CHECK (frame_limit IN (15, 30)),
+    wallpaper INTEGER CHECK (wallpaper IN (0, 1)),
+    window_contents INTEGER CHECK (window_contents IN (0, 1)),
+    animations INTEGER CHECK (animations IN (0, 1)),
+    shadows INTEGER CHECK (shadows IN (0, 1)),
+    monitors TEXT CHECK (monitors IN ('one', 'all', 'chosen')),
+    monitor_names TEXT CHECK (length(CAST(monitor_names AS BLOB)) BETWEEN 1 AND 8208),
+    shared_folder BLOB CHECK (length(shared_folder) BETWEEN 1 AND 4096),
+    shared_read_only INTEGER CHECK (shared_read_only IN (0, 1)),
+    colors TEXT CHECK (colors IN ('all', '256')),
+    draw_pointer INTEGER CHECK (draw_pointer IN (0, 1)),
+    CHECK ((monitors IS 'chosen') = (monitor_names IS NOT NULL)),
+    CHECK ((shared_folder IS NULL) = (shared_read_only IS NULL)),
+    PRIMARY KEY (source, connection)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE approved_powers (
+    source BLOB NOT NULL,
+    connection BLOB NOT NULL,
+    powers BLOB NOT NULL CHECK (length(powers) BETWEEN 1 AND 32768),
+    PRIMARY KEY (source, connection),
+    FOREIGN KEY (source, connection) REFERENCES approvals (source, connection) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE TABLE unencrypted_servers (
+    host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    allowed_ms INTEGER NOT NULL,
+    PRIMARY KEY (host, port)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE allowances (
+    name TEXT PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+    allowed_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE limits_seen (
+    digest BLOB PRIMARY KEY CHECK (length(digest) = 32),
+    seen_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE asked_once (
+    name TEXT PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+    asked_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE agent_successes (
+    host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    used_ms INTEGER NOT NULL,
+    PRIMARY KEY (host, port)
+) STRICT, WITHOUT ROWID;
+PRAGMA user_version = 3;
+";
+
+/// Version 3's rows, frozen with it. What was approved is not among them: the approval of the older
+/// rows has a digest nothing can be made for.
+const V3_ROWS: &str = r"
+INSERT INTO remote_overrides VALUES
+    (x'0193b2c47d1e7a3b9c4d5e6f7a8b9c01', x'0193b2c47d1e7a3b9c4d5e6f7a8b9c02',
+     'least-data', 15, 0, 1, 0, NULL, 'chosen', 'DP-1' || char(10) || 'HDMI-A-1',
+     CAST('/home/u/Transfers' AS BLOB), 1, '256', 1);
+INSERT INTO unencrypted_servers VALUES ('kiosk.example.org', 5901, 1767312000000);
+INSERT INTO allowances VALUES ('weaker-isolation', 1767312000000);
+INSERT INTO limits_seen VALUES
+    (x'0808080808080808080808080808080808080808080808080808080808080808', 1767312000000);
+INSERT INTO asked_once VALUES ('decoder-offer', 1767312000000);
+INSERT INTO agent_successes VALUES
+    ('db.example.org', 22, x'0909090909090909090909090909090909090909090909090909090909090909',
+     1767312000000);
+";
+
 /// The download folder in the rows.
 fn transfers() -> String {
     format!("{}home/u/Transfers", common::ROOT)
@@ -167,15 +240,20 @@ fn fixture(version: u32, path: &Path) {
     match version {
         // Version 0: an empty file, as a first start leaves before SQLite writes anything.
         0 => fs::write(path, b"").unwrap(),
-        1 | 2 => {
+        1..=3 => {
             let conn = rusqlite::Connection::open(path).unwrap();
             conn.execute_batch(V1_FROZEN).unwrap();
             // The rows are as frozen; only a full path begins in its own way on Windows.
             let rows = V1_ROWS.replace("/home/u/Transfers", &transfers());
             conn.execute_batch(&rows).unwrap();
-            if version == 2 {
+            if version >= 2 {
                 conn.execute_batch(V2_FROZEN).unwrap();
                 conn.execute_batch(V2_ROWS).unwrap();
+            }
+            if version >= 3 {
+                conn.execute_batch(V3_FROZEN).unwrap();
+                let rows = V3_ROWS.replace("/home/u/Transfers", &transfers());
+                conn.execute_batch(&rows).unwrap();
             }
         }
         other => panic!("no fixture for version {other}: add one with the migration"),
@@ -220,7 +298,7 @@ fn check(version: u32, store: &Store) {
     assert!(tree.is_expanded(&ItemPath::parse("Production").unwrap()));
     assert_eq!(tree.expanded().len(), 2);
     let overrides = store.overrides(key).unwrap();
-    assert_eq!(overrides.font_size.map(|size| size.points()), Some(14));
+    assert_eq!(overrides.font_size.map(|size| size.pixels()), Some(14));
     assert_eq!(
         overrides.color_scheme.as_ref().map(|name| name.as_str()),
         Some("Production red")
@@ -271,6 +349,44 @@ fn check(version: u32, store: &Store) {
         version >= 2,
         "what an older version never asked is not allowed"
     );
+    // An approval of an older version goes on; what it was for is not known.
+    let approval = store.approval(key).unwrap().unwrap();
+    assert_eq!(approval.what, None);
+
+    let kiosk = Host::parse("kiosk.example.org").unwrap();
+    let port = Port::new(5901).unwrap();
+    let remote = store.remote_overrides(key).unwrap();
+    let fingerprint = store.agent_key_that_worked(&named.host, Port::SSH).unwrap();
+    let weaker = store.allowance(Allowance::WeakerIsolation).unwrap();
+    if version < 3 {
+        assert!(remote.is_empty());
+        assert!(!store.is_unencrypted_allowed(&kiosk, port).unwrap());
+        assert!(store.is_first_time(Once::DecoderOffer).unwrap());
+        assert_eq!((fingerprint, weaker), (None, None));
+        return;
+    }
+    assert_eq!(remote.picture, Some(Picture::LeastData));
+    assert_eq!(remote.frame_limit, Some(FrameLimit::Fifteen));
+    assert_eq!(remote.wallpaper, Some(false));
+    assert_eq!(remote.window_contents, Some(true));
+    assert_eq!(remote.animations, Some(false));
+    assert_eq!(remote.shadows, None);
+    let Some(Monitors::Chosen(monitors)) = &remote.monitors else {
+        panic!("{:?}", remote.monitors);
+    };
+    let names: Vec<_> = monitors.names().iter().map(String::as_str).collect();
+    assert_eq!(names, ["DP-1", "HDMI-A-1"]);
+    let shared = remote.shared_folder.as_ref().unwrap();
+    assert_eq!(shared.folder.as_path(), Path::new(&transfers()));
+    assert!(shared.read_only);
+    assert_eq!(remote.colors, Some(VncColors::Few));
+    assert_eq!(remote.draw_pointer, Some(true));
+    assert!(store.is_unencrypted_allowed(&kiosk, port).unwrap());
+    assert!(!store.is_first_time(Once::DecoderOffer).unwrap());
+    assert!(store.is_first_time(Once::KeyboardMessage).unwrap());
+    assert_eq!(fingerprint, Some([9; 32]));
+    assert_eq!(weaker, Some(at(1_767_312_000_000)));
+    assert_eq!(store.allowed().unwrap().len(), 5);
 }
 
 /// The schema's statements, as SQLite keeps them, in order.

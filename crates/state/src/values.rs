@@ -1,17 +1,23 @@
 //! The typed values the store keeps: keys, window and tree state, per-user overrides, approvals,
 //! recent connections and switches. Each checks its bounds when it is made, and the schema checks
 //! them again (`CHECK` constraints), so nothing out of bounds is stored either way.
+//!
+//! What a connection can have a choice of its own of has the type and bounds it has in the settings
+//! (`asya-connect-settings`).
 
 use std::collections::BTreeSet;
-use std::fmt;
-use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use asya_connect_model::{ConnectionId, PowersDigest, SentCredential, SourceId};
+use asya_connect_model::{
+    ConnectionId, Host, Port, PowersDigest, SentCredential, SourceId, WasApproved, is_plain_line,
+};
+use asya_connect_settings::{
+    Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, Picture, SchemeName,
+    Scrollback,
+};
 use asya_connect_sources::ItemPath;
 
 use crate::error::InvalidValue;
-use crate::path_bytes;
 
 /// The longest window side and pane width kept, in logical pixels (Qt's own limit on a window's
 /// size is 16,777,215; no screen comes near this one).
@@ -21,8 +27,10 @@ pub const MAX_WINDOW_SIDE: u32 = 32_767;
 pub const MAX_EXPANDED: usize = 100_000;
 /// The most recent connections kept; older ones are dropped as new ones are recorded.
 pub const MAX_RECENT: usize = 50;
-/// The longest download folder path, in bytes (Linux `PATH_MAX`).
-pub const MAX_FOLDER_BYTES: usize = 4096;
+/// The most monitors a remote screen is spread over (RDP's own limit).
+pub const MAX_MONITORS: usize = 16;
+/// The longest name of a monitor, in characters.
+pub const MAX_MONITOR_NAME: usize = 128;
 
 /// A connection on this computer: its source's local id and its own id. All state about one
 /// connection is keyed by both, never by the connection id alone (ARCHITECTURE section 10.3):
@@ -127,158 +135,6 @@ impl TreeState {
     }
 }
 
-/// A terminal font size in points: 6 to 72.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FontSize(u8);
-
-impl FontSize {
-    /// The smallest size.
-    pub const MIN: u8 = 6;
-    /// The largest size.
-    pub const MAX: u8 = 72;
-
-    /// A size in points, checked.
-    pub fn new(points: u8) -> Result<Self, InvalidValue> {
-        if (Self::MIN..=Self::MAX).contains(&points) {
-            Ok(Self(points))
-        } else {
-            Err(InvalidValue::FontSize)
-        }
-    }
-
-    /// The size in points.
-    pub fn points(self) -> u8 {
-        self.0
-    }
-}
-
-/// How many lines a terminal keeps above the screen: 0 to 100,000 (DESIGN "The editor's
-/// Terminal page": Alacritty's maximum).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Scrollback(u32);
-
-impl Scrollback {
-    /// The most lines.
-    pub const MAX: u32 = 100_000;
-
-    /// A number of lines, checked.
-    pub fn new(lines: u32) -> Result<Self, InvalidValue> {
-        if lines <= Self::MAX {
-            Ok(Self(lines))
-        } else {
-            Err(InvalidValue::Scrollback)
-        }
-    }
-
-    /// The number of lines.
-    pub fn lines(self) -> u32 {
-        self.0
-    }
-}
-
-/// The name of a terminal colour scheme: 1 to 64 characters on one line, no spaces at its ends.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SchemeName(String);
-
-impl SchemeName {
-    /// The most characters.
-    pub const MAX_CHARS: usize = 64;
-
-    /// A name, checked.
-    pub fn new(name: impl Into<String>) -> Result<Self, InvalidValue> {
-        let name = name.into();
-        let count = name.chars().count();
-        let trimmed = name.trim() == name;
-        if count == 0
-            || count > Self::MAX_CHARS
-            || !trimmed
-            || !asya_connect_model::is_plain_line(&name)
-        {
-            return Err(InvalidValue::SchemeName);
-        }
-        Ok(Self(name))
-    }
-
-    /// The name.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// The terminal cursor's shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CursorShape {
-    /// A filled block (the default in Settings).
-    Block,
-    /// A thin vertical bar.
-    Bar,
-    /// A line under the character.
-    Underline,
-}
-
-/// What the terminal bell does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Bell {
-    /// Nothing.
-    Off,
-    /// A bell on the tab until the tab is looked at (the default in Settings).
-    MarkTab,
-    /// A sound.
-    Sound,
-}
-
-/// A folder chosen for downloads: a full path without NUL of at most [`MAX_FOLDER_BYTES`] (on
-/// Windows counted as UTF-8, and only one that is valid Unicode).
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct DownloadPath(PathBuf);
-
-impl fmt::Debug for DownloadPath {
-    /// Without the path, which can hold the user's name.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DownloadPath(..)")
-    }
-}
-
-impl DownloadPath {
-    /// A path, checked.
-    pub fn new(path: impl Into<PathBuf>) -> Result<Self, InvalidValue> {
-        let path = path.into();
-        let bytes = path_bytes::encode(&path).ok_or(InvalidValue::DownloadFolder)?;
-        if !path.is_absolute() || bytes.len() > MAX_FOLDER_BYTES || bytes.contains(&0) {
-            return Err(InvalidValue::DownloadFolder);
-        }
-        Ok(Self(path))
-    }
-
-    /// The path.
-    pub fn as_path(&self) -> &Path {
-        &self.0
-    }
-}
-
-/// Where SFTP downloads go.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum DownloadFolder {
-    /// The user's Downloads folder (the default in Settings).
-    Downloads,
-    /// Ask every time, in the file chooser.
-    AskEveryTime,
-    /// This folder.
-    Folder(DownloadPath),
-}
-
-/// What happens when a downloaded file's name is already taken. Replacing is never a standing
-/// choice (DESIGN "The editor's Files page").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NameClash {
-    /// Ask (the default in Settings).
-    Ask,
-    /// Keep both, numbering the new one.
-    KeepBoth,
-    /// Skip the file.
-    Skip,
-}
-
 /// One user's own settings for one connection, kept on this computer, never in the connection's
 /// file (DESIGN "The M2 screens", "Settings of a connection have two owners"). `None` means "as
 /// in Settings": the setting follows the user's Settings until it is changed here.
@@ -315,6 +171,127 @@ impl Overrides {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Whether the terminal has a choice of its own (Settings, "Connections with their own choice").
+    pub fn has_terminal(&self) -> bool {
+        self.without_terminal() != *self
+    }
+
+    /// The same with the terminal as in Settings ("Use these settings"); the files keep theirs.
+    #[must_use]
+    pub fn without_terminal(&self) -> Self {
+        Self {
+            show_hidden_files: self.show_hidden_files,
+            download_folder: self.download_folder.clone(),
+            name_clash: self.name_clash,
+            ..Self::default()
+        }
+    }
+}
+
+/// One user's own settings for one connection to a remote screen (RDP or VNC), kept as
+/// [`Overrides`] are. `None` is what stands beside each.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteOverrides {
+    /// How good the picture is; as in Settings.
+    pub picture: Option<Picture>,
+    /// The most pictures a second; as the server sends them.
+    pub frame_limit: Option<FrameLimit>,
+    /// Whether the remote desktop draws its wallpaper; yes.
+    pub wallpaper: Option<bool>,
+    /// Whether windows show their contents while they are dragged; yes.
+    pub window_contents: Option<bool>,
+    /// Whether things move; no.
+    pub animations: Option<bool>,
+    /// Whether windows have shadows and are see-through; no.
+    pub shadows: Option<bool>,
+    /// The monitors it is spread over; the one it is opened on.
+    pub monitors: Option<Monitors>,
+    /// The folder it shares, once sharing one was allowed; none, and nothing is shared.
+    pub shared_folder: Option<SharedFolder>,
+    /// How many colours are asked of a VNC server; all.
+    pub colors: Option<VncColors>,
+    /// Whether the mouse pointer of a VNC server is drawn here; yes.
+    pub draw_pointer: Option<bool>,
+}
+
+impl RemoteOverrides {
+    /// Whether the connection has no choice of its own.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The most pictures a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameLimit {
+    /// 30.
+    Thirty,
+    /// 15.
+    Fifteen,
+}
+
+impl FrameLimit {
+    /// The number.
+    pub const fn per_second(self) -> u8 {
+        match self {
+            Self::Thirty => 30,
+            Self::Fifteen => 15,
+        }
+    }
+}
+
+/// How many colours a VNC server is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VncColors {
+    /// All.
+    All,
+    /// 256.
+    Few,
+}
+
+/// The monitors a remote screen is spread over.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Monitors {
+    /// The one it is opened on.
+    One,
+    /// All there are.
+    All,
+    /// These.
+    Chosen(ChosenMonitors),
+}
+
+/// Some monitors by the names the system gives them (`DP-1`): 1 to [`MAX_MONITORS`], each once. One
+/// that is not connected any more is for the session to say and to leave out.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChosenMonitors(BTreeSet<String>);
+
+impl ChosenMonitors {
+    /// These monitors, checked: each name 1 to [`MAX_MONITOR_NAME`] characters on one line.
+    pub fn new(names: impl IntoIterator<Item = String>) -> Result<Self, InvalidValue> {
+        let names: BTreeSet<String> = names.into_iter().take(MAX_MONITORS + 1).collect();
+        let good = |name: &String| {
+            !name.is_empty() && name.chars().count() <= MAX_MONITOR_NAME && is_plain_line(name)
+        };
+        if names.is_empty() || names.len() > MAX_MONITORS || !names.iter().all(good) {
+            return Err(InvalidValue::Monitors);
+        }
+        Ok(Self(names))
+    }
+
+    /// The names.
+    pub fn names(&self) -> &BTreeSet<String> {
+        &self.0
+    }
+}
+
+/// The folder of this computer a remote one is given.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SharedFolder {
+    /// The folder.
+    pub folder: FullPath,
+    /// Whether the other side may only read it.
+    pub read_only: bool,
 }
 
 /// A setting of the user's that holds for every connection, kept in local state so no source
@@ -325,16 +302,19 @@ pub enum Switch {
     /// Ask before a paste whose line breaks would run at once, for every connection without an
     /// override of its own (ARCHITECTURE section 4.4; on until the user switches it off).
     PasteLineBreakQuestion,
+    /// Ask each time a server uses the user's SSH agent through a connection that forwards it
+    /// (docs/SSH.md section 10.5; on until the user switches it off).
+    AgentUseQuestion,
 }
 
 impl Switch {
     /// Every switch.
-    pub const ALL: [Self; 1] = [Self::PasteLineBreakQuestion];
+    pub const ALL: [Self; 2] = [Self::PasteLineBreakQuestion, Self::AgentUseQuestion];
 
     /// Its value until the user changes it.
     pub const fn default_value(self) -> bool {
         match self {
-            Self::PasteLineBreakQuestion => true,
+            Self::PasteLineBreakQuestion | Self::AgentUseQuestion => true,
         }
     }
 
@@ -342,7 +322,7 @@ impl Switch {
     /// committed to the disk before the call returns ([`crate::Store::set_switch`]).
     pub const fn safe_value(self) -> bool {
         match self {
-            Self::PasteLineBreakQuestion => true,
+            Self::PasteLineBreakQuestion | Self::AgentUseQuestion => true,
         }
     }
 
@@ -350,15 +330,20 @@ impl Switch {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::PasteLineBreakQuestion => "paste-line-break-question",
+            Self::AgentUseQuestion => "agent-use-question",
         }
     }
 }
 
 /// The user's approval of a connection's powers on this computer (ARCHITECTURE section 10.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
-    /// The digest of the powers approved.
+    /// The digest of the powers approved. It alone says whether the connection's powers are approved.
     pub digest: PowersDigest,
+    /// What they were, to show what changed since ([`asya_connect_model::Powers::changes_since`]).
+    /// `None` when that was not kept: an approval of an older Asya Connect, powers too long to keep, or
+    /// a proxy command that looks like it holds a password.
+    pub what: Option<WasApproved>,
     /// When ("Allowed on this computer on 22 December").
     pub approved: SystemTime,
 }
@@ -384,6 +369,82 @@ pub struct CredentialUse {
     pub sent: SentCredential,
     /// When it was allowed.
     pub allowed: SystemTime,
+}
+
+/// A VNC server the user connects to although nothing is encrypted (DESIGN: asked once per server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnencryptedServer {
+    /// Its host as [`asya_connect_model::canonical_host`] writes it.
+    pub host: Host,
+    /// Its port.
+    pub port: Port,
+    /// When it was allowed.
+    pub allowed: SystemTime,
+}
+
+/// Something the user allowed for everything on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Allowance {
+    /// Sessions start although this system can lock them in only partly (ARCHITECTURE section 2).
+    WeakerIsolation,
+}
+
+impl Allowance {
+    /// Every one.
+    pub const ALL: &'static [Self] = &[Self::WeakerIsolation];
+
+    /// Its name in the database.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::WeakerIsolation => "weaker-isolation",
+        }
+    }
+}
+
+/// Something that is asked or said once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Once {
+    /// The offer of Cisco's video decoder.
+    DecoderOffer,
+    /// "Keys now go to win-jump".
+    KeyboardMessage,
+}
+
+impl Once {
+    /// Its name in the database.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::DecoderOffer => "decoder-offer",
+            Self::KeyboardMessage => "keyboard-message",
+        }
+    }
+}
+
+/// One thing that is allowed on this computer, as the list of them shows it
+/// ([`crate::Store::allowed`]) and as an Undo brings it back ([`crate::Store::allow_again`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AllowedItem {
+    /// The powers of a connection.
+    Connection {
+        /// Which. It may not be there any more.
+        key: ConnectionKey,
+        /// The approval.
+        approval: Approval,
+    },
+    /// A credential or a certificate for a service, host and port.
+    Credential(CredentialUse),
+    /// A VNC server without encryption.
+    Unencrypted(UnencryptedServer),
+    /// Something for everything.
+    General {
+        /// What.
+        what: Allowance,
+        /// When it was allowed.
+        allowed: SystemTime,
+    },
 }
 
 #[cfg(test)]
@@ -415,47 +476,21 @@ mod tests {
     }
 
     #[test]
-    fn bounded_numbers() {
-        assert!(FontSize::new(5).is_err());
-        assert_eq!(FontSize::new(6).map(FontSize::points), Ok(6));
-        assert_eq!(FontSize::new(72).map(FontSize::points), Ok(72));
-        assert!(FontSize::new(73).is_err());
-        assert_eq!(Scrollback::new(0).map(Scrollback::lines), Ok(0));
-        assert_eq!(Scrollback::new(100_000).map(Scrollback::lines), Ok(100_000));
-        assert!(Scrollback::new(100_001).is_err());
-    }
-
-    #[test]
-    fn scheme_names_are_one_plain_line() {
-        assert!(SchemeName::new("Solarized Dark").is_ok());
-        assert!(SchemeName::new("ü".repeat(64)).is_ok());
+    fn monitors_are_some_and_not_too_many() {
+        let names = |count: usize| (0..count).map(|n| format!("DP-{n}"));
+        assert!(ChosenMonitors::new(names(1)).is_ok());
+        assert!(ChosenMonitors::new(names(MAX_MONITORS)).is_ok());
         for bad in [
-            String::new(),
-            "a".repeat(65),
-            " lead".into(),
-            "trail ".into(),
-            "two\nlines".into(),
-            "rtl\u{202E}x".into(),
+            names(0).collect::<Vec<_>>(),
+            names(MAX_MONITORS + 1).collect(),
+            vec![String::new()],
+            vec!["a\nb".to_owned()],
+            vec!["a".repeat(MAX_MONITOR_NAME + 1)],
         ] {
-            assert_eq!(SchemeName::new(bad), Err(InvalidValue::SchemeName));
+            assert_eq!(ChosenMonitors::new(bad), Err(InvalidValue::Monitors));
         }
-    }
-
-    #[test]
-    fn download_paths_are_full_and_bounded() {
-        let root = if cfg!(windows) { "C:\\" } else { "/" };
-        let of_length = |bytes: usize| format!("{root}{}", "a".repeat(bytes - root.len()));
-        assert!(DownloadPath::new(format!("{root}home")).is_ok());
-        assert!(DownloadPath::new(of_length(4096)).is_ok());
-        for bad in [
-            PathBuf::from("Downloads"),
-            PathBuf::from(""),
-            PathBuf::from(of_length(4097)),
-        ] {
-            assert_eq!(DownloadPath::new(bad), Err(InvalidValue::DownloadFolder));
-        }
-        let nul = format!("{root}a\0b");
-        assert_eq!(DownloadPath::new(nul), Err(InvalidValue::DownloadFolder));
+        // The longest list fits its column.
+        assert!(MAX_MONITORS * (MAX_MONITOR_NAME * 4 + 1) <= crate::schema::MAX_MONITORS_BYTES);
     }
 
     #[test]

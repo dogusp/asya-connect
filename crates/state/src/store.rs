@@ -8,27 +8,29 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asya_connect_fs::FileId;
 use asya_connect_model::{
-    ConnectionId, CredentialService, Host, Port, PowersDigest, SentCredential, SourceId,
-    UsedCredential, canonical_host,
+    ConnectionId, CredentialService, Host, Port, SentCredential, SourceId, UsedCredential,
+    canonical_host,
+};
+use asya_connect_settings::{
+    Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, SchemeName, Scrollback,
 };
 use asya_connect_sources::ItemPath;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::types::Value;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
     params_from_iter,
 };
 use uuid::Uuid;
 
-use crate::error::{Damage, StateError};
+use crate::error::{Damage, InvalidValue, StateError};
 use crate::file::{Checked, Lock, Place, default_path};
 use crate::path_bytes;
 use crate::schema::{self, MIGRATIONS, MigrateError, SCHEMA_VERSION};
 use crate::values::{
-    Approval, Bell, ConnectionKey, CredentialUse, CursorShape, DownloadFolder, DownloadPath,
-    FontSize, MAX_EXPANDED, MAX_RECENT, NameClash, Overrides, RecentConnection, SchemeName,
-    Scrollback, Switch, TreeRow, TreeState, WindowState,
+    ConnectionKey, CredentialUse, MAX_EXPANDED, MAX_RECENT, Overrides, RecentConnection, Switch,
+    TreeRow, TreeState, WindowState,
 };
 
 /// How long a handle waits for another one that holds the database locked before it gives up
@@ -154,9 +156,9 @@ fn open_flags() -> OpenFlags {
 }
 
 /// The largest string, blob or row SQLite handles on our connections (`SQLITE_LIMIT_LENGTH`),
-/// and the longest SQL text it compiles. The largest value Asya Connect writes is a 4,096-byte
-/// path, the largest row (a connection's overrides) under 8.5 KiB, the longest SQL text it sends
-/// (version 1's statements) about 4 KiB: 64 KiB leaves room for later versions while a file
+/// and the longest SQL text it compiles. The largest value Asya Connect writes, and nearly all of its
+/// row, are the 32 KiB of what was approved ([`schema::MAX_POWERS_BYTES`]), the longest SQL text it
+/// sends (version 1's statements) about 4 KiB: 64 KiB leaves room for later versions while a file
 /// written by anything else cannot make SQLite allocate up to its default of 1,000,000,000 bytes
 /// for one value; such a value fails with `SQLITE_TOOBIG`, which opening treats as damage.
 pub const MAX_VALUE_BYTES: i32 = 64 * 1024;
@@ -550,7 +552,7 @@ impl Store {
 
     /// Runs `f` in an immediate transaction (the write lock taken at its start, so it never
     /// fails half-way for another writer) and commits.
-    fn write<T>(
+    pub(crate) fn write<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, StateError>,
     ) -> Result<T, StateError> {
@@ -559,7 +561,7 @@ impl Store {
 
     /// [`Store::write`], waiting until the commit is on the disk: for writes that take a
     /// permission away or make a check stricter.
-    fn write_on_disk<T>(
+    pub(crate) fn write_on_disk<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, StateError>,
     ) -> Result<T, StateError> {
@@ -599,7 +601,7 @@ impl Store {
     }
 
     /// Runs `f` in a read transaction, so its statements see one state of the database.
-    fn read<T>(
+    pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, StateError>,
     ) -> Result<T, StateError> {
@@ -814,43 +816,39 @@ impl Store {
         self.read(|tx| {
             let found = tx
                 .query_row(
-                    "SELECT font_size, color_scheme, cursor_shape, cursor_blink, scrollback, bell,
-                            copy_on_select, paste_line_break_question, show_hidden_files,
-                            download_to, download_folder, name_clash
-                     FROM overrides WHERE source = ?1 AND connection = ?2",
+                    &format!(
+                        "SELECT {OVERRIDES} FROM overrides WHERE source = ?1 AND connection = ?2"
+                    ),
                     params![source_bytes(key.source), connection_bytes(key.connection)],
-                    |row| {
-                        let download_to: Option<String> = row.get(9)?;
-                        let download_folder: Option<Vec<u8>> = row.get(10)?;
-                        Ok(Overrides {
-                            font_size: row
-                                .get::<_, Option<u8>>(0)?
-                                .and_then(|points| FontSize::new(points).ok()),
-                            color_scheme: row
-                                .get::<_, Option<String>>(1)?
-                                .and_then(|name| SchemeName::new(name).ok()),
-                            cursor_shape: row
-                                .get::<_, Option<String>>(2)?
-                                .and_then(|word| cursor_shape_from(&word)),
-                            cursor_blink: row.get(3)?,
-                            scrollback: row
-                                .get::<_, Option<u32>>(4)?
-                                .and_then(|lines| Scrollback::new(lines).ok()),
-                            bell: row
-                                .get::<_, Option<String>>(5)?
-                                .and_then(|word| bell_from(&word)),
-                            copy_on_select: row.get(6)?,
-                            paste_line_break_question: row.get(7)?,
-                            show_hidden_files: row.get(8)?,
-                            download_folder: download_from(download_to.as_deref(), download_folder),
-                            name_clash: row
-                                .get::<_, Option<String>>(11)?
-                                .and_then(|word| name_clash_from(&word)),
-                        })
-                    },
+                    overrides_from,
                 )
                 .optional()?;
             Ok(found.unwrap_or_default())
+        })
+    }
+
+    /// Every connection with settings of its own, for the list "Connections with their own choice"
+    /// ([`Overrides::has_terminal`]). One that is not there any more may be among them.
+    pub fn all_overrides(&self) -> Result<Vec<(ConnectionKey, Overrides)>, StateError> {
+        self.read(|tx| {
+            let mut statement = tx.prepare(&format!(
+                "SELECT {OVERRIDES}, source, connection FROM overrides ORDER BY source, connection"
+            ))?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(12)?,
+                    row.get::<_, Vec<u8>>(13)?,
+                    overrides_from(row)?,
+                ))
+            })?;
+            let mut all = Vec::new();
+            for row in rows {
+                let (source, connection, overrides) = row?;
+                if let Some(key) = key_from(&source, &connection) {
+                    all.push((key, overrides));
+                }
+            }
+            Ok(all)
         })
     }
 
@@ -882,9 +880,7 @@ impl Store {
                 None => (None, None),
                 Some(DownloadFolder::Downloads) => (Some("downloads"), None),
                 Some(DownloadFolder::AskEveryTime) => (Some("ask"), None),
-                Some(DownloadFolder::Folder(path)) => {
-                    (Some("folder"), path_bytes::encode(path.as_path()))
-                }
+                Some(DownloadFolder::Folder(path)) => (Some("folder"), Some(kept_path(path)?)),
             };
             tx.execute(
                 "INSERT OR REPLACE INTO overrides
@@ -895,18 +891,18 @@ impl Store {
                 params![
                     source,
                     connection,
-                    overrides.font_size.map(FontSize::points),
+                    overrides.font_size.map(FontSize::pixels),
                     overrides.color_scheme.as_ref().map(SchemeName::as_str),
-                    overrides.cursor_shape.map(cursor_shape_word),
+                    overrides.cursor_shape.map(CursorShape::word),
                     overrides.cursor_blink,
                     overrides.scrollback.map(Scrollback::lines),
-                    overrides.bell.map(bell_word),
+                    overrides.bell.map(Bell::word),
                     overrides.copy_on_select,
                     overrides.paste_line_break_question,
                     overrides.show_hidden_files,
                     download_to,
                     download_folder,
-                    overrides.name_clash.map(name_clash_word),
+                    overrides.name_clash.map(NameClash::word),
                 ],
             )?;
             Ok(())
@@ -957,87 +953,6 @@ impl Store {
         })
     }
 
-    // Approvals of powers.
-
-    /// Records the user's approval of a connection's powers with this digest, replacing an
-    /// approval of other powers. Waits for the disk: replacing an approval withdraws the old
-    /// one, which a power cut must not bring back.
-    pub fn approve(
-        &self,
-        key: ConnectionKey,
-        digest: &PowersDigest,
-        at: SystemTime,
-    ) -> Result<(), StateError> {
-        self.write_on_disk(|tx| {
-            tx.execute(
-                "INSERT OR REPLACE INTO approvals (source, connection, digest, approved_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    source_bytes(key.source),
-                    connection_bytes(key.connection),
-                    digest.as_bytes().as_slice(),
-                    millis(at)
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Whether the user approved exactly these powers for this connection. An approval of any
-    /// other digest, or for the same id in another source, does not count.
-    pub fn is_approved(
-        &self,
-        key: ConnectionKey,
-        digest: &PowersDigest,
-    ) -> Result<bool, StateError> {
-        self.read(|tx| {
-            let found = tx
-                .query_row(
-                    "SELECT 1 FROM approvals WHERE source = ?1 AND connection = ?2 AND digest = ?3",
-                    params![
-                        source_bytes(key.source),
-                        connection_bytes(key.connection),
-                        digest.as_bytes().as_slice()
-                    ],
-                    |_| Ok(()),
-                )
-                .optional()?;
-            Ok(found.is_some())
-        })
-    }
-
-    /// The connection's approval, whatever powers it was for: the editor's card compares its
-    /// digest with the connection's own ([`Approval::digest`]).
-    pub fn approval(&self, key: ConnectionKey) -> Result<Option<Approval>, StateError> {
-        self.read(|tx| {
-            let found = tx
-                .query_row(
-                    "SELECT digest, approved_ms FROM approvals WHERE source = ?1 AND connection = ?2",
-                    params![source_bytes(key.source), connection_bytes(key.connection)],
-                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            Ok(found.and_then(|(digest, approved)| {
-                Some(Approval {
-                    digest: PowersDigest::from_bytes(digest.try_into().ok()?),
-                    approved: time(approved),
-                })
-            }))
-        })
-    }
-
-    /// Withdraws the connection's approval (DESIGN, the approval card's Withdraw). Returns
-    /// whether there was one.
-    pub fn withdraw(&self, key: ConnectionKey) -> Result<bool, StateError> {
-        self.write_on_disk(|tx| {
-            let removed = tx.execute(
-                "DELETE FROM approvals WHERE source = ?1 AND connection = ?2",
-                params![source_bytes(key.source), connection_bytes(key.connection)],
-            )?;
-            Ok(removed > 0)
-        })
-    }
-
     // Credentials allowed for a service, host and port.
 
     /// Records that the user allowed `sent`: a credential or a certificate, for a service, host and
@@ -1047,18 +962,8 @@ impl Store {
         sent: &SentCredential,
         at: SystemTime,
     ) -> Result<(), StateError> {
-        let kept = Kept::of(&sent.credential);
-        let columns = kept.columns.join(", ");
-        let places = vec!["?"; kept.columns.len()].join(", ");
-        let sql = format!(
-            "INSERT OR REPLACE INTO {} ({columns}, service, host, port, allowed_ms)
-             VALUES ({places}, ?, ?, ?, ?)",
-            kept.table
-        );
-        let mut values = kept.values_with(sent);
-        values.push(millis(at).into());
         self.write(|tx| {
-            tx.execute(&sql, params_from_iter(values.iter()))?;
+            insert_credential(tx, sent, at, OnConflict::Replace)?;
             Ok(())
         })
     }
@@ -1106,14 +1011,7 @@ impl Store {
             let mut uses = Vec::new();
             for row in rows {
                 let (service, host, port, allowed) = row?;
-                let sent = (|| {
-                    Some(SentCredential {
-                        credential: credential.clone(),
-                        service: CredentialService::from_name(&service)?,
-                        host: Host::parse(&host).ok()?,
-                        port: Port::new(u16::try_from(port).ok()?).ok()?,
-                    })
-                })();
+                let sent = sent_from(credential.clone(), &service, &host, port);
                 if let Some(sent) = sent {
                     uses.push(CredentialUse {
                         sent,
@@ -1127,14 +1025,7 @@ impl Store {
 
     /// Withdraws what was allowed with [`Store::allow_credential`]. Returns whether it was.
     pub fn withdraw_credential(&self, sent: &SentCredential) -> Result<bool, StateError> {
-        let kept = Kept::of(&sent.credential);
-        let sql = format!(
-            "DELETE FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
-            kept.table,
-            kept.condition()
-        );
-        let values = kept.values_with(sent);
-        self.write_on_disk(|tx| Ok(tx.execute(&sql, params_from_iter(values.iter()))? > 0))
+        self.write_on_disk(|tx| Ok(delete_credential(tx, sent)?))
     }
 
     // Forgetting.
@@ -1145,7 +1036,7 @@ impl Store {
     pub fn forget_connection(&self, key: ConnectionKey) -> Result<(), StateError> {
         self.write_on_disk(|tx| {
             let key = params![source_bytes(key.source), connection_bytes(key.connection)];
-            for table in ["recent", "overrides", "approvals"] {
+            for table in ["recent", "overrides", "remote_overrides", "approvals"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE source = ?1 AND connection = ?2"),
                     key,
@@ -1160,7 +1051,14 @@ impl Store {
     pub fn forget_source(&self, source: SourceId) -> Result<(), StateError> {
         self.write_on_disk(|tx| {
             let source = source_bytes(source);
-            for table in ["recent", "overrides", "approvals", "tree", "current_row"] {
+            for table in [
+                "recent",
+                "overrides",
+                "remote_overrides",
+                "approvals",
+                "tree",
+                "current_row",
+            ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE source = ?1"), [&source])?;
             }
             Ok(())
@@ -1179,7 +1077,7 @@ fn switch_value(tx: &Transaction<'_>, switch: Switch) -> rusqlite::Result<bool> 
     Ok(value.unwrap_or(switch.default_value()))
 }
 
-fn source_bytes(source: SourceId) -> [u8; 16] {
+pub(crate) fn source_bytes(source: SourceId) -> [u8; 16] {
     source.as_uuid().into_bytes()
 }
 
@@ -1207,7 +1105,7 @@ fn renumber_recent(tx: &Transaction<'_>) -> Result<(), StateError> {
     Ok(())
 }
 
-fn connection_bytes(connection: ConnectionId) -> [u8; 16] {
+pub(crate) fn connection_bytes(connection: ConnectionId) -> [u8; 16] {
     connection.as_uuid().into_bytes()
 }
 
@@ -1219,7 +1117,7 @@ fn source_from(bytes: &[u8]) -> Option<SourceId> {
     SourceId::from_uuid(uuid_from(bytes)?).ok()
 }
 
-fn key_from(source: &[u8], connection: &[u8]) -> Option<ConnectionKey> {
+pub(crate) fn key_from(source: &[u8], connection: &[u8]) -> Option<ConnectionKey> {
     Some(ConnectionKey {
         source: source_from(source)?,
         connection: ConnectionId::from_uuid(uuid_from(connection)?).ok()?,
@@ -1227,80 +1125,144 @@ fn key_from(source: &[u8], connection: &[u8]) -> Option<ConnectionKey> {
 }
 
 /// Milliseconds since 1970 (UTC); times before it are kept as 1970.
-fn millis(at: SystemTime) -> i64 {
+pub(crate) fn millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |since| {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
     })
 }
 
-fn time(millis: i64) -> SystemTime {
+pub(crate) fn time(millis: i64) -> SystemTime {
     let millis = u64::try_from(millis).unwrap_or(0);
     UNIX_EPOCH
         .checked_add(Duration::from_millis(millis))
         .unwrap_or(UNIX_EPOCH)
 }
 
-fn cursor_shape_word(shape: CursorShape) -> &'static str {
-    match shape {
-        CursorShape::Block => "block",
-        CursorShape::Bar => "bar",
-        CursorShape::Underline => "underline",
-    }
+/// The columns of `overrides` that [`overrides_from`] reads, in its order.
+const OVERRIDES: &str = "font_size, color_scheme, cursor_shape, cursor_blink, scrollback, bell, \
+     copy_on_select, paste_line_break_question, show_hidden_files, download_to, download_folder, \
+     name_clash";
+
+fn overrides_from(row: &Row<'_>) -> rusqlite::Result<Overrides> {
+    let text = |at: usize| row.get::<_, Option<String>>(at);
+    let download_to = text(9)?;
+    Ok(Overrides {
+        font_size: row
+            .get::<_, Option<u8>>(0)?
+            .and_then(|pixels| FontSize::new(pixels).ok()),
+        color_scheme: text(1)?.and_then(|name| SchemeName::new(name).ok()),
+        cursor_shape: from_word(text(2)?, CursorShape::ALL, CursorShape::word),
+        cursor_blink: row.get(3)?,
+        scrollback: row
+            .get::<_, Option<u32>>(4)?
+            .and_then(|lines| Scrollback::new(lines).ok()),
+        bell: from_word(text(5)?, Bell::ALL, Bell::word),
+        copy_on_select: row.get(6)?,
+        paste_line_break_question: row.get(7)?,
+        show_hidden_files: row.get(8)?,
+        download_folder: download_from(download_to.as_deref(), row.get(10)?),
+        name_clash: from_word(text(11)?, NameClash::ALL, NameClash::word),
+    })
 }
 
-fn cursor_shape_from(word: &str) -> Option<CursorShape> {
-    match word {
-        "block" => Some(CursorShape::Block),
-        "bar" => Some(CursorShape::Bar),
-        "underline" => Some(CursorShape::Underline),
-        _ => None,
-    }
+/// The one of `all` that is called `found`. The words of the settings file are the database's too: the
+/// schema's `CHECK`s hold them to what they were.
+pub(crate) fn from_word<T: Copy>(
+    found: Option<String>,
+    all: &[T],
+    word: fn(T) -> &'static str,
+) -> Option<T> {
+    let found = found?;
+    all.iter().copied().find(|one| word(*one) == found)
 }
 
-fn bell_word(bell: Bell) -> &'static str {
-    match bell {
-        Bell::Off => "off",
-        Bell::MarkTab => "mark-tab",
-        Bell::Sound => "sound",
-    }
+/// A folder's path as it is kept.
+pub(crate) fn kept_path(path: &FullPath) -> Result<Vec<u8>, InvalidValue> {
+    path_bytes::encode(path.as_path()).ok_or(InvalidValue::Folder)
 }
 
-fn bell_from(word: &str) -> Option<Bell> {
-    match word {
-        "off" => Some(Bell::Off),
-        "mark-tab" => Some(Bell::MarkTab),
-        "sound" => Some(Bell::Sound),
-        _ => None,
-    }
-}
-
-fn name_clash_word(clash: NameClash) -> &'static str {
-    match clash {
-        NameClash::Ask => "ask",
-        NameClash::KeepBoth => "keep-both",
-        NameClash::Skip => "skip",
-    }
-}
-
-fn name_clash_from(word: &str) -> Option<NameClash> {
-    match word {
-        "ask" => Some(NameClash::Ask),
-        "keep-both" => Some(NameClash::KeepBoth),
-        "skip" => Some(NameClash::Skip),
-        _ => None,
-    }
+/// A folder's path as it was kept.
+pub(crate) fn path_from(bytes: Vec<u8>) -> Option<FullPath> {
+    FullPath::new(path_bytes::decode(bytes)?).ok()
 }
 
 fn download_from(to: Option<&str>, folder: Option<Vec<u8>>) -> Option<DownloadFolder> {
     match to? {
         "downloads" => Some(DownloadFolder::Downloads),
         "ask" => Some(DownloadFolder::AskEveryTime),
-        "folder" => {
-            let path = path_bytes::decode(folder?)?;
-            DownloadPath::new(path).ok().map(DownloadFolder::Folder)
-        }
+        "folder" => path_from(folder?).map(DownloadFolder::Folder),
         _ => None,
     }
+}
+
+/// What was kept of something sent; `None` for what no Asya Connect wrote.
+pub(crate) fn sent_from(
+    credential: UsedCredential,
+    service: &str,
+    host: &str,
+    port: i64,
+) -> Option<SentCredential> {
+    Some(SentCredential {
+        credential,
+        service: CredentialService::from_name(service)?,
+        host: Host::parse(host).ok()?,
+        port: port_from(port)?,
+    })
+}
+
+pub(crate) fn port_from(port: i64) -> Option<Port> {
+    Port::new(u16::try_from(port).ok()?).ok()
+}
+
+/// What an insert does with what is there already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnConflict {
+    /// Takes its place.
+    Replace,
+    /// Leaves it.
+    Keep,
+}
+
+impl OnConflict {
+    pub(crate) const fn sql(self) -> &'static str {
+        match self {
+            Self::Replace => "INSERT OR REPLACE",
+            Self::Keep => "INSERT OR IGNORE",
+        }
+    }
+}
+
+pub(crate) fn insert_credential(
+    tx: &Transaction<'_>,
+    sent: &SentCredential,
+    at: SystemTime,
+    conflict: OnConflict,
+) -> rusqlite::Result<bool> {
+    let kept = Kept::of(&sent.credential);
+    let places = vec!["?"; kept.columns.len()].join(", ");
+    let sql = format!(
+        "{} INTO {} ({}, service, host, port, allowed_ms) VALUES ({places}, ?, ?, ?, ?)",
+        conflict.sql(),
+        kept.table,
+        kept.columns.join(", "),
+    );
+    let mut values = kept.values_with(sent);
+    values.push(millis(at).into());
+    Ok(tx.execute(&sql, params_from_iter(values.iter()))? > 0)
+}
+
+pub(crate) fn delete_credential(
+    tx: &Transaction<'_>,
+    sent: &SentCredential,
+) -> rusqlite::Result<bool> {
+    let kept = Kept::of(&sent.credential);
+    let sql = format!(
+        "DELETE FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
+        kept.table,
+        kept.condition()
+    );
+    let values = kept.values_with(sent);
+    Ok(tx.execute(&sql, params_from_iter(values.iter()))? > 0)
 }
 
 /// Where something the user is signed in with is kept, and what names it there. Table and columns

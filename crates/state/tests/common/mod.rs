@@ -14,8 +14,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+use asya_connect_model::{
+    Connection, ConnectionIndex, Host, Name, Powers, Protocol, ProxyCommand, Settings, SourceId,
+};
+
 /// Where a full path begins on this system.
 pub(crate) const ROOT: &str = if cfg!(windows) { "C:\\" } else { "/" };
+
+/// Powers that are others for each `n`: a proxy command.
+pub(crate) fn powers(n: usize) -> Powers {
+    let mut connection = Connection::new(
+        Name::new("web-01").unwrap(),
+        Host::parse("web-01.example.org").unwrap(),
+        Protocol::Ssh,
+    );
+    if let Settings::Ssh(ssh) = &mut connection.settings {
+        ssh.proxy_command = Some(ProxyCommand::new(format!("relay-{n} %h %p")).unwrap());
+    }
+    let source = SourceId::parse("0193b2c4-0000-7000-8000-000000000001").unwrap();
+    connection
+        .effective(&[])
+        .powers(source, &ConnectionIndex::default())
+}
 
 /// A private folder for one test, under `TMPDIR`.
 pub(crate) fn folder() -> tempfile::TempDir {

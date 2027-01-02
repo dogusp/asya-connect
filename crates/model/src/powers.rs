@@ -128,7 +128,7 @@ use crate::text::{
 use crate::unread::NotCurrent;
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
-const DOMAIN: &[u8] = b"asya-connect-powers-v3";
+pub(crate) const DOMAIN: &[u8] = b"asya-connect-powers-v3";
 
 /// The power-bearing settings of one connection (the module's table).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +191,7 @@ pub struct HopPower {
 
 impl HopPower {
     /// The canonical encoding of the module's documentation.
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(self.connection.source.as_uuid().as_bytes());
         out.extend_from_slice(self.connection.id.as_uuid().as_bytes());
@@ -226,7 +226,7 @@ impl Recipient {
     }
 
     /// The canonical encoding of the module's documentation.
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.push(0x10);
         out.push(match self.protocol {
             Protocol::Ssh => b's',
@@ -295,7 +295,7 @@ impl TunnelPower {
     }
 
     /// The canonical encoding of the module's documentation.
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(match self.forward {
             Forward::Local { .. } => b'L',
@@ -347,6 +347,12 @@ impl Powers {
     /// The digest of these powers (the module's documentation): equal for powers that mean the
     /// same, different for any change.
     pub fn digest(&self) -> PowersDigest {
+        PowersDigest::of(&self.to_bytes())
+    }
+
+    /// The encoding the digest is taken over (the module's documentation), for local state to keep
+    /// beside an approval: [`crate::WasApproved::from_bytes`] reads it again.
+    pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = DOMAIN.to_vec();
         if !self.is_empty() {
             self.recipient.encode(&mut out);
@@ -406,12 +412,12 @@ impl Powers {
             out.push(0x16);
             push_text(&mut out, ca_file.as_str());
         }
-        PowersDigest(Blake2b256::digest(&out).into())
+        out
     }
 }
 
 /// The host-key settings that are set, as the module's documentation says.
-fn push_host_keys(out: &mut Vec<u8>, host_keys: &HostKeySettings) {
+pub(crate) fn push_host_keys(out: &mut Vec<u8>, host_keys: &HostKeySettings) {
     if let Some(alias) = &host_keys.alias {
         out.push(0x0B);
         push_text(out, &alias.as_str().to_ascii_lowercase());
@@ -433,7 +439,7 @@ fn push_host_keys(out: &mut Vec<u8>, host_keys: &HostKeySettings) {
 }
 
 /// Text: its length, then its bytes.
-fn push_text(out: &mut Vec<u8>, text: &str) {
+pub(crate) fn push_text(out: &mut Vec<u8>, text: &str) {
     push_len(out, text.len());
     out.extend_from_slice(text.as_bytes());
 }
@@ -467,6 +473,11 @@ pub fn canonical_host(host: &Host) -> String {
 pub struct PowersDigest([u8; 32]);
 
 impl PowersDigest {
+    /// The digest of an encoding.
+    pub(crate) fn of(encoded: &[u8]) -> Self {
+        Self(Blake2b256::digest(encoded).into())
+    }
+
     /// The digest's bytes, to keep in local state.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0

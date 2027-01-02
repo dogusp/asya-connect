@@ -75,8 +75,9 @@ use asya_connect_fs::{
     VolumeKind,
 };
 use asya_connect_model::{
-    Connection, ConnectionId, Effective, Folder, FolderAbove, FolderId, Name, NameSet, NotLoaded,
-    SourceConnections, TypedChange, Unread, UnreadPart, name_key, same_name, to_nfc,
+    ByFolder, Connection, ConnectionId, ConnectionIndex, Effective, Folder, FolderAbove, FolderId,
+    Name, NameSet, NotLoaded, Powers, PowersDigest, SourceConnections, SourceId, TypedChange,
+    TypedFolder, Unread, UnreadPart, name_key, same_name, to_nfc,
 };
 use blake2::{Blake2b256, Digest};
 
@@ -282,6 +283,17 @@ pub struct Placed {
     pub path: ItemPath,
     /// As [`Saved::synced`].
     pub synced: Synced,
+}
+
+/// What typing a folder's defaults does to the connections below it ([`Source::by_typed_folder`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use]
+pub struct AllowedByFolder {
+    /// The connections that stay approved, each with the powers to keep for it in local state.
+    pub approved: Vec<(ConnectionId, Powers)>,
+    /// The connections that will ask when they are opened: "4 connections will ask before they use
+    /// your computer".
+    pub asks: Vec<ConnectionId>,
 }
 
 /// What [`Source::restore_kept`] did.
@@ -714,12 +726,12 @@ impl Source {
         path: &ItemPath,
         edited: &'a Folder,
     ) -> SourceConnections<'a> {
-        self.connections_as_if(Some((path, edited)))
+        self.connections_as_if(Some((path, Some(edited))))
     }
 
     fn connections_as_if<'a>(
         &'a self,
-        edited: Option<(&ItemPath, &'a Folder)>,
+        edited: Option<(&ItemPath, Option<&'a Folder>)>,
     ) -> SourceConnections<'a> {
         // The folders above are the same for every connection of a folder.
         let mut above: HashMap<&str, (Vec<FolderAbove<'a>>, Option<Unread>)> = HashMap::new();
@@ -766,16 +778,20 @@ impl Source {
         Some(item.connection.effective(&above))
     }
 
+    /// The folders above, with what `edited` says in place of the file of the folder at its path;
+    /// `None` there is a folder without a file.
     fn above<'a>(
         &'a self,
         folder: ItemPath,
-        edited: Option<(&ItemPath, &'a Folder)>,
+        edited: Option<(&ItemPath, Option<&'a Folder>)>,
     ) -> Vec<FolderAbove<'a>> {
         let mut above = Vec::new();
         let mut at = folder;
         while !at.is_root() {
             match (edited, self.item(&at)) {
-                (Some((path, folder)), _) if *path == at => above.push(FolderAbove::Read(folder)),
+                (Some((path, folder)), _) if *path == at => {
+                    above.extend(folder.map(FolderAbove::Read));
+                }
                 (_, Some(Item::Folder(item))) => match &item.folder {
                     Some(folder) => above.push(FolderAbove::Read(folder)),
                     None if item.unreadable => above.push(FolderAbove::NotRead),
@@ -2112,6 +2128,64 @@ impl Source {
         folder: &Folder,
     ) -> Result<Placed, WriteError> {
         self.write_folder(path, base, folder, false)
+            .map(|(placed, _)| placed)
+    }
+
+    /// [`Source::save_folder`] for what the user typed in the folder's page. What it also returns,
+    /// given to [`Source::by_typed_folder`], says what saving it allowed. A new folder needs no such
+    /// call, as nothing is in it; its connections are typed, moved or copied there.
+    pub fn save_typed_folder(
+        &mut self,
+        path: &ItemPath,
+        base: Option<&Revision>,
+        folder: &Folder,
+    ) -> Result<(Placed, TypedFolder), WriteError> {
+        let (placed, before) = self.write_folder(path, base, folder, false)?;
+        Ok((placed, TypedFolder::edited(before, folder.clone())))
+    }
+
+    /// What typing `change` for the folder at `path` does to the connections below it
+    /// ([`TypedFolder::on`]): `path` is where the folder was placed, `id` this source's local id,
+    /// `index` holds the connections of every open source, read after the save, and `stored` gives the
+    /// digest of the approval a connection has on this computer.
+    ///
+    /// It can also be asked before saving, with what the folder says now and what is typed so far and
+    /// [`Source::connections_with`] in the index: how many will ask, for the page's last line. Nothing
+    /// of that answer is kept as an approval.
+    ///
+    /// The connections are as they were last read. One that somebody changed meanwhile has other
+    /// powers than the ones approved here, and asks.
+    ///
+    /// # Errors
+    /// What `stored` could not find out.
+    pub fn by_typed_folder<'a, E>(
+        &'a self,
+        path: &ItemPath,
+        change: &'a TypedFolder,
+        id: SourceId,
+        index: &ConnectionIndex<'_>,
+        stored: impl Fn(ConnectionId) -> Result<Option<PowersDigest>, E>,
+    ) -> Result<AllowedByFolder, E> {
+        let mut allowed = AllowedByFolder::default();
+        for item in self.items() {
+            let Item::Connection(item) = item else {
+                continue;
+            };
+            if !item.path.starts_with(path) {
+                continue;
+            }
+            let with = |folder| self.above(item.path.parent(), Some((path, folder)));
+            let connection = &item.connection;
+            let before = connection.effective(&with(change.before()));
+            let after = connection.effective(&with(Some(change.after())));
+            let stored = stored(connection.id)?;
+            match change.on(&before, &after, id, index, stored.as_ref()) {
+                ByFolder::Same => {}
+                ByFolder::Approved(powers) => allowed.approved.push((connection.id, *powers)),
+                ByFolder::Asks => allowed.asks.push(connection.id),
+            }
+        }
+        Ok(allowed)
     }
 
     /// [`Source::save_folder`] also over a `folder.toml` that could not be used: for when the user
@@ -2137,15 +2211,17 @@ impl Source {
             return Err(WriteError::DuplicateId);
         }
         self.write_folder(path, base, folder, true)
+            .map(|(placed, _)| placed)
     }
 
+    /// Saves a folder's file, and returns what it said before, if there was one that could be read.
     fn write_folder(
         &mut self,
         path: &ItemPath,
         base: Option<&Revision>,
         folder: &Folder,
         replace_unreadable: bool,
-    ) -> Result<Placed, WriteError> {
+    ) -> Result<(Placed, Option<Folder>), WriteError> {
         let Some(Item::Folder(item)) = self.item(path) else {
             return Err(WriteError::NotFound);
         };
@@ -2164,11 +2240,13 @@ impl Source {
             // Its file has another spelling of the name, which Windows and macOS read.
             return Err(WriteError::Unreadable(FileError::FolderFileName));
         }
+        let mut before = None;
         if let Some(bytes) = &current {
             let max = self.limits.max_file_bytes;
             check_rewritable(bytes, max).map_err(WriteError::Unreadable)?;
             if !replace_unreadable {
-                parse_folder(bytes, max, path.file_name()).map_err(WriteError::Unreadable)?;
+                let parsed = parse_folder(bytes, max, path.file_name());
+                before = Some(parsed.map_err(WriteError::Unreadable)?.value);
                 // It can be read, and is left out for its id, which another folder holds.
                 if unreadable {
                     return Err(WriteError::DuplicateId);
@@ -2213,7 +2291,7 @@ impl Source {
         }
         placed.synced = weaker(written.folder, placed.synced);
         self.refresh();
-        Ok(placed)
+        Ok((placed, before))
     }
 
     /// Reads a folder's `folder.toml`: `None` when it has none.

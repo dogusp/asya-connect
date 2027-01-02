@@ -21,11 +21,22 @@
 //! `crates/sources`), has one set of folders for before and after, and a new connection is another
 //! thing than one whose earlier file is not known. An import, a copy, a move and a restored item
 //! are saved by other calls, which give none.
+//!
+//! **A folder's defaults** ([`TypedFolder`]) reach connections the user did not look at, which somebody
+//! else may have written. So typing them approves less: a connection whose powers were approved, and
+//! are different only by what was typed, stays approved. One that gets its first power by it asks when
+//! it is opened (DESIGN, "4 connections will ask before they use your computer"): its host was never
+//! approved for anything. A credential typed for a folder goes to every host below it, and so is
+//! allowed for none of them: each is asked about at its first connect.
+//!
+//! **Saved first, allowed after.** The save is on the disk when its `TypedChange` exists, and what it
+//! allowed is written into local state by a second step. A crash between the two leaves a connection
+//! that asks. The other way round would leave something allowed that no file says.
 
 use crate::connection::{Connection, RdpGateway, Settings};
 use crate::effective::{Effective, FolderAbove, Found, Origin, SignIn};
 use crate::folder::Folder;
-use crate::id::SourceId;
+use crate::id::{FolderId, SourceId};
 use crate::jump::ConnectionIndex;
 use crate::powers::{
     CredentialSend, CredentialService, Powers, PowersDigest, SentCredential, VaultSigner,
@@ -56,10 +67,9 @@ enum Before {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[must_use]
 pub struct AllowedBySaving {
-    /// The connection's powers are approved: keep this digest in place of the one it had. It may be
-    /// the one of no powers, after the user removed the last. `None`: the approval it has, if any,
-    /// stays as it is.
-    pub powers: Option<PowersDigest>,
+    /// The connection's powers are approved: keep these in place of the ones it had. They may be
+    /// none, after the user removed the last. `None`: the approval it has, if any, stays as it is.
+    pub powers: Option<Powers>,
     /// The credentials and the Vault roles the user chose for these services, hosts and ports.
     pub credentials: Vec<SentCredential>,
 }
@@ -143,10 +153,89 @@ impl TypedChange {
             }
         }
         Ok(AllowedBySaving {
-            powers: (typed && !powers.approved_by(stored)).then(|| powers.digest()),
+            powers: (typed && !powers.approved_by(stored)).then_some(powers),
             credentials,
         })
     }
+}
+
+/// A folder whose `folder.toml` was saved in Asya Connect's own editor, with what the file said before
+/// (the module's documentation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct TypedFolder {
+    before: Option<Folder>,
+    after: Folder,
+}
+
+/// What a typed folder does to one connection below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ByFolder {
+    /// Whether it asks when it is opened is as it was.
+    Same,
+    /// Its powers were approved and what changed was typed: keep these in place of the ones it had.
+    Approved(Box<Powers>),
+    /// It was good to open, or asked for other powers, and now asks for these.
+    Asks,
+}
+
+impl TypedFolder {
+    /// `before` is what the folder's file said that was written over; `None` when it had none.
+    pub fn edited(before: Option<Folder>, after: Folder) -> Self {
+        Self { before, after }
+    }
+
+    /// What the file said; `None` when there was none.
+    pub fn before(&self) -> Option<&Folder> {
+        self.before.as_ref()
+    }
+
+    /// What was typed.
+    pub fn after(&self) -> &Folder {
+        &self.after
+    }
+
+    /// What it does to a connection of `source` below the folder. `before` and `after` are the
+    /// connection with [`TypedFolder::before`] and [`TypedFolder::after`] in the folder's place, and
+    /// everything else the same; `index` and `stored` are as in [`TypedChange::allowed`].
+    pub fn on(
+        &self,
+        before: &Effective<'_>,
+        after: &Effective<'_>,
+        source: SourceId,
+        index: &ConnectionIndex<'_>,
+        stored: Option<&PowersDigest>,
+    ) -> ByFolder {
+        let (had, has) = (before.powers(source, index), after.powers(source, index));
+        if had.digest() == has.digest() || has.approved_by(stored) {
+            return ByFolder::Same;
+        }
+        // Without powers there was nothing to approve: neither its host nor its user name was.
+        let was_approved = !had.is_empty() && had.approved_by(stored);
+        if was_approved && gets_only_typed(self.after.id, before, after) {
+            ByFolder::Approved(Box::new(has))
+        } else {
+            ByFolder::Asks
+        }
+    }
+}
+
+/// Whether every power and user name a folder gives `after` is given by `typed`, or was given
+/// before: a value taken out of the typed folder may let another one's through.
+fn gets_only_typed(typed: FolderId, before: &Effective<'_>, after: &Effective<'_>) -> bool {
+    let elsewhere = |from: Origin<'_>| match from {
+        Origin::Folder(folder) => folder.id != typed,
+        Origin::NotRead => true,
+        Origin::Connection | Origin::Nobody => false,
+    };
+    let (user, sign_in, jump) = (after.user(), after.sign_in(), after.jump());
+    jump.from != Origin::NotRead
+        && (!elsewhere(user.from) || user.value == before.user().value)
+        && (!elsewhere(sign_in.from)
+            || !is_key_file(&sign_in)
+            || sign_in.value == before.sign_in().value)
+        && (!elsewhere(jump.from) || jump.value == before.jump().value)
 }
 
 /// Whether `found` is given by a folder, or might be by one that could not be read.
@@ -310,6 +399,7 @@ mod tests {
             )
             .unwrap()
             .powers
+            .map(|powers| powers.digest())
     }
 
     fn edited(before: &Connection, after: &Connection, folders: &[Option<Folder>]) -> TypedChange {
@@ -596,6 +686,125 @@ mod tests {
             chosen(&edited(&before, &after, &[]), &[]),
             [to_gateway, rdp]
         );
+    }
+
+    /// What the typed folder `after`, in place of `before`, does to `c`, with `above` over it.
+    fn by_folder(
+        c: &Connection,
+        (before, after): (&Option<Folder>, &Folder),
+        above: &[Option<Folder>],
+        approved: bool,
+    ) -> ByFolder {
+        let change = TypedFolder::edited(before.clone(), after.clone());
+        fn read(folders: &[Option<Folder>]) -> Vec<FolderAbove<'_>> {
+            folders
+                .iter()
+                .map(|f| f.as_ref().map_or(FolderAbove::NotRead, FolderAbove::Read))
+                .collect()
+        }
+        let chain = |folder: Option<&Folder>| -> Vec<Option<Folder>> {
+            let own = folder.cloned().map(Some).into_iter();
+            own.chain(above.iter().cloned()).collect()
+        };
+        let (then, now) = (chain(change.before()), chain(Some(change.after())));
+        let stored = approved.then(|| digest(c, &then));
+        change.on(
+            &c.effective(&read(&then)),
+            &c.effective(&read(&now)),
+            source(),
+            &ConnectionIndex::default(),
+            stored.as_ref(),
+        )
+    }
+
+    #[test]
+    fn a_typed_folder_keeps_what_was_approved_and_approves_nothing_else() {
+        let plain = connection(Protocol::Ssh);
+        let agent = with_agent(&plain);
+        let empty = folder(FolderDefaults::default()).unwrap();
+        let jumps = Folder {
+            defaults: FolderDefaults {
+                jump: OrFolder::some(ConnectionId::generate()),
+                user: user("deploy"),
+                sign_in: key_file("~/.ssh/team"),
+            },
+            ..empty.clone()
+        };
+        let before = Some(empty.clone());
+        // Approved before: what was typed is approved with it, and taking it out again too.
+        for (from, to) in [
+            (&before, &jumps),
+            (&None, &jumps),
+            (&Some(jumps.clone()), &empty),
+        ] {
+            let ByFolder::Approved(powers) = by_folder(&agent, (from, to), &[], true) else {
+                panic!("not approved");
+            };
+            assert_eq!(powers.digest(), digest(&agent, &[Some(to.clone())]));
+            // What was not approved is not by this.
+            assert_eq!(by_folder(&agent, (from, to), &[], false), ByFolder::Asks);
+        }
+        // The first power of a connection nobody looked at.
+        assert_eq!(
+            by_folder(&plain, (&before, &jumps), &[], false),
+            ByFolder::Asks
+        );
+        assert_eq!(
+            by_folder(&plain, (&before, &jumps), &[], true),
+            ByFolder::Asks
+        );
+        // Its name alone changed.
+        let mut renamed = jumps.clone();
+        renamed.name = Name::new("Live").unwrap();
+        let from = Some(jumps.clone());
+        for approved in [false, true] {
+            assert_eq!(
+                by_folder(&agent, (&from, &renamed), &[], approved),
+                ByFolder::Same
+            );
+        }
+        // A user name for a connection without powers changes nothing that is asked about.
+        let named = Folder {
+            defaults: FolderDefaults {
+                user: user("deploy"),
+                ..FolderDefaults::default()
+            },
+            ..empty.clone()
+        };
+        assert_eq!(
+            by_folder(&plain, (&before, &named), &[], false),
+            ByFolder::Same
+        );
+    }
+
+    #[test]
+    fn what_another_folder_gives_through_a_typed_one_is_not_approved() {
+        let agent = with_agent(&connection(Protocol::Ssh));
+        let empty = folder(FolderDefaults::default()).unwrap();
+        let with_jump = |folder: &Folder| Folder {
+            defaults: FolderDefaults {
+                jump: OrFolder::some(ConnectionId::generate()),
+                ..FolderDefaults::default()
+            },
+            ..folder.clone()
+        };
+        let own = Some(with_jump(&empty));
+        let over = with_jump(&Folder::new(Name::new("Team").unwrap()));
+        // Taking the folder's own jump host out lets the one above it through.
+        for above in [Some(over.clone()), None] {
+            let result = by_folder(&agent, (&own, &empty), &[above], true);
+            assert_eq!(result, ByFolder::Asks);
+        }
+        // What came from there before is as it was, and the typed user name beside it is approved.
+        let named = Folder {
+            defaults: FolderDefaults {
+                user: user("deploy"),
+                ..FolderDefaults::default()
+            },
+            ..empty.clone()
+        };
+        let result = by_folder(&agent, (&Some(empty), &named), &[Some(over)], true);
+        assert!(matches!(result, ByFolder::Approved(_)));
     }
 
     #[test]

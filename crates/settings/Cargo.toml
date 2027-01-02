@@ -1,0 +1,27 @@
+[package]
+name = "asya-connect-settings"
+description = "Asya Connect's settings: what the user prefers, in a file a person can edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The user's own folder, read without following a link, written whole, locked between two writers.
+asya-connect-fs = { path = "../fs" }
+# Names of credentials, places in HashiCorp Vault, the ids of sources.
+asya-connect-model = { path = "../model" }
+thiserror.workspace = true
+# Keeps comments, order and unknown keys when one value is written.
+toml_edit = { workspace = true, features = ["parse", "display"] }
+tracing.workspace = true
+
+[dev-dependencies]
+asya-connect-model = { path = "../model", features = ["proptest"] }
+proptest = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

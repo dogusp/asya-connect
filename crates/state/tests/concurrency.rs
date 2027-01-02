@@ -19,12 +19,10 @@ use asya_connect_sources::ItemPath;
 use asya_connect_state::{
     BUSY_TIMEOUT, ConnectionKey, SCHEMA_VERSION, StateError, Store, Switch, TreeState,
 };
-use common::folder;
+use common::{folder, powers};
 
 fn digest(n: usize) -> PowersDigest {
-    let mut bytes = [0; 32];
-    bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
-    PowersDigest::from_bytes(bytes)
+    powers(n).digest()
 }
 
 const WRITES: usize = 200;
@@ -38,7 +36,7 @@ fn write_as(n: usize, path: &Path, shared: &Path, source: SourceId) {
     let mut written = String::new();
     for i in 0..WRITES {
         let key = ConnectionKey::new(source, ConnectionId::generate());
-        store.approve(key, &digest(i), UNIX_EPOCH).unwrap();
+        store.approve(key, &powers(i), UNIX_EPOCH).unwrap();
         store.record_opened(key, UNIX_EPOCH).unwrap();
         store
             .set_switch(Switch::PasteLineBreakQuestion, i % 2 == n)
@@ -121,7 +119,7 @@ fn processes_opening_a_new_database_at_once_make_it_once() {
         let opened = Store::open(Path::new(&path)).unwrap();
         assert!(opened.recovery.is_none());
         let key = ConnectionKey::new(SourceId::generate(), ConnectionId::generate());
-        opened.store.approve(key, &digest(1), UNIX_EPOCH).unwrap();
+        opened.store.approve(key, &powers(1), UNIX_EPOCH).unwrap();
         assert!(opened.store.is_approved(key, &digest(1)).unwrap());
         return;
     }
@@ -182,7 +180,7 @@ fn threads_share_one_handle_and_a_second_open_is_refused() {
                 for i in 0..50 {
                     let key = ConnectionKey::new(source, ConnectionId::generate());
                     store
-                        .approve(key, &digest(n * 100 + i), UNIX_EPOCH)
+                        .approve(key, &powers(n * 100 + i), UNIX_EPOCH)
                         .unwrap();
                     store.record_opened(key, UNIX_EPOCH).unwrap();
                 }
@@ -214,7 +212,7 @@ fn a_writer_held_up_too_long_gives_up_while_readers_go_on() {
     // The write-ahead log lets readers read while a writer holds the lock.
     assert_eq!(store.recent().unwrap().len(), 1);
     let started = Instant::now();
-    let error = store.approve(key, &digest(1), UNIX_EPOCH).unwrap_err();
+    let error = store.approve(key, &powers(1), UNIX_EPOCH).unwrap_err();
     let waited = started.elapsed();
     assert!(matches!(error, StateError::Busy(_)), "{error:?}");
     assert!(
@@ -223,6 +221,6 @@ fn a_writer_held_up_too_long_gives_up_while_readers_go_on() {
     );
     assert!(waited < BUSY_TIMEOUT * 3, "{waited:?}");
     holder.execute_batch("ROLLBACK;").unwrap();
-    store.approve(key, &digest(1), UNIX_EPOCH).unwrap();
+    store.approve(key, &powers(1), UNIX_EPOCH).unwrap();
     assert!(store.is_approved(key, &digest(1)).unwrap());
 }

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_model::{
-    ConnectionId, CredentialName, CredentialService, Host, Port, PowersDigest, SentCredential,
-    SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultNamespace,
-    VaultRole, VaultSigner,
+    AllowedBySaving, Connection, ConnectionId, ConnectionIndex, CredentialName, CredentialService,
+    Host, LimitsDigest, Name, Port, PowerKind, Powers, PowersDigest, Protocol, ProxyCommand,
+    SentCredential, Settings, SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount,
+    VaultNamespace, VaultRole, VaultSigner, WasApproved,
 };
 use asya_connect_sources::ItemPath;
 
@@ -28,13 +29,42 @@ fn path(text: &str) -> ItemPath {
     ItemPath::parse(text).unwrap()
 }
 
-fn digest(byte: u8) -> PowersDigest {
-    PowersDigest::from_bytes([byte; 32])
+/// Powers that are others for each `n`: a proxy command.
+fn powers(n: u8) -> Powers {
+    with_command(&format!("relay-{n} %h %p"))
+}
+
+fn with_command(command: &str) -> Powers {
+    let mut connection = Connection::new(
+        Name::new("web-01").unwrap(),
+        Host::parse("web-01.example.org").unwrap(),
+        Protocol::Ssh,
+    );
+    if let Settings::Ssh(ssh) = &mut connection.settings {
+        ssh.proxy_command = Some(ProxyCommand::new(command).unwrap());
+    }
+    connection
+        .effective(&[])
+        .powers(SourceId::generate(), &ConnectionIndex::default())
+}
+
+fn digest(n: u8) -> PowersDigest {
+    powers(n).digest()
 }
 
 /// Every table and column of the schema, with its declared type. A new column is added here in
 /// the same change as its migration, after checking it cannot hold a secret.
 const SCHEMA: &[(&str, &[(&str, &str)])] = &[
+    (
+        "agent_successes",
+        &[
+            ("host", "TEXT"),
+            ("port", "INTEGER"),
+            ("fingerprint", "BLOB"),
+            ("used_ms", "INTEGER"),
+        ],
+    ),
+    ("allowances", &[("name", "TEXT"), ("allowed_ms", "INTEGER")]),
     (
         "approvals",
         &[
@@ -44,6 +74,15 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
             ("approved_ms", "INTEGER"),
         ],
     ),
+    (
+        "approved_powers",
+        &[
+            ("source", "BLOB"),
+            ("connection", "BLOB"),
+            ("powers", "BLOB"),
+        ],
+    ),
+    ("asked_once", &[("name", "TEXT"), ("asked_ms", "INTEGER")]),
     (
         "certificate_targets",
         &[
@@ -71,6 +110,7 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
         "current_row",
         &[("id", "INTEGER"), ("source", "BLOB"), ("path", "TEXT")],
     ),
+    ("limits_seen", &[("digest", "BLOB"), ("seen_ms", "INTEGER")]),
     (
         "overrides",
         &[
@@ -99,9 +139,36 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
             ("seq", "INTEGER"),
         ],
     ),
+    (
+        "remote_overrides",
+        &[
+            ("source", "BLOB"),
+            ("connection", "BLOB"),
+            ("picture", "TEXT"),
+            ("frame_limit", "INTEGER"),
+            ("wallpaper", "INTEGER"),
+            ("window_contents", "INTEGER"),
+            ("animations", "INTEGER"),
+            ("shadows", "INTEGER"),
+            ("monitors", "TEXT"),
+            ("monitor_names", "TEXT"),
+            ("shared_folder", "BLOB"),
+            ("shared_read_only", "INTEGER"),
+            ("colors", "TEXT"),
+            ("draw_pointer", "INTEGER"),
+        ],
+    ),
     ("switches", &[("name", "TEXT"), ("value", "INTEGER")]),
     ("tree", &[("source", "BLOB")]),
     ("tree_expanded", &[("source", "BLOB"), ("path", "TEXT")]),
+    (
+        "unencrypted_servers",
+        &[
+            ("host", "TEXT"),
+            ("port", "INTEGER"),
+            ("allowed_ms", "INTEGER"),
+        ],
+    ),
     (
         "window",
         &[
@@ -205,6 +272,13 @@ fn bounds_are_checked_by_the_schema_too() {
         "INSERT INTO window (id, width, height, maximized, pane_width) VALUES (2, 1, 1, 0, 0)",
         "INSERT INTO switches (name, value) VALUES ('x', 2)",
         "INSERT INTO current_row (id, source, path) VALUES (1, ?1, zeroblob(10))",
+        "INSERT INTO remote_overrides (source, connection, frame_limit) VALUES (?1, ?1, 60)",
+        "INSERT INTO remote_overrides (source, connection, monitors) VALUES (?1, ?1, 'chosen')",
+        "INSERT INTO remote_overrides (source, connection, shared_folder) VALUES (?1, ?1, ?1)",
+        "INSERT INTO approved_powers (source, connection, powers) VALUES (?1, ?1, ?1)",
+        "INSERT INTO unencrypted_servers (host, port, allowed_ms) VALUES ('a', 0, 0)",
+        "INSERT INTO limits_seen (digest, seen_ms) VALUES (?1, 0)",
+        "INSERT INTO agent_successes (host, port, fingerprint, used_ms) VALUES ('a', 22, ?1, 0)",
     ] {
         let params: &[&dyn rusqlite::ToSql] = if sql.contains("?1") { &[&source] } else { &[] };
         assert!(conn.execute(sql, params).is_err(), "accepted: {sql}");
@@ -338,7 +412,7 @@ fn full_overrides() -> Overrides {
         paste_line_break_question: Some(false),
         show_hidden_files: Some(true),
         download_folder: Some(DownloadFolder::Folder(
-            DownloadPath::new(if cfg!(windows) {
+            FullPath::new(if cfg!(windows) {
                 "C:\\Users\\u\\Transfers"
             } else {
                 "/home/u/Transfers"
@@ -415,18 +489,19 @@ fn an_approval_answers_only_for_its_digest_and_can_be_withdrawn() {
     let key = key();
     assert!(!store.is_approved(key, &digest(1)).unwrap());
     assert_eq!(store.approval(key).unwrap(), None);
-    store.approve(key, &digest(1), at(7)).unwrap();
+    store.approve(key, &powers(1), at(7)).unwrap();
     assert!(store.is_approved(key, &digest(1)).unwrap());
     assert!(!store.is_approved(key, &digest(2)).unwrap());
     assert_eq!(
         store.approval(key).unwrap(),
         Some(Approval {
             digest: digest(1),
+            what: Some(WasApproved::Powers(Box::new(powers(1)))),
             approved: at(7)
         })
     );
     // Approving other powers replaces the approval: the old digest no longer answers.
-    store.approve(key, &digest(2), at(8)).unwrap();
+    store.approve(key, &powers(2), at(8)).unwrap();
     assert!(!store.is_approved(key, &digest(1)).unwrap());
     assert!(store.is_approved(key, &digest(2)).unwrap());
     assert!(store.withdraw(key).unwrap());
@@ -600,10 +675,13 @@ fn forgetting_a_connection_keeps_its_neighbours() {
     for key in [gone, kept, elsewhere] {
         store.record_opened(key, at(1)).unwrap();
         store.save_overrides(key, &full_overrides()).unwrap();
-        store.approve(key, &digest(3), at(1)).unwrap();
+        store.save_remote_overrides(key, &full_remote()).unwrap();
+        store.approve(key, &powers(3), at(1)).unwrap();
     }
     store.forget_connection(gone).unwrap();
     assert_eq!(store.overrides(gone).unwrap(), Overrides::default());
+    assert!(store.remote_overrides(gone).unwrap().is_empty());
+    assert_eq!(count(&store, "approved_powers"), 2);
     assert!(!store.is_approved(gone, &digest(3)).unwrap());
     for key in [kept, elsewhere] {
         assert_eq!(store.overrides(key).unwrap(), full_overrides());
@@ -622,7 +700,8 @@ fn forgetting_a_source_removes_all_it_had_and_nothing_else() {
     for key in [gone, kept] {
         store.record_opened(key, at(1)).unwrap();
         store.save_overrides(key, &full_overrides()).unwrap();
-        store.approve(key, &digest(4), at(1)).unwrap();
+        store.save_remote_overrides(key, &full_remote()).unwrap();
+        store.approve(key, &powers(4), at(1)).unwrap();
         store
             .save_tree(
                 key.source,
@@ -646,7 +725,9 @@ fn forgetting_a_source_removes_all_it_had_and_nothing_else() {
     );
     assert_eq!(count(&store, "recent"), 1);
     assert_eq!(count(&store, "overrides"), 1);
+    assert_eq!(count(&store, "remote_overrides"), 1);
     assert_eq!(count(&store, "approvals"), 1);
+    assert_eq!(count(&store, "approved_powers"), 1);
     assert!(store.is_approved(kept, &digest(4)).unwrap());
     assert!(store.tree(kept.source).unwrap().is_some());
 }
@@ -693,7 +774,7 @@ fn writes_that_take_a_permission_away_wait_for_the_disk() {
     );
     // Restored after a failed write too.
     let failed = store.write_with(crate::store::Durability::OnDisk, |_| {
-        Err::<(), _>(StateError::Invalid(InvalidValue::FontSize))
+        Err::<(), _>(StateError::Invalid(InvalidValue::WindowSide))
     });
     assert!(failed.is_err());
     assert_eq!(
@@ -723,9 +804,9 @@ fn writes_that_make_a_check_stricter_wait_for_the_disk() {
     let key = key();
     let used = named("team-deploy");
     let allowed = sent(&used, CredentialService::Ssh, "db.example.org", 22);
-    store.approve(key, &digest(1), at(1)).unwrap();
+    store.approve(key, &powers(1), at(1)).unwrap();
     // Replacing an approval withdraws the one before.
-    store.approve(key, &digest(2), at(2)).unwrap();
+    store.approve(key, &powers(2), at(2)).unwrap();
     store.withdraw(key).unwrap();
     assert_eq!(durabilities(&store), [OnDisk, OnDisk, OnDisk]);
 
@@ -764,6 +845,309 @@ fn writes_that_make_a_check_stricter_wait_for_the_disk() {
     assert_eq!(
         durabilities(&store),
         [Committed, OnDisk, Committed, OnDisk, OnDisk]
+    );
+}
+
+#[test]
+fn what_is_allowed_and_taken_away_waits_for_the_disk_as_it_should() {
+    use crate::store::Durability::{Committed, OnDisk};
+    let store = store();
+    let host = Host::parse("kiosk.example.org").unwrap();
+    let port = Port::new(5901).unwrap();
+    store.allow_unencrypted(&host, port, at(1)).unwrap();
+    store.withdraw_unencrypted(&host, port).unwrap();
+    store.allow(Allowance::WeakerIsolation, at(1)).unwrap();
+    store.disallow(Allowance::WeakerIsolation).unwrap();
+    assert_eq!(durabilities(&store), [Committed, OnDisk, Committed, OnDisk]);
+
+    let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
+    let mut allowed = AllowedBySaving {
+        powers: None,
+        credentials: vec![sent],
+    };
+    store.keep_allowed(key(), &allowed, at(1)).unwrap();
+    allowed.powers = Some(powers(1));
+    store.keep_allowed(key(), &allowed, at(1)).unwrap();
+    store.approve_all(&[(key(), powers(1))], at(1)).unwrap();
+    store.save_remote_overrides(key(), &full_remote()).unwrap();
+    assert_eq!(durabilities(&store), [Committed, OnDisk, OnDisk, OnDisk]);
+    // Nothing to keep is no write.
+    store
+        .keep_allowed(key(), &AllowedBySaving::default(), at(1))
+        .unwrap();
+    store.approve_all(&[], at(1)).unwrap();
+    assert!(durabilities(&store).is_empty());
+
+    let all = store.allowed().unwrap();
+    store.withdraw_all(&all).unwrap();
+    store.allow_again(&all).unwrap();
+    assert_eq!(durabilities(&store), [OnDisk, Committed]);
+}
+
+fn full_remote() -> RemoteOverrides {
+    let folder = if cfg!(windows) {
+        "C:\\Shared"
+    } else {
+        "/home/u/Shared"
+    };
+    let monitors = ["DP-1", "HDMI-A-1"].map(str::to_owned);
+    RemoteOverrides {
+        picture: Some(Picture::Best),
+        frame_limit: Some(FrameLimit::Thirty),
+        wallpaper: Some(true),
+        window_contents: Some(false),
+        animations: Some(true),
+        shadows: Some(false),
+        monitors: Some(Monitors::Chosen(ChosenMonitors::new(monitors).unwrap())),
+        shared_folder: Some(SharedFolder {
+            folder: FullPath::new(folder).unwrap(),
+            read_only: false,
+        }),
+        colors: Some(VncColors::All),
+        draw_pointer: Some(false),
+    }
+}
+
+#[test]
+fn choices_for_a_remote_screen_round_trip() {
+    let store = store();
+    let key = key();
+    assert!(store.remote_overrides(key).unwrap().is_empty());
+    let full = full_remote();
+    store.save_remote_overrides(key, &full).unwrap();
+    assert_eq!(store.remote_overrides(key).unwrap(), full);
+    for monitors in [Some(Monitors::One), Some(Monitors::All), None] {
+        let changed = RemoteOverrides {
+            monitors,
+            shared_folder: None,
+            frame_limit: Some(FrameLimit::Fifteen),
+            colors: Some(VncColors::Few),
+            ..full.clone()
+        };
+        store.save_remote_overrides(key, &changed).unwrap();
+        assert_eq!(store.remote_overrides(key).unwrap(), changed);
+    }
+    store
+        .save_remote_overrides(key, &RemoteOverrides::default())
+        .unwrap();
+    assert_eq!(count(&store, "remote_overrides"), 0);
+}
+
+#[test]
+fn connections_with_a_terminal_of_their_own_are_listed() {
+    let store = store();
+    let (terminal, files) = (key(), key());
+    store.save_overrides(terminal, &full_overrides()).unwrap();
+    let only_files = full_overrides().without_terminal();
+    assert!(!only_files.has_terminal() && !only_files.is_empty());
+    store.save_overrides(files, &only_files).unwrap();
+    let all = store.all_overrides().unwrap();
+    assert_eq!(all.len(), 2);
+    let own: Vec<_> = all.iter().filter(|(_, own)| own.has_terminal()).collect();
+    assert_eq!(own, [&(terminal, full_overrides())]);
+}
+
+#[test]
+fn an_approval_says_what_it_was_for() {
+    let store = store();
+    let key = key();
+    store.approve(key, &powers(1), at(1)).unwrap();
+    let was = store.approval(key).unwrap().unwrap().what.unwrap();
+    let change = powers(2).changes_since(&was);
+    assert_eq!(change.powers.len(), 1);
+    assert_eq!(change.powers[0].0, PowerKind::ProxyCommand);
+
+    // A command with a password in it is not written down again; the approval holds.
+    let secret = with_command("sshpass -p hunter2 ssh relay -W %h:%p");
+    store.approve(key, &secret, at(2)).unwrap();
+    assert!(store.is_approved(key, &secret.digest()).unwrap());
+    assert_eq!(store.approval(key).unwrap().unwrap().what, None);
+    assert_eq!(count(&store, "approved_powers"), 0);
+
+    // What does not have the digest was written by somebody else.
+    store.approve(key, &powers(1), at(4)).unwrap();
+    raw(&store)
+        .execute(
+            "UPDATE approved_powers SET powers = ?1",
+            [powers(2).to_bytes()],
+        )
+        .unwrap();
+    let approval = store.approval(key).unwrap().unwrap();
+    assert_eq!((approval.digest, approval.what), (digest(1), None));
+}
+
+#[test]
+fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
+    let store = store();
+    let host = Host::parse("Kiosk.example.org").unwrap();
+    let port = Port::new(5901).unwrap();
+    let ssh = CredentialService::Ssh;
+    let credential = sent(&named("team-deploy"), ssh, "db.example.org", 22);
+    let role = certificate(
+        "https://vault.example.org:8200",
+        Some("team/"),
+        "ssh",
+        "ops",
+    );
+    let role = sent(&role, ssh, "db.example.org", 22);
+    let connection = key();
+    store.approve(connection, &powers(1), at(1)).unwrap();
+    store.allow_credential(&credential, at(2)).unwrap();
+    store.allow_credential(&role, at(3)).unwrap();
+    store.allow_unencrypted(&host, port, at(4)).unwrap();
+    store.allow(Allowance::WeakerIsolation, at(5)).unwrap();
+
+    let all = store.allowed().unwrap();
+    let used = |sent, second| {
+        AllowedItem::Credential(CredentialUse {
+            sent,
+            allowed: at(second),
+        })
+    };
+    assert_eq!(
+        all,
+        [
+            AllowedItem::Connection {
+                key: connection,
+                approval: store.approval(connection).unwrap().unwrap(),
+            },
+            used(credential.clone(), 2),
+            used(role.clone(), 3),
+            AllowedItem::Unencrypted(UnencryptedServer {
+                host: Host::parse("kiosk.example.org").unwrap(),
+                port,
+                allowed: at(4),
+            }),
+            AllowedItem::General {
+                what: Allowance::WeakerIsolation,
+                allowed: at(5),
+            },
+        ]
+    );
+
+    store.withdraw_all(&all).unwrap();
+    assert!(store.allowed().unwrap().is_empty());
+    assert!(!store.is_credential_allowed(&role).unwrap());
+    assert!(!store.is_unencrypted_allowed(&host, port).unwrap());
+    // Allowed anew for other powers before the Undo: that is newer and stays.
+    store.approve(connection, &powers(2), at(9)).unwrap();
+    store.allow_again(&all).unwrap();
+    assert!(store.is_approved(connection, &digest(2)).unwrap());
+    let again = store.allowed().unwrap();
+    assert_eq!(again[1..], all[1..]);
+
+    store.withdraw(connection).unwrap();
+    store.allow_again(&all).unwrap();
+    assert_eq!(store.allowed().unwrap(), all, "with what it was for");
+}
+
+#[test]
+fn an_approval_of_no_powers_is_undone_too() {
+    let store = store();
+    let key = key();
+    let mut none = powers(1);
+    none.proxy_command = None;
+    store.approve(key, &none, at(1)).unwrap();
+    let all = store.allowed().unwrap();
+    store.withdraw_all(&all).unwrap();
+    store.allow_again(&all).unwrap();
+    let what = store.approval(key).unwrap().unwrap().what;
+    assert_eq!(what, Some(WasApproved::Nothing));
+}
+
+#[test]
+fn what_saving_allowed_is_kept_together() {
+    let store = store();
+    let key = key();
+    let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
+    let allowed = AllowedBySaving {
+        powers: Some(powers(1)),
+        credentials: vec![sent.clone()],
+    };
+    store.keep_allowed(key, &allowed, at(1)).unwrap();
+    assert!(store.is_approved(key, &digest(1)).unwrap());
+    assert!(store.is_credential_allowed(&sent).unwrap());
+    let others = [self::key(), self::key()].map(|key| (key, powers(2)));
+    store.approve_all(&others, at(2)).unwrap();
+    assert!(
+        others
+            .iter()
+            .all(|(key, _)| store.is_approved(*key, &digest(2)).unwrap())
+    );
+}
+
+fn limits(command: &str) -> LimitsDigest {
+    let UsedCredential::Certificate(certificate) =
+        certificate("https://vault.example.org:8200", None, "ssh", "ops")
+    else {
+        panic!("a certificate");
+    };
+    let limits = [("force-command".to_owned(), command.to_owned())].into();
+    LimitsDigest::of(&certificate, &limits).unwrap()
+}
+
+#[test]
+fn limits_are_told_once_and_the_oldest_forgotten() {
+    let store = store();
+    assert!(!store.were_limits_seen(&limits("a")).unwrap());
+    store.limits_seen(&limits("a"), at(0)).unwrap();
+    assert!(store.were_limits_seen(&limits("a")).unwrap());
+    assert!(!store.were_limits_seen(&limits("b")).unwrap());
+    for n in 1..u64::from(MAX_LIMITS_SEEN) {
+        store.limits_seen(&limits(&n.to_string()), at(n)).unwrap();
+    }
+    assert!(store.were_limits_seen(&limits("a")).unwrap());
+    // One more, with a clock that went back: it stays, and the oldest goes.
+    store.limits_seen(&limits("new"), UNIX_EPOCH).unwrap();
+    assert!(store.were_limits_seen(&limits("new")).unwrap());
+    assert!(!store.were_limits_seen(&limits("a")).unwrap());
+    assert_eq!(count(&store, "limits_seen"), i64::from(MAX_LIMITS_SEEN));
+}
+
+#[test]
+fn what_is_asked_once_is_asked_once() {
+    let store = store();
+    assert!(store.is_first_time(Once::DecoderOffer).unwrap());
+    store.asked(Once::DecoderOffer, at(1)).unwrap();
+    store.asked(Once::DecoderOffer, at(2)).unwrap();
+    assert!(!store.is_first_time(Once::DecoderOffer).unwrap());
+    assert!(store.is_first_time(Once::KeyboardMessage).unwrap());
+}
+
+#[test]
+fn the_agent_key_that_worked_is_known_by_server() {
+    let store = store();
+    let host = |name: &str| Host::parse(name).unwrap();
+    let other = Port::new(2222).unwrap();
+    assert_eq!(
+        store
+            .agent_key_that_worked(&host("a.example.org"), Port::SSH)
+            .unwrap(),
+        None
+    );
+    for (print, second) in [(1, 1), (2, 2)] {
+        store
+            .agent_key_worked(&host("A.example.org"), Port::SSH, &[print; 32], at(second))
+            .unwrap();
+    }
+    let worked = |name: &str, port| store.agent_key_that_worked(&host(name), port).unwrap();
+    assert_eq!(worked("a.example.org", Port::SSH), Some([2; 32]));
+    assert_eq!(worked("a.example.org", other), None);
+    for n in 0..MAX_AGENT_SUCCESSES {
+        let name = host(&format!("h{n}.example.org"));
+        store
+            .agent_key_worked(&name, Port::SSH, &[3; 32], at(10 + u64::from(n)))
+            .unwrap();
+    }
+    assert_eq!(
+        worked("a.example.org", Port::SSH),
+        None,
+        "the longest unused"
+    );
+    assert_eq!(worked("h0.example.org", Port::SSH), Some([3; 32]));
+    assert_eq!(
+        count(&store, "agent_successes"),
+        i64::from(MAX_AGENT_SUCCESSES)
     );
 }
 

@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime};
 use asya_connect_model::{
     ApprovalsError, Connection, ConnectionIndex, ConnectionRef, CurrentError, Folder,
     FolderDefaults, Host, JumpError, Name, NotCurrent, NotLoaded, OrFolder, Origin, Port,
-    PowersDigest, Protocol, Settings, SourceId, TypedChange, Unread, UnreadPart, UserName,
+    PowersDigest, Protocol, Settings, SourceId, TypedChange, TypedFolder, Unread, UnreadPart,
+    UserName,
 };
 use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
@@ -2361,6 +2362,7 @@ fn approved_by_saving(
         })
         .unwrap()
         .powers
+        .map(|powers| powers.digest())
 }
 
 #[test]
@@ -2419,6 +2421,87 @@ fn saving_sees_the_folders_as_they_are_then_and_not_as_they_were_read() {
         None,
         "what was there was not what had been approved"
     );
+}
+
+#[test]
+fn typing_a_folder_keeps_the_approved_connections_below_it_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    let bastion = connection("bastion");
+    write_connection(dir.path(), "bastion.toml", &bastion);
+    let prod = dir.path().join("prod");
+    let old = write_defaults(&prod, "Production", FolderDefaults::default());
+    let with_agent = |name: &str| {
+        let mut connection = connection(name);
+        if let Settings::Ssh(ssh) = &mut connection.settings {
+            ssh.forward_agent = true;
+        }
+        connection
+    };
+    let (known, unknown, plain) = (
+        with_agent("known"),
+        with_agent("unknown"),
+        connection("plain"),
+    );
+    fs::create_dir(prod.join("web")).unwrap();
+    write_connection(&prod.join("web"), "known.toml", &known);
+    write_connection(&prod, "unknown.toml", &unknown);
+    write_connection(&prod, "plain.toml", &plain);
+    // Beside the folder, under a name that begins like it.
+    let beside = dir.path().join("prod-2");
+    fs::create_dir(&beside).unwrap();
+    write_connection(&beside, "other.toml", &with_agent("other"));
+    let mut source = Source::open(dir.path());
+    let kept = not_approved(&source, &known, &[])[0].1;
+    let stored = |id| Ok::<_, std::convert::Infallible>((id == known.id).then_some(kept));
+
+    let typed = Folder {
+        name: Name::new("Live").unwrap(),
+        defaults: FolderDefaults {
+            jump: OrFolder::some(bastion.id),
+            user: user("deploy"),
+            ..FolderDefaults::default()
+        },
+        ..old.clone()
+    };
+    // Before it is saved: how many will ask.
+    let change = TypedFolder::edited(Some(old), typed.clone());
+    let asks = [plain.id, unknown.id];
+    {
+        let index = ConnectionIndex::new([(
+            this_source(),
+            source.connections_with(&path("prod"), &typed),
+        )]);
+        let shown = source
+            .by_typed_folder(&path("prod"), &change, this_source(), &index, stored)
+            .unwrap();
+        assert_eq!(shown.asks, asks);
+    }
+
+    let Some(Item::Folder(item)) = source.item(&path("prod")) else {
+        panic!("no folder");
+    };
+    let base = item.revision;
+    let (placed, change) = source
+        .save_typed_folder(&path("prod"), base.as_ref(), &typed)
+        .unwrap();
+    assert_eq!(placed.path, path("live"));
+    let index = ConnectionIndex::new([(this_source(), source.connections())]);
+    let allowed = source
+        .by_typed_folder(&placed.path, &change, this_source(), &index, stored)
+        .unwrap();
+    assert_eq!(allowed.asks, asks);
+    let [(id, powers)] = allowed.approved.as_slice() else {
+        panic!("one connection was approved before");
+    };
+    assert_eq!(*id, known.id);
+    let at = ConnectionRef {
+        source: this_source(),
+        id: *id,
+    };
+    // It opens without a question; the others do not.
+    assert!(not_approved(&source, &known, &[(at, powers.digest())]).is_empty());
+    assert!(!not_approved(&source, &known, &[(at, kept)]).is_empty());
+    assert!(!not_approved(&source, &plain, &[]).is_empty());
 }
 
 /// Whether the disk takes `A` and `a` for one name, as those of Windows and macOS usually do.
