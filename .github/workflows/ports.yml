@@ -1,0 +1,67 @@
+# Windows and macOS: the crates that are ported so far, built, linted and tested on the systems
+# themselves (ARCHITECTURE section 1.1, ROADMAP P1). `PORTED` names them; a crate joins it in the
+# change that ports it, and at the end of the port it is the whole workspace. Until then the others
+# do not build there, and nothing here says that they do.
+#
+# These machines are free for a public repository; names with "-large" or "-xlarge" cost money. It
+# publishes nothing and has no secret. Actions are pinned as in ci.yml.
+name: Ports
+
+on:
+  # Not on pull requests, as in ci.yml.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Git's bash on Windows.
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  PORTED: -p asya-connect-model
+
+jobs:
+  crates:
+    name: Crates (${{ matrix.system }})
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 60
+    strategy:
+      # What one system says is worth knowing whatever another one said.
+      fail-fast: false
+      matrix:
+        # Both kinds of Mac, on two versions of macOS.
+        system: [windows-2025, macos-26, macos-15-intel]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        # The channel and components come from rust-toolchain.toml.
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+
+      - name: Clippy
+        run: |
+          read -ra crates <<<"$PORTED"
+          cargo clippy --locked "${crates[@]}" --all-targets -- -D warnings
+
+      - name: Tests
+        # Also when only the linter had something to say.
+        if: ${{ !cancelled() }}
+        run: |
+          read -ra crates <<<"$PORTED"
+          cargo test --locked "${crates[@]}" --no-fail-fast

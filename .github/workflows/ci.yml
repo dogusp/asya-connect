@@ -1,12 +1,12 @@
-# Asya Connect's CI: every push and pull request to main, Linux only (the `release` skill). It runs
-# the whole suite every time; locally only what changed is tested (CLAUDE.md, "Test what changed,
-# once"), so this is the safety net and must stay green.
+# Asya Connect's CI: every push to main, on Linux (the `release` skill). Windows and macOS are in
+# ports.yml. It runs the whole suite every time. Until the build round, code is pushed unbuilt and
+# this may be red; from then on it must be green (CLAUDE.md, "Write first, build once").
 name: CI
 
 on:
+  # Not on pull requests (the owner, 2027-01-02): nobody else's code runs before the owner has read
+  # and taken it. .github/scripts/test_triggers.py keeps it so.
   push:
-    branches: [main]
-  pull_request:
     branches: [main]
   # Daily, so a new RustSec advisory against an unchanged Cargo.lock is seen the day it appears.
   schedule:
@@ -365,6 +365,9 @@ jobs:
 
       - name: Hook tests
         run: python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py'
+
+      - name: No workflow starts for a pull request
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       - name: Node for the vault's second implementation
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
