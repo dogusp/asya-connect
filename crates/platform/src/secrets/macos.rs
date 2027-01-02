@@ -152,7 +152,7 @@ fn number(name: &str) -> Option<u64> {
 
 /// Keeps the system from asking the user anything, until the answer is dropped; `None` when it may.
 ///
-/// **Rests on M5**: that a read which would ask then fails at once with
+/// **Rests on M5**: that a read which would ask then fails at once, with `errSecAuthFailed` or
 /// `errSecInteractionNotAllowed`, also when the question is whether this program may read and not
 /// only when the keychain is locked. If it does not, background reads have to go.
 fn m5_without_questions(
@@ -210,6 +210,10 @@ impl OfOneSecret {
             .service(&self.service);
         search
     }
+
+    fn sort(&self, error: Error) -> SecretStoreError {
+        sort_asked(error, self.quiet.is_some())
+    }
 }
 
 impl Entries for OfOneSecret {
@@ -223,7 +227,7 @@ impl Entries for OfOneSecret {
                 .filter_map(|entry| number(&entry.simplify_dict()?.remove(ACCOUNT)?))
                 .collect()),
             Err(error) if error.code() == code::ITEM_NOT_FOUND => Ok(Vec::new()),
-            Err(error) => Err(sort(error)),
+            Err(error) => Err(self.sort(error)),
         }
     }
 
@@ -237,7 +241,7 @@ impl Entries for OfOneSecret {
             }
             Ok((secret, _item)) => Ok(Some(Zeroizing::new(secret.to_vec()))),
             Err(error) if error.code() == code::ITEM_NOT_FOUND => Ok(None),
-            Err(error) => Err(sort(error)),
+            Err(error) => Err(self.sort(error)),
         }
     }
 
@@ -255,7 +259,7 @@ impl Entries for OfOneSecret {
             Ok(()) => Ok(true),
             // That entry stays as it is, and the secret does not go into it.
             Err(error) if error.code() == code::DUPLICATE_ITEM => Ok(false),
-            Err(error) => Err(sort(error)),
+            Err(error) => Err(self.sort(error)),
         }
     }
 
@@ -266,7 +270,7 @@ impl Entries for OfOneSecret {
         match search.delete() {
             Ok(()) => Ok(true),
             Err(error) if error.code() == code::ITEM_NOT_FOUND => Ok(false),
-            Err(error) => Err(sort(error)),
+            Err(error) => Err(self.sort(error)),
         }
     }
 
@@ -324,6 +328,17 @@ fn sort(error: Error) -> SecretStoreError {
         code::NO_DEFAULT_KEYCHAIN | code::NO_SUCH_KEYCHAIN => SecretStoreError::NoDefaultKeyring,
         code::NOT_AVAILABLE => SecretStoreError::Unavailable,
         _ => SecretStoreError::failed(error),
+    }
+}
+
+/// As [`sort`], where it is known whether the user could be asked. While questions are off, a
+/// locked keychain and a read that would ask are both refused with `errSecAuthFailed` (the source of
+/// Apple's `Security`; M5 measures it), though nobody said no.
+fn sort_asked(error: Error, quiet: bool) -> SecretStoreError {
+    if quiet && error.code() == code::AUTH_FAILED {
+        SecretStoreError::Locked
+    } else {
+        sort(error)
     }
 }
 
@@ -452,6 +467,10 @@ mod tests {
         assert!(matches!(sorted(-128), SecretStoreError::Dismissed));
         assert!(matches!(sorted(-25307), SecretStoreError::NoDefaultKeyring));
         assert!(matches!(sorted(-34018), SecretStoreError::Failed { .. }));
+        // Nobody can have said no while nobody was asked.
+        let asked = |quiet| sort_asked(Error::from_code(-25293), quiet);
+        assert!(matches!(asked(false), SecretStoreError::Dismissed));
+        assert!(matches!(asked(true), SecretStoreError::Locked));
     }
 
     #[tokio::test]
