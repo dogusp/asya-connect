@@ -29,7 +29,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  PORTED: -p asya-connect-model -p asya-connect-fs
+  PORTED: -p asya-connect-model -p asya-connect-fs -p asya-connect-sandbox
 
 jobs:
   crates:
@@ -53,6 +53,12 @@ jobs:
         run: |
           rustup toolchain install
           rustc --version --verbose
+
+      - name: Build inside the user's folder (Windows)
+        # A worker's program is refused when other users could change it, as they can on this
+        # machine's second disk, where the sources are.
+        if: runner.os == 'Windows'
+        run: echo "CARGO_TARGET_DIR=$USERPROFILE\\asya-connect-target" >> "$GITHUB_ENV"
 
       - name: Clippy
         run: |

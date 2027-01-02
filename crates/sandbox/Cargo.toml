@@ -30,6 +30,25 @@ seccompiler.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["std", "event", "fs", "net", "process"] }
 
+# Microsoft's own declarations, no code: containers, tokens, jobs, access lists and mitigation
+# policies, none of which Rust's library has.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
 [dev-dependencies]
 asya-connect-sandbox = { path = ".", features = ["test-switches"] }
 proptest = { workspace = true, features = ["std"] }
@@ -41,6 +60,25 @@ rustix = { workspace = true, features = ["std", "fs", "mm", "net", "process", "p
 # which tokio's `signal` or `process` feature compiles in: Asya Connect's interface asks for
 # `signal`, zbus's `tokio` feature (crates/platform) for `process`. The filter must allow it.
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "signal"] }
+
+# What the prisoner attacks with and is watched with: pipes, the list of processes and threads, the
+# handles a process has; and the system's own reading of a command line (`Win32_UI_Shell`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_System_Threading",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
 
 # The confinement tests re-execute their own binary as the confined worker, so they need their own
 # `main` (libtest runs every test on a thread of its own, and a process must be single-threaded to

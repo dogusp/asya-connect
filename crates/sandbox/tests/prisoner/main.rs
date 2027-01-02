@@ -23,6 +23,10 @@
     clippy::print_stdout
 )]
 
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "no attack gets folders or a stream on Windows")
+)]
 mod attacks;
 #[cfg(unix)]
 mod unix;
@@ -40,10 +44,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use asya_connect_sandbox::MAX_FOLDERS;
+#[cfg(windows)]
+use asya_connect_sandbox::WindowsFacts;
 use asya_connect_sandbox::{
-    DirAccess, GrantedFolder, InspectError, LockPart, LockRole, Lockdown, MAX_FOLDERS, SpawnError,
-    Support, Worker, WorkerCommand, WorkerExit, WorkerProgram, hygiene, lock, lock_without,
-    support, walls,
+    DirAccess, GrantedFolder, InspectError, LockPart, LockRole, Lockdown, SpawnError, Support,
+    Worker, WorkerCommand, WorkerExit, WorkerProgram, hygiene, lock, lock_without, support, walls,
 };
 use attacks::{Attack, SHARED, Scene, Targets};
 // The channel and the rest are the same on Linux and macOS.
@@ -61,6 +68,10 @@ pub(crate) enum Refusal {
     /// With one of these errors.
     Errors(&'static [i32]),
     /// By ending the process.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only seccomp does that")
+    )]
     Stopped,
     /// In any way: what is asked has errors of its own.
     Any,
@@ -83,6 +94,13 @@ impl Mode {
             Self::Without(LockPart::Walls) => "without_walls",
             Self::Without(LockPart::Filter) => "without_filter",
             Self::Without(LockPart::Tries) => "without_tries",
+            #[cfg(windows)]
+            Self::Without(part) => WINDOWS_PARTS
+                .iter()
+                .find(|(_, one)| *one == part)
+                .map(|(name, _)| *name)
+                .unwrap_or_else(|| panic!("no name for {part:?}")),
+            #[cfg(unix)]
             Self::Without(part) => panic!("no name for {part:?}"),
         }
     }
@@ -94,14 +112,50 @@ impl Mode {
             "without_walls" => Self::Without(LockPart::Walls),
             "without_filter" => Self::Without(LockPart::Filter),
             "without_tries" => Self::Without(LockPart::Tries),
+            #[cfg(windows)]
+            _ => Self::Without(WINDOWS_PARTS.iter().find(|(one, _)| *one == name)?.1),
+            #[cfg(unix)]
             _ => return None,
         })
     }
 }
 
+/// The names of the parts that only Windows has.
+#[cfg(windows)]
+const WINDOWS_PARTS: &[(&str, LockPart)] = &[
+    ("without_container", LockPart::Container),
+    ("without_token", LockPart::Token),
+    ("without_start_token", LockPart::StartToken),
+    ("without_job", LockPart::Job),
+    (
+        "without_no_win32k",
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_WIN32K),
+    ),
+    (
+        "without_no_dynamic_code",
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_DYNAMIC_CODE),
+    ),
+    (
+        "without_no_child_process",
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_CHILD_PROCESS),
+    ),
+    (
+        "without_signed_libraries",
+        LockPart::Mitigation(WindowsFacts::MITIGATION_SIGNED_LIBRARIES),
+    ),
+    (
+        "without_no_extension_points",
+        LockPart::Mitigation(WindowsFacts::MITIGATION_NO_EXTENSION_POINTS),
+    ),
+];
+
 fn main() {
     system::before_main();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::args().skip(1);
+    // `WorkerCommand` adds the channel's handle; `take_channel` reads it.
+    #[cfg(windows)]
+    let args = args.filter(|arg| !arg.starts_with(system::CHANNEL_ARGUMENT));
+    let args: Vec<String> = args.collect();
     match args.first().map(String::as_str) {
         Some(PRISONER) => std::process::exit(prisoner::run(&args[1..])),
         Some(KEEPER) => keeper(&args[1]),
@@ -143,6 +197,10 @@ mod prisoner {
             }
         }
         let mut stream = channel::take_channel();
+        #[cfg(windows)]
+        if let Some(attack) = find(what) {
+            system::warm_up(&attack);
+        }
         match live(&mut stream, mode, given, what, targets) {
             Ok(code) => code,
             Err(_) => CHANNEL_BROKEN,
@@ -196,7 +254,7 @@ mod prisoner {
             },
         };
         if let Some(attack) = attack {
-            let answer = match (attack.run)(&scene) {
+            let answer = match super::run(&attack, &scene) {
                 Ok(()) => "worked".to_owned(),
                 Err(error) => match error.raw_os_error() {
                     Some(code) => format!("failed {code}"),
@@ -226,6 +284,17 @@ mod prisoner {
             _ => return Ok(BAD_ARGUMENTS),
         }
         Ok(0)
+    }
+}
+
+/// Makes the attack. On Windows Rust's library may panic where it cannot start the system's
+/// network library, and that is a way of being refused too.
+fn run(attack: &Attack, scene: &Scene) -> io::Result<()> {
+    if cfg!(windows) {
+        catch_unwind(AssertUnwindSafe(|| (attack.run)(scene)))
+            .unwrap_or_else(|_| Err(io::Error::other("it panicked")))
+    } else {
+        (attack.run)(scene)
     }
 }
 
@@ -366,6 +435,42 @@ struct Started {
 }
 
 fn start(mode: Mode, what: &str, targets: &Targets, folders: bool) -> Started {
+    start_changed(mode, what, targets, folders, |command| {
+        leave_out(command, mode)
+    })
+}
+
+/// A prisoner that is to lock itself in wholly, and was started without one part.
+#[cfg(windows)]
+fn start_missing(part: LockPart, targets: &Targets) -> Started {
+    start_changed(Mode::Locked, "wait", targets, false, |command| {
+        command.without(part)
+    })
+}
+
+/// Windows sets most of the lock when it starts the process, so it is left out there.
+#[cfg(windows)]
+fn leave_out(command: WorkerCommand, mode: Mode) -> WorkerCommand {
+    match mode {
+        Mode::Liar => command.without(LockPart::Walls),
+        Mode::Locked => command,
+        Mode::Without(part) => command.without(part),
+    }
+}
+
+/// The prisoner leaves it out itself.
+#[cfg(unix)]
+fn leave_out(command: WorkerCommand, _: Mode) -> WorkerCommand {
+    command
+}
+
+fn start_changed(
+    mode: Mode,
+    what: &str,
+    targets: &Targets,
+    folders: bool,
+    change: impl FnOnce(WorkerCommand) -> WorkerCommand,
+) -> Started {
     let program = WorkerProgram::open(std::env::current_exe().unwrap())
         .expect("the test program's folders must be writable for nobody else");
     let (stream, theirs) = channel::channel();
@@ -387,7 +492,7 @@ fn start(mode: Mode, what: &str, targets: &Targets, folders: bool) -> Started {
             command = command.folder(folder);
         }
     }
-    let mut worker = command.spawn().unwrap();
+    let mut worker = change(command).spawn().unwrap();
     let mut stream = stream;
     let word = hear(&mut stream).unwrap();
     if word.is_empty() {
@@ -705,6 +810,10 @@ fn run_all(filter: Option<String>) {
         ("a_whole_lock_is_forecast", a_whole_lock_is_forecast),
     ];
     for &(name, case) in plain {
+        cases.push((name.to_owned(), Box::new(case)));
+    }
+    #[cfg(windows)]
+    for &(name, case) in system::CASES {
         cases.push((name.to_owned(), Box::new(case)));
     }
     // Like libtest: the first argument that is not an option keeps the cases whose name holds it.

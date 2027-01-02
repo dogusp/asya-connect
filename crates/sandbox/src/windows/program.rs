@@ -1,0 +1,355 @@
+//! The worker's program: who may change it, and that nobody does while it is in use.
+//!
+//! The file is opened once, and stays open, in a way that lets nobody write, rename or delete it;
+//! nor can a folder above it be renamed while something in it is open. Then the file and every
+//! folder down to it are checked: each must belong to the user, the administrators or the system,
+//! and nobody else may change it. OpenSSH for Windows has the same rule for its own files.
+//!
+//! What "change" means differs. In the program's own folder nobody else may make anything,
+//! because Windows looks for libraries beside a program. In the folders above it that is harmless,
+//! and `C:\` allows every user to make folders; what counts there is who could remove or rename
+//! the way down, or give themselves the right to.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::OwnedHandle;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_DATA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+};
+
+use super::made::Made;
+use super::parts::Parts;
+use super::raw::{self, Access, Asked};
+use crate::{ProgramError, SpawnError};
+
+/// Whoever can do everything anyway: the system, the administrators, and the installer of Windows
+/// itself, which owns its files.
+const SYSTEM: [&str; 3] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+/// Stands for the owner, who is checked as such.
+const OWNER: &str = "S-1-3-4";
+
+/// Whoever has one of these can do the rest as well.
+const TAKE_OVER: u32 = DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+
+/// The place of a file or folder on the way to the program, which says what nobody else may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Program,
+    ItsFolder,
+    Above,
+}
+
+impl Place {
+    fn forbidden(self) -> u32 {
+        TAKE_OVER
+            | match self {
+                Self::Program => FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE,
+                Self::ItsFolder => {
+                    FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | GENERIC_WRITE
+                }
+                Self::Above => FILE_DELETE_CHILD,
+            }
+    }
+}
+
+/// The worker's program, opened once and checked. Cloning shares it, and what is made once for
+/// all its workers.
+#[derive(Debug, Clone)]
+pub struct WorkerProgram(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    path: PathBuf,
+    /// Without links; this is what is started.
+    real: PathBuf,
+    /// Keeps the program as it is.
+    _file: OwnedHandle,
+    /// Made by the first worker's start.
+    made: Mutex<Option<Arc<Made>>>,
+}
+
+impl WorkerProgram {
+    /// Opens and checks the program at `path`, an absolute path. Blocks for a few questions to the
+    /// file system.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ProgramError> {
+        let path = path.as_ref();
+        if !path.is_absolute() {
+            return Err(ProgramError::RelativePath);
+        }
+        let file = OpenOptions::new()
+            .access_mode(GENERIC_READ)
+            .share_mode(FILE_SHARE_READ)
+            // So that a folder can be opened too, and be refused for what it is.
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(examine("opening the worker program"))?;
+        if !file
+            .metadata()
+            .map_err(examine("examining the worker program"))?
+            .is_file()
+        {
+            return Err(ProgramError::NotARegularFile);
+        }
+        let file = OwnedHandle::from(file);
+        let real = raw::final_path(&file)
+            .and_then(startable)
+            .map_err(examine("finding where the worker program is"))?;
+        let user = raw::user(Asked::Own)
+            .and_then(|user| user.text())
+            .map_err(examine("finding out who the user is"))?;
+        check(&real, Place::Program, &file, &user)?;
+        for (number, folder) in real.ancestors().skip(1).enumerate() {
+            let place = if number == 0 {
+                Place::ItsFolder
+            } else {
+                Place::Above
+            };
+            let opened = OpenOptions::new()
+                .access_mode(READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(folder)
+                .map_err(examine("opening a folder"))?;
+            check(folder, place, &opened.into(), &user)?;
+        }
+        Ok(Self(Arc::new(Inner {
+            path: path.to_path_buf(),
+            real,
+            _file: file,
+            made: Mutex::new(None),
+        })))
+    }
+
+    /// The path the program was opened by; it is the workers' `argv[0]`.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// The path without links.
+    pub(crate) fn real(&self) -> &Path {
+        &self.0.real
+    }
+
+    /// The container and the tokens for a lock with these parts. The whole lock's are made once;
+    /// if that fails, the next start tries again.
+    pub(crate) fn made(&self, parts: Parts) -> Result<Arc<Made>, SpawnError> {
+        if !parts.whole() {
+            return Made::new(&self.0.real, parts).map(Arc::new);
+        }
+        // What another thread left half done is not in there.
+        let mut made = self.0.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(made) = &*made {
+            return Ok(Arc::clone(made));
+        }
+        let new = Arc::new(Made::new(&self.0.real, parts)?);
+        *made = Some(Arc::clone(&new));
+        Ok(new)
+    }
+}
+
+/// From `\\?\C:\...` to `C:\...`, which every part of Windows understands. Only if it means the
+/// same: not for a long path, nor for names that Windows would read differently. A program on
+/// another computer is refused: a worker may load nothing from there.
+fn startable(real: PathBuf) -> io::Result<PathBuf> {
+    /// `MAX_PATH`, with the end mark.
+    const LONGEST: usize = 260;
+    let mut parts = real.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(io::Error::other("the path has no disk"));
+    };
+    let Prefix::VerbatimDisk(disk) = prefix.kind() else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the program is not on a disk of this computer",
+        ));
+    };
+    let same = parts.clone().all(|part| match part {
+        Component::Normal(name) => name
+            .encode_wide()
+            .last()
+            .is_some_and(|last| last != u16::from(b'.') && last != u16::from(b' ')),
+        _ => true,
+    });
+    let mut short = PathBuf::from(format!("{}:", char::from(disk)));
+    short.push(parts.as_path());
+    if same && short.as_os_str().encode_wide().count() < LONGEST {
+        Ok(short)
+    } else {
+        Ok(real)
+    }
+}
+
+/// Reads who may change something, and applies the rule.
+fn check(path: &Path, place: Place, file: &OwnedHandle, user: &str) -> Result<(), ProgramError> {
+    let (owner, access) =
+        raw::access_of(file).map_err(examine("reading who may change the worker program"))?;
+    match outsider(&owner, &access, place, user) {
+        None => Ok(()),
+        Some(who) => Err(ProgramError::Rights {
+            path: path.to_path_buf(),
+            who,
+        }),
+    }
+}
+
+/// Somebody who could change it and must not, if there is one.
+fn outsider(owner: &str, access: &Access, place: Place, user: &str) -> Option<String> {
+    let trusted = |who: &str| who == user || SYSTEM.contains(&who);
+    if !trusted(owner) {
+        return Some(owner.to_owned());
+    }
+    let grants = match access {
+        Access::Everybody => return Some("everybody (it has no access list)".to_owned()),
+        Access::Listed(grants) => grants,
+    };
+    grants
+        .iter()
+        .filter(|grant| grant.rights & place.forbidden() != 0)
+        .find_map(|grant| match &grant.who {
+            None => Some("somebody (an entry of an unknown kind)".to_owned()),
+            Some(who) if trusted(who) || who == OWNER => None,
+            Some(who) => Some(who.clone()),
+        })
+}
+
+fn examine(what: &'static str) -> impl Fn(io::Error) -> ProgramError {
+    move |source| ProgramError::Examine { what, source }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raw::Grant;
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+    const EVERYONE: &str = "S-1-1-0";
+    const READ: u32 = 0x0012_00A9;
+
+    fn rule(owner: &str, place: Place, grants: &[(&str, u32)]) -> Option<String> {
+        let grants = grants
+            .iter()
+            .map(|(who, rights)| Grant {
+                who: Some((*who).to_owned()),
+                rights: *rights,
+            })
+            .collect();
+        outsider(owner, &Access::Listed(grants), place, USER)
+    }
+
+    #[test]
+    fn only_the_user_and_the_system_may_change_it() {
+        let all = u32::MAX;
+        for owner in [USER, SYSTEM[0], SYSTEM[1], SYSTEM[2]] {
+            let grants = [
+                (USER, all),
+                (SYSTEM[0], all),
+                (SYSTEM[1], all),
+                (SYSTEM[2], all),
+                (OWNER, all),
+                (EVERYONE, READ),
+            ];
+            for place in [Place::Program, Place::ItsFolder, Place::Above] {
+                assert_eq!(rule(owner, place, &grants), None);
+            }
+        }
+        assert_eq!(
+            rule("S-1-5-21-9", Place::Above, &[]),
+            Some("S-1-5-21-9".to_owned())
+        );
+    }
+
+    #[test]
+    fn each_right_that_changes_it_counts() {
+        let refused = |place, right| {
+            rule(USER, place, &[(EVERYONE, READ | right)]) == Some(EVERYONE.to_owned())
+        };
+        for right in [DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL] {
+            for place in [Place::Program, Place::ItsFolder, Place::Above] {
+                assert!(refused(place, right), "{place:?} {right:#x}");
+            }
+        }
+        for right in [FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE] {
+            assert!(refused(Place::Program, right));
+            // The same bits mean "make a file" and "make a folder" here.
+            assert!(refused(Place::ItsFolder, right));
+            // As in `C:\`.
+            assert!(!refused(Place::Above, right));
+        }
+        assert!(refused(Place::ItsFolder, FILE_DELETE_CHILD));
+        assert!(refused(Place::Above, FILE_DELETE_CHILD));
+    }
+
+    #[test]
+    fn what_cannot_be_read_counts_as_open() {
+        assert!(outsider(USER, &Access::Everybody, Place::Above, USER).is_some());
+        let unknown = Access::Listed(vec![Grant {
+            who: None,
+            rights: u32::MAX,
+        }]);
+        assert!(outsider(USER, &unknown, Place::Above, USER).is_some());
+    }
+
+    #[test]
+    fn a_path_is_shortened_only_if_it_stays_the_same() {
+        let short = |path: &str| startable(PathBuf::from(path)).unwrap();
+        assert_eq!(
+            short(r"\\?\C:\Program Files\a.exe").as_os_str(),
+            r"C:\Program Files\a.exe"
+        );
+        for same in [r"\\?\C:\dot.\a.exe", r"\\?\C:\space \a.exe"] {
+            assert_eq!(short(same).as_os_str(), same);
+        }
+        let long = format!(r"\\?\C:\{}\a.exe", "x".repeat(300));
+        assert_eq!(short(&long).as_os_str(), long.as_str());
+        assert!(startable(PathBuf::from(r"\\?\UNC\server\share\a.exe")).is_err());
+    }
+
+    #[test]
+    fn the_systems_own_program_is_accepted_and_others_are_not() {
+        let system = raw::system_folder().unwrap();
+        let path = system.join("whoami.exe");
+        let program = WorkerProgram::open(&path).unwrap();
+        assert_eq!(program.path(), path);
+        assert!(matches!(
+            WorkerProgram::open("whoami.exe"),
+            Err(ProgramError::RelativePath)
+        ));
+        assert!(matches!(
+            WorkerProgram::open(&system),
+            Err(ProgramError::NotARegularFile)
+        ));
+        assert!(matches!(
+            WorkerProgram::open(system.join("no such worker.exe")),
+            Err(ProgramError::Examine { .. })
+        ));
+    }
+
+    #[test]
+    fn nobody_can_replace_a_program_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let path = inside.join("worker.exe");
+        std::fs::write(&path, b"made up").unwrap();
+        let program = WorkerProgram::open(&path).unwrap();
+        assert!(std::fs::write(&path, b"another").is_err());
+        assert!(std::fs::rename(&path, inside.join("old.exe")).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::rename(&inside, dir.path().join("elsewhere")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"made up");
+        drop(program);
+        std::fs::remove_file(&path).unwrap();
+    }
+}

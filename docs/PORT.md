@@ -140,7 +140,7 @@ its strongest sandbox from the same parts [cr-sandbox]. A restricted token alone
 about TCP/IP. An AppContainer alone is not enough either: it may still read what is given to all packages,
 and ask services, for instance to look up a name, which carries data out.
 
-**Made once per run of the main process**, in `sandbox/src/windows/container.rs`:
+**Made once per run of the main process**, in `sandbox/src/windows/made.rs`:
 
 1. `CreateAppContainerProfile("io.github.dogusp.AsyaConnect.worker", …, no capabilities)`, or
    `DeriveAppContainerSidFromAppContainerName` if it exists. One container for all workers; what keeps
@@ -148,7 +148,8 @@ and ask services, for instance to look up a name, which carries data out.
    `DeleteAppContainerProfile`.
 2. The **process token**: `CreateRestrictedToken` on a copy of our own, `DISABLE_MAX_PRIVILEGE` (which leaves `SeChangeNotifyPrivilege`), every group and the user
    "deny only" (except the logon and the integrity group), and one restricting SID: `WinNullSid`. An access must
-   then be allowed to nobody, which no list does.
+   then be allowed to nobody, which no list does. Both tokens get a narrow default access list, as Chromium's `restricted_token.cc` does: without it other
+   programs of the user could open the threads a worker makes later. **[measure: W1]**
 3. The **start token**: no program can load its libraries with the process token. So the first thread acts
    with a better one until the worker gives it up, as in Chromium [cr-sandbox]. It has to belong to the same
    container. Documented way: make the worker's process once, suspended, with a restricted token in the
@@ -173,7 +174,7 @@ and ask services, for instance to look up a name, which carries data out.
      a driver made would go along. `bInheritHandles` must be `TRUE` for the list to count [ms-attr];
    - `JOB_LIST`: the job, so the process is in it from its first instruction;
    - `CHILD_PROCESS_POLICY`: `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`;
-   - `MITIGATION_POLICY` (two `u64`), from the first instruction, always on: DEP and SEHOP (they only matter to 32-bit processes, and like heap termination they cannot be asked for afterwards), heap termination, bottom-up and
+   - `MITIGATION_POLICY` (two `u64`), from the first instruction, always on (DEP and SEHOP are left out: Chromium's `process_mitigations.cc` says they are not valid for 64-bit Windows; heap termination cannot be asked for afterwards): heap termination, bottom-up and
      high-entropy ASLR, strict handle checks, **win32k system calls disabled**, extension points
      disabled, dynamic code prohibited, control flow guard, only Microsoft-signed DLLs, no fonts
      that are not installed, no images from other computers or with a low label, System32 first.
@@ -191,13 +192,18 @@ The worker's executable is built with the static C runtime (`-C target-feature=+
 `crates/worker/build.rs` or `.cargo/config.toml`) and loads nothing but Windows' own libraries. It must not import
 `user32`, `gdi32`, `shell32` or `ole32`, which cannot start without win32k. A test reads its import table (section 9).
 
+**One start at a time.** While `CreateProcessAsUserW` runs, an inheritable copy of the channel exists for a moment, and any other process started then with
+handle inheritance would get it. So the main process starts all its processes through one lock (B1, B5).
+
+**The static C runtime** holds for the worker alone: Qt needs the dynamic one, so the worker is built by a call of its own with its own flags (B1, C3).
+
 **What the worker does**, in `sandbox/src/windows/lock.rs`, inside `lock()`:
 
 1. `SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)`,
    `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)`. (Before the lock, in `hygiene`.)
 2. Ask for each fact: `GetTokenInformation` (`TokenIsAppContainer` = 1, `TokenCapabilities` empty),
-   `IsTokenRestricted`, `QueryInformationJobObject(NULL, …)` for the limits, `GetProcessMitigationPolicy` for
-   win32k, dynamic code, child processes, signatures and extension points. One that is missing is an error.
+   that its one restricting SID is exactly `S-1-0-0`, that it is "less privileged" (a Windows that does not know the question passes), `QueryInformationJobObject(NULL, …)` for the limits, `GetProcessMitigationPolicy` for
+   win32k, dynamic code, child processes, signatures and extension points, each only without its exceptions, such as a thread's opt-out. One that is missing is an error.
 3. `RevertToSelf()`. `OpenThreadToken` must then fail with `ERROR_NO_TOKEN`.
 4. **Try what must fail**, each with exactly the expected error: open `%SystemRoot%\System32\ntdll.dll`
    (`ERROR_ACCESS_DENIED`; before step 3 it could be read, so the test shows that the token is gone);

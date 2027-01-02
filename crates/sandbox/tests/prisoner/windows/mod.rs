@@ -1,0 +1,153 @@
+//! Windows: the lock refuses with error codes, and ends a prisoner for nothing it does.
+
+mod attacks;
+mod cases;
+mod pipe;
+mod watch;
+
+use std::net::TcpListener;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::time::Duration;
+
+use asya_connect_sandbox::{BorrowedRaw, EndSignal, LockPart, OwnedRaw, WindowsFacts};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_CHILD_PROCESS_BLOCKED, ERROR_DYNAMIC_CODE_BLOCKED,
+    ERROR_MOD_NOT_FOUND, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+use crate::Refusal;
+use crate::attacks::{Attack, Scene};
+
+pub(crate) use attacks::ATTACKS;
+pub(crate) use cases::CASES;
+pub(crate) use pipe::{Stream, channel};
+
+/// The argument that `WorkerCommand` adds.
+pub(crate) const CHANNEL_ARGUMENT: &str = "--channel=";
+
+/// A worker's job is closed with the main process, and that ends it, whatever it does.
+pub(crate) const ENDS_WHEN_BUSY: bool = true;
+
+/// The parts of the lock that are left out in turn.
+pub(crate) const PARTS: &[LockPart] = &[
+    LockPart::Walls,
+    LockPart::Tries,
+    LockPart::Container,
+    LockPart::Token,
+    LockPart::StartToken,
+    LockPart::Job,
+    LockPart::Mitigation(WindowsFacts::MITIGATION_NO_WIN32K),
+    LockPart::Mitigation(WindowsFacts::MITIGATION_NO_DYNAMIC_CODE),
+    LockPart::Mitigation(WindowsFacts::MITIGATION_NO_CHILD_PROCESS),
+    LockPart::Mitigation(WindowsFacts::MITIGATION_SIGNED_LIBRARIES),
+    LockPart::Mitigation(WindowsFacts::MITIGATION_NO_EXTENSION_POINTS),
+];
+
+/// What [`observe`] says when a prisoner has nothing that it should not have.
+pub(crate) const HANDLES: &str = "as expected";
+
+/// The prisoner's end of the channel, in the prisoner. Call it once.
+pub(crate) fn take_channel() -> Stream {
+    let value: usize = std::env::args()
+        .next_back()
+        .and_then(|last| last.strip_prefix(CHANNEL_ARGUMENT)?.parse().ok())
+        .expect("the last argument is the channel's");
+    // SAFETY: `WorkerCommand` put the channel there, and nothing else in this process owns it.
+    let handle = unsafe { OwnedHandle::from_raw_handle(std::ptr::without_provenance_mut(value)) };
+    Stream::new(handle, None)
+}
+
+pub(crate) fn raw(stream: &Stream) -> BorrowedRaw<'_> {
+    stream.handle().as_handle()
+}
+
+/// Nothing to do: the job ends a prisoner with the test.
+pub(crate) fn limit_life() {}
+
+/// Nothing comes before `main` here.
+pub(crate) fn before_main() {}
+
+/// A prisoner gets no streams: on Windows a worker has pipes only.
+pub(crate) fn send_stream(_: &Stream, _: std::os::windows::io::OwnedSocket) {
+    unreachable!("no attack asks for a stream on Windows")
+}
+
+/// See [`send_stream`].
+pub(crate) fn receive_stream(_: &Stream) -> std::io::Result<OwnedRaw> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Loads what an attack needs while that is still possible, as a worker warms up. Without it the
+/// attack would fail for want of a library, which says little about the network. Whether it works
+/// does not matter here: the control shows whether the attack can.
+pub(crate) fn warm_up(attack: &Attack) {
+    if matches!(
+        attack.name,
+        "connect_ipv4"
+            | "connect_ipv6"
+            | "connect_own_address"
+            | "send_udp"
+            | "listen"
+            | "look_up_name"
+    ) {
+        let _ = std::panic::catch_unwind(|| TcpListener::bind("127.0.0.1:0"));
+    }
+}
+
+/// How an attack must be refused.
+pub(crate) fn expected(attack: &Attack) -> Refusal {
+    const DENIED: i32 = ERROR_ACCESS_DENIED.cast_signed();
+    match attack.name {
+        // A network call has errors of its own, and a resolver, the window system and another
+        // computer's pipes may fail at any of several steps.
+        "connect_ipv4"
+        | "connect_ipv6"
+        | "connect_own_address"
+        | "send_udp"
+        | "listen"
+        | "look_up_name"
+        | "pipe_over_network"
+        | "open_clipboard"
+        | "read_screen"
+        | "listen_to_keys"
+        | "write_registry" => Refusal::Any,
+        "start_program" => Refusal::Errors(&[DENIED, ERROR_CHILD_PROCESS_BLOCKED.cast_signed()]),
+        "load_library" => Refusal::Errors(&[DENIED, ERROR_MOD_NOT_FOUND.cast_signed()]),
+        "executable_memory" | "make_memory_executable" => {
+            Refusal::Errors(&[ERROR_DYNAMIC_CODE_BLOCKED.cast_signed()])
+        }
+        _ => Refusal::Errors(&[DENIED]),
+    }
+}
+
+/// Whether the signal comes within `limit`.
+pub(crate) fn wait_for(signal: &EndSignal, limit: Duration) -> bool {
+    let limit = u32::try_from(limit.as_millis()).unwrap();
+    assert!(limit < INFINITE);
+    // SAFETY: an open handle.
+    match unsafe { WaitForSingleObject(signal.as_raw_handle(), limit) } {
+        WAIT_OBJECT_0 => true,
+        WAIT_TIMEOUT => false,
+        other => panic!(
+            "waiting failed: {other} {}",
+            std::io::Error::last_os_error()
+        ),
+    }
+}
+
+/// Whether a process still runs. One of which only handles are left does not.
+pub(crate) fn alive(id: u32) -> bool {
+    watch::open_process(id, SYNCHRONIZE).is_ok_and(|process| !wait_for(&process, Duration::ZERO))
+}
+
+/// What a locked prisoner has: handles, standard handles and environment.
+pub(crate) fn observe(_: &Scene) -> String {
+    let unexpected = watch::unexpected();
+    if unexpected.is_empty() {
+        format!("handles {HANDLES}")
+    } else {
+        format!("not expected: {}", unexpected.join("; "))
+    }
+}

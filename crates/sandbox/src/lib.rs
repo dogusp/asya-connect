@@ -31,21 +31,25 @@
 //! - **Linux**: Landlock, seccomp, namespaces. Its helpers need more than the interface offers
 //!   (name resolution, the portals); that is in the module `linux`, which only Linux has.
 //! - **macOS**: a Seatbelt profile that denies everything, and the folders of the session.
-//! - **Windows**: not written yet, so this crate does not compile there. That is on purpose: a
-//!   worker without a lock must not exist.
+//! - **Windows**: a container without capabilities, a token that is allowed nothing, a job and
+//!   mitigation policies. The main process starts the worker in all of it, and [`lock`] finds out
+//!   whether it is there and gives up the better token that the worker's first thread started with.
+//!   No other thread may be started before [`lock`].
 //!
-//! Each system's folder is chosen once, below, and provides what this file calls in `sys`.
+//! Each system's folder is chosen once, below, and provides what this file calls in `sys`. On any
+//! other system this crate does not compile. That is on purpose: a worker without a lock must not
+//! exist.
 
-// The Windows part replaces this together with the line for its folder below.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!(
     "asya-connect-sandbox has no lock for this system yet, and a worker must never run without \
      one: write its folder in crates/sandbox/src first (docs/PORT.md section 7)"
 );
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/mod.rs")]
+#[cfg_attr(windows, path = "windows/mod.rs")]
 mod sys;
 
 mod error;
@@ -94,7 +98,7 @@ pub use sys::{
 };
 
 /// The descriptor a worker finds its channel on (Linux and macOS). On Windows the handle's value
-/// comes with the arguments.
+/// comes with the arguments, as the last of them: `--channel=` and a decimal number.
 pub const CHANNEL_NUMBER: i32 = 3;
 
 /// The descriptor of the first folder a worker was given; the others follow (Linux and macOS).
@@ -207,12 +211,22 @@ pub fn lock(what: &Lockdown<'_>) -> Result<LockFacts, Error> {
 #[non_exhaustive]
 pub enum LockPart {
     /// What keeps the process from files and the network (Linux: Landlock and the namespaces;
-    /// macOS: the profile).
+    /// macOS: the profile; Windows: everything that is set when a worker is started).
     Walls,
     /// Linux: the filter of system calls.
     Filter,
-    /// macOS: trying what must fail.
+    /// macOS and Windows: trying what must fail.
     Tries,
+    /// Windows: the container.
+    Container,
+    /// Windows: the token that is allowed nothing. Without it there is no start token either.
+    Token,
+    /// Windows: giving up the token the worker started with.
+    StartToken,
+    /// Windows: the limits of the job. It still ends its worker with the main process.
+    Job,
+    /// Windows: one of the mitigation policies, a bit `WindowsFacts::MITIGATION_*`.
+    Mitigation(u32),
 }
 
 /// [`lock`] without one part. Exists only with the `test-switches` feature, which nothing but this
@@ -254,8 +268,9 @@ pub(crate) trait SystemWorker {
 
 /// How to start a worker.
 ///
-/// It gets its arguments, its channel, its folders and nothing else: no environment, no other
-/// descriptor or handle, and nothing to read from or write to on standard input, output and error.
+/// It gets its arguments, its channel, its folders and nothing else: no environment (on Windows
+/// two variables, which name the system's own folders), no other descriptor or handle, and nothing
+/// to read from or write to on standard input, output and error.
 ///
 /// ```no_run
 /// # use asya_connect_sandbox::{OwnedRaw, WorkerCommand, WorkerProgram};
@@ -270,6 +285,9 @@ pub struct WorkerCommand {
     pub(crate) args: Vec<OsString>,
     pub(crate) channel: Option<OwnedRaw>,
     pub(crate) folders: Vec<GrantedFolder>,
+    /// What a test leaves out. Only `without` sets it, which the product does not have.
+    #[cfg(windows)]
+    pub(crate) without: Option<LockPart>,
 }
 
 impl WorkerCommand {
@@ -280,7 +298,19 @@ impl WorkerCommand {
             args: Vec::new(),
             channel: None,
             folders: Vec::new(),
+            #[cfg(windows)]
+            without: None,
         }
+    }
+
+    /// Starts the worker without one part of its lock: on Windows most of it is set here, not in
+    /// [`lock`]. Exists only with the `test-switches` feature, as [`lock_without`] does.
+    #[cfg(all(windows, feature = "test-switches"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without(mut self, part: LockPart) -> Self {
+        self.without = Some(part);
+        self
     }
 
     /// Adds an argument. Never a secret: other programs of the user can read the arguments.

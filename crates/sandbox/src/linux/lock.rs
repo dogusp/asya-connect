@@ -77,7 +77,8 @@ fn leave_out(mut policy: Policy<'_>, without: Option<LockPart>) -> Policy<'_> {
         }
         Some(LockPart::Filter) => policy.seccomp = false,
         // Linux tries nothing: the kernel's answers to the calls that lock are its word.
-        Some(LockPart::Tries) | None => {}
+        // The other parts are Windows'.
+        Some(_) | None => {}
     }
     policy
 }
