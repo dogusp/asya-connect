@@ -37,7 +37,7 @@ port; each part's own section gains its Windows and macOS side when that part is
 
 | What | Linux (written) | Windows | macOS |
 | --- | --- | --- | --- |
-| Confining a worker | Landlock, seccomp, namespaces | AppContainer or a restricted token, in a job object | Seatbelt |
+| Confining a worker | Landlock, seccomp, namespaces | AppContainer or a restricted token, in a job object | Seatbelt, by a profile of our own |
 | Starting it, its messages and the socket's handover | `clone3`, `SOCK_SEQPACKET`, `SCM_RIGHTS` | to be designed | to be designed |
 | Screens | sealed `memfd` | to be designed | to be designed |
 | Keeping others out of the main process | `PR_SET_DUMPABLE` 0 | to be designed | to be designed |
@@ -48,10 +48,11 @@ port; each part's own section gains its Windows and macOS side when that part is
 | Folders and private files | XDG, modes | `%LOCALAPPDATA%`, access lists | `~/Library`, modes |
 | Changes in a source | inotify, polling where it doesn't work | to be designed | to be designed |
 
-**Known before the design:** Apple calls `sandbox_init`, the way into Seatbelt for a program outside its
-store, deprecated, and the owner's other project saw macOS 27 end a program that used it when it was
-built with the newest SDK. The macOS lock is therefore tried first, by a small program of its own in
-`research/` on a real Mac, before the worker is written for it.
+**The macOS lock (measured 2027-01-02, `research/p1/macos-lock/`):** `sandbox_init` with a profile of our
+own that denies everything by default, taken by the worker itself before it reads anything. Apple calls the
+function deprecated, and macOS 27 kills a program built with the newest SDK that asks for Apple's own profile
+"pure computation"; our own profile holds with the old and the new SDK, with a socket and shared memory handed
+over afterwards. If Apple takes the function away one day, no worker starts there, and the tests say so.
 
 ## 2. Processes
 
@@ -1606,3 +1607,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2026-12-22 | Imports in `crates/import`, on bytes only: credentials found come apart as wiping secrets offered for the vault and referenced by name, never written to a source; files bounded, XML without DTDs or entities; names unique per folder by Unicode's canonical caseless match; a jump host never dropped; `ProxyCommand` imported switched off | 3.3, 9 |
 | 2026-12-30 | Linux, Windows and macOS in the first release; the port before the protocols; sessions confined on all three, failing closed | 1.1 |
 | 2027-01-02 | The first release is v1.0.0 with everything; Flatpak, AppImage, `.rpm`, `.deb`, `.exe`, `.dmg` on GitHub only | CLAUDE.md |
+| 2027-01-02 | macOS worker: `sandbox_init` with our own `deny default` profile, taken by the worker | 1.1 |
