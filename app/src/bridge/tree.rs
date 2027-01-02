@@ -16,7 +16,7 @@ use cxx_qt_lib::{
     QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant,
 };
 
-use crate::bridge::qtglue;
+use crate::bridge::{native, qtglue};
 use crate::library::{Client, Event, Outcome, Request};
 use crate::view::keys::{self, Command, Press};
 use crate::view::message::{Effects, Message, Messages, isolate};
@@ -537,7 +537,7 @@ impl qobject::Tree {
         update!(message_failure, message_failure, message_failure_changed);
     }
 
-    fn show_message(mut self: Pin<&mut Self>, message: Message) {
+    pub fn show_message(mut self: Pin<&mut Self>, message: Message) {
         let effects = self.as_mut().rust_mut().get_mut().messages.show(message);
         self.as_mut().carry_out(effects);
         self.sync();
@@ -787,6 +787,11 @@ impl qobject::Tree {
     }
 
     fn dismiss_message(mut self: Pin<&mut Self>) {
+        if self.rust().messages.tells_loss()
+            && let Some(keeper) = crate::bridge::vault::keeper()
+        {
+            keeper.loss_read();
+        }
         let effects = self.as_mut().rust_mut().get_mut().messages.dismiss();
         self.as_mut().carry_out(effects);
         self.sync();
@@ -801,6 +806,7 @@ impl qobject::Tree {
     /// Each source's task reads it again, unless it did in the last seconds (several
     /// activations in a row read a network share once; `library::REFRESH_COALESCE`).
     fn window_activated(self: Pin<&mut Self>) {
+        native::window_activated();
         if let Some(client) = &self.rust().client {
             client.send_all(&Request::Activated);
         }

@@ -52,6 +52,8 @@ pub enum Kind {
     },
     /// It is not known whether this was deleted; its name.
     DeleteNotKnown(String),
+    /// Changes of the vault were lost. It comes back after what took its place, until it is closed.
+    VaultLoss,
 }
 
 /// One message.
@@ -79,6 +81,12 @@ impl Message {
         Self::about(Kind::Other, text, Vec::new(), failure)
     }
 
+    /// Changes of the vault were lost, as `text` says.
+    #[must_use]
+    pub fn vault_loss(text: String) -> Self {
+        Self::about(Kind::VaultLoss, text, Vec::new(), true)
+    }
+
     fn about(kind: Kind, own: String, undo: Vec<Ticket>, failure: bool) -> Self {
         Self {
             text: own.clone(),
@@ -95,7 +103,7 @@ impl Message {
         match &self.kind {
             Kind::Deleted(names) | Kind::UndoFailed { names, .. } => names,
             Kind::DeleteNotKnown(name) => std::slice::from_ref(name),
-            Kind::Other => &[],
+            Kind::VaultLoss | Kind::Other => &[],
         }
     }
 
@@ -104,9 +112,14 @@ impl Message {
         match &self.kind {
             Kind::Deleted(names) => self.own = deleted_text(names),
             Kind::UndoFailed { names, reason } => self.own = undo_failed_text(names, reason),
-            Kind::DeleteNotKnown(_) | Kind::Other => {}
+            Kind::DeleteNotKnown(_) | Kind::VaultLoss | Kind::Other => {}
         }
         self.text = with_carried(&self.own, &self.carried);
+    }
+
+    /// Whether it says something of its own, without any item to undo.
+    fn stands_alone(&self) -> bool {
+        matches!(self.kind, Kind::VaultLoss | Kind::Other)
     }
 
     /// Takes `ticket` out, with its name; `false` when it was not in it.
@@ -127,7 +140,7 @@ impl Message {
                 _ => {}
             }
         }
-        if self.kind != Kind::Other && self.names().is_empty() {
+        if !self.stands_alone() && self.names().is_empty() {
             // Only what it took over is left, and that was deleted.
             self.kind = Kind::Deleted(std::mem::take(&mut self.carried));
         }
@@ -160,6 +173,8 @@ pub struct Messages {
     shown: Option<Message>,
     generation: u64,
     held: bool,
+    /// A loss of the vault that was replaced before the user closed it.
+    owed: Option<String>,
 }
 
 impl Messages {
@@ -180,7 +195,14 @@ impl Messages {
     pub fn show(&mut self, mut message: Message) -> Effects {
         let carry = message.failure || message.kind != Kind::Other;
         let mut finish = Vec::new();
-        if let Some(old) = self.shown.take()
+        let old = self.shown.take();
+        if message.kind == Kind::VaultLoss {
+            // The newer one stands for both.
+            self.owed = None;
+        } else if let Some(old) = old.as_ref().filter(|old| old.kind == Kind::VaultLoss) {
+            self.owed = Some(old.own.clone());
+        }
+        if let Some(old) = old
             && !old.undo.is_empty()
         {
             if carry {
@@ -260,10 +282,11 @@ impl Messages {
         if let Some(shown) = self.shown.as_mut()
             && shown.take_out(ticket)
             && shown.undo.is_empty()
-            && shown.kind != Kind::Other
+            && !shown.stands_alone()
         {
             self.shown = None;
             self.stop();
+            self.settle();
         }
     }
 
@@ -301,8 +324,10 @@ impl Messages {
         if generation != self.generation || self.held {
             return Effects::default();
         }
+        let finish = self.shown.take().map(|m| m.undo).unwrap_or_default();
+        self.settle();
         Effects {
-            finish: self.shown.take().map(|m| m.undo).unwrap_or_default(),
+            finish,
             countdown: None,
         }
     }
@@ -310,9 +335,27 @@ impl Messages {
     /// The message's close button: it goes, and its Undo is no longer offered.
     pub fn dismiss(&mut self) -> Effects {
         self.stop();
+        let finish = self.shown.take().map(|m| m.undo).unwrap_or_default();
+        self.settle();
         Effects {
-            finish: self.shown.take().map(|m| m.undo).unwrap_or_default(),
+            finish,
             countdown: None,
+        }
+    }
+
+    /// Whether the message shown is that the vault lost changes: closing it says that it was read.
+    #[must_use]
+    pub fn tells_loss(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|m| m.kind == Kind::VaultLoss)
+    }
+
+    /// Nothing is shown any more: a loss that was replaced comes back.
+    fn settle(&mut self) {
+        if let Some(text) = self.owed.take() {
+            self.stop();
+            self.shown = Some(Message::vault_loss(text));
         }
     }
 
@@ -323,8 +366,16 @@ impl Messages {
             return Vec::new();
         }
         self.stop();
-        let mut undo = self.shown.take().map(|m| m.undo).unwrap_or_default();
+        let mut undo = Vec::new();
+        if let Some(shown) = self.shown.take() {
+            undo = shown.undo;
+            if shown.kind == Kind::VaultLoss {
+                // Undo was for what it took over; nobody said that the loss was read.
+                self.owed = Some(shown.own);
+            }
+        }
         undo.reverse();
+        self.settle();
         undo
     }
 
@@ -388,6 +439,47 @@ mod tests {
         let shown = messages.shown().unwrap();
         assert_eq!(shown.carried, ["web-02"]);
         assert_eq!(messages.take_undo(), [ticket(2), ticket(1)]);
+    }
+
+    /// Whatever comes in its place, it is there again until the user closes it.
+    #[test]
+    fn a_loss_of_the_vault_comes_back_until_it_is_closed() {
+        let mut messages = Messages::new();
+        let effects = messages.show(Message::vault_loss("Lost.".to_owned()));
+        assert_eq!(effects, Effects::default(), "it does not go by itself");
+        assert!(messages.tells_loss());
+
+        let countdown = messages.deleted("web-02", ticket(1)).countdown.unwrap();
+        assert!(!messages.tells_loss());
+        assert_eq!(messages.expired(countdown.generation).finish, [ticket(1)]);
+        assert_eq!(messages.shown().unwrap().text, "Lost.");
+
+        messages.deleted("web-03", ticket(2));
+        assert_eq!(messages.take_undo(), [ticket(2)]);
+        assert!(messages.tells_loss());
+
+        messages.show(Message::plain("Copied.".to_owned(), false));
+        messages.dismiss();
+        assert!(messages.tells_loss());
+        messages.dismiss();
+        assert!(messages.shown().is_none());
+    }
+
+    /// It takes an Undo over as every failure does, and stays when that is over.
+    #[test]
+    fn a_loss_of_the_vault_keeps_its_words_when_an_undo_ends() {
+        let mut messages = Messages::new();
+        messages.deleted("web-02", ticket(1));
+        messages.show(Message::vault_loss("Lost.".to_owned()));
+        assert!(messages.shown().unwrap().text.contains("web-02"));
+        messages.undo_ended(ticket(1));
+        assert_eq!(messages.shown().unwrap().text, "Lost.");
+        assert!(messages.tells_loss());
+
+        messages.deleted("web-03", ticket(2));
+        messages.show(Message::vault_loss("Lost again.".to_owned()));
+        assert_eq!(messages.take_undo(), [ticket(2)]);
+        assert_eq!(messages.shown().unwrap().text, "Lost again.");
     }
 
     #[test]

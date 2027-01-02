@@ -18,12 +18,23 @@
 //! - extension points are not switched off, as some input methods come that way, so what an input method
 //!   does in here is the user's trust in it.
 //!
-//! That last moment would not be there if the list were the token's default one (`TokenDefaultDacl`),
-//! which a new thread gets as it is made. But everything else without a list of its own gets that one
-//! too, above all the tokens of the programs started from here. Nobody could open those any more: not the
-//! sandbox, which takes the worker's start token from a process that way, and not the started program,
-//! which asks its own token who the user is. And the default list itself goes on to each program started
-//! from here, a browser too, whose parts then could not open one another's objects.
+//! **Why that moment stays** (decided 2027-01-02). It would not be there if the list were the token's
+//! default one (`TokenDefaultDacl`), which a new thread gets as it is made. That was weighed, with a token
+//! of its own for every program started from here, and not taken:
+//!
+//! - *Everything* without a list of its own gets that one: the tokens of the programs started from here,
+//!   their threads, and what Qt, the drivers and input methods make in this process. Whoever starts a
+//!   program would have to give it a token with the usual list, and there is no way to see to it that Qt or
+//!   Windows itself does. One that is forgotten is a program that cannot ask its own token who the user is.
+//! - A thread gets the rights to itself (`GetCurrentThread`) when it is made, from the list it has then
+//!   (Microsoft's `CreateThread`, on its security attributes). With this list from the beginning it could
+//!   not act as somebody else for a moment or be stopped by a driver of this process any more. Put on
+//!   afterwards, the list changes nothing for the thread itself.
+//! - What it would gain: a program of the user that tries thread numbers as fast as it can may catch the
+//!   moment, so the protection of the threads is a hurdle and no wall. The same program needs none of
+//!   this: it can start Asya Connect itself, under a debugger or with a handle that it keeps from before
+//!   `main`; change the shortcut; or read the keys of the master password as they are typed, as any
+//!   window of the same user may. ARCHITECTURE section 2.1 says so.
 
 use super::{HardenError, Missing, step};
 use crate::raw;

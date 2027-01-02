@@ -83,7 +83,7 @@ pub const LINKS_COME_LATER: bool = sys::LINKS_COME_LATER;
 
 /// Locks the vault, in the core. Called on one of the core's threads each time the screen was locked or
 /// the computer goes to sleep, before the window hears of it and also when there is no window any more.
-/// The vault is locked when it returns.
+/// The vault is locked when it returns; a change that is being written ends first.
 pub type LockVault = Arc<dyn Fn() + Send + Sync>;
 
 /// Why something below did not work, as its maker says it.
@@ -147,6 +147,13 @@ impl Desktop {
     #[must_use]
     pub fn is_instance(&self) -> bool {
         self.primary.is_some()
+    }
+
+    /// Where the system's services are found, for the vault's key in its credential store; `None` on a
+    /// Linux without a session bus.
+    #[must_use]
+    pub fn context(&self) -> Option<PlatformContext> {
+        self.context.clone()
     }
 
     /// The desktop's look now, or the default when it could not be asked.

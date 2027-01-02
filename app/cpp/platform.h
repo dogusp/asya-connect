@@ -17,6 +17,12 @@ void prepare();
 // After QGuiApplication exists, before any window.
 void watchApplication();
 
+// From now on user_input() (bridge/native.rs) is called at each key, button, turn of the wheel and touch
+// in one of our windows: what keeps the vault open. Where the system tells it, not for input another
+// program made up. Moves of the pointer do not count, nor a key that is held down: a thing lying on the
+// keyboard, or a table that shakes, is nobody at work. Once, after QGuiApplication exists.
+void watchUse();
+
 // The main window was loaded and is not shown yet.
 void watchWindow(QWindow *window);
 

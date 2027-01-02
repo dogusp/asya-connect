@@ -13,7 +13,9 @@ pub mod desktop;
 pub mod library;
 pub mod process;
 mod raw;
+pub mod settings;
 pub mod system;
+pub mod vault;
 pub mod view;
 
 use std::process::ExitCode;
@@ -23,6 +25,9 @@ use std::time::Duration;
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine};
 
 use crate::bridge::qtglue;
+use crate::settings::Preferences;
+use crate::vault::Keeper;
+use asya_connect_platform::PlatformContext;
 use asya_connect_platform::instance::{ActivationRequest, PlatformData, Request};
 
 pub use asya_connect_platform::APP_ID;
@@ -42,7 +47,14 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// a program for hung (`HungAppTimeout`) and ends it, when the user signs out and this runs inside the
 /// answer to its message. What is not done by then is kept on this computer and done at the next start,
 /// so there is no reason to hold the signing out up (`ShutdownBlockReasonCreate`).
+///
+/// The vault closes beside them, not after them ([`VAULT_GRACE`]): they wait for different files, so
+/// neither takes the other's time, and both are over within these 4 seconds.
 const LIBRARY_GRACE: Duration = Duration::from_secs(4);
+
+/// How long, at exit, the vault may take to save what was not saved, in the same 4 seconds: up to 3 for a
+/// change that is being written (`OwnVault::close`), and the rest to write down that something was lost.
+const VAULT_GRACE: Duration = Duration::from_millis(3900);
 
 /// How long after Asya Connect was asked for a running one is waited for with a link, on a system that
 /// hands links over only once the program runs ([`desktop::LINKS_COME_LATER`]).
@@ -170,7 +182,8 @@ pub fn run() -> ExitCode {
             runtime.handle(),
             Arc::new(desktop::NoWindow),
             || None,
-            lock_vault(),
+            // No vault was made, so there is none to lock.
+            Arc::new(|| {}),
         );
         (ExitCode::SUCCESS, Some(following))
     } else {
@@ -203,12 +216,64 @@ fn new_application() -> cxx::UniquePtr<QGuiApplication> {
     app
 }
 
-/// What locks the vault with the screen, on one of the core's threads.
-///
-/// The vault is not in the window's program yet, so there is nothing open that could be locked. Where it
-/// is opened, its lock is called from here (`asya_connect_core::vault`).
-fn lock_vault() -> desktop::LockVault {
-    Arc::new(|| tracing::info!("the screen was locked"))
+/// Makes the user's own vault, locked, and gives it to the interface. It hears what the user does in our
+/// windows from now on, and follows the settings.
+fn start_vault(context: Option<PlatformContext>, runtime: &tokio::runtime::Handle) -> Keeper {
+    let folders = asya_connect_fs::Folders::of_user();
+    let preferences = Preferences::start(folders.clone(), settings::LOOK_EVERY, runtime);
+    let keeper = Keeper::start(
+        vault::Options {
+            context,
+            folder: folders.map(|folders| folders.data),
+            // The settings are read in the background. Until then the careful default holds, and the vault
+            // is locked anyway.
+            policy: settings::lock_policy(None),
+            on_loss: Box::new(|loss| {
+                tell(view::message::Message::vault_loss(loss.text.clone()));
+            }),
+        },
+        runtime,
+    );
+    bridge::vault::set_keeper(keeper.clone());
+    bridge::native::on_use({
+        let keeper = keeper.clone();
+        Arc::new(move || keeper.used())
+    });
+    bridge::native::on_activated({
+        let preferences = preferences.clone();
+        Arc::new(move || preferences.look_again())
+    });
+    runtime.spawn(follow_settings(preferences, keeper.clone()));
+    keeper
+}
+
+/// Shows `message` at the bottom of the window.
+fn tell(message: view::message::Message) {
+    let shown = bridge::tree::tree_thread()
+        .is_some_and(|tree| tree.queue(move |tree| tree.show_message(message)).is_ok());
+    if !shown {
+        tracing::warn!("there is no window to show a message in");
+    }
+}
+
+/// Gives the settings on, each time they are different.
+async fn follow_settings(preferences: Preferences, keeper: Keeper) {
+    let mut changes = preferences.changes();
+    let mut told = None;
+    loop {
+        let loaded = changes.borrow_and_update().clone();
+        keeper.set_policy(settings::lock_policy(loaded.as_ref()));
+        let words = loaded.as_ref().and_then(settings::unusable_words);
+        if words != told {
+            if let Some(words) = words.clone() {
+                tell(view::message::Message::plain(words, true));
+            }
+            told = words;
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Opens the window and runs Qt's event loop until it closes.
@@ -253,6 +318,8 @@ fn run_window(
         return (ExitCode::FAILURE, None);
     };
 
+    // Before the desktop is followed, so that the first lock of the screen finds it.
+    let keeper = start_vault(desktop.context(), runtime.handle());
     // The sources are read from now on; the tree shows their sections while they are.
     let library: Library = Arc::new(Mutex::new(start_library(runtime.handle())));
 
@@ -288,7 +355,10 @@ fn run_window(
         runtime.handle(),
         window,
         bridge::shell::parent_window,
-        lock_vault(),
+        Arc::new({
+            let keeper = keeper.clone();
+            move || keeper.session_locked()
+        }),
     );
     bridge::shell::set_desktop(&following);
     if let Some(feed) = following.take_window_feed() {
@@ -322,12 +392,15 @@ fn run_window(
     }
     // As the event loop ends, not after it: when the user signs out of Windows, Qt comes this far and
     // the process may then be ended before `exec` returns.
+    let untold: Arc<Mutex<Option<String>>> = Arc::default();
     bridge::native::on_quitting({
         let library = Arc::clone(&library);
+        let (keeper, untold) = (keeper.clone(), Arc::clone(&untold));
         let runtime = runtime.handle().clone();
         Box::new(move || {
             quitter.quit();
-            end_library(&library, &runtime);
+            let lost = end(&library, &keeper, &runtime);
+            *untold.lock().unwrap_or_else(PoisonError::into_inner) = lost;
         })
     });
 
@@ -336,16 +409,30 @@ fn run_window(
     drop(engine);
     drop(app);
     // Done already, unless the event loop never began.
-    end_library(&library, runtime.handle());
+    let lost = end(&library, &keeper, runtime.handle());
+    // Nothing is left to tell it at the next start, so it is said now.
+    let untold = untold.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(lost) = lost.or(untold) {
+        console::fail(&lost);
+    }
     (
         ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Some(following),
     )
 }
 
+/// Ends what writes the user's files, once: the sources' tasks and the vault, beside each other. Returns what
+/// has to be said at once, as it could not be kept for the next start.
+fn end(library: &Library, keeper: &Keeper, runtime: &tokio::runtime::Handle) -> Option<String> {
+    runtime.block_on(async {
+        let ((), lost) = tokio::join!(end_library(library), keeper.close(VAULT_GRACE));
+        lost.map(|loss| loss.text)
+    })
+}
+
 /// Ends the sources' tasks, once: deleted items whose Undo was still offered are removed for good;
 /// those whose Undo was asked for are brought back, or kept to be brought back at the next start.
-fn end_library(library: &Library, runtime: &tokio::runtime::Handle) {
+async fn end_library(library: &Library) {
     let library = library
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -353,7 +440,7 @@ fn end_library(library: &Library, runtime: &tokio::runtime::Handle) {
     let Some(library) = library else {
         return;
     };
-    if runtime.block_on(library.shutdown(LIBRARY_GRACE)) {
+    if library.shutdown(LIBRARY_GRACE).await {
         tracing::info!("the sources are closed");
     } else {
         tracing::warn!("a source did not finish in time; its deleted items are swept later");

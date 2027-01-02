@@ -8,3 +8,4 @@ pub mod rowdiff;
 pub mod shell;
 pub mod snapshot;
 pub mod tree;
+pub mod vault;

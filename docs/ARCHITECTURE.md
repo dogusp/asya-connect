@@ -111,7 +111,10 @@ written after that. Before the runtime starts, the soft `RLIMIT_NOFILE` is raise
 limit (a source folder tree and many sessions need descriptors; every worker sets its own lower
 limit). SIGTERM and SIGINT take the same path as closing the window, so later starts wait from that
 moment. The single-instance name is released only after the sources have ended, so the next start reads
-what this one wrote, and the vault is locked before. A signal that arrives before the window is
+what this one wrote, and the vault is closed before: beside the sources, in the same 4 seconds (Windows gives 5 at a
+sign-out). The protection of threads on Windows has a gap between a thread's making and its first step; a
+program of the user can hit it, but needs it for nothing it could not do anyway
+(`app/src/process/windows.rs`). A signal that arrives before the window is
 created ends Asya Connect without showing it, and one that arrives while it is being created closes
 it as soon as it is shown.
 
@@ -500,6 +503,7 @@ All paths follow the XDG base directories.
 | Default source | `$XDG_DATA_HOME/asya-connect/connections/` | folders and TOML files (3.1) |
 | Other sources | any folder the user adds, local or mounted (NFS, SMB, synced) | same |
 | The vault | `$XDG_DATA_HOME/asya-connect/vault.asyc` and `vault.asyc.bak` | 3.2 |
+| That changes of the vault were lost, until the user has read it | `$XDG_DATA_HOME/asya-connect/vault-loss` | one word (3.2) |
 | Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; the user's `.ssh/known_hosts` and the system's files read, never written |
 | Pinned certificates | `$XDG_DATA_HOME/asya-connect/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
 | Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned (`crates/settings`, `docs/SETTINGS-FORMAT.md`): preferences, the list of sources and where credential names lead; never a secret and never a permission. A damaged file is left as it is until the user starts afresh |
@@ -630,9 +634,11 @@ with test vectors in M2; the decisions:
   sleep counts), when the session locks or the computer goes to sleep, and when Asya Connect closes.
   Locking drops the vault key and every decrypted secret, the entry Undo would bring back and a key
   waiting for the keyring; it ends a conversation with a security key and an opening under way. Unsaved
-  changes are saved first, once; the user is told if that fails. Open sessions continue.
+  changes are saved first, once; the user is told if that fails, in the window and at every start until
+  it was read, never only in the log. Open sessions continue. Use is a key, button, wheel or touch in our
+  windows, not pointer movement or a held key. While the settings cannot be read, the strict default holds.
 - **One place** (`core/src/vault/own.rs`, 2027-01-02): the main process opens, changes, saves and locks
-  the vault only through `OwnVault`. Changes come one after the other on a blocking thread. An entry
+  the vault only through `OwnVault`, which the application keeps in `app/src/vault.rs` (`Keeper`). Changes come one after the other on a blocking thread. An entry
   whose save failed stays in memory; a change of the password, keyring or security keys whose save
   failed is taken back whole. The vault is not held while a security key is touched: if the file was
   changed meanwhile, nothing is written.
@@ -2022,6 +2028,10 @@ nothing in `crates/` depends on the interface toolkit).
 
 ### 10.5 Residual risks, said plainly
 
+- A typed password or PIN leaves traces in Qt. QML hands over the field, never its text, so the script
+  engine gets no copy. The text is read once into memory of exact size that is wiped, the field is emptied
+  and its buffer overwritten if nobody else holds it. Not wiped: buffers Qt outgrew while typing, key
+  events, and what the input method, the window system and accessibility received.
 - A program of the user can stop a new worker's map writer, write its ID maps first, or hand the
   worker a user namespace of its own making (the writer is a fresh image holding nothing of the
   worker, but it must be dumpable to write its own maps). The namespace wall then fails and the

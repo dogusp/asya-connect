@@ -1,0 +1,248 @@
+//! The user's settings (`asya_connect_settings`) in the running Asya Connect: read in the background at
+//! the start, looked at again every few seconds and when the window comes to the front, and given to
+//! whoever follows them. Nothing here runs on Qt's thread, as it waits for the disk.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use asya_connect_core::LockPolicy;
+use asya_connect_fs::Folders;
+use asya_connect_settings::{Loaded, SettingsError, SettingsStore};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
+
+/// How often a change by an editor or another Asya Connect is looked for.
+pub const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+/// The settings of this process. Clones are the same.
+#[derive(Clone)]
+pub struct Preferences(Arc<Inner>);
+
+struct Inner {
+    store: OnceLock<Arc<SettingsStore>>,
+    /// What was read last; `None` until the first read, and when there is no place for settings.
+    loaded: watch::Sender<Option<Loaded>>,
+    look: Notify,
+}
+
+impl Preferences {
+    /// Reads the settings in `folders`, and follows them every `every` until `runtime` ends.
+    #[must_use]
+    pub fn start(folders: Option<Folders>, every: Duration, runtime: &Handle) -> Self {
+        let preferences = Self(Arc::new(Inner {
+            store: OnceLock::new(),
+            loaded: watch::Sender::new(None),
+            look: Notify::new(),
+        }));
+        if let Some(folders) = folders {
+            runtime.spawn(follow(preferences.clone(), folders, every));
+        } else {
+            tracing::warn!("there is no folder for settings; the defaults hold");
+        }
+        preferences
+    }
+
+    /// The settings as they are from now on, each time anything is different. `None` while they were not
+    /// read: what is careful by default then holds.
+    #[must_use]
+    pub fn changes(&self) -> watch::Receiver<Option<Loaded>> {
+        self.0.loaded.subscribe()
+    }
+
+    /// The store, to change a setting on a blocking thread; `None` while it is not open.
+    /// [`look_again`](Self::look_again) after a change tells everybody of it at once.
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<SettingsStore>> {
+        self.0.store.get().cloned()
+    }
+
+    /// The window came to the front, or something was changed: look now. Returns at once.
+    pub fn look_again(&self) {
+        self.0.look.notify_one();
+    }
+}
+
+async fn follow(preferences: Preferences, folders: Folders, every: Duration) {
+    let inner = preferences.0;
+    let mut told = false;
+    loop {
+        let (known, place) = (inner.store.get().cloned(), folders.clone());
+        let looked = tokio::task::spawn_blocking(move || look(known, &place)).await;
+        match looked {
+            Ok(Ok((store, loaded))) => {
+                told = false;
+                let _ = inner.store.set(store);
+                inner.loaded.send_if_modified(|now| {
+                    let different = now.as_ref().is_none_or(|now| is_other(now, &loaded));
+                    if different {
+                        *now = Some(loaded);
+                    }
+                    different
+                });
+            }
+            Ok(Err(error)) => {
+                // Once for each time it begins: this comes again every few seconds.
+                if !std::mem::replace(&mut told, true) {
+                    tracing::warn!("the settings could not be looked at: {error}");
+                }
+            }
+            // It panicked, or the runtime ends.
+            Err(_) => return,
+        }
+        tokio::select! {
+            () = inner.look.notified() => {}
+            () = tokio::time::sleep(every) => {}
+        }
+    }
+}
+
+/// Opens the store the first time, and looks again the others.
+fn look(
+    known: Option<Arc<SettingsStore>>,
+    folders: &Folders,
+) -> Result<(Arc<SettingsStore>, Loaded), SettingsError> {
+    let store = match known {
+        Some(store) => {
+            store.look_again()?;
+            store
+        }
+        None => Arc::new(SettingsStore::open(folders)?),
+    };
+    let loaded = store.current();
+    Ok((store, loaded))
+}
+
+fn is_other(one: &Loaded, other: &Loaded) -> bool {
+    one.settings != other.settings
+        || one.problems != other.problems
+        || one.unusable != other.unusable
+}
+
+/// When the vault locks by itself. While the file cannot be used, what it says is not known: then the
+/// careful default holds, or what was read before where that is more careful still.
+#[must_use]
+pub fn lock_policy(loaded: Option<&Loaded>) -> LockPolicy {
+    let careful = LockPolicy::default();
+    let Some(loaded) = loaded else {
+        return careful;
+    };
+    let security = &loaded.settings.security;
+    let said = LockPolicy {
+        after: security.lock_after.duration(),
+        with_session: security.lock_with_screen,
+    };
+    if loaded.unusable.is_none() {
+        return said;
+    }
+    LockPolicy {
+        after: match (said.after, careful.after) {
+            (Some(said), Some(careful)) => Some(said.min(careful)),
+            (said, careful) => said.or(careful),
+        },
+        with_session: true,
+    }
+}
+
+/// What the user is told when the whole file cannot be used.
+#[must_use]
+pub fn unusable_words(loaded: &Loaded) -> Option<String> {
+    loaded.unusable.as_ref().map(|why| {
+        format!(
+            "{why} Until the file is mended, Asya Connect goes on with the settings it knew, or with \
+             its defaults, and changes none."
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use asya_connect_settings::SETTINGS_FILE;
+
+    use super::*;
+
+    const PROMPTLY: Duration = Duration::from_secs(10);
+
+    fn minutes(minutes: u64) -> Option<Duration> {
+        Some(Duration::from_secs(minutes * 60))
+    }
+
+    /// Reads `text` as the settings of a user who has only these.
+    fn read(text: &str) -> Loaded {
+        let root = tempfile::tempdir().unwrap();
+        let folders = Folders::below(root.path());
+        std::fs::create_dir_all(&folders.settings).unwrap();
+        std::fs::write(folders.settings.join(SETTINGS_FILE), text).unwrap();
+        SettingsStore::open(&folders).unwrap().current()
+    }
+
+    #[test]
+    fn the_vault_locks_as_the_user_set_it() {
+        assert_eq!(lock_policy(None), LockPolicy::default());
+        let set =
+            read("format = 1\n[security]\nlock_after = \"never\"\nlock_with_screen = false\n");
+        assert!(set.unusable.is_none());
+        assert_eq!(
+            lock_policy(Some(&set)),
+            LockPolicy {
+                after: None,
+                with_session: false
+            }
+        );
+    }
+
+    /// The defaults here and those of the vault are the same.
+    #[test]
+    fn a_file_without_settings_is_the_default() {
+        assert_eq!(
+            lock_policy(Some(&read("format = 1\n"))),
+            LockPolicy::default()
+        );
+    }
+
+    #[test]
+    fn a_damaged_file_never_makes_the_vault_stay_open_longer() {
+        let damaged = read("format = 1\n[security\nlock_after = \"never\"\n");
+        assert!(damaged.unusable.is_some());
+        assert_eq!(lock_policy(Some(&damaged)), LockPolicy::default());
+        assert!(unusable_words(&damaged).is_some());
+
+        // Damaged while it was in use: what was read before stays only where it is more careful.
+        for (before, after) in [
+            ("\"never\"", minutes(15)),
+            ("60", minutes(15)),
+            ("5", minutes(5)),
+        ] {
+            let text = format!("[security]\nlock_after = {before}\nlock_with_screen = false\n");
+            let loaded = Loaded {
+                unusable: damaged.unusable.clone(),
+                ..read(&text)
+            };
+            let policy = lock_policy(Some(&loaded));
+            assert_eq!(policy.after, after, "{before}");
+            assert!(policy.with_session);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_by_an_editor_is_noticed() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = Folders::below(root.path());
+        // Only when asked, so that the test does not rest on the time.
+        let hour = Duration::from_secs(3600);
+        let preferences = Preferences::start(Some(folders.clone()), hour, &Handle::current());
+        let mut changes = preferences.changes();
+        let mut policy_is = async |after: Option<Duration>| {
+            let wanted = |loaded: &Option<Loaded>| {
+                loaded.is_some() && lock_policy(loaded.as_ref()).after == after
+            };
+            let found = tokio::time::timeout(PROMPTLY, changes.wait_for(wanted)).await;
+            assert!(found.is_ok_and(|found| found.is_ok()), "{after:?}");
+        };
+        policy_is(minutes(15)).await;
+        assert!(preferences.store().is_some());
+        let file = folders.settings.join(SETTINGS_FILE);
+        std::fs::write(&file, "[security]\nlock_after = 5\n").unwrap();
+        preferences.look_again();
+        policy_is(minutes(5)).await;
+    }
+}

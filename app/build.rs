@@ -58,6 +58,8 @@ struct System {
     /// What uses Qt's private API, and whose private headers it sees.
     private_cpp: &'static [&'static str],
     private_modules: &'static [&'static str],
+    /// The system's own libraries that the C++ above calls.
+    libraries: &'static [&'static str],
 }
 
 /// The tree's levels for screen readers ([`build_private_api`]).
@@ -76,6 +78,7 @@ const LINUX: System = System {
         "QtWaylandGlobal",
         "QtWaylandClient",
     ],
+    libraries: &[],
 };
 
 const WINDOWS: System = System {
@@ -83,10 +86,14 @@ const WINDOWS: System = System {
     qt_modules: &[],
     private_cpp: &[PRIVATE_CPP],
     private_modules: &["QtCore", "QtGui", "QtQml", "QtQuick"],
+    // GetCurrentInputMessageSource.
+    libraries: &["user32"],
 };
 
 const MACOS: System = System {
     cpp_files: &["cpp/platform_macos.cpp", "cpp/systemlook.cpp"],
+    // Who sent an input event.
+    libraries: &["framework=CoreGraphics", "objc"],
     ..WINDOWS
 };
 
@@ -182,6 +189,7 @@ fn main() {
         .files([
             "src/bridge/shell.rs",
             "src/bridge/tree.rs",
+            "src/bridge/vault.rs",
             "src/bridge/qtglue.rs",
         ])
         .cpp_file("cpp/qtglue.h")
@@ -210,6 +218,9 @@ fn main() {
     builder.build();
 
     build_private_api(&system, &headers);
+    for library in system.libraries {
+        println!("cargo::rustc-link-lib={library}");
+    }
 
     // The X11 startup notification (cpp/platform_linux.cpp) is sent on Qt's own XCB connection, when
     // this Qt has X11 support at all. No other system's Qt has it.

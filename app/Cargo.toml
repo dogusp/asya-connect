@@ -38,6 +38,8 @@ asya-connect-model = { path = "../crates/model" }
 asya-connect-platform = { path = "../crates/platform" }
 # The programs handed to the portal helper and to the dialogs, opened and checked once.
 asya-connect-sandbox = { path = "../crates/sandbox" }
+# When the vault locks by itself (src/settings.rs).
+asya-connect-settings = { path = "../crates/settings" }
 asya-connect-sources = { path = "../crates/sources" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }

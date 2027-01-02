@@ -164,6 +164,7 @@ dependencies = [
  "asya-connect-model",
  "asya-connect-platform",
  "asya-connect-sandbox",
+ "asya-connect-settings",
  "asya-connect-sources",
  "cc",
  "cxx",

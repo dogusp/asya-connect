@@ -25,7 +25,12 @@ struct Hooks {
     look: Option<AppearanceFeed>,
     window: Option<Arc<WindowFeed>>,
     quitting: Option<Box<dyn FnOnce() + Send>>,
+    used: Option<Heard>,
+    activated: Option<Heard>,
 }
+
+/// Called each time something happens.
+type Heard = Arc<dyn Fn() + Send + Sync>;
 
 static HOOKS: Mutex<Option<Hooks>> = Mutex::new(None);
 
@@ -90,6 +95,16 @@ pub(crate) fn follow_window(feed: WindowFeed) {
 /// What is done when the event loop ends, once.
 pub(crate) fn on_quitting(quitting: Box<dyn FnOnce() + Send>) {
     with_hooks(|hooks| hooks.quitting = Some(quitting));
+}
+
+/// What is done each time the user does something in one of our windows. It must return at once.
+pub(crate) fn on_use(used: Heard) {
+    with_hooks(|hooks| hooks.used = Some(used));
+}
+
+/// What is done each time the main window comes to the front. It must return at once.
+pub(crate) fn on_activated(activated: Heard) {
+    with_hooks(|hooks| hooks.activated = Some(activated));
 }
 
 /// Links go to `to` from now on, those that came before first.
@@ -173,6 +188,21 @@ pub(super) fn link_opened(link: &str) {
     lock(&LINKS).pass(link);
 }
 
+pub(super) fn user_input() {
+    let used = with_hooks(|hooks| hooks.used.clone());
+    if let Some(used) = used {
+        used();
+    }
+}
+
+/// The main window came to the front (QML tells it).
+pub(super) fn window_activated() {
+    let activated = with_hooks(|hooks| hooks.activated.clone());
+    if let Some(activated) = activated {
+        activated();
+    }
+}
+
 pub(super) fn quitting() {
     // Not called while the hooks are held: it takes its time, and Qt may tell more meanwhile.
     let quitting = with_hooks(|hooks| hooks.quitting.take());
@@ -228,6 +258,26 @@ mod tests {
         drop((came, more));
         link_opened("vnc://later.example");
         assert_eq!(links.try_iter().count(), 1);
+    }
+
+    /// As above, for what the user does.
+    #[test]
+    fn each_use_and_each_activation_is_told() {
+        let times = Arc::new(Mutex::new((0, 0)));
+        // Nobody is there to hear it yet.
+        user_input();
+        on_use(Arc::new({
+            let times = Arc::clone(&times);
+            move || lock(&times).0 += 1
+        }));
+        on_activated(Arc::new({
+            let times = Arc::clone(&times);
+            move || lock(&times).1 += 1
+        }));
+        user_input();
+        user_input();
+        window_activated();
+        assert_eq!(*lock(&times), (2, 1));
     }
 
     /// As above, for what is done at the end.

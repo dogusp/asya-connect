@@ -7,9 +7,13 @@
 
 #include "rust/cxx.h"
 
+class QObject;
 class QQmlApplicationEngine;
 
 namespace asyaconnect {
+
+// src/bridge/typed.rs.
+struct Typed;
 
 // Before QGuiApplication exists, while the process has one thread. Also removes the launcher's
 // activation token and startup ID from the environment (read them before).
@@ -19,8 +23,9 @@ void prepare_platform();
 // X11 WM_CLASS class, the .desktop file name) and the name people and screen readers see.
 void set_identity(rust::Str app_id, rust::Str display_name);
 
-// From now on Qt tells of links (macOS), of messages about the lock of the screen (Windows) and of
-// the end of the event loop (src/bridge/native.rs). Once, after QGuiApplication exists.
+// From now on Qt tells of links (macOS), of messages about the lock of the screen (Windows), of what
+// the user does in our windows, and of the end of the event loop (src/bridge/native.rs). Once, after
+// QGuiApplication exists.
 void watch_application();
 
 // Runs the event loop for this long, before there is a window: links for a program that was just started
@@ -65,6 +70,10 @@ bool qt_private_api_matches();
 // Makes screen readers get the connection tree's levels (cpp/qtprivate.cpp). Once, after the
 // application object exists, before the first window; load_main_window does it.
 void install_accessibility();
+
+// Takes the text out of `field`, a text field with a secret in it, and empties the field. `field` may be
+// null. On the Qt thread.
+void take_typed(QObject *field, Typed &into);
 
 // Puts `text` on the clipboard (the "Copy the address" of the connection menu). On the Qt thread.
 void set_clipboard_text(rust::Str text);

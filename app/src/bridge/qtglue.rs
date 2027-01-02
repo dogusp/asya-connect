@@ -37,6 +37,16 @@ pub(crate) mod ffi {
         /// The event loop is ending. On Windows, when the user signs out, this is the last thing
         /// that is sure to run.
         fn quitting();
+
+        /// A key, a button, the wheel or a finger in one of our windows, and not from a program as far
+        /// as the system tells (`watchUse` in `cpp/platform_*.cpp`).
+        fn user_input();
+
+        /// What was typed into a field.
+        type Typed;
+
+        /// Takes the field's text, UTF-16.
+        fn put(self: &mut Typed, units: &[u16]);
     }
 
     unsafe extern "C++" {
@@ -44,6 +54,19 @@ pub(crate) mod ffi {
         /// Qt's QML engine that owns the window.
         #[namespace = ""]
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
+        include!(<QtCore/QObject>);
+        /// Any object of Qt's.
+        #[namespace = ""]
+        type QObject = cxx_qt::QObject;
+
+        /// Takes the text out of `field`, a text field with a secret in it, and empties the field; Qt's
+        /// copy is overwritten when nobody else holds it. Nothing is put into `into` when there is no
+        /// field. On the Qt thread.
+        ///
+        /// # Safety
+        ///
+        /// `field` is null or a living object.
+        unsafe fn take_typed(field: *mut QObject, into: &mut Typed);
 
         /// Chooses the platform pieces. On Linux: no desktop theme, text-input-v3, an alpha channel
         /// for the rounded window; and it removes the launcher's activation token and startup ID
@@ -119,7 +142,10 @@ pub(crate) mod ffi {
     }
 }
 
-use super::native::{link_opened, look_changed, native_window_made, quitting, window_message};
+use super::native::{
+    link_opened, look_changed, native_window_made, quitting, user_input, window_message,
+};
+use super::typed::Typed;
 
 #[cfg(test)]
 mod tests {

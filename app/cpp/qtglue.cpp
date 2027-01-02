@@ -14,6 +14,7 @@
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
+#include <QtCore/QVariant>
 #include <QtGui/QClipboard>
 #include <QtGui/QFont>
 #include <QtGui/QFontDatabase>
@@ -21,6 +22,9 @@
 #include <QtGui/QScreen>
 #include <QtGui/QWindow>
 #include <QtQml/QQmlApplicationEngine>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace {
 
@@ -82,6 +86,7 @@ void set_identity(rust::Str app_id, rust::Str display_name)
 void watch_application()
 {
     platform::watchApplication();
+    platform::watchUse();
     // Also when the user signs out of Windows, where Qt emits it as the last thing before the process
     // may be ended.
     QObject::connect(qGuiApp, &QCoreApplication::aboutToQuit, qGuiApp, [] { quitting(); });
@@ -217,6 +222,30 @@ bool qt_private_api_matches()
 void install_accessibility()
 {
     qtprivate::installTreeRowAccessibility();
+}
+
+void take_typed(QObject *field, Typed &into)
+{
+    if (!field)
+        return;
+    // The same buffer as the field's own, not a copy of it.
+    QString text = field->property("text").toString();
+    // Set, not cleared: that also forgets the field's list of what could be undone, which holds the
+    // characters one by one. From here on the buffer is ours alone, unless something else kept it.
+    field->setProperty("text", QString());
+    into.put(rust::Slice<const std::uint16_t>(
+            reinterpret_cast<const std::uint16_t *>(text.constData()), std::size_t(text.size())));
+    // With somebody else this would copy the text, and change nothing of theirs.
+    if (!text.isDetached())
+        return;
+    // All of the buffer, before and after the text too: one that became shorter left its rest there.
+    // `volatile`, as the compiler sees that nobody reads this any more.
+    const auto &buffer = text.data_ptr();
+    const qsizetype before = buffer.freeSpaceAtBegin();
+    const qsizetype size = before + text.size() + buffer.freeSpaceAtEnd();
+    auto *place = reinterpret_cast<volatile char16_t *>(text.data()) - before;
+    for (qsizetype i = 0; i < size; ++i)
+        place[i] = u'\0';
 }
 
 void set_clipboard_text(rust::Str text)

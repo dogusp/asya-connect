@@ -5,6 +5,7 @@ use std::sync::mpsc;
 
 use asya_connect::process;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, OpenThread, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
@@ -111,6 +112,14 @@ fn hardening_keeps_the_users_other_programs_out() {
         }
         assert!(opens_thread(thread, THREAD_QUERY_LIMITED_INFORMATION));
     }
+
+    // What a thread may do to itself is as ever, for one made afterwards too. With the list as the token's
+    // default one it would not be (`process/windows.rs`).
+    let itself = std::thread::spawn(|| {
+        // SAFETY: no pointers; concerns this thread alone.
+        unsafe { ImpersonateSelf(SecurityImpersonation) != 0 && RevertToSelf() != 0 }
+    });
+    assert!(itself.join().expect("the thread"));
 
     // A program started from here still knows who the user is, which it asks its own token.
     let who = std::process::Command::new("whoami.exe")

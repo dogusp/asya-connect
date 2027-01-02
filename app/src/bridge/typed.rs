@@ -1,0 +1,84 @@
+//! A password or PIN on its way from the field it was typed into to a type that wipes itself, with as few
+//! copies as there can be.
+//!
+//! QML hands over the **field**, never its text: text that QML reads becomes a string of its script engine,
+//! which lies in memory until that engine collects it, at a time nobody chooses. `take_typed`
+//! (`cpp/qtglue.cpp`) takes the text out of the field, empties the field, lets [`Typed`] read the
+//! characters once, and writes zeros over Qt's buffer when nobody else holds it. What stays in Qt all the
+//! same is in ARCHITECTURE section 10.5.
+
+use asya_connect_core::SecretString;
+use cxx_qt::QObject;
+
+use super::qtglue::ffi;
+
+/// What a field held.
+#[derive(Default)]
+pub(crate) struct Typed(Option<SecretString>);
+
+impl Typed {
+    /// Called by `take_typed`, once, with the field's UTF-16.
+    pub(super) fn put(&mut self, units: &[u16]) {
+        self.0 = text_of(units).map(SecretString::from);
+    }
+}
+
+/// The text, in one piece of memory of exactly its size: a text that grows, or is cut to its size when it
+/// becomes a [`SecretString`], would leave copies behind. `None` if half of a character is missing, which
+/// must not become another password silently.
+fn text_of(units: &[u16]) -> Option<String> {
+    let mut length = 0;
+    for letter in char::decode_utf16(units.iter().copied()) {
+        length += letter.ok()?.len_utf8();
+    }
+    let mut text = String::with_capacity(length);
+    for letter in char::decode_utf16(units.iter().copied()) {
+        text.push(letter.ok()?);
+    }
+    Some(text)
+}
+
+/// Takes what was typed into `field` and empties it. `None` when it is no text, or there is no field.
+///
+/// # Safety
+///
+/// `field` is null or a living object of the Qt thread, on which this is called.
+pub(super) unsafe fn take(field: *mut QObject) -> Option<SecretString> {
+    let mut typed = Typed::default();
+    // SAFETY: the caller's promise above.
+    unsafe { ffi::take_typed(field, &mut typed) };
+    typed.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_password_arrives_as_it_was_typed_and_never_moves() {
+        for password in [
+            "",
+            "correct horse",
+            "pässwörd",
+            "пароль",
+            "\u{1f511}\u{200d}x",
+        ] {
+            let text = text_of(&units(password)).unwrap();
+            assert_eq!(text, password);
+            // As large as its memory: nothing is left behind when it is boxed.
+            assert_eq!(text.len(), text.capacity());
+        }
+    }
+
+    #[test]
+    fn half_a_character_is_no_password() {
+        let mut broken = units("ab\u{1f511}");
+        broken.pop();
+        assert_eq!(text_of(&broken), None);
+        assert_eq!(text_of(&[0xdc00]), None);
+    }
+}

@@ -6,9 +6,15 @@
 #include "qtprivate.h"
 #include "qtprivate_wayland.h"
 
+#include "asya-connect/src/bridge/qtglue.cxx.h"
+
 #include <QtCore/QByteArray>
+#include <QtCore/QEvent>
+#include <QtCore/QObject>
 #include <QtCore/QString>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QInputMethodEvent>
+#include <QtGui/QKeyEvent>
 #include <QtGui/QWindow>
 #include <QtGui/qguiapplication_platform.h>
 #include <QtGui/qtguiglobal.h>
@@ -120,6 +126,54 @@ void prepare()
 }
 
 void watchApplication() { }
+
+namespace {
+
+// Hears what the window system sends our windows. That another program made it up cannot be told here:
+// on X11 XTest's input looks like the hardware's, and every program of the session can send it. On Wayland
+// only the compositor sends input, for a program only with its leave.
+class Use : public QObject
+{
+public:
+    using QObject::QObject;
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        // An input method or a screen keyboard takes the keys and sends text, which Qt's plugin passes on
+        // itself. Nothing else here makes such an event; an empty one only ends a composition.
+        if (event->type() == QEvent::InputMethod) {
+            const auto *text = static_cast<QInputMethodEvent *>(event);
+            if (!text->commitString().isEmpty() || !text->preeditString().isEmpty())
+                user_input();
+        }
+        // `spontaneous`: from the window system, and not from this program. Qt passes it on to the items
+        // in the window; once is enough.
+        if (event->spontaneous() && watched->isWindowType()) {
+            switch (event->type()) {
+            case QEvent::KeyPress:
+                if (!static_cast<QKeyEvent *>(event)->isAutoRepeat())
+                    user_input();
+                break;
+            case QEvent::MouseButtonPress:
+            case QEvent::Wheel:
+            case QEvent::TouchBegin:
+            case QEvent::TabletPress:
+                user_input();
+                break;
+            default:
+                break;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+
+} // namespace
+
+void watchUse()
+{
+    qGuiApp->installEventFilter(new Use(qGuiApp));
+}
 
 void watchWindow(QWindow *) { }
 
