@@ -438,8 +438,8 @@ impl KnownHosts {
 // crates/state: keyed by (Target::lookup_name(), fingerprint)
 pub struct AnnouncedKey { pub target: String, pub fingerprint: [u8; 32], pub known: [u8; 32], pub announced: SystemTime }
 impl Store {
-    pub fn announce(&self, key: &AnnouncedKey) -> Result<(), StateError>;                                   // the first date stays; at most 16 for a target, the oldest goes
-    pub fn announced(&self, target: &str, fingerprint: &[u8; 32]) -> Result<Option<AnnouncedKey>, StateError>;
+    pub fn announce(&self, target: &Target, known: &PublicKey, proven: &ProvenKey, at: SystemTime) -> Result<(), StateError>;                                   // the first date stays; at most 16 for a target, the oldest goes
+    pub fn announced(&self, target: &Target, key: &PublicKey, saved: &[SavedKey]) -> Result<Option<AnnouncedKey>, StateError>;
     pub fn forget_announced(&self, target: &str) -> Result<(), StateError>;                                 // with the target's saved key forgotten or replaced, and after add_proven
 }
 ```
@@ -528,7 +528,7 @@ trait Touch { window, show(Step), ask_pin(PinPrompt), pin_answer(Duration) -> Pi
 
 **A signature needs a `ProvenSession`**, which only the check of `Binding` makes; `sign` takes the parts and builds the bytes itself, and looks at every signature before it gives it on. An agent's keys are listed only after that, as it is bound first.
 A locked key is offered locked and unlocked (`unlock`) once the server takes it, with the passphrase stored with it or for its file, or the one the user types. One exception: an encrypted PKCS#8 key says nowhere which key it is. Without a `.pub` beside it, or a public key in its vault entry, there is nothing to offer, so `resolve` opens it first. If what stood beside it is another key's, it is not used. A key that can't be opened (cancelled, three wrong passphrases, damaged) doesn't end the sign-in when it is one of `~/.ssh/config`: it is noted and the next one is tried, as in OpenSSH. Only one key is opened at a time in the whole program, as each may take 1 GiB; who stops waiting leaves the queue.
- This crate writes nothing: what the user wants kept comes back as `ToKeep`, and is put into the vault only after `SignedIn`. Dropping `sign` cancels a security key.
+This crate writes nothing: what the user wants kept comes back as `ToKeep`, and is put into the vault only after `SignedIn`. Dropping `sign` cancels a security key.
 
 - **RSA**: before the first RSA key the main process sends `AskRsaHash`. `Sha512`: `rsa-sha2-512`. `Sha256`: `rsa-sha2-256`. `Unknown`: 512 first, then 256. `Sha1Only`: no RSA key is offered, and if that leaves none, the words of 11 say so. Never `ssh-rsa`.
   russh tells the best one only. OpenSSH 7.4 names an incomplete list (`SSH_BUG_SIGTYPE74`) **[measure: S4]**: what it makes of it is looked at, and `Sha1Only` from a server that calls itself `OpenSSH_7.4` is taken for `Unknown`.
@@ -866,7 +866,7 @@ pub enum NoteCode { NoPostQuantum, StrictKex, KeysExchangedAnew, KeepAliveSent, 
     ChannelRefusedByUs(ChannelKind), ForwardWithoutTunnel, SftpVersion(u32), LinksNotRead, ListingCut, MessageTooLong, WindowsFull }      // in ssh-wire
 ```
 
-**`~/.ssh/config` in quick connect.** The user typed a name that `ssh` knows, so it should do what `ssh` does, and say where it doesn't. What changes the computer or opens a port is a power and is asked about (B1, "Your ~/.ssh/config…"); the answer is kept in local state by a digest over the host, port, user and powers of the whole way (`ResolvedHost::approval_digest`, A8; `Store::approve_config`, `is_config_approved`, A3), so a change asks again. Each keyword is **used**, **noted** (the log, and "3 settings of your Each list of files that is set is one power, an empty one for `none`; the digest is `asya-connect-ssh-config-v2`.
+**`~/.ssh/config` in quick connect.** The user typed a name that `ssh` knows, so it should do what `ssh` does, and say where it doesn't. What changes the computer or opens a port is a power and is asked about (B1, "Your ~/.ssh/config…"); the answer is kept in local state by a digest over the host, port, user and powers of the whole way (`ResolvedHost::approval_digest`, A8; `Store::approve_config`, `is_config_approved`, A3), so a change asks again. Each list of files that is set is one power, an empty one for `none`; the digest is `asya-connect-ssh-config-v2`. Each keyword is **used**, **noted** (the log, and "3 settings of your
 ~/.ssh/config aren't used here" on the connecting card) or **refused** (no connection, as it would go another way than the user thinks):
 
 | Keyword | Quick connect | Import into a source |

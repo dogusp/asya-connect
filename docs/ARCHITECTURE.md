@@ -2011,7 +2011,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `hmac`, `sha1` | 0.13, 0.11 | MIT/Apache-2.0 | hostkeys, ssh-config, import | hashed known-hosts names (HMAC-SHA1) and ssh's `%C`, both fixed by OpenSSH; mRemoteNG's PBKDF2-HMAC-SHA1 |
   | `base64ct` | 1 | MIT/Apache-2.0 | hostkeys, hashivault, import | constant-time Base64 of keys and fingerprints, and of the encrypted passwords other managers keep |
   | `signature` | 3 | MIT/Apache-2.0 | hostkeys, credentials; state (tests only) | the verification traits `ssh-key` uses |
-| `bcrypt-pbkdf`, `ed25519-dalek` | 0.11, 3 | Apache-2.0/MIT, BSD-3-Clause | credentials | never called: turns on their wiping, which `ssh-key` leaves off |
+  | `bcrypt-pbkdf`, `ed25519-dalek` | 0.11, 3 | Apache-2.0/MIT, BSD-3-Clause | credentials | never called: turns on their wiping, which `ssh-key` leaves off |
   | `hyper`, `http`, `http-body-util`, `bytes` | 1.13, 1.6, 0.1, 1.12 | MIT (`http`, `bytes`: MIT/Apache-2.0) | hashivault; worker (tests only) | HTTP/1.1 over the broker's socket through hyper's connection API; the OIDC callback's one request (4.5); the vault-client tests' fake Vault |
   | `hyper-util` | 0.1 | MIT | hashivault; worker (tests only) | only `TokioIo` and `TokioTimer`, the adapters between tokio and hyper |
   | `rustls`, `tokio-rustls` | 0.23, 0.26 | Apache-2.0/ISC/MIT, MIT/Apache-2.0 | hashivault; worker (tests only) | TLS 1.3 and 1.2, verified, never optional (4.5) |
