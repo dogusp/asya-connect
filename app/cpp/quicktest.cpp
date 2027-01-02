@@ -147,9 +147,12 @@ public slots:
 
 extern "C" int asya_connect_run_quick_tests(const char *source_dir)
 {
-    // Headless unless the caller chose a platform (QT_QPA_PLATFORM=wayland to watch them).
-    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
-        qputenv("QT_QPA_PLATFORM", "offscreen");
+    // The platform and the display were chosen by tests/common/screen.rs; without them the tests
+    // would open on whatever desktop is there.
+    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+        qCritical("QT_QPA_PLATFORM is not set: these tests are started by tests/qml.rs");
+        return 1;
+    }
     asyaconnect::prepare_platform();
     // Tree rows tell screen readers their level, as in the program.
     asyaconnect::install_accessibility();

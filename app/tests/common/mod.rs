@@ -9,6 +9,8 @@
 
 #![allow(dead_code, unreachable_pub, missing_docs)]
 
+pub mod screen;
+
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 

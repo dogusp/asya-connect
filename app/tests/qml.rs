@@ -1,6 +1,9 @@
 //! The QML tests: Qt Quick Test runs every `tests/qml/tst_*.qml` against the `AsyaConnect` module
 //! compiled into this executable (keyboard, focus and accessible names of our controls and of
-//! the window's regions). Headless (`offscreen`) unless `QT_QPA_PLATFORM` says otherwise.
+//! the window's regions). They run in a second process of this executable, which this one places
+//! on a screen of its own (`common/screen.rs`): shown with `ASYA_CONNECT_ON_SCREEN=1`, else hidden.
+
+mod common;
 
 // The library holds the QML module and the Rust side of its QObjects; nothing here calls it by
 // name, so it is linked in explicitly.
@@ -8,7 +11,7 @@ extern crate asya_connect;
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -17,6 +20,10 @@ use asya_connect::view::appearance::Theme;
 use asya_connect::view::snapshot::{Availability, SourceSnapshot};
 use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
 use asya_connect_sources::{ItemPath, Source};
+use common::screen::Screen;
+
+/// Set for the second process, in which Qt runs.
+const PLACED: &str = "ASYA_CONNECT_QML_TESTS_PLACED";
 
 unsafe extern "C" {
     /// `cpp/quicktest.cpp`: `quick_test_main` on `source_dir`; returns the number of failures.
@@ -217,7 +224,25 @@ pub unsafe extern "C" fn asya_connect_test_exists(source: c_int, path: *const c_
     }
 }
 
+/// Runs this executable again on a screen of its own; whether its tests passed.
+fn run_placed() -> Result<bool, Box<dyn std::error::Error>> {
+    let screen = Screen::open()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    screen.place(&mut command)?;
+    Ok(command.env(PLACED, "1").status()?.success())
+}
+
 fn main() -> ExitCode {
+    if std::env::var_os(PLACED).is_none() {
+        return match run_placed() {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("the QML tests could not run: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Ok(dir) = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/qml")) else {
         return ExitCode::FAILURE;
     };

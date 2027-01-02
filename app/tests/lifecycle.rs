@@ -1,4 +1,4 @@
-//! The program itself, headless (Qt's offscreen platform) on a private session bus: it becomes
+//! The program itself, on a screen (`common/screen.rs`) and a session bus of its own: it becomes
 //! the instance, a second start hands over and exits, and SIGTERM closes the window cleanly
 //! and gives the name up.
 
@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use asya_connect::APP_ID;
+use common::screen::Screen;
 use common::{PrivateBus, TestResult};
 
 /// How long anything here may take.
@@ -27,19 +28,15 @@ impl Drop for Program {
     }
 }
 
-fn asya_connect(bus: &PrivateBus) -> Command {
+fn asya_connect(screen: &Screen, bus: &PrivateBus) -> Result<Command, Box<dyn std::error::Error>> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_asya-connect"));
+    screen.place(&mut command)?;
     command
         .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
-        .env("QT_QPA_PLATFORM", "offscreen")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DISPLAY")
-        .env_remove("XDG_ACTIVATION_TOKEN")
-        .env_remove("DESKTOP_STARTUP_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    command
+    Ok(command)
 }
 
 fn wait(child: &mut Child) -> Result<ExitStatus, Box<dyn std::error::Error>> {
@@ -80,8 +77,9 @@ async fn until_owned(bus: &PrivateBus, owned: bool) -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starts_hands_over_and_ends_cleanly_on_sigterm() -> TestResult {
+    let screen = Screen::open()?;
     let bus = PrivateBus::start()?;
-    let mut first = Program(asya_connect(&bus).spawn()?);
+    let mut first = Program(asya_connect(&screen, &bus)?.spawn()?);
     // Its log, line by line, as it comes.
     let (lines, log) = mpsc::channel();
     let stderr = first.0.stderr.take().ok_or("no stderr")?;
@@ -100,7 +98,7 @@ async fn starts_hands_over_and_ends_cleanly_on_sigterm() -> TestResult {
         }
     }
 
-    let mut second = Program(asya_connect(&bus).spawn()?);
+    let mut second = Program(asya_connect(&screen, &bus)?.spawn()?);
     assert!(
         wait(&mut second.0)?.success(),
         "the second start hands over and exits"
