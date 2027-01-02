@@ -245,7 +245,12 @@ impl Value {
 }
 
 /// `PROC_THREAD_ATTRIBUTE_LIST` in memory of our own.
-struct AttributeList(Vec<u64>);
+struct AttributeList {
+    /// Windows writes through this, so it was made from a mutable borrow of the room.
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    /// Where it points to: never touched again, only kept.
+    _room: Vec<u64>,
+}
 
 impl AttributeList {
     /// The values must outlive the list.
@@ -258,11 +263,10 @@ impl AttributeList {
             return Err(io::Error::last_os_error());
         }
         let mut room = vec![0_u64; length.div_ceil(8)];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = room.as_mut_ptr().cast();
         // SAFETY: the room has at least `length` bytes.
-        check(unsafe {
-            InitializeProcThreadAttributeList(room.as_mut_ptr().cast(), count, 0, &mut length)
-        })?;
-        let list = Self(room);
+        check(unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut length) })?;
+        let list = Self { list, _room: room };
         for value in values {
             // SAFETY: an initialised list with room for them all, and a value with its length.
             check(unsafe {
@@ -281,7 +285,7 @@ impl AttributeList {
     }
 
     fn pointer(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_ptr().cast_mut().cast()
+        self.list
     }
 }
 
