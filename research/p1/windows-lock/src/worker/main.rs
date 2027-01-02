@@ -2,8 +2,11 @@
 //!
 //!   --mode=needs     take the lock to the letter, then use everything a worker needs
 //!   --mode=attacks   take the lock, then try what must not work
-//!   --mode=idle      take the lock and wait: "another worker"
+//!   --mode=idle      take the lock, start a second thread and wait: "another worker"
+//!   --mode=threads   the same with one more thread, from before the lock
 //!   --mode=spin      take the lock and compute, without looking at the channel: is it ended from outside?
+//!
+//! `--preload=yes`: what the attacks use is loaded, and the registry was read, before the lock.
 #![cfg(windows)]
 
 mod attacks;
@@ -20,6 +23,7 @@ use windows_lock::lock::{
 use windows_lock::pipe::Pipe;
 use windows_lock::win::{Failure, Result};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 static CHANNEL: OnceLock<Pipe> = OnceLock::new();
 
@@ -58,7 +62,13 @@ fn main() {
     if preload {
         attacks::preload();
     }
+    if mode == "threads" {
+        one_more_thread("before the lock");
+    }
     lock(&layers, &mut |line| say("fact", &line));
+    if mode == "threads" || mode == "idle" {
+        one_more_thread("after the lock");
+    }
     say("ready", &Line::of("ready", Ok((true, String::new()))));
 
     match mode.as_str() {
@@ -109,6 +119,29 @@ fn read_line(channel: &Pipe) -> Option<String> {
             _ => return None,
         }
     }
+}
+
+/// A thread that does nothing, and its number to the starter, who asks what others may do with it.
+fn one_more_thread(when: &str) {
+    let (number, heard) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().spawn(move || {
+        // SAFETY: a number of this thread.
+        let _ = number.send(unsafe { GetCurrentThreadId() });
+        loop {
+            std::thread::park();
+        }
+    });
+    let result = started
+        .map_err(|error| Failure::of("CreateThread", &error))
+        .and_then(|_| {
+            heard
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| Failure::new("the new thread says nothing", u32::MAX))
+        });
+    say(
+        "thread",
+        &Line::of(when, result.map(|number| (true, number.to_string()))),
+    );
 }
 
 fn wait_for_the_end() {

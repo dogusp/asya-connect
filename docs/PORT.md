@@ -88,11 +88,14 @@ server ◄── TcpStream ──► relay task (main) ──► pipe "down" ─
 ```
 
 - The relay never looks at a byte. It is a loop over two buffers of 64 KiB, in `crates/broker/src/relay.rs`.
+  `hand_over` gives the worker's handles and, on Windows alone, the relay, so callers name no system. The "down" pipe
+  is duplex on our side, while the worker's end may only read: a waiting read tells the relay at once that the worker
+  let go or died. The reason of the end (`StreamEnded`) is sent before the pipe closes.
   The main process still parses nothing from a server.
 - Two pipes and not one in both directions, so that each can end by itself: tunnels need TCP's half close.
   Server's end: close "down". Worker closes "up": `shutdown(SD_SEND)`.
 - Back-pressure is the pipe's: the relay reads the next block from the server only after the last one is written.
-  At most 64 KiB per direction wait in the relay and 64 KiB in the pipe.
+  At most three blocks of 64 KiB wait per direction: in the relay, in `mio`'s copy and in the pipe.
 - Why a connection broke is lost in a pipe. So the relay sends `ToWorker::StreamEnded { id, why }`
   (`Closed`, `Reset`, `TimedOut`, `Other`) before it closes, and the worker words its error by that.
 - The worker then needs no Winsock at all, which is what makes the strong token of 3.2 possible: Winsock
@@ -155,7 +158,8 @@ and ask services, for instance to look up a name, which carries data out.
    container. Documented way: make the worker's process once, suspended, with a restricted token in the
    container that has restricting SIDs itself (the user, its groups and the logon; without them Windows silently lowers the thread's token to
    "identification" when the process token is restricted, as Chromium's source says too), take its token with `OpenProcessToken` and `DuplicateTokenEx(SecurityImpersonation)`, and end
-   that process without letting it run. Chromium calls the undocumented `NtCreateLowBoxToken` instead;
+   that process without letting it run. The copy has `TOKEN_QUERY | TOKEN_IMPERSONATE` and no more. Before it is taken, the process
+   is compared with the checked file, as every worker is (below). Chromium calls the undocumented `NtCreateLowBoxToken` instead;
    rejected for that reason. **[measure: W1]**
 
 **Made for each worker**, in `sandbox/src/windows/spawn.rs`:
@@ -178,6 +182,9 @@ and ask services, for instance to look up a name, which carries data out.
      high-entropy ASLR, strict handle checks, **win32k system calls disabled**, extension points
      disabled, dynamic code prohibited, control flow guard, only Microsoft-signed DLLs, no fonts
      that are not installed, no images from other computers or with a low label, System32 first.
+     The second number holds what Chromium sets there, each from the build that has it and only if Windows says that
+     it knows it: indirect branch prediction restricted (16299), no file-system control calls (19045), no core
+     sharing (26100). Nothing rests on these.
 3. `CreateProcessAsUserW(process token, program, command line, process attributes, …)` with
    `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS`; current folder
    `%SystemRoot%\System32`; an environment of `SystemRoot` and `LOCALAPPDATA` (pointing to `%SystemRoot%\Temp`)
@@ -185,15 +192,22 @@ and ask services, for instance to look up a name, which carries data out.
    that gives the user only `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE` and the
    owner only `READ_CONTROL` (see 6.9), and the thread attributes one that gives the user only `SYNCHRONIZE |
    THREAD_QUERY_LIMITED_INFORMATION`: without it another program of the user could open the first thread and set its registers. Our own handles come from this call and keep all rights.
-4. `SetThreadToken(first thread, start token)`, then `ResumeThread`.
-5. The channel's handle value goes on the command line (`--channel=<decimal>`): it is a number, not a secret.
+4. **Is it our program?** The file is checked by its handle, but a process is started by a path, and another program
+   of the user may be able to give `C:` another meaning in our logon. So before the process gets a token or runs,
+   `QueryFullProcessImageNameW(PROCESS_NAME_NATIVE)` must equal `GetFinalPathNameByHandleW(the open file,
+   VOLUME_NAME_NT)`; otherwise `SpawnError::ProgramChanged`. Libraries outside `\KnownDlls` are still found through
+   the letter; only Microsoft-signed ones load. **[measure: W1]**
+5. `SetThreadToken(first thread, start token)`, then `ResumeThread`.
+6. The channel's handle value goes on the command line (`--channel=<decimal>`): it is a number, not a secret.
 
 The worker's executable is built with the static C runtime (`-C target-feature=+crt-static`, for this target only, in
 `crates/worker/build.rs` or `.cargo/config.toml`) and loads nothing but Windows' own libraries. It must not import
 `user32`, `gdi32`, `shell32` or `ole32`, which cannot start without win32k. A test reads its import table (section 9).
 
-**One start at a time.** While `CreateProcessAsUserW` runs, an inheritable copy of the channel exists for a moment, and any other process started then with
-handle inheritance would get it. So the main process starts all its processes through one lock (B1, B5).
+**One start at a time.** While `CreateProcessAsUserW` runs, an inheritable copy of the channel exists, and any process
+started then with handle inheritance would get it. `asya_connect_sandbox::starting()` is the one lock for it.
+`WorkerCommand::spawn` takes it itself; whoever starts a program in another way (B1, B5) takes it before and drops it
+once the program has started, and never calls `spawn` while holding it. It costs nothing on Linux and macOS.
 
 **The static C runtime** holds for the worker alone: Qt needs the dynamic one, so the worker is built by a call of its own with its own flags (B1, C3).
 
@@ -202,9 +216,12 @@ handle inheritance would get it. So the main process starts all its processes th
 1. `SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)`,
    `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)`. (Before the lock, in `hygiene`.)
 2. Ask for each fact: `GetTokenInformation` (`TokenIsAppContainer` = 1, `TokenCapabilities` empty),
-   that its one restricting SID is exactly `S-1-0-0`, that it is "less privileged" (a Windows that does not know the question passes), `QueryInformationJobObject(NULL, …)` for the limits, `GetProcessMitigationPolicy` for
+   that its one restricting SID is exactly `S-1-0-0`, that it is "less privileged" (a Windows that does not know the question passes, and the worker's report says that it could not be asked), `QueryInformationJobObject(NULL, …)` for the limits, `GetProcessMitigationPolicy` for
    win32k, dynamic code, child processes, signatures and extension points, each only without its exceptions, such as a thread's opt-out. One that is missing is an error.
-3. `RevertToSelf()`. `OpenThreadToken` must then fail with `ERROR_NO_TOKEN`.
+3. `RevertToSelf()`. `OpenThreadToken` must then fail with `ERROR_NO_TOKEN`. Then `RegDisablePredefinedCache` and
+   `RegDisablePredefinedCacheEx`, as what was opened with the start token stays open and the registry's library
+   remembers its roots; a failure is an error. The port to csrss stays open. Chromium can close it, which Windows
+   does not support; W1 measures it with and without, and then it is decided.
 4. **Try what must fail**, each with exactly the expected error: open `%SystemRoot%\System32\ntdll.dll`
    (`ERROR_ACCESS_DENIED`; before step 3 it could be read, so the test shows that the token is gone);
    `VirtualAlloc(PAGE_EXECUTE_READWRITE)` (`ERROR_DYNAMIC_CODE_BLOCKED`). A connection is tried by the tests, not at
@@ -217,7 +234,8 @@ token, but one rule is easier to check than two.
 `OpenProcessToken(worker, TOKEN_QUERY)` → in a container, its SID is ours, no capabilities, restricted;
 `IsProcessInJob(worker, our job)`; `GetProcessMitigationPolicy(worker, …)` for the same five;
 `OpenThreadToken(first thread)` → `ERROR_NO_TOKEN`. Because the process and thread handles come from `CreateProcessAsUserW`,
-no number can be mistaken for another process.
+no number can be mistaken for another process. Only the first thread is asked for a leftover start token, since
+it alone was given it.
 
 **[measure: W1]** is the whole of this section in one program. Its questions: does our unsigned executable
 start with "only Microsoft-signed DLLs" (the sources only speak of DLLs)?; does `getrandom`, `aws-lc-rs`, a
@@ -586,12 +604,13 @@ silicon runs nothing.
 | Loopback listener | `SO_REUSEADDR` | `SO_EXCLUSIVEADDRUSE`; `SO_REUSEADDR` would let another program take the port over | `SO_REUSEADDR` |
 | Name → zone of `fe80::…%eth0` | `if_nametoindex` | `ConvertInterfaceNameToLuidW`, `ConvertInterfaceLuidToIndex`; a number is taken too | `if_nametoindex` |
 
-**[measure: N1]** that the two timeouts end a connection whose other side went silent.
+**[measure: N1]** that the two timeouts end a connection whose other side went silent. They are set once the connection stands, so that
+they do not shorten the connect's own retries.
 
 **Names (D9).** The resolver helper protects the main process from a fault in code that reads DNS replies. On Linux that code is glibc's, in the process that asks. On Windows the
 DNS Client service reads them, and on macOS `mDNSResponder`; the asking process gets a checked answer from a service of the system. A helper would only guard that last
-step, and on Windows it would need a lock with a door to that service. So: Windows `GetAddrInfoExW` with an `OVERLAPPED` event and `GetAddrInfoExCancel` at the deadline; macOS `getaddrinfo` on
-a blocking thread, at most 16 at a time, whose answer is thrown away when it is late. It is the seam that exists (`trait Resolve`). What remains: on Windows a name service provider that other software installed is loaded into our process (section 10).
+step, and on Windows it would need a lock with a door to that service. So: Windows `GetAddrInfoExW` with an `OVERLAPPED` event and `GetAddrInfoExCancel` at the deadline; macOS `getaddrinfo`; both on
+threads of their own (not Tokio's, whose end would wait for a hanging name server), at most 16 at a time, whose answer is thrown away when it is late. It is the seam that exists (`trait Resolve`). What remains: on Windows a name service provider that other software installed is loaded into our process (section 10).
 
 **Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). At most 16 at a time for
 OIDC and 128 for a session's tunnels. Linux's worker loses `accept4` (`SyscallGroup::AcceptConnections`), and `ListeningSocket` goes.
@@ -875,9 +894,9 @@ Each crate with a system file keeps `unsafe` in one `raw.rs` per system, every b
 | Read a file of the user, of the system, list the root and the home | ✓ | ✓, also `\\.\PhysicalDrive0`, `\\?\GLOBALROOT`, a FAT disk | ✓ |
 | Write to the temporary folder, the home, our own folders | ✓ | ✓, also the container's own folder and the registry | ✓ |
 | Connect to a listener of the test on 127.0.0.1, `::1`, the computer's own address; send UDP; listen | ✓ | ✓, and a UNC path `\\127.0.0.1\x` | ✓ |
-| Look up a name | ✓ | ✓ (`DnsQuery_W`, `GetAddrInfoExW`): the test's own resolver must see no question | ✓ (`/var/run/mDNSResponder`) |
-| Start a program; signal, open or read the main process and another worker | ✓ | ✓ (`OpenProcess`, every right alone) | ✓ (`task_for_pid`, `kill`) |
-| Clipboard, screenshot, keys | – | ✓, by loading `user32` | ✓ (`bootstrap_look_up` of pasteboard, window server, `SecurityServer`, `tccd`) |
+| Look up a name | ✓ | ✓: the prisoner asks the test's own resolver with `DnsQueryEx`, which must see no question; `DnsQuery_W` and `GetAddrInfoExW` through the system's service in W1 | ✓ (`/var/run/mDNSResponder`) |
+| Start a program; signal, open or read the main process and another worker | ✓ | ✓ (`OpenProcess` and `OpenThread`, every right alone; threads of the main process and of another worker) | ✓ (`task_for_pid`, `kill`) |
+| Clipboard, screenshot, keys | – | ✓, by loading `user32`; and a direct call through `win32u.dll`, beside a worker without "no win32k" | ✓ (`bootstrap_look_up` of pasteboard, window server, `SecurityServer`, `tccd`) |
 | New executable memory, load a library | ✓ | ✓ | Intel: written down as not refused |
 | Connect again with a stream it was given | ✓ | ✓ it has only pipes: `NtQueryObject` on every handle finds no `\Device\Afd` | ✓ (`disconnectx`, then `connect`) |
 | Handles it has | only the expected | ✓ types and names of all | ✓ `/dev/fd` is unreadable; counted with `fcntl` |
@@ -886,6 +905,9 @@ Each crate with a system file keeps `unsafe` in one `raw.rs` per system, every b
 
 Besides:
 - **Failing closed:** for each step of the lock a test build leaves it out (`test-support`), and no session may start: once found by the worker, once, with a worker that lies, by `inspect`.
+- **Unproven:** where a computer lacks what an attack needs, it is counted and named in the last line. The build round sets `ASYA_CONNECT_UNPROVEN_FAILS=1`, which makes it a failure.
+- **The network wall alone** (Windows): a prisoner without the restricted token makes and binds its sockets; TCP must fail with 10013 and no datagram may arrive, at 127.0.0.1, `::1` and the own address.
+- **What a worker has open** (Windows): one pipe, one ALPC port, waiting objects without a name, two known folders of names with query and traverse rights, and registry keys that can only be read.
 - **The worker's imports** on Windows: read from the PE file; only a list of allowed libraries, without `user32` and `gdi32`. `ws2_32` may be there, as tokio imports it, but is never started.
 - **Framing:** property tests and fuzzing of `framed.rs`; a peer that stops in the middle, sends one byte at a time, sends 300 descriptors, or a header that lies.
 - **Relay:** half close both ways, reset, a side that never reads (memory stays bounded), a worker that dies.
@@ -909,6 +931,9 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - Memory can be written to the page file, which is not encrypted unless the disk is. We lock the pages of secrets in memory where Windows allows it.
 - Software that hooks into name lookups, network traffic or the desktop (name service providers, input methods, some virus scanners) runs inside the main process.
 - Anything that may use the user's account can read the user's entries in the Credential Manager, as with the Secret Service on Linux.
+- Another program of the user may be able to give a drive letter another meaning. A worker of another program is noticed and never runs; libraries outside `\KnownDlls` may then come from elsewhere, but must be signed by Microsoft.
+- Every worker keeps its port to csrss, a process of the system, unless W1 shows that it can be closed.
+- Other programs of the user can wait for a worker, ask who it is, end it, and perhaps wake a waiting thread. They cannot read it or change what it does.
 
 **macOS**
 - The lock rests on a function that Apple calls deprecated, and two that Apple does not document. If one goes away, no session starts, and nothing starts unlocked.
@@ -929,7 +954,7 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 
 | # | Program | Answers | Before |
 | --- | --- | --- | --- |
-| **W1** `windows-lock` | A starter that does 3.2 to the letter and a worker that gives up the start token, then uses `getrandom`, `aws-lc-rs`, a tokio current-thread runtime with timers, both pipes, a section, a file handle; lists its handles; then runs the attacks of section 9, including DNS, UNC paths, a FAT disk and another worker. Run with each mitigation alone when something does not start. As an ordinary user and as an administrator, on Windows 10 and 11 | Does the whole lock hold, and does the worker still work in it? The documented way to the start token? Our unsigned program with "only Microsoft-signed DLLs"? | A1, B1 |
+| **W1** `windows-lock` | A starter that does 3.2 to the letter and a worker that gives up the start token, then uses `getrandom`, `aws-lc-rs`, a tokio current-thread runtime with timers, both pipes, a section, a file handle; lists its handles; then runs the attacks of section 9, including DNS, UNC paths, a FAT disk and another worker. Run with each mitigation alone when something does not start. As an ordinary user and as an administrator, on Windows 10 and 11. Also: every right on the process, its first and its later threads; the csrss port open and closed; a direct call into `win32u.dll`; a start from a per-user folder; "no extension points" in every container; and `as-user redirect`, which gives `C:` another meaning in a logon of its own | Does the whole lock hold, and does the worker still work in it? The documented way to the start token? Our unsigned program with "only Microsoft-signed DLLs"? Can `C:` be redirected for our start? Do the two native names agree? What stays open, with which rights? Does a worker live without csrss? | A1, B1 |
 | **W2** `windows-socket` | A socket connected outside, `WSADuplicateSocketW` into a container without capabilities, there `DisconnectEx(TF_REUSE_SOCKET)` and `ConnectEx` to a second listener | Confirms the reason for D1 by experiment. **The decision does not wait for it**: if it fails on today's Windows, it is still nothing that Microsoft promises | – |
 | **W3** `windows-relay` | Server, relay and a locked worker with two pipes through tokio; 10 GB each way, 64 KiB blocks; then half closes | Throughput, processor time, latency of one byte; that a one-way pipe works with `mio`, which begins to read at once | A3 |
 | **W5** `windows-main-list` | A small Qt window with the access list of 6.9; Narrator, NVDA, on-screen keyboard, a Turkish and a Japanese input method; `MiniDumpWriteDump` and `ReadProcessMemory` from outside | Does accessibility live with it, and is the memory closed? | C1 |

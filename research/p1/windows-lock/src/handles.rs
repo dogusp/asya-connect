@@ -1,11 +1,10 @@
 //! What a process holds: every handle with its type, its rights and its name (PORT.md, section 9).
 
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use windows_lock::win::{Failure, Result, check, own, raw};
 use windows_sys::Wdk::Foundation::{
     NtQueryObject, OBJECT_INFORMATION_CLASS, ObjectTypeInformation,
 };
@@ -15,6 +14,8 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::win::{Failure, Result, check, own, raw};
 
 /// Of `PROCESS_HANDLE_SNAPSHOT_INFORMATION` (ntpsapi.h; not in `windows-sys`).
 #[repr(C)]
@@ -50,21 +51,27 @@ pub fn of(process: &OwnedHandle) -> Result<Vec<Handle>> {
         .map_err(|error| Failure::of("DuplicateHandle", &error))?;
     let (answer, heard) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = answer.send(all(&process));
+        let _ = answer.send(all(process.as_raw_handle(), true));
     });
     heard
         .recv_timeout(Duration::from_secs(10))
         .unwrap_or_else(|_| Err(Failure::new("its handles' names", WAIT_TIMEOUT)))
 }
 
-fn all(process: &OwnedHandle) -> Result<Vec<Handle>> {
+/// Our own, without their names.
+pub fn ours() -> Result<Vec<Handle>> {
+    // SAFETY: a number that stands for this process.
+    all(unsafe { GetCurrentProcess() }, false)
+}
+
+fn all(process: HANDLE, named: bool) -> Result<Vec<Handle>> {
     let mut room = vec![0_u64; 8 * 1024];
     loop {
         let mut size = 0;
         // SAFETY: the room with its size in bytes.
         let status = unsafe {
             NtQueryInformationProcess(
-                raw(process),
+                process,
                 ProcessHandleInformation,
                 room.as_mut_ptr().cast(),
                 (room.len() * 8) as u32,
@@ -92,11 +99,11 @@ fn all(process: &OwnedHandle) -> Result<Vec<Handle>> {
         .collect();
     Ok(entries
         .into_iter()
-        .map(|entry| look(process, entry))
+        .map(|entry| look(process, entry, named))
         .collect())
 }
 
-fn look(process: &OwnedHandle, entry: Entry) -> Handle {
+fn look(process: HANDLE, entry: Entry, named: bool) -> Handle {
     let mut found = Handle {
         value: entry.handle,
         rights: entry.granted,
@@ -107,7 +114,7 @@ fn look(process: &OwnedHandle, entry: Entry) -> Handle {
     // SAFETY: a process handle with all rights and a place for the handle.
     let ok = unsafe {
         DuplicateHandle(
-            raw(process),
+            process,
             entry.handle as HANDLE,
             GetCurrentProcess(),
             &mut copy,
@@ -120,7 +127,9 @@ fn look(process: &OwnedHandle, entry: Entry) -> Handle {
         Err(failure) => found.name = format!("(cannot be copied: code {})", failure.code),
         Ok(copy) => {
             found.kind = text(&copy, ObjectTypeInformation).unwrap_or(found.kind);
-            found.name = text(&copy, NAME).unwrap_or_default();
+            if named {
+                found.name = text(&copy, NAME).unwrap_or_default();
+            }
         }
     }
     found

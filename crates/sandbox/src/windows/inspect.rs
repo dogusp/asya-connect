@@ -10,7 +10,11 @@ use super::parts::DEMANDED;
 use super::raw::{self, Asked, JobLimits, Sid};
 use crate::InspectError;
 
-/// Asks about everything that can be asked from outside. The handles are those the worker was
+/// Asks about everything that can be asked from outside. Whether the start token is gone is asked of
+/// the **first thread alone**, which is the only one that was given it. A worker that has been taken
+/// over could have let another thread act with it before it was locked in, but then it could have
+/// kept it in other ways too; that the worker gives it up before it reads anything a server wrote is
+/// what counts, and [`lock`](crate::lock) is where that happens. The handles are those the worker was
 /// started with, so they cannot stand for another process.
 pub(crate) fn inspect(
     process: &OwnedHandle,
@@ -52,7 +56,7 @@ fn ask(
     )?;
     judge(
         "its container is not a less privileged one",
-        w1_less_privileged(token),
+        raw::less_privileged(token).map(w1_may_be_less_privileged),
     )?;
     judge("its token is not restricted", to_nobody(token))?;
     judge("it is not in its job", raw::in_job(process, job))?;
@@ -77,13 +81,15 @@ pub(crate) fn to_nobody(token: Asked<'_>) -> io::Result<bool> {
     Ok(raw::restricting(token)? == [Sid::nobody()?])
 }
 
-/// Whether the container is a "less privileged" one, as far as this Windows can say: an older one
-/// does not know the question. The process token does not rest on it, since it is allowed nothing
-/// of what is given to all containers either; it narrows what the start token may read.
+/// Whether the system's answer lets a container pass for a "less privileged" one. An older Windows
+/// does not know the question (`None`), and then it passes: the process token does not rest on it,
+/// since it is allowed nothing of what is given to all containers either; it narrows what the start
+/// token may read. The worker reports whether it was told
+/// ([`WindowsFacts::SAID_LESS_PRIVILEGED`](crate::WindowsFacts::SAID_LESS_PRIVILEGED)).
 ///
 /// **Rests on W1**: which systems answer, and how.
-pub(crate) fn w1_less_privileged(token: Asked<'_>) -> io::Result<bool> {
-    Ok(raw::less_privileged(token)?.unwrap_or(true))
+pub(crate) fn w1_may_be_less_privileged(said: Option<bool>) -> bool {
+    said != Some(false)
 }
 
 /// Only a clear "yes" passes.
@@ -110,6 +116,13 @@ mod tests {
             judge("x", Err(io::Error::other("no"))),
             Err(InspectError::NoAnswer { what: "x", .. })
         ));
+    }
+
+    #[test]
+    fn only_a_no_speaks_against_a_less_privileged_container() {
+        assert!(w1_may_be_less_privileged(Some(true)));
+        assert!(w1_may_be_less_privileged(None));
+        assert!(!w1_may_be_less_privileged(Some(false)));
     }
 
     #[test]

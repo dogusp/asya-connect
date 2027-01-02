@@ -4,6 +4,7 @@
 #   ./run.sh                   the lock to the letter, and every attack
 #   ./run.sh each              every part alone and left out
 #   ./run.sh as-user --fixtures --clipboard    as an ordinary user made for it (needs an administrator)
+#   ./run.sh as-user redirect  can C: get another meaning for our start (needs an administrator)
 #
 # `windows-lock.exe cleanup` takes away what a run that was killed left behind.
 set -euo pipefail

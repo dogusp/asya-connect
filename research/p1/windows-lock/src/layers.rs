@@ -5,9 +5,11 @@ use std::collections::BTreeSet;
 use windows_sys::Win32::System::Threading::{
     PROCESS_MITIGATION_POLICY, ProcessASLRPolicy, ProcessControlFlowGuardPolicy,
     ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessFontDisablePolicy,
-    ProcessImageLoadPolicy, ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy,
-    ProcessSystemCallDisablePolicy,
+    ProcessImageLoadPolicy, ProcessSideChannelIsolationPolicy, ProcessSignaturePolicy,
+    ProcessStrictHandleCheckPolicy, ProcessSystemCallDisablePolicy,
 };
+
+use crate::win::windows;
 
 pub const CONTAINER: &str = "container";
 pub const LPAC: &str = "lpac";
@@ -19,6 +21,12 @@ pub const UI_LIMITS: &str = "ui-limits";
 pub const NO_CHILDREN: &str = "no-children";
 pub const HANDLE_LIST: &str = "handle-list";
 pub const PROCESS_ACL: &str = "process-acl";
+pub const THREAD_ACL: &str = "thread-acl";
+pub const DEFAULT_ACL: &str = "default-acl";
+pub const FORGET_REGISTRY: &str = "forget-registry";
+pub const CLOSE_CSRSS: &str = "close-csrss";
+pub const NO_WIN32K: &str = "no-win32k";
+pub const NO_EXTENSION_POINTS: &str = "no-extension-points";
 pub const SMALL_ENVIRONMENT: &str = "small-environment";
 pub const WARM_UP: &str = "warm-up";
 
@@ -56,6 +64,18 @@ pub const PARTS: &[(&str, &str)] = &[
         "access list of the process: the user may wait, look and end, nothing else",
     ),
     (
+        THREAD_ACL,
+        "access list of its first thread: the user may wait and ask who it is",
+    ),
+    (
+        DEFAULT_ACL,
+        "default access list of both tokens, for its later threads (needs token)",
+    ),
+    (
+        FORGET_REGISTRY,
+        "the registry's library forgets the roots it opened, after the start token (needs start-token)",
+    ),
+    (
         SMALL_ENVIRONMENT,
         "environment of SystemRoot and LOCALAPPDATA alone",
     ),
@@ -65,13 +85,46 @@ pub const PARTS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Parts that the product does not have: measured with the lock before they are chosen. The whole lock is
+/// without them, and `--with=` adds them.
+pub const EXTRAS: &[(&str, &str)] = &[(
+    CLOSE_CSRSS,
+    "the port to csrss is closed after the start token, as Chromium can do it (needs start-token)",
+)];
+
+/// Where a policy is shown, and how it must look there.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub class: PROCESS_MITIGATION_POLICY,
+    /// The flags that are looked at, and what they must be: an exception from a policy is a flag too.
+    pub looked_at: u32,
+    pub wanted: u32,
+}
+
 pub struct Mitigation {
     pub name: &'static str,
-    /// Its bits in the first `u64` of `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (winbase.h;
+    /// Its bits in one of the two `u64` of `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` (winbase.h;
     /// `windows-sys` has only the three oldest).
     pub bits: u64,
-    /// Where `GetProcessMitigationPolicy` shows it, and the bits that must be set there.
-    pub shown: Option<(PROCESS_MITIGATION_POLICY, u32)>,
+    /// Which of the two: 0 or 1.
+    pub number: usize,
+    /// The first build that has it, for those of the second number (Chromium's process_mitigations.cc).
+    pub since: u32,
+    /// Where `GetProcessMitigationPolicy` shows it.
+    pub shown: Option<Shown>,
+}
+
+impl Mitigation {
+    /// Whether this Windows has it. Those of the first number are demanded, so they are never left out:
+    /// without one of them nothing may start.
+    pub fn is_here(&self) -> bool {
+        if self.number == 0 {
+            return true;
+        }
+        windows().is_ok_and(|windows| {
+            windows.build >= self.since && windows.policies[self.number] & self.bits != 0
+        })
+    }
 }
 
 const fn policy(
@@ -83,25 +136,34 @@ const fn policy(
     Mitigation {
         name,
         bits,
-        shown: Some((class, mask)),
+        number: 0,
+        since: 0,
+        shown: Some(Shown {
+            class,
+            looked_at: mask,
+            wanted: mask,
+        }),
+    }
+}
+
+/// One of the second number.
+const fn second(name: &'static str, bits: u64, since: u32, shown: Option<Shown>) -> Mitigation {
+    Mitigation {
+        name,
+        bits,
+        number: 1,
+        since,
+        shown,
     }
 }
 
 /// All "always on". The masks are those of the `PROCESS_MITIGATION_*_POLICY` structures in winnt.h.
 pub const MITIGATIONS: &[Mitigation] = &[
     Mitigation {
-        name: "dep",
-        bits: 0x1,
-        shown: None,
-    },
-    Mitigation {
-        name: "sehop",
-        bits: 0x4,
-        shown: None,
-    },
-    Mitigation {
         name: "heap-end",
         bits: 1 << 12,
+        number: 0,
+        since: 0,
         shown: None,
     },
     policy("aslr-bottom-up", 1 << 16, ProcessASLRPolicy, 0b001),
@@ -112,14 +174,25 @@ pub const MITIGATIONS: &[Mitigation] = &[
         ProcessStrictHandleCheckPolicy,
         0b11,
     ),
-    policy("no-win32k", 1 << 28, ProcessSystemCallDisablePolicy, 1),
+    policy(NO_WIN32K, 1 << 28, ProcessSystemCallDisablePolicy, 1),
     policy(
-        "no-extension-points",
+        NO_EXTENSION_POINTS,
         1 << 32,
         ProcessExtensionPointDisablePolicy,
         1,
     ),
-    policy("no-dynamic-code", 1 << 36, ProcessDynamicCodePolicy, 1),
+    Mitigation {
+        name: "no-dynamic-code",
+        bits: 1 << 36,
+        number: 0,
+        since: 0,
+        // `AllowThreadOptOut` and `AllowRemoteDowngrade` are ways around it.
+        shown: Some(Shown {
+            class: ProcessDynamicCodePolicy,
+            looked_at: 0b111,
+            wanted: 0b001,
+        }),
+    },
     policy(
         "control-flow-guard",
         1 << 40,
@@ -131,6 +204,18 @@ pub const MITIGATIONS: &[Mitigation] = &[
     policy("no-remote-images", 1 << 52, ProcessImageLoadPolicy, 0b001),
     policy("no-low-images", 1 << 56, ProcessImageLoadPolicy, 0b010),
     policy("system32-first", 1 << 60, ProcessImageLoadPolicy, 0b100),
+    second(
+        "restrict-branch-prediction",
+        1 << 16,
+        16299,
+        Some(Shown {
+            class: ProcessSideChannelIsolationPolicy,
+            looked_at: 0b1,
+            wanted: 0b1,
+        }),
+    ),
+    second("no-file-system-control", 1 << 56, 19045, None),
+    second("restrict-core-sharing", 1 << 52, 26100, None),
 ];
 
 /// What a part cannot be without.
@@ -139,6 +224,9 @@ const NEEDS: &[(&str, &str)] = &[
     (START_TOKEN, TOKEN),
     (START_RESTRICTED, START_TOKEN),
     (UI_LIMITS, JOB),
+    (DEFAULT_ACL, TOKEN),
+    (FORGET_REGISTRY, START_TOKEN),
+    (CLOSE_CSRSS, START_TOKEN),
     ("aslr-high-entropy", "aslr-bottom-up"),
 ];
 
@@ -165,6 +253,7 @@ impl Layers {
 
     fn known(name: &str) -> Result<&'static str, String> {
         Self::names()
+            .chain(EXTRAS.iter().map(|(name, _)| *name))
             .find(|known| *known == name)
             .ok_or_else(|| format!("no part is called \"{name}\""))
     }
@@ -174,9 +263,6 @@ impl Layers {
         let mut on = BTreeSet::new();
         for name in names.into_iter().filter(|name| !name.is_empty()) {
             on.insert(Self::known(name)?);
-            if name == TOKEN {
-                on.extend([START_TOKEN, START_RESTRICTED]);
-            }
         }
         // Twice, as a need may have one itself.
         for _ in 0..2 {
@@ -185,6 +271,9 @@ impl Layers {
                     on.insert(need);
                 }
             }
+        }
+        if on.contains(TOKEN) {
+            on.extend([START_TOKEN, START_RESTRICTED]);
         }
         Ok(Self(on))
     }
@@ -203,6 +292,20 @@ impl Layers {
             }
         }
         Ok(layers)
+    }
+
+    /// These parts and one that is not in the whole lock, or back in it.
+    pub fn and(&self, name: &str) -> Result<Self, String> {
+        let mut layers = self.clone();
+        layers.0.insert(Self::known(name)?);
+        Ok(layers)
+    }
+
+    /// These parts less one, whatever needs it.
+    pub fn less(&self, name: &str) -> Self {
+        let mut layers = self.clone();
+        layers.0.remove(name);
+        layers
     }
 
     /// As it travels on the worker's command line: exactly these parts.
@@ -226,8 +329,13 @@ impl Layers {
         MITIGATIONS.iter().filter(|one| self.has(one.name))
     }
 
-    pub fn mitigation_bits(&self) -> u64 {
-        self.mitigations().fold(0, |bits, one| bits | one.bits)
+    /// Both numbers, for this Windows.
+    pub fn mitigation_bits(&self) -> [u64; 2] {
+        let mut both = [0; 2];
+        for one in self.mitigations().filter(|one| one.is_here()) {
+            both[one.number] |= one.bits;
+        }
+        both
     }
 
     pub fn text(&self) -> String {

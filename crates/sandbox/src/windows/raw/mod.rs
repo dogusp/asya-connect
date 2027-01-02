@@ -14,11 +14,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+    VOLUME_NAME_DOS, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
@@ -27,14 +29,20 @@ use windows_sys::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Registry::{
+    RegDisablePredefinedCache, RegDisablePredefinedCacheEx,
+};
+use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, OSVERSIONINFOW};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::{BOOL, HRESULT};
 
 pub(crate) use job::{
     JobLimits, create_job, end_job, in_a_job, in_job, limit_job, limit_windows, own_job_limits,
 };
-pub(crate) use process::{Start, creation, exit_code, has_ended, mitigation_policy, resume, start};
+pub(crate) use process::{
+    Start, creation, exit_code, further, has_ended, image, mitigation_policy, resume, start,
+    supported_mitigations,
+};
 #[cfg(test)]
 pub(crate) use security::Grant;
 pub(crate) use security::{Access, Descriptor, Sid, access_of, container_sid};
@@ -170,6 +178,16 @@ pub(crate) fn system_folder() -> io::Result<PathBuf> {
 
 /// Where an open file or folder is, without links: `\\?\C:\...`.
 pub(crate) fn final_path(file: &OwnedHandle) -> io::Result<PathBuf> {
+    path_of(file, VOLUME_NAME_DOS)
+}
+
+/// The same place as the kernel names it: `\Device\HarddiskVolume3\...`. No drive letter is in
+/// it, and what a letter stands for is something that each logon can change for itself.
+pub(crate) fn native_path(file: &OwnedHandle) -> io::Result<PathBuf> {
+    path_of(file, VOLUME_NAME_NT)
+}
+
+fn path_of(file: &OwnedHandle, volume: GETFINALPATHNAMEBYHANDLE_FLAGS) -> io::Result<PathBuf> {
     fill(|room, length| {
         // SAFETY: an open handle and room for `length` units.
         unsafe {
@@ -177,7 +195,7 @@ pub(crate) fn final_path(file: &OwnedHandle) -> io::Result<PathBuf> {
                 file.as_raw_handle(),
                 room,
                 length,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                FILE_NAME_NORMALIZED | volume,
             )
         }
     })
@@ -218,6 +236,35 @@ pub(crate) fn no_error_dialogs() {
 pub(crate) fn no_memory_in_reports() -> io::Result<()> {
     // SAFETY: a setting of this process.
     succeeded(unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) })
+}
+
+/// The registry's library remembers the key it opened for `HKEY_CURRENT_USER` and the other roots,
+/// with the rights it was opened with. From here on it remembers none: the first call is the one
+/// Chromium makes at this place (`target_services.cc`), the second is the same for every root.
+pub(crate) fn forget_registry() -> io::Result<()> {
+    let done = |code: u32| {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(code.cast_signed()))
+        }
+    };
+    // SAFETY: a setting of this process.
+    done(unsafe { RegDisablePredefinedCache() })?;
+    // SAFETY: as above.
+    done(unsafe { RegDisablePredefinedCacheEx() })
+}
+
+/// The build of this Windows, which is what its versions are told apart by.
+pub(crate) fn build() -> io::Result<u32> {
+    let mut version = OSVERSIONINFOW::default();
+    version.dwOSVersionInfoSize = size(&version);
+    // SAFETY: a structure that says its size.
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status < 0 {
+        return Err(io::Error::other(format!("no version: {status:#x}")));
+    }
+    Ok(version.dwBuildNumber)
 }
 
 /// Makes a page of memory that can be written and executed, and gives it back.
@@ -275,6 +322,30 @@ mod tests {
     #[test]
     fn the_systems_folder_holds_its_libraries() {
         assert!(system_folder().unwrap().join("ntdll.dll").is_file());
+    }
+
+    #[test]
+    fn a_file_has_one_place_under_two_names() {
+        let path = system_folder().unwrap().join("ntdll.dll");
+        let file = OwnedHandle::from(std::fs::File::open(path).unwrap());
+        let native = native_path(&file).unwrap();
+        assert!(native.starts_with(r"\Device"), "{native:?}");
+        let dos = final_path(&file).unwrap();
+        assert!(dos.to_str().unwrap().starts_with(r"\\?\"), "{dos:?}");
+        assert_eq!(native.file_name(), dos.file_name());
+    }
+
+    /// The registry can still be used afterwards, only slower.
+    #[test]
+    fn the_registrys_memory_can_be_turned_off() {
+        forget_registry().unwrap();
+        forget_registry().unwrap();
+    }
+
+    /// The oldest Windows with a less privileged container.
+    #[test]
+    fn this_windows_says_its_build() {
+        assert!(build().unwrap() >= 15063);
     }
 
     /// This process is not locked in.

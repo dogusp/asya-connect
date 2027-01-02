@@ -169,8 +169,10 @@ pub enum SpawnError {
         count: usize,
     },
 
-    /// What is at the program's path is not the file that was opened and checked (macOS, where a
-    /// program can only be started by its path). If a process was made, it was ended.
+    /// What is at the program's path is not the file that was opened and checked (macOS and
+    /// Windows, where a program can only be started by its path; on Windows another program of the
+    /// user may have given the drive's letter another meaning). If a process was made, it was ended
+    /// before it ran.
     #[error("the worker program was replaced since Asya Connect started; start it again")]
     ProgramChanged,
 

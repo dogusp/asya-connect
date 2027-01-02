@@ -4,6 +4,7 @@ use std::fmt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, RtlNtStatusToDosError,
 };
@@ -11,8 +12,16 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    CopySid, CreateWellKnownSid, GetLengthSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    WELL_KNOWN_SID_TYPE,
+    ACL, CopySid, CreateWellKnownSid, GetLengthSid, GetSecurityDescriptorDacl,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, WELL_KNOWN_SID_TYPE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+};
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessMitigationPolicy, PROCESS_NAME_NATIVE,
+    ProcessMitigationOptionsMask, QueryFullProcessImageNameW,
 };
 use windows_sys::core::{BOOL, PWSTR};
 
@@ -202,6 +211,22 @@ impl Descriptor {
             bInheritHandle: inherit.into(),
         }
     }
+
+    /// Its access list, which lives in the descriptor.
+    pub fn list(&self) -> Result<*mut ACL> {
+        let (mut there, mut by_default, mut list) = (0, 0, null_mut());
+        // SAFETY: a valid descriptor and places for the answers.
+        let ok =
+            unsafe { GetSecurityDescriptorDacl(self.0, &mut there, &mut list, &mut by_default) };
+        check(ok, "GetSecurityDescriptorDacl")?;
+        if there == 0 || list.is_null() {
+            return Err(Failure::new(
+                "a descriptor without an access list",
+                u32::MAX,
+            ));
+        }
+        Ok(list)
+    }
 }
 
 impl Drop for Descriptor {
@@ -209,6 +234,88 @@ impl Drop for Descriptor {
         // SAFETY: made by the call above with LocalAlloc, freed once.
         unsafe { LocalFree(self.0) };
     }
+}
+
+/// What this Windows is.
+#[derive(Clone, Copy, Debug)]
+pub struct Windows {
+    pub version: [u32; 3],
+    pub build: u32,
+    /// The mitigation policies it says it knows, both numbers.
+    pub policies: [u64; 2],
+}
+
+pub fn windows() -> Result<Windows> {
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..OSVERSIONINFOW::default()
+    };
+    // SAFETY: the structure with its size.
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status < 0 {
+        return Err(Failure::new("RtlGetVersion", status.cast_unsigned()));
+    }
+    let mut policies = [0_u64; 2];
+    // SAFETY: this process, and a place whose size the call is told.
+    let ok = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessMitigationOptionsMask,
+            policies.as_mut_ptr().cast(),
+            size_of_val(&policies),
+        )
+    };
+    check(ok, "GetProcessMitigationPolicy(known policies)")?;
+    Ok(Windows {
+        version: [
+            version.dwMajorVersion,
+            version.dwMinorVersion,
+            version.dwBuildNumber,
+        ],
+        build: version.dwBuildNumber,
+        policies,
+    })
+}
+
+/// The longest name in the kernel.
+const LONGEST: usize = 32 * 1024;
+
+/// Where an open file is: with a drive letter or as the kernel names it, by `volume`.
+pub fn place(file: &OwnedHandle, volume: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Result<String> {
+    let mut room = vec![0_u16; LONGEST];
+    // SAFETY: an open file and room for as many units.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            raw(file),
+            room.as_mut_ptr(),
+            LONGEST as u32,
+            FILE_NAME_NORMALIZED | volume,
+        )
+    } as usize;
+    match room.get(..length) {
+        Some([]) => Err(Failure::last("GetFinalPathNameByHandleW")),
+        Some(name) => Ok(String::from_utf16_lossy(name)),
+        None => Err(Failure::new(
+            "GetFinalPathNameByHandleW: too long",
+            u32::MAX,
+        )),
+    }
+}
+
+/// The program a process runs, as the kernel names it: `\Device\HarddiskVolume3\...`.
+pub fn image(process: &OwnedHandle) -> Result<String> {
+    let (mut room, mut length) = (vec![0_u16; LONGEST], LONGEST as u32);
+    // SAFETY: an open process and room for as many units.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            raw(process),
+            PROCESS_NAME_NATIVE,
+            room.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    check(ok, "QueryFullProcessImageNameW")?;
+    Ok(String::from_utf16_lossy(&room[..length as usize]))
 }
 
 /// `%SystemRoot%`. The worker has it in its small environment.

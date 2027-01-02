@@ -25,6 +25,10 @@ pub enum Error {
     #[error("the token that the worker started with could not be given up")]
     StartToken(#[source] io::Error),
 
+    /// The registry's library could not be made to forget what it opened with that token.
+    #[error("keys of the registry that were opened with the token could not be closed")]
+    Registry(#[source] io::Error),
+
     /// The process was given folders. No access list lets a locked worker in, so on Windows the
     /// main process opens its files.
     #[error("a worker cannot use folders on Windows, and was given {0}")]

@@ -4,7 +4,7 @@
 use std::io;
 
 use super::error::Error;
-use super::inspect::{to_nobody, w1_less_privileged};
+use super::inspect::{to_nobody, w1_may_be_less_privileged};
 use super::parts::{DEMANDED, Parts};
 use super::raw::{self, Asked};
 use super::{made, tries};
@@ -14,7 +14,8 @@ use crate::{LockFacts, LockPart, Lockdown, Support, Why, WindowsFacts};
 ///
 /// 1. each part that is set from outside is asked for; one that is missing is an error;
 /// 2. a file of the system can be read now, or its later refusal would prove nothing;
-/// 3. the start token is given up, and the system says that it is gone;
+/// 3. the start token is given up, the system says that it is gone, and the registry's library
+///    forgets the keys it opened with it;
 /// 4. what must fail is tried, each with the lock's own error.
 ///
 /// `without` names a part that a test left out. It is then not asked of this process, but written
@@ -64,7 +65,7 @@ fn look(parts: Parts) -> Result<WindowsFacts, Error> {
         "its container",
         raw::is_container(Asked::Own),
     )?;
-    let mut capabilities = 0;
+    let (mut capabilities, mut tried) = (0, 0);
     if container {
         let count = raw::capabilities(Asked::Own).map_err(no_answer("its capabilities"))?;
         capabilities = u16::try_from(count).unwrap_or(u16::MAX);
@@ -73,11 +74,14 @@ fn look(parts: Parts) -> Result<WindowsFacts, Error> {
             "a container that has no capabilities",
             Ok(capabilities == 0),
         )?;
+        let said =
+            raw::less_privileged(Asked::Own).map_err(no_answer("a less privileged container"))?;
         demand(
             LockPart::Container,
             "a less privileged container",
-            w1_less_privileged(Asked::Own),
+            Ok(w1_may_be_less_privileged(said)),
         )?;
+        tried |= said_less_privileged(said);
     }
     let restricted = demand(
         LockPart::Token,
@@ -107,8 +111,17 @@ fn look(parts: Parts) -> Result<WindowsFacts, Error> {
         restricted,
         job,
         mitigations,
-        tried: 0,
+        tried,
     })
+}
+
+/// The bit of the facts for the system's answer: none if it does not know the question.
+fn said_less_privileged(said: Option<bool>) -> u8 {
+    if said == Some(true) {
+        WindowsFacts::SAID_LESS_PRIVILEGED
+    } else {
+        0
+    }
 }
 
 /// Whether a part is there. If it is not, that is an error, unless a test left it out.
@@ -131,10 +144,13 @@ fn no_answer(what: &'static str) -> impl Fn(io::Error) -> Error {
 }
 
 /// From here on this thread has the process's token, as every other one has had from its start.
+/// Giving it up closes nothing that was opened with it; the one thing known to stay open behind our
+/// back is what the registry's library remembers, so that is closed here. What else is left is
+/// looked at by the test `only_what_was_given_is_open`.
 fn give_up_start_token() -> Result<(), Error> {
     raw::revert().map_err(Error::StartToken)?;
     match raw::thread_has_token() {
-        Ok(false) => Ok(()),
+        Ok(false) => raw::forget_registry().map_err(Error::Registry),
         Ok(true) => Err(Error::StartToken(io::Error::other("it is still there"))),
         Err(source) => Err(Error::StartToken(source)),
     }
@@ -208,6 +224,21 @@ mod tests {
         let facts = try_to_lock(&[], Some(LockPart::Walls)).unwrap();
         let walls = crate::walls(&facts);
         assert!(!walls.file_system && !walls.network, "{facts:?}");
+    }
+
+    #[test]
+    fn a_question_that_was_not_answered_is_not_reported_as_a_yes() {
+        let bit = WindowsFacts::SAID_LESS_PRIVILEGED;
+        assert_eq!(said_less_privileged(Some(true)), bit);
+        assert_eq!(said_less_privileged(None), 0);
+        assert_eq!(said_less_privileged(Some(false)), 0);
+    }
+
+    /// This thread has no other token, so there is only the rest to do.
+    #[test]
+    fn giving_up_a_token_twice_is_no_error() {
+        give_up_start_token().unwrap();
+        give_up_start_token().unwrap();
     }
 
     #[test]

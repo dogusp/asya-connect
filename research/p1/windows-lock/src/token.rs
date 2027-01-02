@@ -6,15 +6,16 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation, PSID, SID_AND_ATTRIBUTES,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser, WinNullSid,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+    TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    TokenDefaultDacl, TokenGroups, TokenUser, WinNullSid,
 };
 use windows_sys::Win32::System::SystemServices::{
     SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::win::{Failure, Result, Sid, check, own, raw};
+use crate::win::{Descriptor, Failure, Result, Sid, check, own, raw};
 
 /// `GetCurrentProcessToken()` of processthreadsapi.h: may be asked, needs no right, is never closed.
 /// It is an inline function there, so `windows-sys` does not have it.
@@ -113,6 +114,28 @@ fn restricted(from: &OwnedHandle, deny: &[Sid], restrict: &[Sid]) -> Result<Owne
     };
     check(ok, "CreateRestrictedToken")?;
     own(token, "CreateRestrictedToken")
+}
+
+/// Who may open what a process with this token makes without saying who may: its later threads above all.
+/// The system everything, the user what it takes to wait, the owner no more than to look at the list.
+pub fn narrow_default(token: &OwnedHandle, user: &Sid) -> Result<()> {
+    let list = Descriptor::parse(&format!(
+        "D:(A;;GA;;;SY)(A;;GX;;;{})(A;;RC;;;OW)",
+        user.text()?
+    ))?;
+    let wanted = TOKEN_DEFAULT_DACL {
+        DefaultDacl: list.list()?,
+    };
+    // SAFETY: the structure that belongs to this class, with its size; its list lives in `list`.
+    let ok = unsafe {
+        SetTokenInformation(
+            raw(token),
+            TokenDefaultDacl,
+            (&raw const wanted).cast(),
+            size_of_val(&wanted) as u32,
+        )
+    };
+    check(ok, "SetTokenInformation(default access list)")
 }
 
 /// The process token: every group and the user "deny only", except the logon and the integrity group, and

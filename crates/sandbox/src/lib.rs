@@ -55,6 +55,7 @@ mod sys;
 mod error;
 mod facts;
 mod handle;
+mod starting;
 mod support;
 
 use std::ffi::OsString;
@@ -67,6 +68,7 @@ pub use facts::{
     NamespaceFacts, NamespaceFailure, Walls, WindowsFacts, walls,
 };
 pub use handle::{BorrowedRaw, OwnedRaw};
+pub use starting::{Starting, starting};
 pub use support::{KernelSupport, ReducedIsolation, Support, UserNamespaceSupport, Why};
 /// Why [`lock`] did not lock the process. Each system has its own reasons; what they share is that
 /// the process must report the error and end.

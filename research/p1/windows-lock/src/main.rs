@@ -4,10 +4,13 @@
 //!                           beside its control, a main process that is killed, a main process in a job
 //!   windows-lock each       every part of the lock alone, and the whole lock without each part
 //!   windows-lock as-user …  the same as an ordinary user made for it (needs an administrator)
+//!   windows-lock as-user redirect    can another program of the user give C: another meaning for our start
+//!                           (in that user's own logon; needs an administrator)
 //!   windows-lock list       the names of the parts
 //!   windows-lock cleanup    takes away what a run that was killed left behind
 //!
 //! Switches: --only=a,b   --without=a,b   (for `run`: this lock instead of the whole one)
+//!           --with=a     a part that the whole lock does not have, after the two above
 //!           --fixtures   a resolver of our own and a FAT disk (needs an administrator)
 //!           --clipboard  put a text into the clipboard first, and try to empty it
 //!           --minutes=N  end everything after N minutes (30)
@@ -17,9 +20,10 @@
 
 mod bench;
 mod fixtures;
-mod handles;
 mod imports;
+mod redirect;
 mod user;
+mod user_folder;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::OwnedHandle;
@@ -31,13 +35,18 @@ use std::time::{Duration, Instant};
 
 use bench::{Attacks, Bench, Needs, Outcome, compare};
 use fixtures::{Admin, Fixtures};
+use user_folder::UserFolder;
 use windows_lock::container::Container;
-use windows_lock::layers::{JOB, Layers, MITIGATIONS, PARTS};
+use windows_lock::csrss;
+use windows_lock::handles::Handle;
+use windows_lock::layers::{
+    CLOSE_CSRSS, CONTAINER, DEFAULT_ACL, EXTRAS, FORGET_REGISTRY, JOB, LPAC, Layers, MITIGATIONS,
+    NO_EXTENSION_POINTS, NO_WIN32K, PARTS,
+};
 use windows_lock::lock::Line;
 use windows_lock::spawn::{Program, job};
 use windows_lock::win::{Failure, Result, Sid, check, describe, own, raw};
 use windows_lock::{token, win};
-use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Security::{
     CheckTokenMembership, TokenElevation, TokenIntegrityLevel, WinBuiltinAdministratorsSid,
 };
@@ -49,7 +58,6 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_UILIMIT_EXITWINDOWS, JOBOBJECT_BASIC_UI_RESTRICTIONS, JobObjectBasicUIRestrictions,
     QueryInformationJobObject,
 };
-use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
@@ -66,6 +74,8 @@ struct Options {
     zone: Option<String>,
     fat: Option<String>,
     extra: Option<String>,
+    /// This is the run of the user made for the measurement, in a logon of its own.
+    own_session: bool,
 }
 
 fn options(arguments: &[String]) -> std::result::Result<Options, String> {
@@ -78,12 +88,22 @@ fn options(arguments: &[String]) -> std::result::Result<Options, String> {
         zone: None,
         fat: None,
         extra: None,
+        own_session: false,
     };
     for (at, argument) in arguments.iter().enumerate() {
         let (name, value) = argument.split_once('=').unwrap_or((argument, ""));
         match name {
             "--only" => found.layers = Some(Layers::only(value.split(','))?),
             "--without" => found.layers = Some(Layers::without(value.split(','))?),
+            "--with" => {
+                let layers = found.layers.take().unwrap_or_else(Layers::full);
+                found.layers = Some(
+                    value
+                        .split(',')
+                        .try_fold(layers, |layers, name| layers.and(name))?,
+                );
+            }
+            "--own-session" => found.own_session = true,
             "--fixtures" => found.fixtures = true,
             "--clipboard" => found.clipboard = true,
             "--minutes" => found.minutes = value.parse().map_err(|_| "--minutes=N")?,
@@ -127,6 +147,7 @@ fn main() -> ExitCode {
             Ok(true)
         }
         "cleanup" => cleanup(),
+        "redirect" => redirected(&options),
         "middle" => middle(&options),
         "in-job" => inside_a_job(&options),
         "run" | "each" => measure(&options),
@@ -147,12 +168,26 @@ fn list() {
         println!("{name:20} {what}");
     }
     for one in MITIGATIONS {
-        println!("{:20} mitigation policy, bits {:#x}", one.name, one.bits);
+        println!(
+            "{:20} mitigation policy, bits {:#x} of number {}{}",
+            one.name,
+            one.bits,
+            one.number + 1,
+            if one.is_here() {
+                ""
+            } else {
+                ", NOT ON THIS WINDOWS"
+            }
+        );
+    }
+    for (name, what) in EXTRAS {
+        println!("{name:20} NOT IN THE WHOLE LOCK: {what}");
     }
 }
 
 fn cleanup() -> std::result::Result<bool, String> {
     let mut errors = fixtures::clean();
+    errors.extend(user_folder::clean());
     errors.extend(user::remove().iter().map(Failure::to_string));
     errors.extend(
         Container::remove(CONTAINER_NAME)
@@ -193,6 +228,7 @@ fn as_ordinary_user(options: &Options, arguments: &[String]) -> std::result::Res
         .filter(|argument| *argument != "--fixtures")
         .cloned()
         .collect();
+    arguments.push("--own-session".to_owned());
     if let Some(admin) = &admin {
         arguments.extend(admin.zone.iter().map(|zone| format!("--zone={zone}")));
         arguments.extend(admin.fat.iter().map(|fat| format!("--fat={fat}")));
@@ -241,6 +277,29 @@ fn questions(admin: &Admin, whole: bool) -> bool {
         of("locked-")
     );
     whole && of("locked-") > 0
+}
+
+/// See `redirect.rs`. Only in a logon of its own: the letter changes for every program of a logon.
+fn redirected(options: &Options) -> std::result::Result<bool, String> {
+    if !options.own_session {
+        return Err(
+            "this changes what C: means for every program of the logon, so it runs only as \
+             `as-user redirect`"
+                .to_owned(),
+        );
+    }
+    let text = |failure: Failure| failure.to_string();
+    println!("== who and where");
+    for line in who().map_err(text)? {
+        println!("  {line}");
+    }
+    let (_, worker, _) = programs()?;
+    let container = Container::open(CONTAINER_NAME).map_err(text)?;
+    let result = redirect::run(&worker, &container);
+    if let Err(failure) = Container::remove(CONTAINER_NAME) {
+        println!("  (not cleaned up: {failure})");
+    }
+    result
 }
 
 fn measure(options: &Options) -> std::result::Result<bool, String> {
@@ -341,11 +400,8 @@ fn measure(options: &Options) -> std::result::Result<bool, String> {
 }
 
 fn who() -> Result<Vec<String>> {
-    // SAFETY: all zero is a valid structure.
-    let mut version: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
-    version.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
-    // SAFETY: the structure with its size.
-    unsafe { RtlGetVersion(&mut version) };
+    let windows = win::windows()?;
+    let [major, minor, build] = windows.version;
     let ours = token::ours()?;
     let administrators = Sid::well_known(WinBuiltinAdministratorsSid)?;
     let (mut member, mut in_a_job) = (0, 0);
@@ -394,11 +450,10 @@ fn who() -> Result<Vec<String>> {
     };
     Ok(vec![
         format!(
-            "Windows {}.{}.{}, {}",
-            version.dwMajorVersion,
-            version.dwMinorVersion,
-            version.dwBuildNumber,
-            std::env::consts::ARCH
+            "Windows {major}.{minor}.{build}, {}; policies it knows: {:#x} and {:#x}",
+            std::env::consts::ARCH,
+            windows.policies[0],
+            windows.policies[1]
         ),
         format!(
             "run as {kind}; elevated: {}; integrity {}",
@@ -453,12 +508,7 @@ fn run(bench: &Bench, options: &Options) -> std::result::Result<bool, String> {
         None => println!("  not looked at"),
         Some(Err(failure)) => println!("  WRONG | {failure}"),
         Some(Ok(handles)) => {
-            for handle in handles {
-                println!(
-                    "  {:#06x} | {} | rights {:#x} | {}",
-                    handle.value, handle.kind, handle.rights, handle.name
-                );
-            }
+            handles.iter().for_each(show_handle);
             network = handles
                 .iter()
                 .any(|handle| handle.name.to_lowercase().starts_with(r"\device\afd"));
@@ -512,6 +562,8 @@ fn run(bench: &Bench, options: &Options) -> std::result::Result<bool, String> {
     println!("  open: {open:?}");
     println!("  failed without a lock too, so they prove nothing here: {unproven:?}");
 
+    let narrow = questions_of_the_parts(bench, &layers);
+
     println!("\n== the main process is killed while the worker computes");
     let with = killed(&layers, 1_000);
     let without = killed(&Layers::none(), 1_000);
@@ -521,17 +573,176 @@ fn run(bench: &Bench, options: &Options) -> std::result::Result<bool, String> {
 
     println!("\n== the main process is in a job itself");
     println!(
-        "  (Microsoft: jobs are nested \"if [...] neither job sets UI limits\", and our job does)"
+        "  (Microsoft: jobs are nested \"if [...] neither job sets UI limits\", so as designed ours has none then)"
     );
     for outer in ["plain", "breakaway", "ui-limits"] {
-        for extra in ["as-designed", "asks-to-break-away"] {
+        for extra in ["as-designed", "with-ui-limits", "asks-to-break-away"] {
             println!(
                 "  outer job {outer}, worker {extra}: {}",
                 start_in_a_job(outer, extra)
             );
         }
     }
-    Ok(works && !network && open.is_empty() && locked.broken.is_none() && dies)
+    Ok(works && narrow && !network && open.is_empty() && locked.broken.is_none() && dies)
+}
+
+fn show_handle(handle: &Handle) {
+    println!(
+        "  {:#06x} | {} | rights {:#x} | {}",
+        handle.value, handle.kind, handle.rights, handle.name
+    );
+}
+
+/// What single parts are there for, each beside the same lock without it. True if the worker also starts
+/// from a folder of the user's own, and nobody gets more of its threads than the lists say.
+fn questions_of_the_parts(bench: &Bench, layers: &Layers) -> bool {
+    println!("\n== what the user's other programs get of a worker's threads");
+    let mut good = true;
+    for (name, lock) in [
+        ("with this lock", layers.clone()),
+        ("without the default access list", layers.less(DEFAULT_ACL)),
+        ("without a lock", Layers::none()),
+    ] {
+        println!("-- {name}");
+        match bench.threads(&lock) {
+            Ok(lines) => {
+                lines.iter().for_each(show);
+                good &= lines.iter().all(|line| line.good);
+            }
+            Err(error) => {
+                println!("  WRONG | {error}");
+                good = false;
+            }
+        }
+    }
+
+    println!("\n== a call into the window part of the kernel that needs no library");
+    for (name, lock) in [
+        ("without a lock", Layers::none()),
+        ("without no-win32k", layers.less(NO_WIN32K)),
+        ("with this lock", layers.clone()),
+    ] {
+        let answer = bench.attack_alone(
+            &lock,
+            "window",
+            "call the window part of the kernel directly",
+        );
+        println!(
+            "  {name}: {}",
+            answer.map_or_else(
+                |error| format!("not tried: {error}"),
+                |answer| said(&answer)
+            )
+        );
+    }
+
+    println!("\n== what stays open after the registry and libraries were used before the lock");
+    for (name, lock) in [
+        ("with this lock", Ok(layers.clone())),
+        ("without forget-registry", Ok(layers.less(FORGET_REGISTRY))),
+        ("with close-csrss", layers.and(CLOSE_CSRSS)),
+    ] {
+        println!("-- {name}");
+        match lock.and_then(|lock| bench.left_open(&lock)) {
+            Ok(handles) => {
+                let of = |kind: &str| handles.iter().filter(|one| one.kind == kind).count();
+                println!(
+                    "  {} handles: {} keys, {} ports, {} directories",
+                    handles.len(),
+                    of("Key"),
+                    of(csrss::PORT),
+                    of("Directory")
+                );
+                // The rest was listed above.
+                handles
+                    .iter()
+                    .filter(|one| ["Key", csrss::PORT, "Directory"].contains(&one.kind.as_str()))
+                    .for_each(show_handle);
+            }
+            Err(error) => println!("  not looked at: {error}"),
+        }
+    }
+
+    println!("\n== does a worker work with its port to csrss closed");
+    match layers.and(CLOSE_CSRSS) {
+        Ok(lock) => {
+            let needs = bench.needs(&lock, false);
+            show_needs(&needs);
+            match bench.threads(&lock) {
+                Ok(_) => println!("  a second thread starts after the lock"),
+                Err(error) => println!("  NO SECOND THREAD: {error}"),
+            }
+        }
+        Err(error) => println!("  not tried: {error}"),
+    }
+
+    println!("\n== the worker's program in a folder of the user's own");
+    match from_a_user_folder(bench, layers) {
+        Ok(works) => good &= works,
+        Err(error) => {
+            println!("  WRONG | not tried: {error}");
+            good = false;
+        }
+    }
+
+    println!("\n== \"no extension points\" as the system shows it, asked for and not");
+    let asked = [
+        vec![],
+        vec![NO_EXTENSION_POINTS],
+        vec![CONTAINER],
+        vec![CONTAINER, NO_EXTENSION_POINTS],
+        vec![CONTAINER, LPAC],
+        vec![CONTAINER, LPAC, NO_EXTENSION_POINTS],
+    ];
+    let mut locks: Vec<(String, std::result::Result<Layers, String>)> = asked
+        .into_iter()
+        .map(|parts| {
+            let name = if parts.is_empty() {
+                "nothing".to_owned()
+            } else {
+                parts.join(" and ")
+            };
+            (format!("only {name}"), Layers::only(parts))
+        })
+        .collect();
+    locks.push(("this lock".to_owned(), Ok(layers.clone())));
+    locks.push((
+        format!("this lock without {NO_EXTENSION_POINTS}"),
+        Ok(layers.less(NO_EXTENSION_POINTS)),
+    ));
+    for (name, lock) in locks {
+        match lock.and_then(|lock| bench.extension_points(&lock)) {
+            Ok(flags) => println!("  {name}: flags {flags:#x}"),
+            Err(error) => println!("  {name}: {error}"),
+        }
+    }
+    good
+}
+
+/// Whether a worker got to its end, and what was wrong on the way.
+fn show_needs(needs: &Needs) {
+    match &needs.broken {
+        None => println!("  the worker starts and gets to its end"),
+        Some(broken) => println!("  THE WORKER DOES NOT GET TO ITS END: {broken}"),
+    }
+    needs.all().filter(|line| !line.good).for_each(show);
+}
+
+fn from_a_user_folder(bench: &Bench, layers: &Layers) -> std::result::Result<bool, String> {
+    let folder = UserFolder::new()?;
+    let name = bench.worker.file_name().ok_or("the worker has no name")?;
+    let copy = folder.path().join(name);
+    std::fs::copy(&bench.worker, &copy).map_err(|error| error.to_string())?;
+    println!(
+        "  its access list names a container: {}",
+        match UserFolder::names_a_container(&copy) {
+            Ok(names) => names.to_string(),
+            Err(error) => format!("not read: {error}"),
+        }
+    );
+    let needs = bench.needs_of(&copy, layers, false);
+    show_needs(&needs);
+    Ok(works(&needs))
 }
 
 fn works(needs: &Needs) -> bool {
@@ -573,6 +784,14 @@ fn each(bench: &Bench) -> std::result::Result<bool, String> {
     one(bench, &Layers::full(), &control, false, false);
     println!("\n== the whole lock, and the worker asks to leave our own job");
     one(bench, &Layers::full(), &control, true, false);
+    println!("\n== the whole lock with {CLOSE_CSRSS}");
+    one(
+        bench,
+        &Layers::full().and(CLOSE_CSRSS)?,
+        &control,
+        false,
+        false,
+    );
     for name in Layers::names() {
         let (only, without) = (Layers::only([name])?, Layers::without([name])?);
         println!("\n== only {}", only.text());
@@ -588,11 +807,7 @@ fn each(bench: &Bench) -> std::result::Result<bool, String> {
 
 fn one(bench: &Bench, layers: &Layers, control: &Attacks, breakaway: bool, alone: bool) {
     let needs = bench.needs(layers, breakaway);
-    match &needs.broken {
-        None => println!("  the worker starts and gets to its end"),
-        Some(broken) => println!("  THE WORKER DOES NOT GET TO ITS END: {broken}"),
-    }
-    needs.all().filter(|line| !line.good).for_each(show);
+    show_needs(&needs);
     if breakaway || needs.needs.is_empty() {
         return;
     }
@@ -611,8 +826,9 @@ fn one(bench: &Bench, layers: &Layers, control: &Attacks, breakaway: bool, alone
             (Outcome::Worked(_), Outcome::Refused(failure)) if failure.code == u32::MAX => {
                 refused.push(format!("{name} ({})", failure.step));
             }
+            // With the step: "socket" is not the same wall as "connect".
             (Outcome::Worked(_), Outcome::Refused(failure)) => {
-                refused.push(format!("{name} ({})", failure.code))
+                refused.push(format!("{name} ({} {})", failure.step, failure.code));
             }
             (Outcome::Worked(_), Outcome::Ended(text)) => ended.push(format!("{name}: {text}")),
             _ => {}
@@ -764,6 +980,7 @@ fn inside_a_job(options: &Options) -> std::result::Result<bool, String> {
     let container = Container::open(CONTAINER_NAME).map_err(text)?;
     let started = Program::new(&path, &Layers::full(), &container).and_then(|mut program| {
         program.breakaway = extra.ends_with("asks-to-break-away");
+        program.always_ui_limits = !extra.ends_with("as-designed");
         program.spawn("--mode=idle")
     });
     let mut worker = match started {

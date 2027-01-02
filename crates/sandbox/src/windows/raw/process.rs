@@ -1,8 +1,10 @@
 //! Starting a process in everything that locks it in, and asking about it.
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::io;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -16,7 +18,8 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
-    ResumeThread, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_NAME_NATIVE, ProcessMitigationOptionsMask, QueryFullProcessImageNameW, ResumeThread,
+    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT, PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
@@ -59,6 +62,16 @@ pub(crate) mod creation {
     pub(crate) const SYSTEM32_FIRST: u64 = 1 << 60;
 }
 
+/// The same in the second number (`PROCESS_CREATION_MITIGATION_POLICY2_..._ALWAYS_ON`).
+pub(crate) mod further {
+    /// What other programs taught the processor does not steer this process's guesses.
+    pub(crate) const RESTRICT_BRANCH_PREDICTION: u64 = 1 << 16;
+    /// The process never shares a processor core with one of another kind at the same moment.
+    pub(crate) const RESTRICT_CORE_SHARING: u64 = 1 << 52;
+    /// No control calls to file systems.
+    pub(crate) const NO_FILE_SYSTEM_CONTROL: u64 = 1 << 56;
+}
+
 /// What a process is started with.
 #[derive(Debug)]
 pub(crate) struct Start<'a> {
@@ -77,8 +90,8 @@ pub(crate) struct Start<'a> {
     pub(crate) job: &'a OwnedHandle,
     /// It may start no process, whatever its job allows.
     pub(crate) no_children: bool,
-    /// Bits of [`creation`].
-    pub(crate) mitigations: u64,
+    /// Bits of [`creation`], and of [`further`].
+    pub(crate) mitigations: [u64; 2],
     /// Who may open the process.
     pub(crate) process_access: &'a Descriptor,
     /// Who may open its first thread.
@@ -121,7 +134,11 @@ pub(crate) fn start(what: Start<'_>) -> io::Result<Started> {
     let handles: Vec<HANDLE> = inherits.iter().map(|one| one.as_raw_handle()).collect();
     let jobs: [HANDLE; 1] = [job.as_raw_handle()];
     let children = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-    let mitigations = [mitigations, 0];
+    // A Windows that knows no second number takes none, not even a 0.
+    let mitigations = match &mitigations {
+        [first, 0] => std::slice::from_ref(first),
+        both => both.as_slice(),
+    };
 
     let mut values: Vec<Value> = vec![Value::new(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)];
     if let Some(capabilities) = &capabilities {
@@ -146,10 +163,10 @@ pub(crate) fn start(what: Start<'_>) -> io::Result<Started> {
             &children,
         ));
     }
-    if mitigations[0] != 0 {
+    if mitigations.iter().any(|bits| *bits != 0) {
         values.push(Value::new(
             PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-            &mitigations,
+            mitigations,
         ));
     }
     let list = AttributeList::new(&values)?;
@@ -302,6 +319,45 @@ pub(crate) fn exit_code(process: &OwnedHandle) -> io::Result<u32> {
     Ok(code)
 }
 
+/// The program a process runs, as the kernel names its file: `\Device\HarddiskVolume3\...`.
+pub(crate) fn image(process: BorrowedHandle<'_>) -> io::Result<PathBuf> {
+    /// No name in the kernel is longer.
+    const LONGEST: usize = 32 * 1024;
+    let mut room = vec![0_u16; LONGEST];
+    let mut length = u32::try_from(room.len()).map_err(io::Error::other)?;
+    // SAFETY: an open process, and room for `length` units.
+    check(unsafe {
+        QueryFullProcessImageNameW(
+            process.as_raw_handle(),
+            PROCESS_NAME_NATIVE,
+            room.as_mut_ptr(),
+            &mut length,
+        )
+    })?;
+    // The length comes back without the end mark.
+    let name = room
+        .get(..length as usize)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| io::Error::other("the process has no program"))?;
+    Ok(PathBuf::from(OsString::from_wide(name)))
+}
+
+/// Which mitigation policies this Windows knows: bits of [`creation`], and of [`further`]. Starting
+/// a process with one that it does not know fails.
+pub(crate) fn supported_mitigations() -> io::Result<[u64; 2]> {
+    let mut bits = [0_u64; 2];
+    // SAFETY: this process, and a place whose size the call is told.
+    check(unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessMitigationOptionsMask,
+            bits.as_mut_ptr().cast(),
+            size_of_val(&bits),
+        )
+    })?;
+    Ok(bits)
+}
+
 /// The flags of one of a process's mitigation policies, of this process's if `None`. Only for
 /// policies whose structure is one number of flags.
 pub(crate) fn mitigation_policy(
@@ -324,4 +380,43 @@ pub(crate) fn mitigation_policy(
         )
     })?;
     Ok(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsHandle;
+    use std::os::windows::process::CommandExt;
+
+    /// Another process, as the main process asks about a worker's that has not run yet.
+    #[test]
+    fn a_suspended_process_names_its_program() {
+        let path = super::super::system_folder().unwrap().join("whoami.exe");
+        let file = OwnedHandle::from(std::fs::File::open(path).unwrap());
+        // Started by the name the file system has for it, as a worker is: the kernel keeps the
+        // spelling a program was started with.
+        let path = super::super::final_path(&file).unwrap();
+        let path = path.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let mut child = std::process::Command::new(path)
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let image = image(child.as_handle());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(image.unwrap(), super::super::native_path(&file).unwrap());
+    }
+
+    #[test]
+    fn this_windows_knows_the_policies_that_are_demanded() {
+        let [first, _] = supported_mitigations().unwrap();
+        for bit in [
+            creation::NO_WIN32K,
+            creation::NO_DYNAMIC_CODE,
+            creation::SIGNED_LIBRARIES,
+            creation::NO_EXTENSION_POINTS,
+        ] {
+            assert_eq!(first & bit, bit, "{bit:#x}");
+        }
+    }
 }

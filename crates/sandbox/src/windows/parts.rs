@@ -6,7 +6,7 @@ use windows_sys::Win32::System::Threading::{
     ProcessExtensionPointDisablePolicy, ProcessSignaturePolicy, ProcessSystemCallDisablePolicy,
 };
 
-use super::raw::creation;
+use super::raw::{creation, further};
 use crate::{LockPart, WindowsFacts};
 
 /// The parts of the lock that are there.
@@ -41,6 +41,20 @@ impl Parts {
             .filter(|one| self.has(LockPart::Mitigation(one.fact)))
             .fold(FURTHER, |bits, one| bits | one.creation)
     }
+}
+
+/// The bits of the second number of mitigation policies for this build of Windows, as far as it says
+/// that it knows them: `supported` is its own word, and can lack one that the build should have (for
+/// want of an update, or because of its processor).
+pub(crate) fn further_bits(parts: Parts, build: u32, supported: u64) -> u64 {
+    if !parts.has(LockPart::Walls) {
+        return 0;
+    }
+    SECOND
+        .iter()
+        .filter(|(since, _)| build >= *since)
+        .fold(0, |bits, (_, one)| bits | one)
+        & supported
 }
 
 /// A mitigation policy without which nothing counts as locked.
@@ -121,6 +135,15 @@ const FURTHER: u64 = creation::HEAP_TERMINATE
     | creation::NO_LOW_IMAGES
     | creation::SYSTEM32_FIRST;
 
+/// The same in the second number, each with the first build that has it, as in Chromium's
+/// `sandbox/win/src/process_mitigations.cc`: Windows 10 1709, Windows 10 22H2, Windows 11 24H2.
+/// Measurement W1 starts a worker with each and without it.
+const SECOND: [(u32, u64); 3] = [
+    (16299, further::RESTRICT_BRANCH_PREDICTION),
+    (19045, further::NO_FILE_SYSTEM_CONTROL),
+    (26100, further::RESTRICT_CORE_SHARING),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +190,32 @@ mod tests {
                 assert!(Parts::without(Some(part)).has(*other), "{part:?} {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_second_number_goes_by_the_build_and_by_what_it_knows() {
+        let whole = Parts::without(None);
+        let bits = |build| further_bits(whole, build, u64::MAX);
+        let first = further::RESTRICT_BRANCH_PREDICTION;
+        let second = first | further::NO_FILE_SYSTEM_CONTROL;
+        let all = second | further::RESTRICT_CORE_SHARING;
+        for (build, expected) in [
+            (15063, 0),
+            (16298, 0),
+            (16299, first),
+            (19044, first),
+            (19045, second),
+            (22631, second),
+            (26100, all),
+            (u32::MAX, all),
+        ] {
+            assert_eq!(bits(build), expected, "{build}");
+        }
+        assert_eq!(further_bits(whole, 26100, first), first);
+        assert_eq!(further_bits(whole, 26100, 0), 0);
+        let none = Parts::without(Some(LockPart::Walls));
+        assert_eq!(further_bits(none, 26100, u64::MAX), 0);
+        assert_eq!(all & 0xEEEE_EEEE_EEEE_EEEE, 0);
     }
 
     #[test]

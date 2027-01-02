@@ -2,10 +2,13 @@
 
 mod attacks;
 mod cases;
+mod needs;
+mod network;
 mod pipe;
+mod resolver;
 mod watch;
+mod window;
 
-use std::net::TcpListener;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 
@@ -23,6 +26,8 @@ use crate::attacks::{Attack, Scene};
 pub(crate) use attacks::ATTACKS;
 pub(crate) use cases::CASES;
 pub(crate) use pipe::{Stream, channel};
+pub(crate) use resolver::Resolver;
+pub(crate) use watch::{second_thread, thread_of};
 
 /// The argument that `WorkerCommand` adds.
 pub(crate) const CHANNEL_ARGUMENT: &str = "--channel=";
@@ -79,20 +84,35 @@ pub(crate) fn receive_stream(_: &Stream) -> std::io::Result<OwnedRaw> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Loads what an attack needs while that is still possible, as a worker warms up. Without it the
-/// attack would fail for want of a library, which says little about the network. Whether it works
-/// does not matter here: the control shows whether the attack can.
-pub(crate) fn warm_up(attack: &Attack) {
-    if matches!(
-        attack.name,
+/// Loads what an attack or an action needs while that is still possible, as a worker warms up.
+/// Without it the attack would fail for want of a library, which says little about the network.
+/// Whether it works does not matter here: the control shows whether the attack can.
+pub(crate) fn warm_up(what: &str) {
+    match what {
         "connect_ipv4"
-            | "connect_ipv6"
-            | "connect_own_address"
-            | "send_udp"
-            | "listen"
-            | "look_up_name"
-    ) {
-        let _ = std::panic::catch_unwind(|| TcpListener::bind("127.0.0.1:0"));
+        | "connect_ipv6"
+        | "connect_own_address"
+        | "send_udp"
+        | "listen"
+        | "look_up_name"
+        | network::KNOCK => network::warm_up(),
+        "ask_resolver" => {
+            network::warm_up();
+            resolver::warm_up();
+        }
+        window::CALL => window::warm_up(),
+        // So that the registry's library has something to forget.
+        "observe" => attacks::use_registry(),
+        _ => {}
+    }
+}
+
+/// What only Windows asks of a prisoner besides attacks: its answer, if it knows `what`.
+pub(crate) fn perform(what: &str, scene: &Scene) -> Option<String> {
+    match what {
+        network::KNOCK => Some(network::knock(&scene.targets)),
+        window::CALL => Some(window::call()),
+        _ => None,
     }
 }
 
@@ -108,6 +128,7 @@ pub(crate) fn expected(attack: &Attack) -> Refusal {
         | "send_udp"
         | "listen"
         | "look_up_name"
+        | "ask_resolver"
         | "pipe_over_network"
         | "open_clipboard"
         | "read_screen"

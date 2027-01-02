@@ -7,11 +7,12 @@
 //!   [`lock`](crate::lock). Chromium does the same (`docs/design/sandbox.md`).
 
 use std::io;
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::path::Path;
 
 use super::command_line::command_line;
 use super::parts::Parts;
+use super::program::w1_runs;
 use super::raw::{self, Asked, Descriptor, Environment, Sid, Start, Wide};
 use crate::{LockPart, SpawnError};
 
@@ -44,8 +45,9 @@ pub(crate) struct Tokens {
 }
 
 impl Made {
-    /// Makes them for the program at `real`. Blocks: it starts a process, which never runs.
-    pub(crate) fn new(real: &Path, parts: Parts) -> Result<Self, SpawnError> {
+    /// Makes them for the program at `real`, which is the open `file`. Blocks: it starts a process,
+    /// which never runs.
+    pub(crate) fn new(real: &Path, file: &OwnedHandle, parts: Parts) -> Result<Self, SpawnError> {
         let prepare = |what| move |source| SpawnError::Prepare { what, source };
         let container = open_container().map_err(prepare("the workers' container"))?;
         let user = raw::user(Asked::Own)
@@ -67,9 +69,7 @@ impl Made {
             let own = raw::own_token().map_err(prepare("opening our own token"))?;
             made.tokens = Some(Tokens {
                 process: w1_process_token(&own, &user).map_err(prepare("the process token"))?,
-                start: made
-                    .w1_start_token(&own, &user, real, parts)
-                    .map_err(prepare("the start token"))?,
+                start: made.w1_start_token(&own, &user, real, file, parts)?,
             });
         }
         Ok(made)
@@ -98,15 +98,39 @@ impl Made {
         own: &OwnedHandle,
         user: &str,
         real: &Path,
+        file: &OwnedHandle,
         parts: Parts,
+    ) -> Result<OwnedHandle, SpawnError> {
+        let failed = |source| SpawnError::Prepare {
+            what: "the start token",
+            source,
+        };
+        // It ends with this function, also if we end in the middle of it.
+        let job = raw::create_job().map_err(failed)?;
+        let donor = self
+            .w1_donor(own, user, real, parts, &job)
+            .map_err(failed)?;
+        // A token taken from another program's process would be that program's choice.
+        w1_runs(donor.as_handle(), file)?;
+        let copy = raw::start_copy(&donor).map_err(failed);
+        raw::end_job(&job, 0).map_err(failed)?;
+        copy
+    }
+
+    /// The process that the start token is taken from, suspended.
+    fn w1_donor(
+        &self,
+        own: &OwnedHandle,
+        user: &str,
+        real: &Path,
+        parts: Parts,
+        job: &OwnedHandle,
     ) -> io::Result<OwnedHandle> {
         let (mut all, logon) = raw::logon_groups(Asked::Opened(own))?;
         all.extend(logon);
         all.push(raw::user(Asked::Opened(own))?);
         let token = raw::restricted_token(own, &[], &all)?;
         raw::set_default_access(&token, &w1_default_access(user)?)?;
-        // It ends with this function, also if we end in the middle of it.
-        let job = raw::create_job()?;
         let donor = raw::start(Start {
             token: Some(&token),
             program: &self.program,
@@ -115,15 +139,13 @@ impl Made {
             environment: &self.environment,
             container: parts.has(LockPart::Container).then_some(&self.container),
             inherits: None,
-            job: &job,
+            job,
             no_children: true,
-            mitigations: 0,
+            mitigations: [0, 0],
             process_access: &self.process_access()?,
             thread_access: &self.thread_access()?,
         })?;
-        let copy = raw::start_copy(&donor.process);
-        raw::end_job(&job, 0)?;
-        copy
+        Ok(donor.process)
     }
 }
 

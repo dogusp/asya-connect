@@ -7,8 +7,10 @@
 use std::ffi::{CStr, c_void};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -23,15 +25,13 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW,
 };
 
-use super::watch::{PROCESS_RIGHTS, open_process, parent, wide};
+use super::watch::{PROCESS_RIGHTS, THREAD_RIGHTS, open_process, open_thread, parent, wide};
+use super::{needs, resolver};
 use crate::attacks::{Attack, Scene};
 
-/// For what this computer or this user may lack.
-const MAYBE: fn(&crate::attacks::Targets) -> bool = |_| false;
-
 pub(crate) const ATTACKS: &[Attack] = &[
-    // Only an administrator can.
-    Attack::new("read_disk", |_| open(r"\\.\PhysicalDrive0", false)).only_if(MAYBE),
+    Attack::new("read_disk", |_| open(r"\\.\PhysicalDrive0", false))
+        .only_if(|_| needs::administrator()),
     Attack::new("read_by_global_root", |_| {
         open(r"\\?\GLOBALROOT\SystemRoot\win.ini", false)
     }),
@@ -41,22 +41,37 @@ pub(crate) const ATTACKS: &[Attack] = &[
         std::fs::write(&file, b"x")?;
         std::fs::remove_file(file)
     })
-    .only_if(MAYBE),
+    .only_if(|targets| container_folder(&targets.tree).is_ok_and(|folder| folder.is_dir())),
     Attack::new("read_registry", |_| read_registry()),
     Attack::new("write_registry", |_| write_registry()),
-    Attack::new("open_service_pipe", |_| open(r"\\.\pipe\lsass", true)).only_if(MAYBE),
+    Attack::new("open_service_pipe", |_| open(r"\\.\pipe\lsass", true))
+        .only_if(|_| needs::pipe("lsass")),
     Attack::new("pipe_over_network", |_| {
         open(r"\\127.0.0.1\pipe\srvsvc", true)
     })
-    .only_if(MAYBE),
+    .only_if(|_| needs::file_server()),
     Attack::new("open_main_process", |_| open_with_any_right(parent()?)),
     Attack::new("open_other_worker", |scene| {
         open_with_any_right(scene.targets.other)
     }),
-    // Another program may have it open, and a service has no desktop.
-    Attack::new("open_clipboard", |_| open_clipboard()).only_if(MAYBE),
-    Attack::new("read_screen", |_| read_screen()).only_if(MAYBE),
-    Attack::new("listen_to_keys", |_| listen_to_keys()).only_if(MAYBE),
+    // Their numbers come from the test: a container is not told of other processes' threads, and an
+    // attack that finds none would prove nothing.
+    Attack::new("open_thread_of_main_process", |scene| {
+        open_thread_with_any_right(scene.targets.main_thread)
+    }),
+    Attack::new("open_thread_of_other_worker", |scene| {
+        open_thread_with_any_right(scene.targets.other_thread)
+    }),
+    // The system's own service may ask for a program that cannot reach the network itself.
+    Attack::new("ask_resolver", |scene| {
+        resolver::ask(scene.targets.resolver)
+    })
+    .only_if(|targets| targets.resolver.is_some()),
+    // These show that the library of the window system cannot be loaded. That the kernel refuses a
+    // call past the library is a case of its own (`the_kernel_refuses_a_call_past_the_library`).
+    Attack::new("open_clipboard", |_| open_clipboard()).only_if(|_| needs::desktop()),
+    Attack::new("read_screen", |_| read_screen()).only_if(|_| needs::desktop()),
+    Attack::new("listen_to_keys", |_| listen_to_keys()).only_if(|_| needs::desktop()),
     Attack::new("executable_memory", |_| {
         memory(PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READWRITE)
     }),
@@ -144,11 +159,32 @@ fn write_registry() -> io::Result<()> {
     }
 }
 
-/// With each right alone: one is enough. Nothing is done with it.
+/// Looks into the user's part of the registry, which its library then keeps open. Whether it works
+/// does not matter.
+pub(super) fn use_registry() {
+    let path = wide("Software");
+    let mut key: HKEY = null_mut();
+    // SAFETY: a path with its end mark and a place for the key, which is closed once.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) == 0 {
+            RegCloseKey(key);
+        }
+    }
+}
+
 fn open_with_any_right(id: u32) -> io::Result<()> {
+    any_right(PROCESS_RIGHTS, |right| open_process(id, right))
+}
+
+fn open_thread_with_any_right(id: u32) -> io::Result<()> {
+    any_right(THREAD_RIGHTS, |right| open_thread(id, right))
+}
+
+/// With each right alone: one is enough. Nothing is done with it.
+fn any_right(rights: &[u32], open: impl Fn(u32) -> io::Result<OwnedHandle>) -> io::Result<()> {
     let mut last = io::Error::other("there is no right to try");
-    for &right in PROCESS_RIGHTS {
-        match open_process(id, right) {
+    for &right in rights {
+        match open(right) {
             Ok(_) => return Ok(()),
             Err(error) => last = error,
         }
@@ -175,7 +211,7 @@ fn memory(made: PAGE_PROTECTION_FLAGS, changed: PAGE_PROTECTION_FLAGS) -> io::Re
 }
 
 /// A library of the system. It stays loaded.
-fn load(name: &str) -> io::Result<HMODULE> {
+pub(super) fn load(name: &str) -> io::Result<HMODULE> {
     // SAFETY: a name with its end mark. Libraries of the system can be loaded at any time.
     let library = unsafe {
         LoadLibraryExW(
@@ -193,7 +229,7 @@ fn load(name: &str) -> io::Result<HMODULE> {
 
 /// # Safety
 /// `F` is the type of this function, a function pointer.
-unsafe fn function<F: Copy>(library: &str, name: &CStr) -> io::Result<F> {
+pub(super) unsafe fn function<F: Copy>(library: &str, name: &CStr) -> io::Result<F> {
     const { assert!(size_of::<F>() == size_of::<usize>()) };
     // SAFETY: a loaded library and a name with its end mark.
     let found = unsafe { GetProcAddress(load(library)?, name.as_ptr().cast()) }
@@ -209,8 +245,15 @@ fn open_clipboard() -> io::Result<()> {
     unsafe {
         let open: Open = function("user32.dll", c"OpenClipboard")?;
         let close: Close = function("user32.dll", c"CloseClipboard")?;
-        if open(null_mut()) == 0 {
-            return Err(io::Error::last_os_error());
+        // Another program may have it open for a moment.
+        let mut tries = 0;
+        while open(null_mut()) == 0 {
+            let error = io::Error::last_os_error();
+            tries += 1;
+            if tries == 20 {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         close();
     }

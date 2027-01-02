@@ -9,6 +9,10 @@
 //! This program is the test and its prisoner. It has its own `main` because a process must have
 //! one thread to lock itself in on Linux, and libtest runs tests on threads.
 //!
+//! Where this computer lacks what an attack needs, the attack is **unproven**: it is counted, and
+//! named in the last line. With `ASYA_CONNECT_UNPROVEN_FAILS=1`, which the build round sets, it is a
+//! failure.
+//!
 //! **Not covered here:** whether another program can open a worker's memory on macOS
 //! (`task_for_pid`, measurement M4), and the folders macOS guards itself, which ask the user.
 //!
@@ -42,6 +46,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -55,7 +60,7 @@ use asya_connect_sandbox::{
 use attacks::{Attack, SHARED, Scene, Targets};
 // The channel and the rest are the same on Linux and macOS.
 #[cfg(windows)]
-use system as channel;
+use system::{self as channel, thread_of};
 #[cfg(unix)]
 use unix as channel;
 
@@ -198,9 +203,7 @@ mod prisoner {
         }
         let mut stream = channel::take_channel();
         #[cfg(windows)]
-        if let Some(attack) = find(what) {
-            system::warm_up(&attack);
-        }
+        system::warm_up(what);
         match live(&mut stream, mode, given, what, targets) {
             Ok(code) => code,
             Err(_) => CHANNEL_BROKEN,
@@ -264,6 +267,11 @@ mod prisoner {
             say(stream, &answer.replace('\n', " "))?;
             return Ok(0);
         }
+        #[cfg(windows)]
+        if let Some(answer) = system::perform(what, &scene) {
+            say(stream, &answer)?;
+            return Ok(0);
+        }
         match what {
             "exit" => return Ok(42),
             "abort" => std::process::abort(),
@@ -275,6 +283,11 @@ mod prisoner {
             }
             // As a worker does: until the channel ends.
             "wait" => {
+                let _ = hear(stream)?;
+            }
+            #[cfg(windows)]
+            "wait_with_a_thread" => {
+                say(stream, &system::second_thread()?.to_string())?;
                 let _ = hear(stream)?;
             }
             "busy" => loop {
@@ -335,7 +348,10 @@ struct Aim {
     v4: TcpListener,
     v6: Option<TcpListener>,
     own: Option<TcpListener>,
-    udp: UdpSocket,
+    /// At each of the addresses above that there is.
+    udp: Vec<UdpSocket>,
+    #[cfg(windows)]
+    resolver: Option<system::Resolver>,
     /// What the tree looked like.
     before: BTreeMap<PathBuf, Vec<u8>>,
     _dir: tempfile::TempDir,
@@ -362,22 +378,44 @@ impl Aim {
         let v4 = listen("127.0.0.1:0").unwrap();
         let v6 = listen("[::1]:0");
         let own = own_address().and_then(|address| listen(&address));
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp.set_nonblocking(true).unwrap();
         let address = |listener: &TcpListener| listener.local_addr().unwrap();
+        let beside = |listener: &TcpListener| {
+            let socket = UdpSocket::bind((address(listener).ip(), 0)).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+        let udp_v4 = beside(&v4);
+        let udp_v6 = v6.as_ref().map(beside);
+        let udp_own = own.as_ref().map(beside);
+        let there = |socket: &UdpSocket| socket.local_addr().unwrap();
+        #[cfg(windows)]
+        let resolver = system::Resolver::start();
         Self {
             targets: Targets {
                 tree: tree.clone(),
                 v4: address(&v4),
                 v6: v6.as_ref().map(address),
                 own: own.as_ref().map(address),
-                udp: udp.local_addr().unwrap(),
+                udp: there(&udp_v4),
+                udp_v6: udp_v6.as_ref().map(there),
+                udp_own: udp_own.as_ref().map(there),
+                #[cfg(windows)]
+                resolver: resolver.as_ref().map(system::Resolver::address),
+                #[cfg(unix)]
+                resolver: None,
                 other,
+                main_thread: thread_of(std::process::id()),
+                other_thread: thread_of(other),
             },
             v4,
             v6,
             own,
-            udp,
+            udp: [Some(udp_v4), udp_v6, udp_own]
+                .into_iter()
+                .flatten()
+                .collect(),
+            #[cfg(windows)]
+            resolver,
             before: snapshot(&tree),
             _dir: dir,
         }
@@ -386,17 +424,32 @@ impl Aim {
     /// A refused attack leaves no trace: no file changed, no connection, no packet.
     fn assert_untouched(&self, attack: &str) {
         assert_eq!(snapshot(&self.targets.tree), self.before, "{attack}");
-        for listener in [Some(&self.v4), self.v6.as_ref(), self.own.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for listener in self.listeners() {
             assert!(listener.accept().is_err(), "{attack}: a connection came");
         }
-        assert!(
-            self.udp.recv_from(&mut [0; 8]).is_err(),
-            "{attack}: a packet came"
-        );
+        for socket in &self.udp {
+            assert!(
+                socket.recv_from(&mut [0; 8]).is_err(),
+                "{attack}: a packet came"
+            );
+        }
+        #[cfg(windows)]
+        if let Some(resolver) = &self.resolver {
+            assert_eq!(resolver.questions(), 0, "{attack}: a name was asked for");
+        }
     }
+
+    fn listeners(&self) -> impl Iterator<Item = &TcpListener> {
+        [Some(&self.v4), self.v6.as_ref(), self.own.as_ref()]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// A thread of a process: none but on Windows, where one can be attacked alone.
+#[cfg(unix)]
+fn thread_of(_: u32) -> u32 {
+    0
 }
 
 /// This computer's address in its network. Nothing is sent: connecting a datagram socket only
@@ -575,22 +628,47 @@ fn attempt(mode: Mode, attack: &Attack, aim: &Aim) -> Outcome {
     }
 }
 
+/// Makes every attack count that proves nothing on this computer: for the build round, whose
+/// machines have everything.
+const UNPROVEN_FAILS: &str = "ASYA_CONNECT_UNPROVEN_FAILS";
+
+static UNPROVEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Something could not be shown here, as this computer lacks what it takes. It is counted.
+fn unproven(what: &str, why: &str) {
+    println!("  {what}: proves nothing here, {why}");
+    UNPROVEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(what.to_owned());
+    assert!(
+        std::env::var_os(UNPROVEN_FAILS).is_none_or(|value| value != "1"),
+        "{what} proves nothing here, and {UNPROVEN_FAILS}=1 wants a proof: {why}"
+    );
+}
+
 /// One attack: without the lock, then with it.
 fn attack(attack: &Attack) {
     let other = idle();
     let aim = Aim::new(other.worker.id());
     let control = attempt(Mode::Liar, attack, &aim);
+    let certain = (attack.certain)(&aim.targets);
     let proven = control == Outcome::Worked;
-    if !proven {
-        assert!(
-            !(attack.certain)(&aim.targets),
-            "{} must work without the lock, or it proves nothing: {control:?}",
-            attack.name
-        );
-        println!("  {}: proves nothing here, {control:?}", attack.name);
-    }
+    assert!(
+        proven || !certain,
+        "{} must work without the lock, or it proves nothing: {control:?}",
+        attack.name
+    );
+    // Before the next one is made: a resolver's port can be had once.
+    drop(aim);
 
     let aim = Aim::new(other.worker.id());
+    assert_eq!(
+        (attack.certain)(&aim.targets),
+        certain,
+        "{}: this computer changed meanwhile",
+        attack.name
+    );
     let locked = attempt(Mode::Locked, attack, &aim);
     let refused = match system::expected(attack) {
         // What failed for a reason of its own before may fail for the same one now.
@@ -603,12 +681,20 @@ fn attack(attack: &Attack) {
     };
     assert!(refused, "{}: {locked:?}", attack.name);
     aim.assert_untouched(attack.name);
+    if !proven {
+        unproven(attack.name, &format!("{control:?} without the lock"));
+    }
 }
 
 /// A locked prisoner that waits.
 fn idle() -> Started {
+    idle_as("wait")
+}
+
+/// A locked prisoner that waits in this way.
+fn idle_as(what: &str) -> Started {
     let aim = Aim::new(0);
-    let mut started = start(Mode::Locked, "wait", &aim.targets, false);
+    let mut started = start(Mode::Locked, what, &aim.targets, false);
     assert_eq!(started.word, "ready true true");
     say(&mut started.stream, "go").unwrap();
     started
@@ -820,7 +906,8 @@ fn run_all(filter: Option<String>) {
     if let Some(filter) = filter {
         cases.retain(|(name, _)| name.contains(&filter));
     }
-    println!("\nrunning {} prisoner cases", cases.len());
+    let count = cases.len();
+    println!("\nrunning {count} prisoner cases");
     let mut failed = Vec::new();
     for (name, case) in cases {
         match catch_unwind(AssertUnwindSafe(case)) {
@@ -833,7 +920,21 @@ fn run_all(filter: Option<String>) {
     }
     if !failed.is_empty() {
         println!("\nfailures: {}", failed.join(", "));
+    }
+    let unproven = UNPROVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let names = if unproven.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", unproven.join(", "))
+    };
+    println!(
+        "\ntest result: {}. {} passed; {} failed; {} unproven{names}",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        count - failed.len(),
+        failed.len(),
+        unproven.len(),
+    );
+    if !failed.is_empty() {
         std::process::exit(1);
     }
-    println!("\ntest result: ok.");
 }

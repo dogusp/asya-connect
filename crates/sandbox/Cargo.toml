@@ -31,9 +31,11 @@ libc.workspace = true
 rustix = { workspace = true, features = ["std", "event", "fs", "net", "process"] }
 
 # Microsoft's own declarations, no code: containers, tokens, jobs, access lists and mitigation
-# policies, none of which Rust's library has.
+# policies, none of which Rust's library has. `Wdk_System_SystemServices` is for the one call that
+# says which Windows this is without regard to a program's manifest.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -43,6 +45,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_ErrorReporting",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -62,11 +65,14 @@ rustix = { workspace = true, features = ["std", "fs", "mm", "net", "process", "p
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "signal"] }
 
 # What the prisoner attacks with and is watched with: pipes, the list of processes and threads, the
-# handles a process has; and the system's own reading of a command line (`Win32_UI_Shell`).
+# handles a process has; sockets step by step and a question to a resolver of the test's own; and the
+# system's own reading of a command line (`Win32_UI_Shell`).
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_System_Threading",
+    "Win32_NetworkManagement_Dns",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",

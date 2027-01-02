@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Threading::PROCESS_DUP_HANDLE;
 
 use super::command_line::command_line;
 use super::inspect::inspect;
-use super::parts::Parts;
+use super::parts::{Parts, further_bits};
 use super::raw::{self, Sid, Start, Wide};
 use crate::{
     EndSignal, InspectError, LockPart, OwnedRaw, SpawnError, SystemWorker, WorkerCommand,
@@ -44,9 +44,19 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
     let made = program.made(parts)?;
     let job = worker_job(parts).map_err(prepare("the worker's job"))?;
 
+    let mitigations = mitigations(parts).map_err(prepare("the mitigation policies"))?;
+    let process_access = made
+        .process_access()
+        .map_err(prepare("the worker's access list"))?;
+    let thread_access = made
+        .thread_access()
+        .map_err(prepare("the access list of the worker's thread"))?;
+
     // Only an inheritable handle can be inherited, and it has the same value over there. This one
-    // exists for the moment of the start alone: whoever starts a program in that moment and hands
-    // on every inheritable handle would hand on this one too.
+    // exists for the moment of the start alone, and whoever starts a program in that moment and
+    // hands on every inheritable handle would hand on this one too: hence the lock, which goes
+    // after the handle.
+    let starting = crate::starting();
     let inherited =
         raw::duplicate(&channel, None, true).map_err(prepare("the worker's end of the channel"))?;
     args.push(OsString::from(format!(
@@ -71,15 +81,13 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         no_children: parts.has(LockPart::Mitigation(
             crate::WindowsFacts::MITIGATION_NO_CHILD_PROCESS,
         )),
-        mitigations: parts.creation_bits(),
-        process_access: &made
-            .process_access()
-            .map_err(prepare("the worker's access list"))?,
-        thread_access: &made
-            .thread_access()
-            .map_err(prepare("the access list of the worker's thread"))?,
+        mitigations,
+        process_access: &process_access,
+        thread_access: &thread_access,
     })
     .map_err(SpawnError::Create)?;
+    drop(inherited);
+    drop(starting);
     // From here on an early return ends it.
     let worker = Worker {
         process: started.process,
@@ -89,12 +97,23 @@ pub(crate) fn start(command: WorkerCommand) -> Result<Worker, SpawnError> {
         container: made.container.clone(),
         exit: None,
     };
+    // Before it gets anything: the start token, a right over its channel, and its first instruction.
+    program.w1_runs_in(&worker.process)?;
     if let Some(tokens) = &made.tokens {
         w1_give_start_token(&worker.thread, &tokens.start)
             .map_err(prepare("giving the worker the token it starts with"))?;
     }
     raw::resume(&worker.thread).map_err(prepare("letting the worker run"))?;
     Ok(worker)
+}
+
+/// The mitigation policies to start a worker with on this Windows, both numbers.
+fn mitigations(parts: Parts) -> io::Result<[u64; 2]> {
+    let [_, supported] = raw::supported_mitigations()?;
+    Ok([
+        parts.creation_bits(),
+        further_bits(parts, raw::build()?, supported),
+    ])
 }
 
 /// A job for one worker.
@@ -239,6 +258,28 @@ mod tests {
             command().folder(folder).spawn(),
             Err(SpawnError::Folders { count: 1 })
         ));
+    }
+
+    /// While somebody else starts a program, no handle of a worker can be inherited.
+    #[test]
+    fn a_worker_waits_for_the_start_of_another_program() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+        let starting = crate::starting();
+        let (done, wait) = channel();
+        let command = command();
+        let thread = std::thread::spawn(move || {
+            let started = command.spawn();
+            done.send(()).unwrap();
+            drop(started.unwrap());
+        });
+        assert_eq!(
+            wait.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        drop(starting);
+        wait.recv_timeout(Duration::from_secs(20)).unwrap();
+        thread.join().unwrap();
     }
 
     #[test]

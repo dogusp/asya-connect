@@ -9,12 +9,16 @@
 //! because Windows looks for libraries beside a program. In the folders above it that is harmless,
 //! and `C:\` allows every user to make folders; what counts there is who could remove or rename
 //! the way down, or give themselves the right to.
+//!
+//! A process can only be started by a path, and a path begins with a drive letter, which each logon
+//! can give another meaning. So what a process was started from is compared with the open file
+//! before it runs ([`WorkerProgram::w1_runs_in`]).
 
 use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -74,8 +78,8 @@ struct Inner {
     path: PathBuf,
     /// Without links; this is what is started.
     real: PathBuf,
-    /// Keeps the program as it is.
-    _file: OwnedHandle,
+    /// The file that was checked. That it is open keeps it as it is.
+    file: OwnedHandle,
     /// Made by the first worker's start.
     made: Mutex<Option<Arc<Made>>>,
 }
@@ -127,7 +131,7 @@ impl WorkerProgram {
         Ok(Self(Arc::new(Inner {
             path: path.to_path_buf(),
             real,
-            _file: file,
+            file,
             made: Mutex::new(None),
         })))
     }
@@ -137,25 +141,46 @@ impl WorkerProgram {
         &self.0.path
     }
 
-    /// The path without links.
-    pub(crate) fn real(&self) -> &Path {
-        &self.0.real
+    /// See [`w1_runs`].
+    pub(crate) fn w1_runs_in(&self, process: &OwnedHandle) -> Result<(), SpawnError> {
+        w1_runs(process.as_handle(), &self.0.file)
     }
 
     /// The container and the tokens for a lock with these parts. The whole lock's are made once;
     /// if that fails, the next start tries again.
     pub(crate) fn made(&self, parts: Parts) -> Result<Arc<Made>, SpawnError> {
         if !parts.whole() {
-            return Made::new(&self.0.real, parts).map(Arc::new);
+            return Made::new(&self.0.real, &self.0.file, parts).map(Arc::new);
         }
         // What another thread left half done is not in there.
         let mut made = self.0.made.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(made) = &*made {
             return Ok(Arc::clone(made));
         }
-        let new = Arc::new(Made::new(&self.0.real, parts)?);
+        let new = Arc::new(Made::new(&self.0.real, &self.0.file, parts)?);
         *made = Some(Arc::clone(&new));
         Ok(new)
+    }
+}
+
+/// That a process was started from this file, and not from another that its path led to. Ask before
+/// it runs, and before it gets anything.
+///
+/// Both names come from the kernel and hold no drive letter. They are compared as they are: the
+/// process was started by the file's own name, written as the file system writes it, so two
+/// spellings of one file do not come up; if they did, no worker would start. Nobody can give the
+/// name to another file, as the checked one is open.
+///
+/// **Rests on W1**: that the two calls give one file the same name, and that another program of the
+/// user can redirect `C:` for our start at all.
+pub(crate) fn w1_runs(process: BorrowedHandle<'_>, file: &OwnedHandle) -> Result<(), SpawnError> {
+    let prepare = |what| move |source| SpawnError::Prepare { what, source };
+    let started = raw::image(process).map_err(prepare("finding out what was started"))?;
+    let checked = raw::native_path(file).map_err(prepare("finding where the worker program is"))?;
+    if started.as_os_str() == checked.as_os_str() {
+        Ok(())
+    } else {
+        Err(SpawnError::ProgramChanged)
     }
 }
 
@@ -231,6 +256,7 @@ fn examine(what: &'static str) -> impl Fn(io::Error) -> ProgramError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{LockPart, WorkerCommand};
     use raw::Grant;
 
     const USER: &str = "S-1-5-21-1-2-3-1001";
@@ -334,6 +360,68 @@ mod tests {
             WorkerProgram::open(system.join("no such worker.exe")),
             Err(ProgramError::Examine { .. })
         ));
+    }
+
+    fn open(path: &Path) -> OwnedHandle {
+        std::fs::File::open(path).unwrap().into()
+    }
+
+    /// A program of the system by its own name, as [`WorkerProgram::open`] finds it: the system's
+    /// folder is given in another spelling than the file system's.
+    fn of_the_system(name: &str) -> PathBuf {
+        let file = open(&raw::system_folder().unwrap().join(name));
+        raw::final_path(&file).and_then(startable).unwrap()
+    }
+
+    /// Started, and not running yet.
+    fn suspended(path: &Path) -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(path)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+            .spawn()
+            .unwrap()
+    }
+
+    /// A copy has the same bytes and is another file.
+    #[test]
+    fn a_process_is_told_from_one_of_another_file() {
+        let original = of_the_system("whoami.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("whoami.exe");
+        std::fs::copy(&original, &copy).unwrap();
+        let mut child = suspended(&original);
+        let same = w1_runs(child.as_handle(), &open(&original));
+        let other = w1_runs(child.as_handle(), &open(&copy));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        same.unwrap();
+        assert!(
+            matches!(other, Err(SpawnError::ProgramChanged)),
+            "{other:?}"
+        );
+    }
+
+    /// What a redirected drive does, without redirecting one: the path that is started leads to
+    /// another file than the one that was checked. Once it is found with the process that the start
+    /// token is taken from, and, where a test leaves the tokens out, with the worker itself.
+    #[test]
+    fn a_path_that_leads_elsewhere_starts_no_worker() {
+        let program = WorkerProgram(Arc::new(Inner {
+            path: of_the_system("whoami.exe"),
+            real: of_the_system("whoami.exe"),
+            file: open(&of_the_system("hostname.exe")),
+            made: Mutex::new(None),
+        }));
+        for without in [None, Some(LockPart::Token)] {
+            let mut command =
+                WorkerCommand::new(&program).channel(open(&of_the_system("ntdll.dll")));
+            command.without = without;
+            let started = command.spawn();
+            assert!(
+                matches!(started, Err(SpawnError::ProgramChanged)),
+                "{without:?}: {started:?}"
+            );
+        }
     }
 
     #[test]

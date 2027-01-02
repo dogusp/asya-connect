@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenThread, PROCESS_BASIC_INFORMATION,
+    GetCurrentProcess, GetThreadId, OpenProcess, OpenThread, PROCESS_BASIC_INFORMATION,
 };
 
 /// Every right there is for a process, each alone: the fourteen of its own, and delete, read the
@@ -37,6 +37,29 @@ pub(super) const PROCESS_RIGHTS: &[u32] = &[
     0x0800,
     0x1000,
     0x2000,
+    0x0001_0000,
+    0x0002_0000,
+    0x0004_0000,
+    0x0008_0000,
+    0x0010_0000,
+];
+
+/// The same for a thread: end, suspend, read and set its registers, set and ask about it, its token,
+/// act in its name and let others do so, set and ask a little about it, resume it; and the five that
+/// every object has.
+pub(super) const THREAD_RIGHTS: &[u32] = &[
+    0x0001,
+    0x0002,
+    0x0008,
+    0x0010,
+    0x0020,
+    0x0040,
+    0x0080,
+    0x0100,
+    0x0200,
+    0x0400,
+    0x0800,
+    0x1000,
     0x0001_0000,
     0x0002_0000,
     0x0004_0000,
@@ -89,6 +112,25 @@ pub(super) fn threads(process: u32) -> Vec<u32> {
     found
 }
 
+/// One of them, for the targets; 0 if the process does not run.
+pub(crate) fn thread_of(process: u32) -> u32 {
+    threads(process).first().copied().unwrap_or(0)
+}
+
+/// Starts a thread that does nothing for as long as this process lives, and gives its number.
+pub(crate) fn second_thread() -> io::Result<u32> {
+    let thread = std::thread::Builder::new().spawn(|| {
+        loop {
+            std::thread::park();
+        }
+    })?;
+    // SAFETY: the thread's handle, which is open as long as `thread` lives.
+    match unsafe { GetThreadId(thread.as_raw_handle()) } {
+        0 => Err(io::Error::last_os_error()),
+        id => Ok(id),
+    }
+}
+
 /// The process that started this one.
 pub(super) fn parent() -> io::Result<u32> {
     let mut answer = PROCESS_BASIC_INFORMATION::default();
@@ -129,10 +171,10 @@ struct Entry {
 const NAME: OBJECT_INFORMATION_CLASS = 1;
 
 /// One handle of this process.
-struct Handle {
-    rights: u32,
-    kind: String,
-    name: String,
+pub(super) struct Handle {
+    pub(super) rights: u32,
+    pub(super) kind: String,
+    pub(super) name: String,
 }
 
 /// Every handle this process has. Works in the lock, as it asks about nobody else.
@@ -220,10 +262,12 @@ pub(super) fn unexpected() -> Vec<String> {
     match handles() {
         Err(error) => all.push(error.to_string()),
         Ok(handles) => {
-            let mut pipes = 0;
+            let (mut pipes, mut ports) = (0, 0);
             for one in handles {
                 if one.kind == "File" && one.name.starts_with(r"\Device\NamedPipe") {
                     pipes += 1;
+                } else if one.kind == "ALPC Port" {
+                    ports += 1;
                 } else if !w1_expected(&one) {
                     all.push(format!("{} {:?} {:#x}", one.kind, one.name, one.rights));
                 }
@@ -231,20 +275,29 @@ pub(super) fn unexpected() -> Vec<String> {
             if pipes != 1 {
                 all.push(format!("{pipes} pipes"));
             }
+            // The one to the system's own process that every program is connected with from its
+            // start (csrss). One more would be a service that was asked for something with the
+            // start token.
+            if ports != 1 {
+                all.push(format!("{ports} ports"));
+            }
         }
     }
     all
 }
 
-/// What the system itself puts into a process: what it takes to wait and to run threads, the
-/// folder the process is in, random numbers, and keys of the registry that can only be read. Not
-/// among it, whatever its name: a process, a thread, a token, a job, memory, a socket
-/// (`\Device\Afd`).
+/// What the system itself puts into a process: what it takes to wait and to run threads, all of it
+/// without a name, by which another program could find it; two folders of the kernel's names, to look
+/// in and not to make anything; the folder the process is in, random numbers, and keys of the
+/// registry that can only be read. Not among it, whatever its name: a process, a thread, a token, a
+/// job, memory, a socket (`\Device\Afd`). The channel and the port to the system are counted apart.
 ///
-/// **Rests on W1**, which lists what a worker really has.
-fn w1_expected(handle: &Handle) -> bool {
+/// **Rests on W1**, which lists what a worker really has, with its rights.
+pub(super) fn w1_expected(handle: &Handle) -> bool {
     /// Set a value, make a key below, make a link, and the rights to take over.
     const CHANGE_KEY: u32 = 0x0002 | 0x0004 | 0x0020 | 0x000D_0000;
+    /// `DIRECTORY_QUERY` and `DIRECTORY_TRAVERSE`.
+    const LOOK: u32 = 0x0001 | 0x0002;
     match handle.kind.as_str() {
         "Event"
         | "Semaphore"
@@ -256,9 +309,8 @@ fn w1_expected(handle: &Handle) -> bool {
         | "IRTimer"
         | "Timer"
         | "EtwRegistration"
-        | "Directory"
-        | "ALPC Port"
-        | "SchedulerSharedData" => true,
+        | "SchedulerSharedData" => handle.name.is_empty(),
+        "Directory" => handle.rights & !LOOK == 0 && known_folder(&handle.name),
         "Key" => handle.rights & CHANGE_KEY == 0,
         "File" => {
             let name = handle.name.to_ascii_lowercase();
@@ -267,4 +319,24 @@ fn w1_expected(handle: &Handle) -> bool {
         }
         _ => false,
     }
+}
+
+/// `\KnownDlls`, where the system keeps its libraries ready, and the folder for the names of this
+/// container: `\Sessions\<number>\AppContainerNamedObjects\<SID>`.
+fn known_folder(name: &str) -> bool {
+    if name == r"\KnownDlls" {
+        return true;
+    }
+    let parts: Vec<_> = name.split('\\').collect();
+    let [
+        "",
+        "Sessions",
+        session,
+        "AppContainerNamedObjects",
+        container,
+    ] = parts[..]
+    else {
+        return false;
+    };
+    session.parse::<u32>().is_ok() && container.starts_with("S-1-15-2-")
 }

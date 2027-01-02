@@ -4,9 +4,12 @@
 #![cfg(windows)]
 
 pub mod container;
+pub mod csrss;
+pub mod handles;
 pub mod layers;
 pub mod lock;
 pub mod pipe;
+pub mod rights;
 pub mod spawn;
 pub mod token;
 pub mod win;

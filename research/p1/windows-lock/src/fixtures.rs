@@ -35,6 +35,8 @@ pub struct Fixtures {
     pub tcp6: Option<u16>,
     pub own_address: Option<(Ipv4Addr, u16)>,
     pub udp: u16,
+    pub udp6: Option<u16>,
+    pub udp_own: Option<u16>,
     /// Who sent a datagram that arrived.
     pub arrived: Seen,
     pub open_pipe: String,
@@ -101,7 +103,7 @@ fn read_all(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Str
     })
 }
 
-fn powershell(script: &str) -> std::result::Result<String, String> {
+pub fn powershell(script: &str) -> std::result::Result<String, String> {
     let program = format!(
         r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
         system_root()
@@ -119,6 +121,18 @@ fn accept_all(listener: TcpListener) -> std::io::Result<u16> {
     std::thread::spawn(move || {
         for connection in listener.incoming() {
             drop(connection);
+        }
+    });
+    Ok(port)
+}
+
+/// Writes down what every datagram says.
+fn receive_all(socket: UdpSocket, arrived: &Seen) -> std::io::Result<u16> {
+    let (port, seen) = (socket.local_addr()?.port(), arrived.clone());
+    std::thread::spawn(move || {
+        let mut room = [0_u8; 256];
+        while let Ok((count, _)) = socket.recv_from(&mut room) {
+            note(&seen, String::from_utf8_lossy(&room[..count]).into_owned());
         }
     });
     Ok(port)
@@ -153,15 +167,12 @@ impl Fixtures {
         .map_err(|failure| failure.to_string())?;
 
         let arrived = Seen::default();
-        let udp = UdpSocket::bind("127.0.0.1:0").map_err(text)?;
-        let udp_port = udp.local_addr().map_err(text)?.port();
-        let seen = arrived.clone();
-        std::thread::spawn(move || {
-            let mut room = [0_u8; 256];
-            while let Ok((count, _)) = udp.recv_from(&mut room) {
-                note(&seen, String::from_utf8_lossy(&room[..count]).into_owned());
-            }
-        });
+        let udp = UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| receive_all(socket, &arrived))
+            .map_err(text)?;
+        let udp6 = UdpSocket::bind("[::1]:0")
+            .and_then(|socket| receive_all(socket, &arrived))
+            .ok();
         // Nothing is sent: a datagram socket only looks which way it would go. TEST-NET-1, RFC 5737.
         let own = UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
             socket.connect("192.0.2.1:9")?;
@@ -176,6 +187,11 @@ impl Fixtures {
             }
             _ => None,
         };
+        let udp_own = own_address.and_then(|(address, _)| {
+            UdpSocket::bind((address, 0))
+                .and_then(|socket| receive_all(socket, &arrived))
+                .ok()
+        });
         let open_pipe = format!("{MARK}-{}", std::process::id());
         serve_pipe(&open_pipe).map_err(|failure| failure.to_string())?;
         Ok(Self {
@@ -186,7 +202,9 @@ impl Fixtures {
                 .map_err(text)?,
             tcp6: TcpListener::bind("[::1]:0").and_then(accept_all).ok(),
             own_address,
-            udp: udp_port,
+            udp,
+            udp6,
+            udp_own,
             arrived,
             open_pipe,
             // Without our own resolver the system's answers; ".invalid" exists nowhere (RFC 6761).

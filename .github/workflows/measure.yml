@@ -43,7 +43,7 @@ jobs:
     name: W1 the lock (${{ matrix.system }}, ${{ matrix.who }})
     if: ${{ inputs.what == 'everything' || inputs.what == 'lock' }}
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 150
+    timeout-minutes: 190
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +76,12 @@ jobs:
 
       - name: Every part alone and left out
         if: ${{ !cancelled() }}
-        run: ./run.sh ${AS:+"$AS"} each --fixtures --clipboard --minutes=75
+        run: ./run.sh ${AS:+"$AS"} each --fixtures --clipboard --minutes=110
+
+      - name: Another meaning for C:, in a logon of its own
+        # Only ever in the logon of the user made for the measurement.
+        if: ${{ !cancelled() && matrix.who == 'ordinary-user' }}
+        run: ./run.sh as-user redirect --minutes=10
 
       - name: Clean up
         # Each run cleans up itself; this is for one that was ended.

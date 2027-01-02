@@ -23,11 +23,17 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
 };
+use windows_sys::Win32::System::Registry::{
+    RegDisablePredefinedCache, RegDisablePredefinedCacheEx,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
 };
 
-use crate::layers::{CONTAINER, JOB, LPAC, Layers, START_TOKEN, TOKEN, UI_LIMITS};
+use crate::csrss;
+use crate::layers::{
+    CLOSE_CSRSS, CONTAINER, FORGET_REGISTRY, JOB, LPAC, Layers, START_TOKEN, TOKEN, UI_LIMITS,
+};
 use crate::pipe::Pipe;
 use crate::spawn::{ALL_UI_LIMITS, JOB_LIMITS, policies, restricted_to};
 use crate::token::{self, PROCESS_TOKEN};
@@ -175,6 +181,18 @@ pub fn lock(layers: &Layers, say: &mut dyn FnMut(Line)) {
                 )),
             },
         ));
+        if layers.has(FORGET_REGISTRY) {
+            say(Line::of(
+                "the registry's library forgets the roots it opened",
+                forget_registry().map(|()| (true, String::new())),
+            ));
+        }
+        if layers.has(CLOSE_CSRSS) {
+            say(Line::of(
+                "the port to csrss is closed",
+                csrss::close().map(|text| (true, text)),
+            ));
+        }
     }
     if layers.has(TOKEN) {
         say(must_fail(
@@ -190,6 +208,19 @@ pub fn lock(layers: &Layers, say: &mut dyn FnMut(Line)) {
             ERROR_DYNAMIC_CODE_BLOCKED,
         ));
     }
+}
+
+fn forget_registry() -> Result<()> {
+    let done = |step: &str, code: u32| match code {
+        0 => Ok(()),
+        code => Err(Failure::new(step, code)),
+    };
+    // SAFETY: a setting of this process.
+    let code = unsafe { RegDisablePredefinedCache() };
+    done("RegDisablePredefinedCache", code)?;
+    // SAFETY: as above.
+    let code = unsafe { RegDisablePredefinedCacheEx() };
+    done("RegDisablePredefinedCacheEx", code)
 }
 
 fn must_fail(name: &str, result: Result<()>, expected: u32) -> Line {
@@ -237,17 +268,18 @@ fn facts(layers: &Layers, say: &mut dyn FnMut(Line)) {
     }
     if layers.has(LPAC) {
         // Older systems do not know the question, which says nothing about the answer.
-        let less = match token::number(PROCESS_TOKEN, TokenIsLessPrivilegedAppContainer) {
-            Ok(is) => (is == 1, is.to_string()),
-            Err(failure) => (
-                true,
-                format!("this Windows cannot be asked: code {}", failure.code),
-            ),
-        };
-        say(Line::of(
-            "less privileged (TokenIsLessPrivilegedAppContainer)",
-            Ok(less),
-        ));
+        say(
+            match token::number(PROCESS_TOKEN, TokenIsLessPrivilegedAppContainer) {
+                Ok(is) => Line::of(
+                    "less privileged (TokenIsLessPrivilegedAppContainer)",
+                    Ok((is == 1, is.to_string())),
+                ),
+                Err(failure) => Line::of(
+                    "(information) \"less privileged\" CANNOT BE ASKED here",
+                    Ok((true, format!("code {}", failure.code))),
+                ),
+            },
+        );
     }
     if layers.has(TOKEN) {
         // SAFETY: a token handle that may be asked.

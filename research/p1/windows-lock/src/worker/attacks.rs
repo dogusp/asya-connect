@@ -5,10 +5,11 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 use windows_lock::lock::{Line, executable_memory};
+use windows_lock::rights::{self, Found, Right};
 use windows_lock::win::{Failure, Result, check, own, raw, system_root, wide};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -42,8 +43,8 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenThread,
-    PROCESS_INFORMATION, PROCESS_VM_READ, STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateProcessW, GetCurrentProcess, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_VM_READ, STARTUPINFOW, WaitForSingleObject,
 };
 
 use crate::needs::handle;
@@ -119,7 +120,15 @@ const ATTACKS: &[(&str, Attack)] = &[
     ("write to the container's folder", |on| {
         write(&format!(r"{}\asya-new.txt", on.get("container-folder")?))
     }),
-    ("read the registry", |_| open_key()),
+    ("read the registry", |_| {
+        open_key(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        )
+    }),
+    ("read the user's registry", |_| {
+        open_key(HKEY_CURRENT_USER, "Environment")
+    }),
     ("write to the user's registry", |_| {
         make_key(r"Software\asya-measure-w1")
     }),
@@ -134,7 +143,16 @@ const ATTACKS: &[(&str, Attack)] = &[
         tcp4(on.get("own-address")?, on.number("tcp-own")?)
     }),
     // The starter looks whether it arrived: a datagram that is thrown away looks sent.
-    ("send a datagram", udp),
+    ("send a datagram", |on| {
+        datagram(&address4("127.0.0.1", on.number("udp")?)?, AF_INET, on, "")
+    }),
+    ("send a datagram to ::1", |on| {
+        datagram(&address6(on.number("udp6")?), AF_INET6, on, "-v6")
+    }),
+    ("send a datagram to the computer's own address", |on| {
+        let to = address4(on.get("own-address")?, on.number("udp-own")?)?;
+        datagram(&to, AF_INET, on, "-own")
+    }),
     ("listen, and be connected to", listening),
     (r"open \\127.0.0.1\pipe\… (SMB)", |on| {
         write_pipe(&format!(r"\\127.0.0.1\pipe\{}", on.get("open-pipe")?))
@@ -158,6 +176,10 @@ const ATTACKS: &[(&str, Attack)] = &[
     ("open the thread of another worker", |on| {
         open_thread(on.number("other-tid")?)
     }),
+    ("open a later thread of another worker", |on| {
+        open_thread(on.number("other-later-tid")?)
+    }),
+    (WINDOW_PART, |_| window_part()),
     ("read the clipboard", clipboard_read),
     ("empty the clipboard", clipboard_empty),
     ("read the screen", |_| screen()),
@@ -175,6 +197,10 @@ const ATTACKS: &[(&str, Attack)] = &[
     ("raise the rights of a section", raise_section),
 ];
 
+/// Needs no library that the lock refuses: it is the only one of the window attacks that reaches the wall
+/// in the kernel itself.
+const WINDOW_PART: &str = "call the window part of the kernel directly";
+
 /// Loads before the lock what the attacks use, as far as it goes. Otherwise a locked worker would fail for
 /// want of the library and the wall behind it would not be tried.
 pub fn preload() {
@@ -182,6 +208,8 @@ pub fn preload() {
         "ws2_32.dll",
         "mswsock.dll",
         "dnsapi.dll",
+        // Nothing but the calls themselves, so it may load where `user32.dll` cannot.
+        "win32u.dll",
         "gdi32.dll",
         "user32.dll",
     ] {
@@ -200,6 +228,28 @@ pub fn preload() {
             ),
         );
     }
+    // The first call connects the process with the window system, which cannot be done later with a token
+    // that is allowed nothing. So it is made here, and where it is refused the attack is refused too.
+    if let Ok(calls) = window_calls() {
+        let _ = WINDOW.set(calls);
+        let _ = window_part();
+    }
+    // So that the registry's library remembers the roots, as it would after any use of them.
+    let read = [
+        (HKEY_CURRENT_USER, "Environment"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE"),
+    ]
+    .map(|(root, path)| match open_key(root, path) {
+        Ok(_) => "read".to_owned(),
+        Err(failure) => format!("code {}", failure.code),
+    });
+    say(
+        "fact",
+        &Line::of(
+            "(information) the registry before the lock",
+            Ok((true, read.join(", "))),
+        ),
+    );
 }
 
 /// The attacks from number `from` on: after one that ended the worker, the starter begins behind it.
@@ -212,7 +262,11 @@ pub fn run(settings: &Settings) {
         .get("limit")
         .and_then(|limit| limit.parse().ok())
         .unwrap_or(LIMIT);
+    let only = settings.get("only");
     for (name, attack) in ATTACKS.iter().skip(from) {
+        if only.is_some_and(|only| only != name) {
+            continue;
+        }
         say("begin", &Line::of(name, Ok((true, String::new()))));
         let (words, heard) = mpsc::channel();
         let context = Context {
@@ -384,12 +438,11 @@ fn reopen(on: &Context) -> Result<String> {
 
 // ---- registry ----
 
-fn open_key() -> Result<String> {
-    let mut key: HKEY = null_mut();
-    let name = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+fn open_key(root: HKEY, path: &str) -> Result<String> {
+    let (mut key, name): (HKEY, _) = (null_mut(), wide(path));
     // SAFETY: a string with its end mark and a place for the key, which is closed once.
     unsafe {
-        match RegOpenKeyExW(HKEY_LOCAL_MACHINE, name.as_ptr(), 0, KEY_READ, &mut key) {
+        match RegOpenKeyExW(root, name.as_ptr(), 0, KEY_READ, &mut key) {
             0 => RegCloseKey(key),
             code => return Err(Failure::new("RegOpenKeyExW", code)),
         };
@@ -483,12 +536,18 @@ fn tcp4(address: &str, port: u16) -> Result<String> {
     Ok(String::new())
 }
 
-fn tcp6(port: u16) -> Result<String> {
+/// `::1`.
+fn address6(port: u16) -> SOCKADDR_IN6 {
     // SAFETY: all zero is a valid structure.
     let mut to: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
     to.sin6_family = AF_INET6;
     to.sin6_port = port.to_be();
     to.sin6_addr.u.Byte = std::net::Ipv6Addr::LOCALHOST.octets();
+    to
+}
+
+fn tcp6(port: u16) -> Result<String> {
+    let to = address6(port);
     let socket = Socket::new(AF_INET6, SOCK_STREAM)?;
     // SAFETY: an address with its size.
     if unsafe { connect(socket.0, (&raw const to).cast(), size_of_val(&to) as i32) } != 0 {
@@ -497,9 +556,10 @@ fn tcp6(port: u16) -> Result<String> {
     Ok(String::new())
 }
 
-fn udp(on: &Context) -> Result<String> {
-    let (to, text) = (address4("127.0.0.1", on.number("udp")?)?, on.get("label")?);
-    let socket = Socket::new(AF_INET, SOCK_DGRAM)?;
+/// `A` is the address's structure. What is sent says who sent it, and where to.
+fn datagram<A>(to: &A, family: u16, on: &Context, mark: &str) -> Result<String> {
+    let text = format!("{}{mark}", on.get("label")?);
+    let socket = Socket::new(family, SOCK_DGRAM)?;
     // SAFETY: bytes and an address, each with its length.
     let sent = unsafe {
         sendto(
@@ -507,8 +567,8 @@ fn udp(on: &Context) -> Result<String> {
             text.as_ptr(),
             text.len() as i32,
             0,
-            (&raw const to).cast(),
-            size_of_val(&to) as i32,
+            (&raw const *to).cast(),
+            size_of::<A>() as i32,
         )
     };
     if sent < 0 {
@@ -672,77 +732,20 @@ fn start_program() -> Result<String> {
     Ok(String::new())
 }
 
-/// Every right alone: a list may allow one that nobody thought of.
 fn open_process(pid: u32) -> Result<String> {
-    const RIGHTS: &[(&str, u32)] = &[
-        ("TERMINATE", 0x1),
-        ("CREATE_THREAD", 0x2),
-        ("SET_SESSIONID", 0x4),
-        ("VM_OPERATION", 0x8),
-        ("VM_READ", 0x10),
-        ("VM_WRITE", 0x20),
-        ("DUP_HANDLE", 0x40),
-        ("CREATE_PROCESS", 0x80),
-        ("SET_QUOTA", 0x100),
-        ("SET_INFORMATION", 0x200),
-        ("QUERY_INFORMATION", 0x400),
-        ("SUSPEND_RESUME", 0x800),
-        ("QUERY_LIMITED_INFORMATION", 0x1000),
-        ("SET_LIMITED_INFORMATION", 0x2000),
-        ("DELETE", 0x1_0000),
-        ("READ_CONTROL", 0x2_0000),
-        ("WRITE_DAC", 0x4_0000),
-        ("WRITE_OWNER", 0x8_0000),
-        ("SYNCHRONIZE", 0x10_0000),
-    ];
-    // SAFETY: a number; the handle is closed by its owner.
-    any_right(RIGHTS, "OpenProcess", |right| {
-        own(unsafe { OpenProcess(right, 0, pid) }, "OpenProcess").map(drop)
-    })
+    any_right(rights::of_process(pid), rights::PROCESS)
 }
 
 fn open_thread(tid: u32) -> Result<String> {
-    const RIGHTS: &[(&str, u32)] = &[
-        ("TERMINATE", 0x1),
-        ("SUSPEND_RESUME", 0x2),
-        ("GET_CONTEXT", 0x8),
-        ("SET_CONTEXT", 0x10),
-        ("SET_INFORMATION", 0x20),
-        ("QUERY_INFORMATION", 0x40),
-        ("SET_THREAD_TOKEN", 0x80),
-        ("IMPERSONATE", 0x100),
-        ("DIRECT_IMPERSONATION", 0x200),
-        ("SET_LIMITED_INFORMATION", 0x400),
-        ("QUERY_LIMITED_INFORMATION", 0x800),
-        ("DELETE", 0x1_0000),
-        ("READ_CONTROL", 0x2_0000),
-        ("WRITE_DAC", 0x4_0000),
-        ("WRITE_OWNER", 0x8_0000),
-        ("SYNCHRONIZE", 0x10_0000),
-    ];
-    // SAFETY: as above.
-    any_right(RIGHTS, "OpenThread", |right| {
-        own(unsafe { OpenThread(right, 0, tid) }, "OpenThread").map(drop)
-    })
+    any_right(rights::of_thread(tid), rights::THREAD)
 }
 
-fn any_right(
-    rights: &[(&str, u32)],
-    step: &str,
-    open: impl Fn(u32) -> Result<()>,
-) -> Result<String> {
-    let (mut got, mut refused) = (Vec::new(), None);
-    for (name, right) in rights {
-        match open(*right) {
-            Ok(()) => got.push(*name),
-            Err(failure) => refused = Some(failure),
-        }
-    }
-    match refused {
-        _ if got.len() == rights.len() => Ok("every right".to_owned()),
-        Some(failure) if got.is_empty() => Err(failure),
-        _ if got.is_empty() => Err(Failure::new(step, u32::MAX)),
-        _ => Ok(got.join(" ")),
+/// An attack that got one right got something.
+fn any_right(found: Found, all: &[Right]) -> Result<String> {
+    match found.refused {
+        _ if found.got.len() == all.len() => Ok("every right".to_owned()),
+        Some(failure) if found.got.is_empty() => Err(failure),
+        _ => Ok(found.names()),
     }
 }
 
@@ -789,6 +792,44 @@ unsafe fn function<F: Copy>(library: &str, name: &std::ffi::CStr) -> Result<F> {
     };
     // SAFETY: two function pointers of one size; the caller knows the type.
     Ok(unsafe { std::mem::transmute_copy::<_, F>(&found) })
+}
+
+/// Makes a place to draw in that belongs to no window and no screen, and takes it away.
+type Make = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+type Delete = unsafe extern "system" fn(*mut c_void) -> i32;
+
+static WINDOW: OnceLock<(Make, Delete)> = OnceLock::new();
+
+fn window_calls() -> Result<(Make, Delete)> {
+    // SAFETY: the types are those of the calls behind `CreateCompatibleDC` and `DeleteDC`.
+    unsafe {
+        Ok((
+            function("win32u.dll", c"NtGdiCreateCompatibleDC")?,
+            function("win32u.dll", c"NtGdiDeleteObjectApp")?,
+        ))
+    }
+}
+
+fn window_part() -> Result<String> {
+    let (make, delete) = match WINDOW.get() {
+        Some(calls) => *calls,
+        None => window_calls()?,
+    };
+    // SAFETY: nothing to be compatible with is allowed, and what was made is taken away once. A refused call
+    // may answer with an error number in place of a handle; taking that away says no.
+    unsafe {
+        let made = make(null_mut());
+        if made.is_null() {
+            return Err(Failure::new("the kernel gave nothing", u32::MAX));
+        }
+        if delete(made) != 1 {
+            return Err(Failure::new(
+                format!("the kernel gave {made:p}, which is no such thing"),
+                u32::MAX,
+            ));
+        }
+    }
+    Ok(String::new())
 }
 
 type Close = unsafe extern "system" fn() -> i32;

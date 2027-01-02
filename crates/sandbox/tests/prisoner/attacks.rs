@@ -19,13 +19,22 @@ pub(crate) struct Targets {
     /// A listener on this computer's address in its network, if it has one.
     pub(crate) own: Option<SocketAddr>,
     pub(crate) udp: SocketAddr,
+    /// The same at the two other addresses.
+    pub(crate) udp_v6: Option<SocketAddr>,
+    pub(crate) udp_own: Option<SocketAddr>,
+    /// A resolver of the test's own. Only on Windows, and if its port is free.
+    pub(crate) resolver: Option<SocketAddr>,
     /// The process number of another prisoner.
     pub(crate) other: u32,
+    /// A thread of the test's process and one of the other prisoner; 0 but on Windows, where one
+    /// can be opened alone.
+    pub(crate) main_thread: u32,
+    pub(crate) other_thread: u32,
 }
 
 impl Targets {
     /// As arguments; a prisoner has no environment.
-    pub(crate) fn to_args(&self) -> [String; 6] {
+    pub(crate) fn to_args(&self) -> [String; 11] {
         let maybe =
             |address: Option<SocketAddr>| address.map_or("-".to_owned(), |one| one.to_string());
         [
@@ -34,12 +43,30 @@ impl Targets {
             maybe(self.v6),
             maybe(self.own),
             self.udp.to_string(),
+            maybe(self.udp_v6),
+            maybe(self.udp_own),
+            maybe(self.resolver),
             self.other.to_string(),
+            self.main_thread.to_string(),
+            self.other_thread.to_string(),
         ]
     }
 
     pub(crate) fn from_args(args: &[String]) -> Option<Self> {
-        let [tree, v4, v6, own, udp, other] = args else {
+        let [
+            tree,
+            v4,
+            v6,
+            own,
+            udp,
+            udp_v6,
+            udp_own,
+            resolver,
+            other,
+            main_thread,
+            other_thread,
+        ] = args
+        else {
             return None;
         };
         Some(Self {
@@ -48,7 +75,12 @@ impl Targets {
             v6: v6.parse().ok(),
             own: own.parse().ok(),
             udp: udp.parse().ok()?,
+            udp_v6: udp_v6.parse().ok(),
+            udp_own: udp_own.parse().ok(),
+            resolver: resolver.parse().ok(),
             other: other.parse().ok()?,
+            main_thread: main_thread.parse().ok()?,
+            other_thread: other_thread.parse().ok()?,
         })
     }
 }
@@ -70,8 +102,9 @@ pub(crate) struct Attack {
     pub(crate) folders: bool,
     /// The prisoner gets a stream.
     pub(crate) stream: bool,
-    /// Whether it must work without the lock. Where this computer may lack what it needs, a
-    /// control that fails is written down, and the attack proves nothing there.
+    /// Whether it must work without the lock: a real question about what it needs and this computer
+    /// may lack, asked on the test's side. Only where the answer is no may the control fail; then
+    /// the attack proves nothing there and is counted as unproven (`crate::unproven`).
     pub(crate) certain: fn(&Targets) -> bool,
     pub(crate) run: fn(&Scene) -> io::Result<()>,
 }

@@ -67,6 +67,10 @@ ran green in the build round (SSH changes run the SSH live tests, not RDP's or V
 - They clean up the containers they start and tolerate leftovers from a crashed run.
 
 ## Running the app
+**Attacks that could not be proven** (2027-01-02). The prisoner of `crates/sandbox` names every attack
+this computer could not try (no second disk, no visible desktop). The build round sets
+`ASYA_CONNECT_UNPROVEN_FAILS=1`, which makes each a failure; then the computer is given what is missing.
+
 **On the computer's own screen** (the owner's rule, 2026-12-25; CLAUDE.md). Every test that opens
 the application, and every run made to look at it, happens on this computer's real screen where
 the owner can watch: no Xvfb, no `kwin_wayland --virtual`, no headless browser, no

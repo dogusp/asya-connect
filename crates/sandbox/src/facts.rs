@@ -46,7 +46,8 @@ pub struct WindowsFacts {
     pub job: bool,
     /// The mitigation policies in force: the bits `MITIGATION_*`.
     pub mitigations: u32,
-    /// What was tried and refused as it must be: the bits `TRIED_*`.
+    /// What was tried and refused as it must be: the bits `TRIED_*`; and
+    /// [`SAID_LESS_PRIVILEGED`](Self::SAID_LESS_PRIVILEGED).
     pub tried: u8,
 }
 
@@ -75,6 +76,11 @@ impl WindowsFacts {
     pub const TRIED_DYNAMIC_CODE: u8 = 1 << 1;
     /// Everything that is tried at every start.
     pub const TRIED: u8 = Self::TRIED_SYSTEM_FILE | Self::TRIED_DYNAMIC_CODE;
+    /// The system said that the container is a less privileged one. If this is missing, the worker
+    /// could not find out: this Windows does not know the question (a "no" is an error of
+    /// [`lock`](crate::lock)). No wall rests on it, so [`walls`] does not ask for it; it is here so
+    /// that it can be logged and seen.
+    pub const SAID_LESS_PRIVILEGED: u8 = 1 << 2;
 }
 
 /// The facts of a worker on macOS (docs/PORT.md 5.3).
@@ -371,6 +377,8 @@ mod tests {
             };
             assert_eq!(pair(&LockFacts::Windows(facts)), (false, false), "{bit}");
         }
+        // Of an older Windows, which does not know the question.
+        assert_eq!(WindowsFacts::TRIED & WindowsFacts::SAID_LESS_PRIVILEGED, 0);
         for bit in 0..2 {
             let facts = WindowsFacts {
                 tried: WindowsFacts::TRIED & !(1 << bit),

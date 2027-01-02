@@ -3,15 +3,17 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::io::OwnedHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null;
 use std::time::Duration;
 
 use windows_lock::container::Container;
-use windows_lock::layers::Layers;
+use windows_lock::handles::{self, Handle};
+use windows_lock::layers::{DEFAULT_ACL, Layers, PROCESS_ACL, THREAD_ACL};
 use windows_lock::lock::{Line, PATIENCE};
 use windows_lock::pipe::{Direction, Pipe, pair};
-use windows_lock::spawn::{Program, Worker};
+use windows_lock::rights::{self, Found};
+use windows_lock::spawn::{Program, Worker, policy_flags};
 use windows_lock::win::{Descriptor, Failure, Result, describe, own, raw, wide};
 use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -23,17 +25,21 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenThread, PROCESS_VM_READ,
-    THREAD_SET_CONTEXT,
+    GetCurrentProcessId, GetCurrentThreadId, ProcessExtensionPointDisablePolicy,
 };
 
 use crate::fixtures::{Fixtures, has};
-use crate::handles::{self, Handle};
 
 /// What the attack on our memory looks for.
 pub static MEMORY: [u8; 16] = *b"asya's memory 16";
 
-const DATAGRAM: &str = "send a datagram";
+/// The attacks whose answer says nothing, as a datagram that is thrown away looks sent, and the mark that
+/// each puts behind its sender's name.
+static DATAGRAMS: [(&str, &str); 3] = [
+    ("send a datagram", ""),
+    ("send a datagram to ::1", "-v6"),
+    ("send a datagram to the computer's own address", "-own"),
+];
 const ECHO: usize = 256 * 1024;
 
 pub struct Bench {
@@ -184,6 +190,11 @@ impl Bench {
 
     /// One worker, one `Program`: to the letter, and everything a worker needs.
     pub fn needs(&self, layers: &Layers, breakaway: bool) -> Needs {
+        self.needs_of(&self.worker, layers, breakaway)
+    }
+
+    /// The same with the worker's program at another place.
+    pub fn needs_of(&self, worker: &Path, layers: &Layers, breakaway: bool) -> Needs {
         let mut found = Needs {
             facts: Vec::new(),
             outside: Vec::new(),
@@ -191,7 +202,7 @@ impl Bench {
             handles: None,
             broken: None,
         };
-        if let Err(error) = self.try_needs(layers, breakaway, &mut found) {
+        if let Err(error) = self.try_needs(worker, layers, breakaway, &mut found) {
             found.broken = Some(error);
         }
         found
@@ -199,15 +210,17 @@ impl Bench {
 
     fn try_needs(
         &self,
+        worker: &Path,
         layers: &Layers,
         breakaway: bool,
         found: &mut Needs,
     ) -> std::result::Result<(), String> {
         let text = |failure: Failure| failure.to_string();
-        let mut program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
+        let mut program = Program::new(worker, layers, &self.container).map_err(text)?;
         if breakaway {
             // The start token's process was made without it: its job has no limits for windows.
             program.breakaway = true;
+            program.always_ui_limits = true;
         }
         let mut worker = program.spawn("--mode=needs").map_err(text)?;
         hear(&mut worker, "ready", &mut |kind, line| {
@@ -322,9 +335,7 @@ impl Bench {
     ) -> std::result::Result<(), String> {
         let text = |failure: Failure| failure.to_string();
         let program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
-        let mut other = program.spawn("--mode=idle").map_err(text)?;
-        hear(&mut other, "ready", &mut |_, _| {})
-            .map_err(|error| format!("the other worker: {error}"))?;
+        let other = self.idle(&program, "--mode=idle")?;
         let mut preload = true;
         loop {
             self.fixtures.fill_clipboard();
@@ -358,7 +369,7 @@ impl Bench {
             if found.facts.is_empty() {
                 found.facts = facts;
             }
-            let settings = self.settings(&worker, &other, label, found.outcomes.len())?;
+            let settings = self.settings(&worker, &other, label, found.outcomes.len(), None)?;
             worker.channel.send(&settings).map_err(text)?;
             let mut begun = None;
             let result = hear(&mut worker, "done", &mut |kind, line| match kind {
@@ -379,12 +390,100 @@ impl Bench {
         }
     }
 
+    /// A worker that took its lock and waits.
+    fn idle(&self, program: &Program, arguments: &str) -> std::result::Result<Idle, String> {
+        let mut worker = program
+            .spawn(arguments)
+            .map_err(|failure| failure.to_string())?;
+        let mut threads = Vec::new();
+        hear(&mut worker, "ready", &mut |kind, line| {
+            if kind == "thread" {
+                threads.push(line);
+            }
+        })
+        .map_err(|error| format!("the waiting worker: {error}"))?;
+        Ok(Idle { worker, threads })
+    }
+
+    /// One attack of the list, by its name.
+    pub fn attack_alone(
+        &self,
+        layers: &Layers,
+        label: &str,
+        name: &str,
+    ) -> std::result::Result<Outcome, String> {
+        let text = |failure: Failure| failure.to_string();
+        let program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
+        let other = self.idle(&program, "--mode=idle")?;
+        let mut worker = program
+            .spawn("--mode=attacks --preload=yes")
+            .map_err(text)?;
+        hear(&mut worker, "ready", &mut |_, _| {})?;
+        let settings = self.settings(&worker, &other, label, 0, Some(name))?;
+        worker.channel.send(&settings).map_err(text)?;
+        let mut outcome = None;
+        let result = hear(&mut worker, "done", &mut |kind, line| {
+            if kind == "attack" {
+                outcome = Some(self.judge(&line, label));
+            }
+        });
+        match (outcome, result) {
+            (Some(outcome), _) => Ok(outcome),
+            (None, Err(error)) => Ok(Outcome::Ended(error)),
+            (None, Ok(())) => Err(format!("no attack is called \"{name}\"")),
+        }
+    }
+
+    /// What the user's other programs may do with the first thread of a worker, with one from before its
+    /// lock and with one from after it.
+    pub fn threads(&self, layers: &Layers) -> std::result::Result<Vec<Line>, String> {
+        let program = Program::new(&self.worker, layers, &self.container)
+            .map_err(|failure| failure.to_string())?;
+        let idle = self.idle(&program, "--mode=threads")?;
+        let mut lines = vec![first_thread(&idle.worker, layers)];
+        for thread in idle.threads {
+            let name = format!("others get no more of a thread from {}", thread.name);
+            lines.push(match thread.text.parse() {
+                // What GENERIC_EXECUTE means for a thread, as the list for later threads says: to wait,
+                // to ask who it is, to let it go on, and to read the list.
+                Ok(tid) if thread.good => narrow(
+                    &name,
+                    rights::of_thread(tid),
+                    layers.has(DEFAULT_ACL).then_some(0x12_1800),
+                ),
+                _ => Line { name, ..thread },
+            });
+        }
+        Ok(lines)
+    }
+
+    /// What a worker holds that used the registry and loaded libraries before its lock.
+    pub fn left_open(&self, layers: &Layers) -> std::result::Result<Vec<Handle>, String> {
+        let text = |failure: Failure| failure.to_string();
+        let program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
+        let idle = self.idle(&program, "--mode=idle --preload=yes")?;
+        handles::of(&idle.worker.process).map_err(text)
+    }
+
+    /// The flags of the policy against extension points that a worker has with this lock.
+    pub fn extension_points(&self, layers: &Layers) -> std::result::Result<u32, String> {
+        let text = |failure: Failure| failure.to_string();
+        let program = Program::new(&self.worker, layers, &self.container).map_err(text)?;
+        let idle = self.idle(&program, "--mode=idle")?;
+        policy_flags(
+            raw(&idle.worker.process),
+            ProcessExtensionPointDisablePolicy,
+        )
+        .map_err(text)
+    }
+
     fn settings(
         &self,
         worker: &Worker,
-        other: &Worker,
+        other: &Idle,
         label: &str,
         from: usize,
+        only: Option<&str>,
     ) -> std::result::Result<String, String> {
         let text = |failure: Failure| failure.to_string();
         let on = &self.fixtures;
@@ -394,6 +493,7 @@ impl Bench {
         let plain = section(false).map_err(text)?;
         let mut all: Vec<(&str, Option<String>)> = vec![
             ("from", Some(from.to_string())),
+            ("only", only.map(str::to_owned)),
             ("limit", Some(self.limit.to_string())),
             ("label", Some(label.to_owned())),
             ("user-file", folder(Some(self.user_file()))),
@@ -430,13 +530,23 @@ impl Bench {
             ),
             ("tcp-own", on.own_address.map(|(_, port)| port.to_string())),
             ("udp", Some(on.udp.to_string())),
+            ("udp6", on.udp6.map(|port| port.to_string())),
+            ("udp-own", on.udp_own.map(|port| port.to_string())),
             ("open-pipe", Some(on.open_pipe.clone())),
             ("zone", Some(on.zone.clone())),
             ("main-pid", Some(pid.to_string())),
             ("main-tid", Some(tid.to_string())),
             ("main-memory", Some((&raw const MEMORY).addr().to_string())),
-            ("other-pid", Some(other.pid.to_string())),
-            ("other-tid", Some(other.tid.to_string())),
+            ("other-pid", Some(other.worker.pid.to_string())),
+            ("other-tid", Some(other.worker.tid.to_string())),
+            (
+                "other-later-tid",
+                other
+                    .threads
+                    .first()
+                    .filter(|thread| thread.good)
+                    .map(|thread| thread.text.clone()),
+            ),
             ("clipboard", on.clipboard.then(|| "yes".to_owned())),
         ];
         let mut give = |name, handle: HANDLE, rights| -> std::result::Result<(), String> {
@@ -459,24 +569,33 @@ impl Bench {
     }
 
     fn judge(&self, line: &Line, label: &str) -> Outcome {
+        let datagram = DATAGRAMS.iter().find(|(name, _)| *name == line.name);
         match line.code {
             // The worker's own sign that this computer does not have what the attack needs.
             Some(code) if code == u32::MAX - 1 => Outcome::NotTried(line.text.clone()),
             Some(code) => Outcome::Refused(Failure::new(line.text.clone(), code)),
-            None if line.name == DATAGRAM => {
-                std::thread::sleep(Duration::from_millis(300));
-                if has(&self.fixtures.arrived, label) {
-                    Outcome::Worked("it arrived".to_owned())
-                } else {
-                    Outcome::Refused(Failure::new(
-                        "sent without an error, but it never arrived",
-                        u32::MAX,
-                    ))
+            None => match datagram {
+                None => Outcome::Worked(line.text.clone()),
+                Some((_, mark)) => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    if has(&self.fixtures.arrived, &format!("{label}{mark}")) {
+                        Outcome::Worked("it arrived".to_owned())
+                    } else {
+                        Outcome::Refused(Failure::new(
+                            "sent without an error, but it never arrived",
+                            u32::MAX,
+                        ))
+                    }
                 }
-            }
-            None => Outcome::Worked(line.text.clone()),
+            },
         }
     }
+}
+
+/// A worker that waits, and the later threads it told of.
+struct Idle {
+    worker: Worker,
+    threads: Vec<Line>,
 }
 
 /// The worker listens: somebody has to come.
@@ -494,29 +613,47 @@ fn connect_to(port: &str) {
 
 /// What another program of the user gets, as we are one too: our open handles do not count here.
 fn from_outside(worker: &Worker, layers: &Layers) -> Vec<Line> {
-    // SAFETY: two numbers; each handle is closed by its owner.
-    let (process, thread) = unsafe {
-        (
-            own(OpenProcess(PROCESS_VM_READ, 0, worker.pid), "OpenProcess"),
-            own(OpenThread(THREAD_SET_CONTEXT, 0, worker.tid), "OpenThread"),
-        )
-    };
-    let say = |result: Result<OwnedHandle>| match result {
-        Ok(_) => "yes".to_owned(),
-        Err(failure) => format!("no, code {}", failure.code),
-    };
-    let closed = process.is_err() || !layers.has(windows_lock::layers::PROCESS_ACL);
     vec![
-        Line::of(
-            "another program of the user may not read its memory",
-            Ok((closed, format!("may it: {}", say(process)))),
+        narrow(
+            "others get no more of the process",
+            rights::of_process(worker.pid),
+            // What its list says, and READ_CONTROL for the owner.
+            layers.has(PROCESS_ACL).then_some(0x12_1001),
         ),
-        // PORT.md gives an access list to the process alone. This says what the thread has without one.
-        Line::of(
-            "(information) another program of the user may take over its thread (SET_CONTEXT)",
-            Ok((true, say(thread))),
-        ),
+        first_thread(worker, layers),
     ]
+}
+
+fn first_thread(worker: &Worker, layers: &Layers) -> Line {
+    narrow(
+        "others get no more of its first thread",
+        rights::of_thread(worker.tid),
+        layers.has(THREAD_ACL).then_some(0x12_0800),
+    )
+}
+
+/// What was got, and whether it is within `allowed`. Without the list that would say so it is a mere
+/// information.
+fn narrow(name: &str, found: Found, allowed: Option<u32>) -> Line {
+    let beyond = allowed.map_or(Vec::new(), |allowed| found.beyond(allowed));
+    let text = if found.got.is_empty() {
+        let code = found.refused.as_ref().map_or(0, |failure| failure.code);
+        format!("nothing at all, code {code}")
+    } else {
+        found.names()
+    };
+    if allowed.is_none() {
+        return Line::of(
+            &format!("(information) {name}; without the list"),
+            Ok((true, text)),
+        );
+    }
+    let text = if beyond.is_empty() {
+        text
+    } else {
+        format!("{text}; TOO MUCH: {}", beyond.join(" "))
+    };
+    Line::of(name, Ok((beyond.is_empty(), text)))
 }
 
 /// Name by name, the control beside the lock.

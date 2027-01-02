@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -12,10 +13,11 @@ use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NO_TOKEN, HANDLE,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SECURITY_CAPABILITIES, SecurityImpersonation, TOKEN_ALL_ACCESS,
-    TOKEN_DUPLICATE, TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities, TokenImpersonation,
+    DuplicateTokenEx, SECURITY_CAPABILITIES, SecurityImpersonation, TOKEN_DUPLICATE,
+    TOKEN_IMPERSONATE, TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities, TokenImpersonation,
     TokenImpersonationLevel, TokenIsAppContainer, TokenRestrictedSids,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, VOLUME_NAME_DOS, VOLUME_NAME_NT};
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -44,13 +46,15 @@ use windows_sys::Win32::System::WindowsProgramming::{
 
 use crate::container::Container;
 use crate::layers::{
-    CONTAINER, HANDLE_LIST, JOB, LPAC, Layers, NO_CHILDREN, PROCESS_ACL, SMALL_ENVIRONMENT,
-    START_RESTRICTED, START_TOKEN, TOKEN, UI_LIMITS,
+    CONTAINER, DEFAULT_ACL, HANDLE_LIST, JOB, LPAC, Layers, NO_CHILDREN, PROCESS_ACL,
+    SMALL_ENVIRONMENT, START_RESTRICTED, START_TOKEN, Shown, THREAD_ACL, TOKEN, UI_LIMITS,
 };
 use crate::lock::Line;
 use crate::pipe::{Direction, Pipe, pair};
 use crate::token;
-use crate::win::{Descriptor, Failure, Result, Sid, check, describe, own, raw, system_root, wide};
+use crate::win::{
+    Descriptor, Failure, Result, Sid, check, describe, image, own, place, raw, system_root, wide,
+};
 
 /// All eight of `JobObjectBasicUIRestrictions`.
 pub const ALL_UI_LIMITS: u32 = JOB_OBJECT_UILIMIT_DESKTOP
@@ -109,6 +113,15 @@ pub fn job(limits: u32, ui_limits: u32) -> Result<OwnedHandle> {
     Ok(job)
 }
 
+/// Whether this process is in a job.
+pub fn in_a_job() -> Result<bool> {
+    let mut inside = 0;
+    // SAFETY: this process, no certain job, and a place for the answer.
+    let ok = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut inside) };
+    check(ok, "IsProcessInJob")?;
+    Ok(inside != 0)
+}
+
 struct Started {
     process: OwnedHandle,
     thread: OwnedHandle,
@@ -124,16 +137,20 @@ struct With<'a> {
     handles: &'a [HANDLE],
     job: Option<HANDLE>,
     no_children: bool,
-    mitigations: u64,
+    mitigations: [u64; 2],
     small_environment: bool,
     process_acl: Option<&'a Descriptor>,
+    thread_acl: Option<&'a Descriptor>,
     inherit: bool,
     breakaway: bool,
 }
 
 /// A worker's program and everything that is made once for it.
 pub struct Program {
+    /// Without links, with its drive letter: what a process is started with.
     path: PathBuf,
+    /// The program itself, open for as long as it is used.
+    file: OwnedHandle,
     pub layers: Layers,
     container: Option<Sid>,
     user: Sid,
@@ -141,7 +158,13 @@ pub struct Program {
     start_token: Option<OwnedHandle>,
     /// Ask to leave the job the main process is in itself (`CREATE_BREAKAWAY_FROM_JOB`). Not in the design.
     pub breakaway: bool,
+    /// Limits for windows also when the main process is in a job itself. Not in the design: it leaves
+    /// them out there, as jobs are inside one another only if neither has such limits.
+    pub always_ui_limits: bool,
 }
+
+/// What `start_and` does before the worker's first instruction.
+pub type BeforeItRuns<'a> = &'a mut dyn FnMut(&OwnedHandle) -> Result<()>;
 
 pub struct Worker {
     pub process: OwnedHandle,
@@ -154,18 +177,45 @@ pub struct Worker {
 
 impl Program {
     pub fn new(path: &Path, layers: &Layers, container: &Container) -> Result<Self> {
+        Self::open_and(path, layers, container, &mut || Ok(()))
+    }
+
+    /// The same, with something in between when the program is open and nothing was started yet.
+    pub fn open_and(
+        path: &Path,
+        layers: &Layers,
+        container: &Container,
+        between: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
         let ours = token::ours()?;
+        let file = OwnedHandle::from(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .map_err(|error| Failure::of("opening the worker's program", &error))?,
+        );
+        let real = place(&file, VOLUME_NAME_DOS)?;
+        // `C:\...`, which every part of Windows understands.
+        let real = real.strip_prefix(r"\\?\").unwrap_or(&real);
         let mut program = Self {
-            path: path.to_owned(),
+            path: PathBuf::from(real),
+            file,
             layers: layers.clone(),
             container: layers.has(CONTAINER).then(|| container.sid.clone()),
             user: token::user(raw(&ours))?,
             process_token: None,
             start_token: None,
             breakaway: false,
+            always_ui_limits: false,
         };
+        between()?;
         if layers.has(TOKEN) {
-            program.process_token = Some(token::locked(&ours)?);
+            let locked = token::locked(&ours)?;
+            if layers.has(DEFAULT_ACL) {
+                token::narrow_default(&locked, &program.user)?;
+            }
+            program.process_token = Some(locked);
         }
         if layers.has(START_TOKEN) {
             program.start_token = Some(program.make_start_token(&ours)?);
@@ -177,16 +227,60 @@ impl Program {
         &self.user
     }
 
+    /// Whether this process runs the file we hold. A drive letter can be another one's in our logon, so the
+    /// path it was started with says nothing; both names here are the kernel's own.
+    fn runs_our_file(&self, process: &OwnedHandle) -> Result<()> {
+        let (started, held) = (image(process)?, place(&self.file, VOLUME_NAME_NT)?);
+        if started == held {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                format!("ANOTHER PROGRAM was started: {started}, not {held}"),
+                u32::MAX,
+            ))
+        }
+    }
+
+    /// SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE for the user; READ_CONTROL for
+    /// the owner, who would otherwise have WRITE_DAC too.
+    fn process_acl(&self) -> Result<Option<Descriptor>> {
+        self.acl(PROCESS_ACL, "0x101001")
+    }
+
+    /// SYNCHRONIZE and THREAD_QUERY_LIMITED_INFORMATION.
+    fn thread_acl(&self) -> Result<Option<Descriptor>> {
+        self.acl(THREAD_ACL, "0x100800")
+    }
+
+    fn acl(&self, part: &str, rights: &str) -> Result<Option<Descriptor>> {
+        if !self.layers.has(part) {
+            return Ok(None);
+        }
+        Descriptor::parse(&format!(
+            "D:P(A;;{rights};;;{})(A;;RC;;;OW)",
+            self.user.text()?
+        ))
+        .map(Some)
+    }
+
     /// The documented way: the program is made once, suspended, with an ordinary restricted token in the
     /// container; its token is copied; it ends without having run.
     fn make_start_token(&self, ours: &OwnedHandle) -> Result<OwnedHandle> {
         let ordinary = token::ordinary(ours, self.layers.has(START_RESTRICTED))?;
+        if self.layers.has(DEFAULT_ACL) {
+            token::narrow_default(&ordinary, &self.user)?;
+        }
+        let (process_acl, thread_acl) = (self.process_acl()?, self.thread_acl()?);
         // So that it does not stay behind, suspended, if we die in between.
         let holder = job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0)?;
         let with = With {
             container: self.container.as_ref(),
             lpac: self.layers.has(LPAC),
             job: Some(raw(&holder)),
+            no_children: self.layers.has(NO_CHILDREN),
+            small_environment: self.layers.has(SMALL_ENVIRONMENT),
+            process_acl: process_acl.as_ref(),
+            thread_acl: thread_acl.as_ref(),
             breakaway: self.breakaway,
             ..With::default()
         };
@@ -199,6 +293,8 @@ impl Program {
                 )
             })?;
         let result = (|| {
+            // A token taken from another program's process would be that program's choice.
+            self.runs_our_file(&donor.process)?;
             let (mut primary, mut copy) = (null_mut(), null_mut());
             // SAFETY: a process handle with all rights and a place for the handle.
             let ok = unsafe {
@@ -214,7 +310,7 @@ impl Program {
             let ok = unsafe {
                 DuplicateTokenEx(
                     raw(&primary),
-                    TOKEN_ALL_ACCESS,
+                    TOKEN_QUERY | TOKEN_IMPERSONATE,
                     null(),
                     SecurityImpersonation,
                     TokenImpersonation,
@@ -246,7 +342,6 @@ impl Program {
         });
         let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
         let restricted = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-        let mitigations = [with.mitigations, 0_u64];
         let jobs = [with.job.unwrap_or(null_mut())];
         let mut values: Vec<(u32, *const c_void, usize, &str)> = Vec::new();
         if let Some(capabilities) = &capabilities {
@@ -289,11 +384,13 @@ impl Program {
                 "CHILD_PROCESS_POLICY",
             ));
         }
-        if with.mitigations != 0 {
+        if with.mitigations != [0, 0] {
+            // One number where the second says nothing: a Windows before 1703 takes no second one.
+            let numbers = if with.mitigations[1] == 0 { 1 } else { 2 };
             values.push((
                 PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-                mitigations.as_ptr().cast(),
-                size_of_val(&mitigations),
+                with.mitigations.as_ptr().cast(),
+                numbers * size_of::<u64>(),
                 "MITIGATION_POLICY",
             ));
         }
@@ -304,10 +401,13 @@ impl Program {
         let list = AttributeList::new(&values)?;
         startup.lpAttributeList = list.pointer();
 
-        let attributes = with.process_acl.map(|list| list.attributes(false));
-        let attributes = attributes
-            .as_ref()
-            .map_or(null(), |attributes| &raw const *attributes);
+        let of_process = with.process_acl.map(|list| list.attributes(false));
+        let of_thread = with.thread_acl.map(|list| list.attributes(false));
+        let [of_process, of_thread] = [&of_process, &of_thread].map(|attributes| {
+            attributes
+                .as_ref()
+                .map_or(null(), |attributes| &raw const *attributes)
+        });
         let mut flags = CREATE_SUSPENDED
             | EXTENDED_STARTUPINFO_PRESENT
             | CREATE_UNICODE_ENVIRONMENT
@@ -331,8 +431,8 @@ impl Program {
                         token,
                         program.as_ptr(),
                         line.as_mut_ptr(),
-                        attributes,
-                        null(),
+                        of_process,
+                        of_thread,
                         with.inherit.into(),
                         flags,
                         environment,
@@ -346,8 +446,8 @@ impl Program {
                     CreateProcessW(
                         program.as_ptr(),
                         line.as_mut_ptr(),
-                        attributes,
-                        null(),
+                        of_process,
+                        of_thread,
                         with.inherit.into(),
                         flags,
                         environment,
@@ -370,7 +470,16 @@ impl Program {
 
     /// Steps 1 to 5. `arguments` come after `--channel` and `--layers`.
     pub fn spawn(&self, arguments: &str) -> Result<Worker> {
-        let has = |name| self.layers.has(name);
+        self.start_and(arguments, &mut |_| Ok(()))
+    }
+
+    /// The same, with something in between when everything about the worker was checked and it has not run.
+    pub fn start_and(&self, arguments: &str, before: BeforeItRuns<'_>) -> Result<Worker> {
+        let mut layers = self.layers.clone();
+        if !self.always_ui_limits && in_a_job()? {
+            layers = layers.less(UI_LIMITS);
+        }
+        let has = |name| layers.has(name);
         let (ours, theirs) = pair(Direction::Both, &self.user, true)?;
         let channel = Pipe::new(ours)?;
         let job = if has(JOB) {
@@ -381,14 +490,7 @@ impl Program {
         } else {
             None
         };
-        // SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE for the user; READ_CONTROL
-        // for the owner, who would otherwise have WRITE_DAC too.
-        let list = format!("D:P(A;;0x101001;;;{})(A;;RC;;;OW)", self.user.text()?);
-        let acl = if has(PROCESS_ACL) {
-            Some(Descriptor::parse(&list)?)
-        } else {
-            None
-        };
+        let (process_acl, thread_acl) = (self.process_acl()?, self.thread_acl()?);
         let handles = [raw(&theirs)];
         let with = With {
             container: self.container.as_ref(),
@@ -396,16 +498,17 @@ impl Program {
             handles: if has(HANDLE_LIST) { &handles } else { &[] },
             job: job.as_ref().map(raw),
             no_children: has(NO_CHILDREN),
-            mitigations: self.layers.mitigation_bits(),
+            mitigations: layers.mitigation_bits(),
             small_environment: has(SMALL_ENVIRONMENT),
-            process_acl: acl.as_ref(),
+            process_acl: process_acl.as_ref(),
+            thread_acl: thread_acl.as_ref(),
             inherit: true,
             breakaway: self.breakaway,
         };
         let line = format!(
             "--channel={} --layers={} {arguments}",
             raw(&theirs).addr(),
-            self.layers.text()
+            layers.text()
         );
         let started = self.create(self.process_token.as_ref().map(raw), &line, &with)?;
         // From here on dropping it ends the process.
@@ -418,6 +521,7 @@ impl Program {
             job,
         };
         drop(theirs);
+        self.runs_our_file(&worker.process)?;
         if let Some(start) = &self.start_token {
             let thread = raw(&worker.thread);
             // SAFETY: the handle of a thread that is suspended, and a token to act with.
@@ -435,6 +539,7 @@ impl Program {
                 ));
             }
         }
+        before(&worker.process)?;
         // SAFETY: our own thread handle.
         if unsafe { ResumeThread(raw(&worker.thread)) } == u32::MAX {
             return Err(Failure::last("ResumeThread"));
@@ -625,27 +730,41 @@ pub fn restricted_to(token: HANDLE) -> Result<(bool, String)> {
     Ok((texts == ["S-1-0-0"], texts.join(" ")))
 }
 
+/// The flags of one policy. The structures of the classes that are asked for are one `u32` of flags.
+pub fn policy_flags(process: HANDLE, class: PROCESS_MITIGATION_POLICY) -> Result<u32> {
+    let mut flags = 0_u32;
+    // SAFETY: a process, and a place whose size the call is told.
+    let ok = unsafe { GetProcessMitigationPolicy(process, class, (&raw mut flags).cast(), 4) };
+    check(ok, &format!("GetProcessMitigationPolicy({class})")).map(|()| flags)
+}
+
 /// What `GetProcessMitigationPolicy` shows of the parts that are on.
 pub fn policies(process: HANDLE, layers: &Layers) -> Vec<(&'static str, Result<(bool, String)>)> {
     let mut seen: BTreeMap<PROCESS_MITIGATION_POLICY, Result<u32>> = BTreeMap::new();
-    let mut ask = |class: PROCESS_MITIGATION_POLICY, mask: u32| {
-        let flags = seen.entry(class).or_insert_with(|| {
-            let mut flags = 0_u32;
-            // SAFETY: the structures of these classes are one `u32` of flags; the call is told the size.
-            let ok =
-                unsafe { GetProcessMitigationPolicy(process, class, (&raw mut flags).cast(), 4) };
-            check(ok, &format!("GetProcessMitigationPolicy({class})")).map(|()| flags)
-        });
-        flags
-            .clone()
-            .map(|flags| (flags & mask == mask, format!("flags {flags:#x}")))
+    let mut ask = |shown: Shown| {
+        let flags = seen
+            .entry(shown.class)
+            .or_insert_with(|| policy_flags(process, shown.class));
+        flags.clone().map(|flags| {
+            (
+                flags & shown.looked_at == shown.wanted,
+                format!("flags {flags:#x}"),
+            )
+        })
     };
     let mut all: Vec<_> = layers
         .mitigations()
-        .filter_map(|one| one.shown.map(|(class, mask)| (one.name, ask(class, mask))))
+        .filter(|one| one.is_here())
+        .filter_map(|one| one.shown.map(|shown| (one.name, ask(shown))))
         .collect();
     if layers.has(NO_CHILDREN) {
-        all.push((NO_CHILDREN, ask(ProcessChildProcessPolicy, 1)));
+        // `AllowSecureProcessCreation` would be a way around it; the flag between only writes down.
+        let shown = Shown {
+            class: ProcessChildProcessPolicy,
+            looked_at: 0b101,
+            wanted: 0b001,
+        };
+        all.push((NO_CHILDREN, ask(shown)));
     }
     all
 }
