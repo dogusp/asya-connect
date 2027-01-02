@@ -129,8 +129,9 @@ It is confined **before it reads a single byte from the network**:
   except the ones it was given (`close_range`);
 - **Landlock** (newer ABIs used when present; ABI 4 is the full wall on its own, older ABIs only
   together with the namespaces below): no file system access at all, except
-  a folder the user explicitly shared with the session (RDP drive redirection, an SFTP download
-  target), handed over as a directory fd and allowed by path; no TCP bind or connect; abstract
+  a folder the user explicitly shared with the session (RDP drive redirection), handed over as a
+  directory fd and allowed by path. An SSH session has no folder: the main process opens each file of
+  a transfer and hands over that one (docs/SSH.md 9.2). No TCP bind or connect; abstract
   Unix sockets and signals scoped (ABI 6);
 - **seccomp-bpf** allow-list (built with `seccompiler`): no `socket`, `connect`, `bind`, `open`
   of new paths outside Landlock's rules, `ptrace`, `process_vm_*`, `execve`, `mount`, `bpf`,
@@ -144,11 +145,16 @@ connects (to the server itself, to an HTTP or SOCKS proxy, or to the RD Gateway)
 connection over: on Linux and macOS the socket (`SCM_RIGHTS`), on Windows two pipes, with a relay in
 the main process that carries the bytes and never looks at one (docs/PORT.md 3.1). What a proxy or
 a gateway says is read by the worker alone, which speaks that protocol too (2027-01-02): the main
-process parses nothing that came from outside, a proxy's answer included. Jump hosts run inside the same worker over the first SSH connection.
+process parses nothing that came from outside, a proxy's answer included. Each
+jump host has a worker of its own (2027-01-02, docs/SSH.md 6.1): it opens a channel to the next one, and
+the main process carries the bytes, unread, to that one's worker. A jump host that takes its worker over
+sees the next connection only encrypted. Tabs that take the same way share its workers.
 Listening sockets for local tunnels are opened by the broker and stay in the main process, which
 accepts a bounded number of connections and hands each over (2027-01-02); connections a remote
 tunnel needs to make on this computer are opened by the broker on request, only to the targets
 the user configured for that connection.
+A `ProxyCommand` is a child of the main process, run without a shell after approval and not confined:
+it is the user's own program (docs/SSH.md 6.2).
 
 **The broker** (`crates/broker`, 2026-12-22) connects by Happy Eyeballs v2 (RFC 8305): AAAA and
 A looked up in parallel through the system resolver (`getaddrinfo`, so `/etc/hosts`, nsswitch and
@@ -216,8 +222,9 @@ and reaps it if it can (a writer held by another program's tracer stays a harmle
   empty root. Then it drops every capability, the bounding set included.
 - **Order inside the worker**: one thread only, not dumpable and no core dumps, not traced,
   folders are directories (any other kept directory descriptor is refused), close every other
-  descriptor, namespaces, `no_new_privs`, `RLIMIT_NOFILE` 128 (it also caps descriptors in flight
-  through `SCM_RIGHTS`), `RLIMIT_AS` at the size it has and what its role may take (4 GiB for a session,
+  descriptor, namespaces, `no_new_privs`, `RLIMIT_NOFILE` 128, and 384 for an SSH session, whose
+  tunnels may have 256 connections (it also caps descriptors in flight
+  through `SCM_RIGHTS`, 10.5), `RLIMIT_AS` at the size it has and what its role may take (4 GiB for a session,
   1 GiB for a helper; the arithmetic is in `crates/sandbox/src/memory.rs`; where the user's own
   hard limit is lower than that, the worker does not lock itself in and says so), the isolation decision, capability drop, Landlock (best effort up to ABI
   10), seccomp last. A failed namespace step is recorded, not fatal. **Full** isolation needs a
@@ -309,7 +316,7 @@ report of its lock, and what the system says of it (`Worker::inspect`). If eithe
 ended.
 
 On Windows the main process keeps the socket, makes it non-blocking, and copies. A session has at
-most 256 such relays. It owns them, and they end with it: what the worker wrote last has 2 s to be
+most 320 such relays (256 connections of tunnels, 32 of X11, the server, and room). It owns them, and they end with it: what the worker wrote last has 2 s to be
 taken. `localhost` and every name below it are this computer's two loopback addresses and are never
 looked up (RFC 6761 section 6.3). On macOS a lookup can't be stopped, so a session has at most 4
 lookup threads, and all together 64.
@@ -361,7 +368,8 @@ Short-lived confined processes with the same sandbox, for the other untrusted pa
 ### 2.4 Inter-process messages
 
 `crates/ipc`, the same on the three systems but for one file per system behind each of its parts.
-Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reasons.
+Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reasons. **Version 4** comes with SSH
+(docs/SSH.md 3.1; its code is not written yet).
 
 - **One channel per worker, one message per packet, at most 64 KiB.** Bulk data never goes through
   messages.
@@ -425,6 +433,11 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
 - **Folders on Windows**, where a worker can open no file: `FolderRequest` and `FolderAnswer`, at most
   32 waiting, each number used once at a time. The paths in them are bounded and **not** checked:
   whoever answers checks every name. On Linux and macOS a request is a broken protocol.
+- **A protocol's own messages** (version 4) travel in one pair of variants, `Protocol`, as at most 60 KiB of
+  bytes that `crates/ipc` does not look into. Each protocol has a crate for them (`ssh-wire`), whose
+  decoder is bounded, refuses trailing bytes and is fuzzed. `Carries` says what goes along: nothing, one
+  secret or one file, and only to the worker. `Stream` says whether it is the server's connection or
+  one from another worker or program (`StreamKind`).
 - **Terminal grids**: the worker sends changed rows (cells with text, attributes and colours) in
   batches at the display's refresh rate at most; scrollback stays in the worker and is asked for
   by range.
@@ -462,10 +475,14 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
 - **SSH private keys never leave the main process.** The worker asks the main process to sign the
   authentication challenge, as with an ssh-agent; the main process signs only for the session
   that is authenticating, only with the key that connection names, and only during
-  authentication. Keys in the user's `ssh-agent` are used the same way, the main process relaying
-  the request.
-- **Agent forwarding** (off by default, per connection) is relayed by the main process, which can
-  ask for confirmation of each use.
+  authentication. It builds the signed bytes itself from the session id, the user and the key (RFC 4252
+  section 7), so it signs nothing a worker wrote but that id, and only after it checked that the
+  server's accepted host key signed it. What that does not prove is in 10.5. Nothing of a sign-in, a
+  password either, is sent before that check. Keys in the user's `ssh-agent` are used the same way, the
+  main process relaying the request.
+- **Agent forwarding** (off by default, per connection) is relayed by the main process, which asks
+  before each use until the user switches that off, and says what the signature is for as far as the
+  signed bytes prove it (docs/SSH.md 10.5).
 - **HashiCorp Vault certificates**: the vault-client helper asks Vault's SSH engine to sign the
   connection's public key; the certificate (public) goes to the worker, the signing still happens
   in the main process.
@@ -485,7 +502,7 @@ All paths follow the XDG base directories.
 | The vault | `$XDG_DATA_HOME/asya-connect/vault.asyc` and `vault.asyc.bak` | 3.2 |
 | Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; the user's `.ssh/known_hosts` and the system's files read, never written |
 | Pinned certificates | `$XDG_DATA_HOME/asya-connect/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
-| Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned |
+| Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned (`crates/settings`, `docs/SETTINGS-FORMAT.md`): preferences, the list of sources and where credential names lead; never a secret and never a permission. A damaged file is left as it is until the user starts afresh |
 | Local state | `$XDG_STATE_HOME/asya-connect/state.sqlite` (folder 0700, file 0600) | SQLite (3.4): recent connections, window and tree state, per-user overrides and switches, approvals of powers, credentials and certificate roles of HashiCorp Vault the user allowed for a service, host and port; never a secret |
 | Logs | `$XDG_STATE_HOME/asya-connect/logs/` | rotating, redacted (section 7) |
 
@@ -788,8 +805,11 @@ event loop starts), never on the interface thread.
   about a connection is keyed by (the source's local id, the connection id), never by the id
   alone; a source's local id is `asya_connect_model::SourceId`. A certificate role is kept with
   who signs: the Vault server's address, its namespace and the mount of its SSH engine, so the same
-  role name on another server is asked about again. The schema is at version 2 (2027-01-02: the
-  table `certificate_targets`). On Windows the local state is not opened from a share: what the user
+  role name on another server is asked about again. The schema is at version 3 (2027-01-02): version 2
+  added the table `certificate_targets`; version 3 the choices for remote screens, what was approved (beside
+  its digest, so that a change can be shown), VNC servers allowed without encryption, what is allowed for
+  everything, the certificate limits already told (500), what is asked once, and the agent key a server took
+  last (1,000 servers). On Windows the local state is not opened from a share: what the user
   allowed is believed because nobody else can change the file, and there nobody can say so.
 - **What it does not hold**, by this document: the list of sources with their local ids,
   folders and names is in the settings (3.1); pinned certificates stay in `pins.toml` beside the
@@ -826,7 +846,7 @@ event loop starts), never on the interface thread.
   waits); writes that take a permission away or make a check stricter (a withdrawn approval or
   credential, an approval replacing one of other powers, a forgotten connection or source, the
   line-break paste question switched on, a connection's overrides unless they switch that
-  question off) commit with `FULL`, so they are on the disk before the call returns and a power
+  question off, a connection's choices for remote screens, as a shared folder is among them) commit with `FULL`, so they are on the disk before the call returns and a power
   cut cannot bring the laxer state back; a lost approval is only asked again. On
   network and FUSE file systems (NFS, SMB, sshfs…, by `statfs`), where the log's shared memory
   cannot work, the rollback journal with `FULL`. On macOS `fullfsync` and `checkpoint_fullfsync` are
@@ -839,8 +859,8 @@ event loop starts), never on the interface thread.
   explicitly (it is compiled into the bundled SQLite, off by default), `cell_size_check` on;
   deleted rows are zeroed (`secure_delete`). Every setting is read back and a refused one is an
   error. SQLite's limits are lowered on every connection: no string, blob or row over 64 KiB
-  (`SQLITE_LIMIT_LENGTH`; the largest value written is a 4,096-byte path and the largest row
-  under 8.5 KiB, so 64 KiB leaves room for later versions while a value planted by something
+  (`SQLITE_LIMIT_LENGTH`; the largest value written is the 32 KiB of approved powers, and its row
+  is the largest, so 64 KiB leaves room for later versions while a value planted by something
   else cannot make SQLite allocate up to its default of a gigabyte; such a value fails with
   `SQLITE_TOOBIG` and counts as damage), SQL text 64 KiB, 64 columns, and small bounds on
   expression depth, function arguments, parameters and program size; not the number of schema
@@ -876,16 +896,21 @@ event loop starts), never on the interface thread.
   the store is precious: approvals are asked again, never granted.
 - **Bounds** on what came from a source or a user: item paths 4,096 bytes (the sources' own
   rule, `ItemPath`), colour scheme names 64 characters on one plain line, download folders full
-  paths of 4,096 bytes, font sizes 6 to 72 points, scrollback 100,000 lines, window sides 32,767.
+  paths of 4,096 bytes, font sizes 6 to 72 logical pixels, scrollback 100,000 lines, window sides 32,767.
   Reading is bounded too: a tree with more expanded rows than Asya Connect saves gives its first
   100,000 in the order of their paths, the same every time; the recent list's order numbers are
   renumbered from 1 when they reach the end of their range.
+- **For SSH** (docs/SSH.md; the code is not written yet): the fingerprint of the agent's key that worked last for a
+  host; and the host keys a server **announced** (`hostkeys-00@openssh.com`) while its known key was
+  verified, with fingerprint and date, at most 16 for a host. An announced key is not a trusted one: it only
+  makes the question milder when the server later shows it. Both are forgotten with the host's saved key.
 
 ## 4. Protocols
 
 ### 4.1 SSH: `russh` (measured 2026-12-22, `research/m0/protocols/`)
 
-**russh** 0.66 with `ssh-key` and `russh-sftp`, pinned to exact versions. Live against OpenSSH
+**russh** =0.67.1, in the worker alone, with `ssh-key` =0.7.1 and our own SFTP client (docs/SSH.md 2). What
+follows was measured with russh 0.66 and `russh-sftp`. Live against OpenSSH
 7.9, 8.3, 8.8 and 10.6 and Dropbear (214 checks): post-quantum key exchange
 (`mlkem768x25519-sha256`, OpenSSH 10's default; `sntrup761x25519-sha512`), strict KEX, every
 common cipher and MAC, ed25519/ecdsa/rsa-sha2 and ML-DSA keys, encrypted OpenSSH keys, user
@@ -904,10 +929,15 @@ What we add, measured as necessary:
   accepted all six kinds from a hostile server; ours refused them live.
 - **A timeout around connect, key exchange and authentication**: russh has none (a frozen server
   was still waited for after 20 s). Keep-alives end a frozen session (measured 5.8 s at 2 s × 2);
-  they are on by default, every 30 s, ending the session after 3 unanswered (2026-12-22), where
+  they are on by default, every 30 s, ending the session after 90 s without an answer (3 × 30 s; counted by
+  ourselves, as russh's own count ends one interval later), where
   OpenSSH's default is off and NAT routers and firewalls then drop idle sessions silently.
-- X11 cookie substitution; FIDO keys through ssh-agent first (supported by russh's signature
-  format, to be tested with a hardware key), directly later.
+- **X11**: untrusted, its made-up cookie checked by the worker and the display opened by the main process
+  with the real one; full access is a power of its own. FIDO keys through an agent, and from a key file or
+  the vault by `crates/fido`.
+- **Servers with nothing but `ssh-rsa` (SHA-1) host keys** are refused. A connection may accept them: a
+  power, RSA of 2,048 bits or more, with a warning in the header for the whole session. Never DSA, and
+  nothing of ours is signed with SHA-1.
 - Fuzz targets for russh's packet and key parsing (upstream has none), offered upstream with the
   `known_hosts` matcher and default-deny channels.
 
@@ -1009,8 +1039,8 @@ OpenSSH's owner and mode rule checked before their content is parsed. `HostKeyAl
 algorithm lists of its own to edit: the defaults are secure and follow upstream, 2026-12-22);
 options that apply but
 that Asya Connect does not carry (`SendEnv`, `SetEnv`, `RemoteCommand`, forwardings) are listed.
-`ProxyCommand` and `Match exec` run only after the user approved that exact command on this
-computer, whether it comes from `~/.ssh/config`, an import or a shared source; the approval is
+A `ProxyCommand` runs only after the user approved that exact command on this
+computer, whether it comes from `~/.ssh/config`, an import or a shared source (`Match exec` is never run); the approval is
 local state keyed by the source, the connection and a digest of the command, and any change asks
 again (10.3). `HostKeyAlias`, the known-hosts and revocation file options (fields of the
 connection since 2027-01-02) and every expansion are powers too: an alias makes another host's saved key vouch for this server, so the host-key
@@ -1031,7 +1061,7 @@ the network nor a device; what is refused is dropped and reported. Otherwise Win
 somebody's server with the user's account. OpenSSH's own reading turns two backslashes into one, so a
 pipe is written `//./pipe/x` or with every backslash doubled.
 
-russh had 40 GitHub advisories, 36 of them in 2026, found by audits: exact version pins,
+russh had 49 GitHub advisories on 2027-01-02 (40 when it was measured, 36 of them in 2026), found by audits: exact version pins,
 `cargo-deny` in CI and prompt updates are part of using it, and the worker's confinement is what
 contains the next one.
 
@@ -1817,13 +1847,16 @@ crates/
   core/         application state, commands and events, session manager, the own vault's life (no toolkit)
   model/        connections, folders, sources: types and validation
   sources/      source folders: file format, atomic writes, watching, conflicts
+  settings/     settings.toml: preferences, the sources, where credential names lead
   vault/        the vault format and crypto
   fido/         FIDO2 security keys: CTAP2 over USB, Windows' WebAuthn service
-  credentials/  resolution of credential names: own vault, HashiCorp Vault, ask
+  credentials/  resolution of credential names: own vault, HashiCorp Vault, ask; key files, the user's agent, signing
   ipc/          main ⇄ worker messages, fds, shared buffers
   sandbox/      Landlock, seccomp, namespaces, fd hygiene
   broker/       sockets, files and folders opened for workers
   ssh/          SSH sessions on russh (runs in the worker)
+  ssh-wire/     the messages of an SSH session, between the main process and its worker
+  sftp/         our SFTP version 3 client (worker)
   rdp/          RDP sessions on IronRDP (worker)
   vnc/          our RFB client (worker)
   terminal/     terminal core wrapper, damage, selection, search (worker)
@@ -1886,7 +1919,9 @@ nothing in `crates/` depends on the interface toolkit).
   | `getrandom` | 0.4 | MIT/Apache-2.0 | vault, hashivault, platform | salts, nonces and keys from the kernel; the OIDC client nonce; the key of a Secret Service session |
   | `secrecy`, `zeroize` | 0.10, 1.9 | MIT/Apache-2.0 | vault, hashivault, import; `zeroize` also in ipc, worker, platform (later all) | secret types that print `[redacted]` and wipe on drop |
   | `serde_json` | 1 | MIT/Apache-2.0 | hashivault, import; vault, worker (tests only) | Vault's JSON answers (in the vault-client helper only; `raw_value` copies a KV field once into wiped memory); Remote Desktop Manager's JSON export (in the import helper only; its strings borrowed from the file or wiped; RUSTSEC-2026-0650, a stack overflow on deep nesting, fixed in 1.0.157, which the workspace requires); the vault's test vectors |
-  | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault; worker (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses |
+  | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault; with SSH also credentials and ssh; worker (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses. `encryption` and `ppk` (key files) in credentials alone; `sha1` in hostkeys (and through russh), for the signature of an `ssh-rsa` host key in a connection that accepts one |
+  | `russh` | =0.67.1 | Apache-2.0 | ssh (worker only) | SSH (4.1); no default features: no compression, CBC, 3DES or DSA. Comes with SSH (docs/SSH.md) |
+  | `pkcs1`, `pkcs8`, `sec1` | 0.8, 0.11, 0.8 | Apache-2.0/MIT | credentials | key files as cloud providers hand them out (RustCrypto; already under russh and `ssh-key`). Come with SSH |
   | `hmac`, `sha1` | 0.13, 0.11 | MIT/Apache-2.0 | hostkeys, ssh-config, import | hashed known-hosts names (HMAC-SHA1) and ssh's `%C`, both fixed by OpenSSH; mRemoteNG's PBKDF2-HMAC-SHA1 |
   | `base64ct` | 1 | MIT/Apache-2.0 | hostkeys, hashivault, import | constant-time Base64 of keys and fingerprints, and of the encrypted passwords other managers keep |
   | `signature` | 3 | MIT/Apache-2.0 | hostkeys | the verification traits `ssh-key` uses |
@@ -1956,13 +1991,13 @@ nothing in `crates/` depends on the interface toolkit).
 | --- | --- |
 | A parser bug in a protocol, codec or terminal is exploited by a server | memory-safe Rust parsers, fuzzed; the code runs in a confined worker with no files, no network of its own, no other sessions and no credentials but its own (2.2) |
 | A compromised worker attacks the main process | the main process treats worker messages as hostile: bounded decoder, fuzzed; sealed shared memory; no shared address space |
-| A compromised worker steals credentials | it never holds private keys (signing in the main process); a password reaches only the worker of that session, at the moment of use |
+| A compromised worker steals credentials | it never holds private keys (signing in the main process); a password reaches only the worker of that session, at the moment of use; with jump hosts each worker has only its own hop's |
 | A server or network attacker impersonates a host | host keys and certificates checked against our stores, no way to switch the check off; a changed key cannot be accepted in one click (DESIGN principle 6) |
 | Terminal output acts outside the screen | dangerous sequences off or filtered (untrusted-remote skill): no clipboard write by default, no reports that echo input, links only on click |
 | A shared source or import carries a command | nothing in a source or import runs by itself; a command such as `ProxyCommand` runs only after the user approved that exact command on this computer |
 | An imported file gives its connections powers or names one of the user's credentials (2027-01-02, from the review of the imports) | the two rows below hold for every imported connection, also one in the user's own source: the user chose the file, not each setting in it. The import marks both on each connection (`ImportedConnection::approvals`, 3.3), and the core must (1) record no approval when it writes an import: that alone says it was not typed by the user, so a crash at any moment never leaves it trusted; (2) use none of its powers before the user allowed them for that digest; (3) give none of the credentials its file names, sign-in or gateway, nor a HashiCorp Vault role, to its service, host and port before the user allowed it; (4) take "import" itself as neither answer, though the import screen may ask both at once, listing each. A credential the user kept from the file for that connection (`assign_credential`) is the user's own choice and is recorded as allowed for it |
 | A connection file turns on settings that act on the user's computer, in any source (2026-12-22, from the review of `crates/sources`; every source since 2027-01-02) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP folder, printer, smart card and microphone sharing, the VNC clipboard and certificate authority file, and commands are **powers**: a connection uses them only after the user approved them locally, whatever source it is in, since a route crosses sources and a file in the user's own source may come from an import or another program. What the user typed in Asya Connect's own editor is approved by saving it there; whatever arrives in another way has no approval and is asked about. Approvals are keyed by (source, connection id, digest of exactly those settings, as they come out with the folder's defaults) and asked again whenever the digest changes; until then the connection's tunnels start by hand. Opening a connection needs the approval of every jump host on its way too: `Effective::approvals` (`crates/model/src/powers.rs`) gives all of them and is the only way the core asks. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
-| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a connection, in any source, uses a credential name that the user did not choose for it in the editor with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run. A certificate role of HashiCorp Vault is asked about in the same way (2027-01-02), keyed by (server, namespace, mount, role, service, host, port); server, namespace and mount come from the user's settings, never from a file |
+| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a connection, in any source, uses a credential name that the user did not choose for it in the editor with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run. A certificate role of HashiCorp Vault is asked about in the same way (2027-01-02), keyed by (server, namespace, mount, role, service, host, port); server, namespace and mount come from the user's settings, never from a file. Where a credential may be sent is kept in local state only; an entry of the vault does not say it (2027-01-02): an old copy of the vault would bring withdrawn servers back, a synced one would allow them on another computer unasked, and losing local state only makes us ask again |
 | A connection file names a key, a list of host keys or a certificate authority on a server of its writer's (`\\server\share\id`), and Windows signs in to that server with the user's account to open it (2027-01-02) | such paths, and those of devices (`\\?\`, `\\.\`), are refused when a source or an import is read, on every system, as the same file goes to Windows next (`crates/model/src/path.rs`). Whoever opens a path gets it only from `to_open(home)`, which refuses `C:\…` on Linux and macOS, `/…` on Windows, and on Windows a part that names a device or ends in a dot or a space, in words that say so. A `..` part is refused on every system when the file is read. What is left is a drive letter the user has given to a network folder: that is the user's own choice of server |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |
@@ -2106,10 +2141,39 @@ nothing in `crates/` depends on the interface toolkit).
   itself with `SCM_RIGHTS` and keep them in flight as long as it lives, or build reference
   cycles of in-flight sockets for the kernel's Unix garbage collector, the code behind
   CVE-2021-0920 and CVE-2024-26923. Seccomp cannot look inside a message to refuse this, and
-  Chrome's renderer sandbox accepts the same exposure. What bounds it is the descriptor limit
-  (`DEFAULT_MAX_OPEN_FILES`, 128): the kernel checks the per-user in-flight count against the
-  sender's limit, so all workers together stay below what the user's other programs may send.
-  The limit must therefore stay at 128 or below.
+  Chrome's renderer sandbox accepts the same exposure. What bounds it is the descriptor limit:
+  the kernel compares what the user has in flight, over all programs, with the sender's own limit.
+  It is 128 for RDP, VNC, the helpers and a jump host, so these workers stay below what the user's other
+  programs may send. **An SSH session has 384** (2027-01-02), as its tunnels may have 256 connections. So
+  workers that were taken over can bring the count to 384, and past it by one more message (253), not 384 each.
+  Programs usually have 1,024; one with a limit below the count could not send any until those sessions end.
+  Measured in the build round (docs/SSH.md, S3).
+- **SSH, signatures during a sign-in.** The main process checks that the accepted host key signed the
+  session id, not that it is the session our worker is in. (1) A server that the user signs in to can use one
+  signature for a connection of its own to another server that takes the same key and user; only
+  `publickey-hostbound-v00`, which russh lacks, prevents it. (2) Somebody on the network or on a jump host who
+  takes the worker over **before** the sign-in, by a fault in what reads the server's first packets, can pass
+  on the real server's key, session id and signature; the main process then signs, or gives the password, for
+  their connection to that same server. Only the small, fuzzed part that reads those packets stands before that.
+- **A lost session's worker is kept** for its scrollback and gets the next connection. Who took it over and then only
+  ends the connection is in it at the next sign-in too. After a wrong or changed host key, a bad signature or a
+  broken protocol it gets no other connection.
+- **An announced host key** makes the question about a new key milder. Who held a server for a while can announce a
+  key of their own and come back later in between; the user is still asked, with the date.
+- **`ssh-rsa` host keys**, where the user accepts them, are proven with SHA-1, which somebody with much
+  computing power may forge.
+- A password stays in russh's write buffer in the worker that used it, until the buffer is used again.
+- **Files that SSH brings.** On Linux and macOS a handle can't be taken back: a taken-over worker can change a
+  file it downloaded for as long as the session lasts, also after it got its name. On Windows the main process waits until the handle is
+  given back, so the file stays an ordinary one; its content can still be changed through a mapping made before. And a worker can fill the disk for about a second before its file is seen to be too large.
+- **Deleting a folder on a server**: SFTP version 3 has only paths. Somebody else with the right to write there can put a
+  link in a folder's place between our look and the deletion, and files of the signed-in user elsewhere are then deleted.
+- **A tunnel on this computer's loopback** is open to every user who is signed in on it, as with `ssh -L`.
+- **Jump hosts shared by tabs**: tabs behind the same one use one connection, so one of them can slow the others down.
+- **X11**: untrusted programs of one server can see each other. With full access, which is a power of its own, the
+  server's programs read every key typed into any X11 window. On Windows whatever program listens on `127.0.0.1:6000`
+  gets the display's cookie, if the user has one.
+- **A `ProxyCommand`** has all the rights of the user.
 - Landlock has no right for reading file metadata: a worker can learn whether a path exists,
   its size, times and owner through `stat` (anywhere without namespaces; within an allowed
   folder's parents with them), though never its contents.
@@ -2236,4 +2300,6 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | Handles travel only from the main process to a worker, on every system; all shared memory is made by the main process, and a handed-over connection is kept until the worker's `Took` (protocol 3) | 2.4, `docs/PORT.md` 4 |
 | 2027-01-02 | A FIDO2 security key opens the vault alone, with its PIN; slots in format 1, sealed with HPKE; own CTAP2 client on Linux and macOS, `webauthn.dll` on Windows; in the main process | 2.1, 3.2, `docs/VAULT-FORMAT.md` 3.4 |
 | 2027-01-02 | The own vault lives in `OwnVault` alone; locking ends everything under way; a failed change of a way in is taken back whole | 3.2 |
+| 2027-01-02 | SSH (docs/SSH.md D1 to D18): russh =0.67.1 and our own SFTP client; the main process decides every step and builds what it signs; one worker for each jump host, shared by tabs; a proxy command without a shell; each local file opened by the main process; a lost session keeps its worker unless the server behaved like an attacker | 2.2, 2.4, 2.5, 4.1, 10.5 |
+| 2027-01-02 | Announced host keys are remembered, and trusted only by the user; `ssh-rsa` host keys and full X11 access are powers of their own, off | 3.4, 4.1, `docs/source-format.md` |
 | 2027-01-02 | A server's own certificate vouches for nobody else | 4.5, `docs/PORT.md` 6.8 |

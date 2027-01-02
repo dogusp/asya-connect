@@ -515,7 +515,7 @@ enum FolderOp { Open { write: bool, create: bool, new: bool }, List { after: u32
 was built is a broken protocol. `FolderRequest` exists in every build, so that it is fuzzed on every system; only Windows answers it, others
 treat one as broken.
 
-The worker's view of a folder, `worker/src/folder.rs` with `folder/{unix,windows}.rs`, so that SFTP and RDP are written once:
+The worker's view of a folder, `worker/src/folder.rs` with `folder/{unix,windows}.rs`, for RDP (SFTP has no folder: docs/SSH.md 9.2), written once:
 
 ```rust
 pub struct Folder;   // unix: a descriptor and openat with O_NOFOLLOW; Windows: requests on the channel
@@ -568,13 +568,13 @@ It is not widened for libraries that look up the processor: `warm_up()` asks bef
   checks that it is the same folder (device and inode) and passes both. The worker asks the handed descriptor for its path, opens that path again and compares, and then works by
   `openat` with `O_NOFOLLOW`, one name at a time. If the user renames the folder meanwhile, access ends; that is an error message and no hole.
 - How a locked worker fares in the folders macOS guards itself (Documents, Desktop, Downloads, other disks) is open: trying it puts a question
-  on the user's screen. It matters for SFTP and for RDP's shared folder, and is tried by hand in the build round.
+  on the user's screen. It matters for RDP's shared folder (SSH has none), and is tried by hand in the build round.
 - A link inside that leads out is refused by the lock, since the rule is asked for the link's target. A **hard link** to a file outside is
   inside for the system. The user has to have made it, and section 10 names it.
 
 **Rejected:** Apple's own profile "pure computation" (kills programs built with the new SDK, measured). `sandbox-exec` (files stay readable, measured). The App Sandbox
 (needs entitlements and a real signature to mean anything, and gives a container folder instead of taking away). Endpoint Security (a permission from Apple). Sandbox
-extensions (`sandbox_extension_issue_file`: private). Handing over files one by one as on Windows: not needed, and the slower way for SFTP.
+extensions (`sandbox_extension_issue_file`: private). Handing over files one by one as on Windows: not needed for a shared folder. SSH's transfers do it on every system, as there the user chooses each file (docs/SSH.md 9.2).
 
 ### 5.2 Starting a worker
 
@@ -594,7 +594,7 @@ user or root, and they could do anything to the main process too.
 
 ### 5.3 What the worker does
 
-1. `setrlimit(RLIMIT_CORE, 0)`; `RLIMIT_NOFILE` 128 as on Linux; `ptrace(PT_DENY_ATTACH, 0, 0, 0)`.
+1. `setrlimit(RLIMIT_CORE, 0)`; `RLIMIT_NOFILE` as on Linux: 128, and 384 for an SSH session (docs/SSH.md 10.1); `ptrace(PT_DENY_ATTACH, 0, 0, 0)`.
    **These replace `PR_SET_DUMPABLE`**: no core file, no debugger. What they do not do is in section 10.
 2. Handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP`, `SIGSYS`, on a stack of their own (it is per thread: Rust gives one to its main thread and to those it starts, threads started by C code have none), that only call `_exit(128 + n)`. Otherwise
    macOS writes a report with the registers and stacks into the user's `Library/Logs`, where a part of a password may be. The main
@@ -660,7 +660,7 @@ DNS Client service reads them, and on macOS `mDNSResponder`; the asking process 
 step, and on Windows it would need a lock with a door to that service. So: Windows `GetAddrInfoExW` with an `OVERLAPPED` event and `GetAddrInfoExCancel` at the deadline; macOS `getaddrinfo`; both on
 threads of their own (not Tokio's, whose end would wait for a hanging name server), at most 16 at a time that somebody waits for, and no more than 4 threads for a session and 64 in all, whose answer is thrown away when it is late. `DNSServiceGetAddrInfo` was not chosen: it asks past the system's own order of sources. It is the seam that exists (`trait Resolve`). What remains: on Windows a name service provider that other software installed is loaded into our process (section 10).
 
-**Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). For OIDC at most 16 at a time, each until the helper's `StreamDone` and for 10 s at most, and 256 in one sign-in (on Windows the relay gets the same 10 s); and 256 relays for a session, its tunnels included. `listen_loopback(host, port, Limits { at_once, in_all })`; `accept()` gives the socket and its `Place`, which is kept until the connection has ended; a tunnel has `in_all: None`. Linux's worker has lost `accept4` (`SyscallGroup::AcceptConnections` is removed), and `ListeningSocket` is gone.
+**Listening (D8).** `LoopbackListeners::accept()` runs in the main process; the accepted connection goes on like any other (`Stream`). For OIDC at most 16 at a time, each until the helper's `StreamDone` and for 10 s at most, and 256 in one sign-in (on Windows the relay gets the same 10 s); and 320 relays for a session, its tunnels included (256 until SSH; docs/SSH.md 10.1). `listen_loopback(host, port, Limits { at_once, in_all })`; `accept()` gives the socket and its `Place`, which is kept until the connection has ended; a tunnel has `in_all: None`. Linux's worker has lost `accept4` (`SyscallGroup::AcceptConnections` is removed), and `ListeningSocket` is gone.
 
 ```rust
 // broker/src/sys/{linux,macos,windows}.rs
@@ -1027,7 +1027,7 @@ screens, where it can be watched. Live protocol tests against the containers on 
 - Crash reports of the main process contain the processor's registers and the names of functions, not its memory.
 
 **Linux**
-- The limit on memory counts what is mapped. A session with a folder it may write can fill that folder's disk, and where the folder is in memory itself (a `tmpfs`, as `/tmp` often is) that is memory, up to the size of that file system. What the kernel keeps in the buffers of a worker's sockets and pipes is not counted either; each buffer is bounded by the system, and a worker has 128 open files at most.
+- The limit on memory counts what is mapped. A session with a folder it may write can fill that folder's disk, and where the folder is in memory itself (a `tmpfs`, as `/tmp` often is) that is memory, up to the size of that file system. What the kernel keeps in the buffers of a worker's sockets and pipes is not counted either; each buffer is bounded by the system, and a worker has 128 open files at most, an SSH session 384.
 
 **Both**
 - Reading DNS replies is left to the system's own services. A fault in the system's library on our side of that door is a fault in the main process.

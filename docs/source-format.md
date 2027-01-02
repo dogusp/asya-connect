@@ -137,25 +137,29 @@ enabled = true
 | `keep_alive` | integer | `30` | Ask a silent server every so many seconds whether it is there: 1 to 3,600, or `0` for never. |
 | `keep_alive_count` | integer | `3` | Give up after so many questions without an answer: 1 to 100. |
 | `forward_agent` | boolean | `false` | Forward the user's ssh-agent. |
-| `forward_x11` | boolean | `false` | Forward X11 windows. |
-| `proxy_command` | string | | A `ProxyCommand` kept from an import, 1 to 1,024 characters, one line. **It never runs because a file says so**: it is a power (see Powers). A command that looks like it holds a secret (`sshpass -p`, `-pw`, `--password`) loads with a warning. |
+| `forward_x11` | boolean | `false` | Forward X11 windows. The server's programs are untrusted: they see only what is typed into their own windows. |
+| `x11_full_access` | boolean | `false` | Only with `forward_x11`: the server's programs get full access to the screen and the keyboard, as with `ssh -Y`, and can read what is typed in any window. A power of its own. |
+| `proxy_command` | string | | A `ProxyCommand`, 1 to 1,024 characters, one line. It runs without a shell; `%h`, `%n`, `%p`, `%r`, `%k` and `%%` are replaced (see Powers). **It never runs because a file says so**: it is a power (see Powers). A command that looks like it holds a secret (`sshpass -p`, `-pw`, `--password`) loads with a warning. |
 | `host_key_alias` | string | | `HostKeyAlias`: the name the server's key is looked up and saved under instead of the host's, 1 to 255 characters, without case. No whitespace and none of `` @ ? * # [ ] \| ' " \ , ! ``, which mean something else in a `known_hosts` line. |
 | `user_known_hosts` | array of strings | OpenSSH's files | `UserKnownHostsFile`: the files of trusted keys read, each a path (see Paths), 1 to 1,024 characters. An empty array means none (`none` in an `ssh_config`), which is not the same as leaving the key out. |
 | `global_known_hosts` | array of strings | OpenSSH's files | `GlobalKnownHostsFile`: the same. |
 | `revoked_host_keys` | array of strings | none | `RevokedHostKeys`: files of revoked keys, paths as above. One that cannot be read stops the connection. |
+| `accept_ssh_rsa` | boolean | `false` | Accept a server that has only an `ssh-rsa` host key, which is proven with SHA-1. RSA of 2,048 bits or more; never DSA. |
 | `tunnels` | array of tables | none | At most 32, see below. |
 
-The four host-key keys belong to this connection alone: a jump host is a connection with its own.
+The five host-key keys belong to this connection alone: a jump host is a connection with its own.
 They are powers (see Powers). The three lists hold at most 32 files each, OpenSSH's own limit, and
 at most 2,048 characters together. The files are only read; a key the user trusts is saved in Asya
 Connect's own file, which is read as well whatever these say.
 
-There are no keys for algorithm lists: Asya Connect's defaults are secure and follow OpenSSH's.
+There are no keys for algorithm lists: Asya Connect's defaults are secure and follow OpenSSH's. The one
+exception is `accept_ssh_rsa`, for devices that get no update.
 What the terminal looks like and how it behaves for the user (font, colours, the paste question,
 where downloads go) is each user's own and has no key either.
 
 `credential`, `vault_role` and `key_file` are ignored unless `sign_in` names them; Asya Connect
-removes them when it rewrites the file with another `sign_in`.
+removes them when it rewrites the file with another `sign_in`. `x11_full_access` is ignored and removed in the
+same way without `forward_x11`.
 
 ### `[[ssh.tunnels]]`
 
@@ -163,7 +167,7 @@ removes them when it rewrites the file with another `sign_in`.
 | --- | --- | --- | --- |
 | `id` | string | required | The tunnel's id, a UUID as above. A rewrite keeps each tunnel's unknown keys with its id, however the list was reordered. |
 | `kind` | string | required | `local` (a port here reaches a target as the server sees it), `remote` (a port on the server reaches a target here), `socks` (a SOCKS proxy here). |
-| `listen_host` | string | `"127.0.0.1"` | Where it listens: here for `local` and `socks`, on the server for `remote`. |
+| `listen_host` | string | `"127.0.0.1"` | Where it listens: here for `local` and `socks`, on the server for `remote`. Here it is an address (`0.0.0.0` for every IPv4 one, `::` for all) or `localhost`; another name is read, but the tunnel doesn't open, as it could come to mean any address. |
 | `listen_port` | integer | required | 1 to 65535. Two `local`/`socks` tunnels, or two `remote` ones, cannot listen on the same port of the same address, compared by meaning: `localhost` is `127.0.0.1` and `::1`; `0.0.0.0` takes every IPv4 address (and any name); `::` takes every address; names are compared without case, but with their final dot (`proxy` and `proxy.` may resolve differently under search domains). |
 | `target_host`, `target_port` | string, integer | required for `local` and `remote` | Where it forwards to. Not allowed for `socks`. A name's final dot is kept as written: `db` goes through the resolver's search domains, `db.` does not. |
 | `description` | string | | 1 to 80 characters, one line. |
@@ -400,10 +404,10 @@ goes into decides it.
 ## Powers
 
 A few settings act on the user's own computer, not only on the server (ARCHITECTURE section 10.3):
-`jump`, `ssh.forward_agent`, `ssh.forward_x11`, `ssh.key_file` (with `sign_in = "key-file"`),
-`ssh.proxy_command`, the four host-key keys (`ssh.host_key_alias` lets another host's saved key
-vouch for this server; `ssh.user_known_hosts`, `ssh.global_known_hosts` and `ssh.revoked_host_keys`
-decide which keys are trusted), every enabled tunnel, and `rdp.share_folder`, `rdp.share_printers`,
+`jump`, `ssh.forward_agent`, `ssh.forward_x11`, `ssh.x11_full_access`, `ssh.key_file` (with
+`sign_in = "key-file"`), `ssh.proxy_command`, the five host-key keys (`ssh.host_key_alias` lets another
+host's saved key vouch for this server; `ssh.user_known_hosts`, `ssh.global_known_hosts` and
+`ssh.revoked_host_keys` decide which keys are trusted; `ssh.accept_ssh_rsa` takes a weaker proof), every enabled tunnel, and `rdp.share_folder`, `rdp.share_printers`,
 `rdp.share_smart_cards`, `rdp.share_microphone`, `vnc.clipboard` and `vnc.ca_file` (the authorities
 in that file vouch for the server). A `jump` and a `key_file` count the same when they come from a
 folder's defaults. **A connection uses its powers only after the user approved them on their own
@@ -446,10 +450,12 @@ or by a folder, must have been allowed for that service, host and port. One the 
 editor for the connection is allowed by saving it; one a folder gives is not. This too is local
 state.
 
-When a `proxy_command` is run (M3), an expanded value can never become shell syntax
-(CVE-2023-51385): the command is split into words and run without a shell, each `%h`, `%p`,
-`%r` token expanded inside its own word; or, where a shell is needed, a value holding a character
-a shell gives meaning to is refused, as OpenSSH 9.6 and later do.
+When a `proxy_command` is run, an expanded value can never become shell syntax (CVE-2023-51385): the
+command is split into words and run **without a shell**, each token expanded inside its own word. The
+tokens are OpenSSH's for this option: `%h` and `%n` the connection's `host` (never its `name`, which is in no
+approval), `%p` the port, `%r` the user, `%k` the `host_key_alias` or else the host, `%%` a percent sign; any other
+is refused. A value that begins with `-` is refused, as a program could take it for an option. So a command that needs a shell (`|`, `>`,
+`$(…)`) has to be put into a script. On Windows the program must be an `.exe` or `.com`, never a batch file (docs/SSH.md 6.2).
 
 A key file named here is read only as a regular file of bounded size, opened non-blocking, so a
 FIFO or a device put at its path cannot stall Asya Connect. The same holds for the host-key files
