@@ -261,10 +261,20 @@ files, as Chromium's broker does, and hands over handles; a handle's rights are 
   another stream of a file), ending in a dot or a space, or reserved (`CON`, `NUL`, `COM1`…, also with an extension).
 - Each name is opened with `NtCreateFile` relative to the parent's handle (`OBJECT_ATTRIBUTES.RootDirectory`),
   with `OBJ_DONT_REPARSE` and `FILE_OPEN_REPARSE_POINT`, one name at a time. What turns out to be a reparse point
-  (link, junction, cloud placeholder) is refused.
+  (link, junction) is refused, but for the cloud's (below).
 - The worker gets `FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE`, and for writing `FILE_WRITE_DATA |
   FILE_APPEND_DATA` too. Never `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `FILE_EXECUTE`. Only for a regular file on a disk (`GetFileType`).
-- At most 64 open files per session and 32 requests waiting. Files the worker writes get `Zone.Identifier` = 3 when a transfer ends.
+- **Cloud folders are let in** (2027-01-02): a reparse point with one of Microsoft's cloud tags (`IO_REPARSE_TAG_CLOUD*`) or the one of
+  deduplication names no other place, only content that is elsewhere, and Windows 11 puts Documents and Desktop into OneDrive for many
+  people. Refused, those folders could not be used at all. What it costs: a worker that was taken over can make this computer fetch
+  files of that folder, which the user shared with it anyway.
+- At most 64 open files per session and 32 requests waiting. Open files are not counted by what the worker says: the main process keeps
+  a copy of each handle and asks Windows how many handles there are (`NtQueryObject`). **[measure: W7]**
+- A file the worker **makes** gets `Zone.Identifier` = 3 at once, before the worker has its handle, so there is no moment without the
+  mark, also after a crash; it stays when the file is renamed. A file that **was there** is marked when the worker has closed it, or at
+  the session's end, if its size or time changed. A disk without streams (FAT, exFAT, many shares) cannot keep the mark: the file is
+  used without it, and a debug line says so, without a name.
+- Each session's requests are answered in order on one thread of its own.
 
 **Rejected:** giving the container rights on the user's folder. It changes the user's access lists for good (a
 crash leaves them behind), goes through every file below, fails on FAT and on most network shares, and would
@@ -977,6 +987,7 @@ Each is a small program in `research/p1/<name>/` with a `RESULTS.md`, as the mac
 | **W3** `windows-relay` | Server, relay and a locked worker with two pipes through tokio; 10 GB each way, 64 KiB blocks; then half closes | Throughput, processor time, latency of one byte; that a one-way pipe works with `mio`, which begins to read at once | A3 |
 | **W5** `windows-main-list` | A small Qt window with the access list of 6.9; Narrator, NVDA, on-screen keyboard, a Turkish and a Japanese input method; `MiniDumpWriteDump` and `ReadProcessMemory` from outside | Does accessibility live with it, and is the memory closed? | C1 |
 | **W6** `windows-agent` | Opens the pipes of OpenSSH's agent, Pageant and KeePassXC, asks for the keys, prints the owner | Pageant's pipe name by our own calculation (taken from the crate `pageant` 0.2.5), and since which version it exists; who owns these pipes | B5 |
+| **W7** `windows-folder` | A locked worker with files from the main process: closes them, is killed, writes through a mapping; on NTFS, FAT, an SMB share and in OneDrive | Is the number of handles right after a close and a kill? Can a stream be opened relative to a file's handle, on SMB too? Does the time change after writing through a mapping? Does each thread see placeholders after `RtlSetThreadPlaceholderCompatibilityMode`? | A5 |
 | **M1** `macos-lock` (extended) | The existing probe with a folder: read, write, create, rename, remove inside; `..`, a link out, a link made, a device, a hard link; a folder with quotes, a newline and a Turkish letter in its name, one under `/tmp`; `sandbox_check` from outside before and after, also with the four newer operation names, and the name for `process-exec`; whether the rule on socket options is taken and refuses `SO_LINGER` and `TCP_NODELAY`; whether the memory allocator finds room under `RLIMIT_AS`. Signed bundle too, and on Intel | The folder profile; the two undocumented functions | A2 |
 | **M2** `macos-process` | `kevent` and a tokio runtime with the received socket inside the lock; `aws-lc-rs` after `warm_up`; `AsyncFd` over a `kqueue` outside; 1,000 workers started and killed; the main process killed while a worker computes | 5.3 and 5.4 | A2, B1 |
 | **M3** `macos-channel` | Framed messages with 0 to 4 descriptors, the sender closing its own at once, memory pressure, 1 million frames; 300 descriptors against 4; a look (`MSG_PEEK`) with an 8-byte control room at 0, 1 and 254 descriptors, with and without bytes; closing a socket with `SO_LINGER` and untaken data | No descriptor lost, none leaked; speed. Does a descriptor ever enter the process through the look? | A3 |

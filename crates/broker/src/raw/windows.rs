@@ -47,6 +47,9 @@ use windows_sys::core::{BOOL, PWSTR};
 
 use crate::error::Family;
 
+#[path = "windows_files.rs"]
+pub(crate) mod files;
+
 /// What a pipe of a relay holds, in bytes.
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 

@@ -22,6 +22,8 @@ fuzzing = []
 futures-util = { workspace = true, features = ["alloc"] }
 # What a worker is handed (`StreamHandles`), and why a connection ended (`StreamEnd`).
 asya-connect-ipc = { path = "../ipc" }
+# The rules for the names a worker asks for in its session's folders (`FileName::portable`).
+asya-connect-fs = { path = "../fs" }
 thiserror.workspace = true
 # Non-blocking connects on the reactor, timers, the blocking pool for starting helpers, the
 # semaphore that bounds how many lookups run at once, and the relay's copying (`io-util`).
@@ -46,8 +48,12 @@ asya-connect-sandbox = { path = "../sandbox" }
 [target.'cfg(windows)'.dependencies]
 # The random names of a relay's pipes.
 getrandom = { workspace = true, features = ["std"] }
-# Winsock's options and `GetAddrInfoExW`, interface names, and pipes only this user can open.
+# Winsock's options and `GetAddrInfoExW`, interface names, and pipes only this user can open; and for
+# a session's folders `NtCreateFile` and `NtSetInformationFile`, the only calls that take a name
+# relative to an open folder, and `NtQueryObject` (rights and number of handles).
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -57,11 +63,15 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 
 [dev-dependencies]
 proptest = { workspace = true, features = ["std"] }
+# Folders and files of a test's own.
+tempfile.workspace = true
 # `signal`: the tests run with Tokio's signal driver, as any build together with a crate that
 # turns on tokio's `signal` or `process` feature does (Asya Connect's interface: `signal`; zbus's
 # `tokio` feature: `process`); the descriptor count of the handover test must hold with it.

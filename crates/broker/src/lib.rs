@@ -54,10 +54,12 @@
 //! - **The handover** ([`hand_over`]): on Linux and macOS the worker gets the socket; on Windows,
 //!   where that would be a hole in its lock, it gets two pipes, and a [`Relay`] here copies between
 //!   them and the socket without looking at a byte.
+//! - **A session's folders** ([`SessionFolders`]): on Windows the worker can open no file, so it asks
+//!   and is handed files whose rights are fixed; on Linux and macOS its lock lets it into the folder.
 //!
 //! What a system does in its own way is in one file per system: `sys/` (socket options, error
-//! codes, interface numbers), `resolve/`, `handover/`, and `raw/`, the only place with `unsafe`
-//! code apart from the helper's registration of descriptors with the runtime.
+//! codes, interface numbers), `resolve/`, `handover/`, `folder/`, and `raw/`, the only place
+//! with `unsafe` code apart from the helper's registration of descriptors with the runtime.
 //!
 //! # Not here yet
 //!
@@ -71,13 +73,13 @@
 //!   [`Broker::open`] itself, so a compromised worker still cannot reach anything the user did
 //!   not configure for that connection. The broker will not gain a "connect where the worker
 //!   says" call.
-//! - **The folders of a session on Windows** (docs/PORT.md 3.3).
 //! - Internationalised host names are refused until written in their `xn--` form.
 
 mod broker;
 mod config;
 mod error;
 mod eyeballs;
+mod folder;
 #[cfg(all(feature = "fuzzing", target_os = "linux"))]
 #[doc(hidden)]
 pub mod fuzzing;
@@ -105,6 +107,7 @@ pub use config::{
 pub use error::{
     AttemptFailure, ConnectError, FailedAttempt, Family, GaveUp, ResolveFailure, Unreachable,
 };
+pub use folder::{FolderError, FolderReply, SessionFolders, SharedFolder, TooManyRequests};
 pub use handover::{Handover, hand_over};
 #[cfg(target_os = "linux")]
 pub use helper::{RESOLVER_HELPER_FD, ResolverHelper, run_resolver_helper};

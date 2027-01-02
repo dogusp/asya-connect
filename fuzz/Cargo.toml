@@ -196,3 +196,10 @@ path = "fuzz_targets/import_csv.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "folder_request"
+path = "fuzz_targets/folder_request.rs"
+test = false
+doc = false
+bench = false
