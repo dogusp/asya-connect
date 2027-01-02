@@ -11,6 +11,7 @@
 
 use std::time::SystemTime;
 
+use asya_connect_hostkeys::{ProvenKey, PublicKey, SavedKey, Source, Target};
 use asya_connect_model::{
     AllowedBySaving, ConfigDigest, ConnectionId, CredentialName, Host, LimitsDigest, Port, Powers,
     PowersDigest, SecretPlace, SourceId, Standing, UsedCredential, VaultAddress, VaultCertificate,
@@ -480,13 +481,30 @@ impl Store {
 
     // Host keys that servers announced.
 
-    /// Remembers that a server whose key was verified announced this one, and proved that it has it
-    /// (docs/SSH.md section 4.4). The date of the first time stays, unless another key was verified then.
-    /// At most [`MAX_ANNOUNCED`] are kept for a server; the oldest goes.
+    /// Remembers that the server of `target`, whose key `known` was verified in this connection, announced
+    /// another one, and proved that it has it (docs/SSH.md section 4.4;
+    /// [`verify_proof`](asya_connect_hostkeys::verify_proof)). The date of the first time stays, unless
+    /// another key was verified then. At most [`MAX_ANNOUNCED`] are kept for a server; the oldest goes.
     ///
     /// # Errors
-    /// [`InvalidValue::ServerName`] for a target that is empty, longer than 1,100 bytes or no plain line.
-    pub fn announce(&self, key: &AnnouncedKey) -> Result<(), StateError> {
+    /// [`InvalidValue::ServerName`] for a target whose name is longer than 1,100 bytes or no plain line.
+    pub fn announce(
+        &self,
+        target: &Target,
+        known: &PublicKey,
+        proven: &ProvenKey,
+        at: SystemTime,
+    ) -> Result<(), StateError> {
+        self.remember_announced(&AnnouncedKey {
+            target: target.lookup_name(),
+            fingerprint: *proven.key().fingerprint().as_bytes(),
+            known: *known.fingerprint().as_bytes(),
+            announced: at,
+        })
+    }
+
+    /// [`Store::announce`] without what makes it safe to call.
+    pub(crate) fn remember_announced(&self, key: &AnnouncedKey) -> Result<(), StateError> {
         check_name(&key.target)?;
         self.write(|tx| {
             let fingerprint = key.fingerprint.as_slice();
@@ -515,8 +533,28 @@ impl Store {
         })
     }
 
-    /// The key with this fingerprint, when this server announced it.
+    /// What is remembered of `key`, when the server of `target` announced it and the key that was verified
+    /// then still counts. `saved` are the keys that are saved for the target now, as
+    /// [`Verdict::Changed`](asya_connect_hostkeys::Verdict::Changed) has them. Only a line of Asya
+    /// Connect's own file counts, as when the key was remembered: once that key was forgotten, replaced or
+    /// left to another program's file, what was announced under it is as good as never said.
     pub fn announced(
+        &self,
+        target: &Target,
+        key: &PublicKey,
+        saved: &[SavedKey],
+    ) -> Result<Option<AnnouncedKey>, StateError> {
+        let found = self.find_announced(&target.lookup_name(), key.fingerprint().as_bytes())?;
+        Ok(found.filter(|entry| {
+            saved
+                .iter()
+                .filter(|saved| saved.entry.source == Source::AsyaConnect)
+                .any(|saved| saved.key.fingerprint().as_bytes() == &entry.known)
+        }))
+    }
+
+    /// The key with this fingerprint, when this server announced it, whatever became of the one from then.
+    pub(crate) fn find_announced(
         &self,
         target: &str,
         fingerprint: &[u8; 32],

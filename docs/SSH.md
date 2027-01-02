@@ -184,13 +184,15 @@ pub enum ReceivedExtra { Nothing, Secret(ReceivedSecret), File(File) }
 - **Back-pressure.** To the worker: the main process never waits, and a worker that does not read is ended (`PeerBacklogged`), so the main process
   itself bounds what it sends: bytes of a paste wait for `Pasted`, files go through handles, at most 64 connections are on their way.
   From the worker: `core/session.rs` reads nothing while nobody takes its events, as today.
+- A secret beside a message has at least one byte. A missing one is a mistake and is never read as an empty secret. Only where the message itself gives the length (`SecretOf`) does 0 mean that nothing comes.
 - The SSH side's decoder refuses trailing bytes. A message that decodes but breaks a rule of this document ends the session as `ProtocolViolation`.
 
 ### 3.2 `crates/ssh-wire`: every message
 
 New crate, plain data, used by both sides; depends on `ipc` (bounded types) and `terminal-wire`. Text of a server is always
 `Plain<N>`, a type of its own over `BoundedString`, made by `terminal_wire::text::plain` in the worker; decoding makes it plain again, and a
-line break is shown as `␤`. `Agreed.mac` is empty where the cipher guards the packet itself. `Limits` holds no 0: the worker puts its own
+line break is shown as `␤`. Control characters become pictures of themselves. Characters that draw nothing become U+FFFD, and so do joiners
+and variation selectors where no script and no emoji needs them. Characters that turn the direction around are removed. `Agreed.mac` is empty where the cipher guards the packet itself. `Limits` holds no 0: the worker puts its own
 value where the server states none. What a type can't say (numbers over their limit, names of algorithms, names with a slash) is refused
 when encoding and when decoding.
 
@@ -300,7 +302,8 @@ pub enum SshEvent {
 pub struct Agreed { pub kex: Algorithm, pub host_key: Algorithm, pub cipher: Algorithm, pub mac: Algorithm }
 /// `Unknown`: the server sent no list, or one without any RSA.
 pub enum RsaBest { Unknown, Sha512, Sha256, Sha1Only }
-/// `host_key` is the plain key, also where a certificate was shown.
+/// `host_key` is the plain key, also where a certificate was shown. `session_id` has 20 to 64 bytes (`SESSION_ID`: a hash from SHA-1 to
+/// SHA-512, RFC 4253 section 7.2); another length is refused, in `AgentAsk::Bind` too.
 pub struct Binding { pub host_key: KeyBlob, pub session_id: BoundedBytes<64>, pub signature: SignatureBlob }
 pub enum Tried {
     SignedIn,
@@ -382,6 +385,7 @@ host keys." That is OpenSSH before 7.2 (2016) and many network devices that get 
 
 ```rust
 // crates/hostkeys/src/key.rs (A5). `blob` is RFC 4253's `string algorithm, string signature`. The algorithm has to be one of the key's; RSA below 2,048 bits never holds.
+// The same minimum holds for a certificate's authority (`WeakAuthority`), which is stricter than OpenSSH: that accepts 1,024 bits, and `RequiredRSASize` does not look at the authority. The plain key is then asked about.
 pub enum RsaHashes { Sha2, Sha1Too }
 pub fn verify(key: &PublicKey, message: &[u8], blob: &[u8], rsa: RsaHashes) -> Result<(), SignatureProblem>;
 pub enum SignatureProblem { Malformed, WrongAlgorithm, WeakKey, DoesNotHold }
@@ -417,14 +421,18 @@ away under "Server keys" in `settings-allowed`. Without an answer, or with Cance
 What is left: somebody who held the server for an hour and comes back later as somebody in between gets this card and not the alarm. It still saves nothing by itself, and its date tells an administrator whether a change was planned then (ARCHITECTURE 10.5).
 
 ```rust
-// crates/hostkeys/src/store/update.rs; `verify_proof` in verify.rs checks a key's proof. A line with a pattern or several hosts ends it; a name followed by its address does not.
+// crates/hostkeys/src/store/update.rs. Only a checked signature makes a `ProvenKey`: of the proof a server gave, or of the exchange of the later connection.
+pub struct ProvenKey(/* private */);
+pub fn verify_proof(key: &PublicKey, session_id: &[u8], blob: &[u8]) -> Result<ProvenKey, SignatureProblem>;
+pub fn verify_exchange(key: &PublicKey, session_id: &[u8], blob: &[u8]) -> Result<ProvenKey, SignatureProblem>;       // the first exchange, SHA-2 only
+// A line with a pattern or several hosts ends it; a name followed by its address does not.
 impl Snapshot {
     /// The offered keys that are new and may be remembered; empty when one of the conditions does not hold, with the reason for the log.
     pub fn news(&self, target: &Target, known: &PublicKey, offered: &[PublicKey]) -> Result<Vec<PublicKey>, NotUpdated>;
 }
 impl KnownHosts {
-    /// "Use the new key": adds it if `known` is still saved for `target` in our own file and `key` isn't revoked. Under the file's lock.
-    pub fn add_proven(&self, target: &Target, known: &PublicKey, key: &PublicKey, now: SystemTime) -> Result<Saved, KnownHostsError>;
+    /// "Use the new key": adds it if `known` is still saved for `target` in our own file. Every condition of `news` is asked again under the file's lock.
+    pub fn add_proven(&self, target: &Target, known: &PublicKey, proven: &ProvenKey, now: SystemTime) -> Result<Saved, KnownHostsError>;
 }
 // crates/state: keyed by (Target::lookup_name(), fingerprint)
 pub struct AnnouncedKey { pub target: String, pub fingerprint: [u8; 32], pub known: [u8; 32], pub announced: SystemTime }
@@ -435,7 +443,7 @@ impl Store {
 }
 ```
 
-An entry counts only while `known`, the key that was verified when it was announced, is still saved for the target.
+An entry counts only while `known`, the key that was verified when it was announced, is still saved for the target: `announced` compares it with the saved keys of our own file itself.
 
 ## 5. Signing in
 
@@ -614,7 +622,8 @@ impl Way {
 - **A value that begins with `-` is refused**, wherever in its word it stands, as the program could read it as an option (CVE-2023-51385 was of this kind). The user, the host and the alias are checked when they are read, too; this does not rely on it. A value that is empty or holds a control character is refused too, and on Windows one that begins with `/`. The program's own name may have no token but `%%`.
 - **Which program**: the first word is made into a full path before anything starts, and that path is what is started. A word with a divider must be a full path; any other is looked for in the folders of `PATH` that are full paths, **never in the current folder** and never, on Windows, beside our program.
   On Windows the name that was found is looked at again as the disk has it: without the dots and spaces at its end, which Windows ignores, it must end in `.exe` or `.com`. **Never `.bat` or `.cmd`**, whose arguments `cmd.exe` reads a second time (CVE-2024-24576, and CVE-2024-43402 for `x.bat. `). A word without an ending gets `.exe`. It starts in the home folder.
-- Its environment is the main process's without `ASYA_CONNECT_*`, the activation tokens and `LD_PRELOAD`-like variables of our package. None has to be put back, as our packages set none that the user had; the AppImage's own (`APPIMAGE`, `APPDIR`, `ARGV0`, `OWD`) are left out. In a Flatpak it runs inside the sandbox of the package, where most such programs do not exist: the error says so.
+  It is looked for only after the approval, in `run_proxy`. On Windows a program of another computer (`\\server\share`) is refused by its name, as only to look at it signs in there.
+- It gets the limit of open files that Asya Connect was started with. Its environment is the main process's without `ASYA_CONNECT_*`, the activation tokens and `LD_PRELOAD`-like variables of our package. None has to be put back, as our packages set none that the user had; the AppImage's own (`APPIMAGE`, `APPDIR`, `ARGV0`, `OWD`) are left out. In a Flatpak it runs inside the sandbox of the package, where most such programs do not exist: the error says so.
 - Standard input and output go through `Way::to`; standard error line by line into the log, 200 lines of 500 bytes, made plain.
 - It ends when the connection does: its input is closed, after 2 s its group is ended (Linux and macOS: own process group, `SIGTERM`, then `SIGKILL` after 2 s; Windows: a job with kill-on-close, which also holds when we die). On Windows nothing can be asked to end, so the job is ended after the first 2 s. A program that leaves its process group (`setsid`) is not ended.
 - `jump` and `proxy_command` exclude each other (source-format). A hop may have one: only the first of a way, as all others are reached through a channel.
@@ -623,8 +632,8 @@ impl Way {
 // crates/broker/src/program.rs, program/{unix,windows}.rs
 // As written it has `check` for the editor, and `run_proxy` may be called only for the very command the user approved: the broker does not ask.
 pub struct Tokens<'a> { pub host: &'a str, pub typed: &'a str, pub port: u16, pub user: &'a str, pub alias: Option<&'a str> }
-pub struct ProxyCommand { program: PathBuf, arguments: Vec<OsString> }
-impl ProxyCommand { pub fn new(command: &str, tokens: &Tokens<'_>) -> Result<Self, ProxyCommandError>; }      // finds the program, too
+pub struct ProxyCommand { program: String, arguments: Vec<OsString> }
+impl ProxyCommand { pub fn new(command: &str, tokens: &Tokens<'_>) -> Result<Self, ProxyCommandError>; }      // looks at nothing; `run_proxy` finds the program
 pub struct RunningProxy { /* ends the program when dropped */ }
 impl RunningProxy { pub async fn exited(&mut self) -> ProgramExit; pub async fn next_line(&mut self) -> Option<String>; }
 pub fn run_proxy(command: &ProxyCommand, home: &Path) -> Result<(Handover, Way, RunningProxy), ProxyCommandError>;
@@ -854,7 +863,7 @@ pub enum NoteCode { NoPostQuantum, StrictKex, KeysExchangedAnew, KeepAliveSent, 
     ChannelRefusedByUs(ChannelKind), ForwardWithoutTunnel, SftpVersion(u32), LinksNotRead, ListingCut, MessageTooLong, WindowsFull }      // in ssh-wire
 ```
 
-**`~/.ssh/config` in quick connect.** The user typed a name that `ssh` knows, so it should do what `ssh` does, and say where it doesn't. What changes the computer or opens a port is a power and is asked about (B1, "Your ~/.ssh/config…"); the answer is kept in local state by a digest over the host, port, user and powers of the whole way (`ResolvedHost::approval_digest`, A8; `Store::approve_config`, `is_config_approved`, A3), so a change asks again. Each keyword is **used**, **noted** (the log, and "3 settings of your
+**`~/.ssh/config` in quick connect.** The user typed a name that `ssh` knows, so it should do what `ssh` does, and say where it doesn't. What changes the computer or opens a port is a power and is asked about (B1, "Your ~/.ssh/config…"); the answer is kept in local state by a digest over the host, port, user and powers of the whole way (`ResolvedHost::approval_digest`, A8; `Store::approve_config`, `is_config_approved`, A3), so a change asks again. Each keyword is **used**, **noted** (the log, and "3 settings of your Each list of files that is set is one power, an empty one for `none`; the digest is `asya-connect-ssh-config-v2`.
 ~/.ssh/config aren't used here" on the connecting card) or **refused** (no connection, as it would go another way than the user thinks):
 
 | Keyword | Quick connect | Import into a source |
@@ -981,12 +990,12 @@ pub enum FileCommand {
     MakeFolder { job: JobId, path: RemotePath, mode: u32 },
     Rename { job: JobId, from: RemotePath, to: RemotePath, replace: bool },
     Remove { job: JobId, path: RemotePath, folder: bool },    // one thing; a tree is taken apart by the main process
-    Set { job: JobId, path: RemotePath, mode: Option<u32>, modified: Option<u32> },
+    Set { job: JobId, path: RemotePath, follow: bool, mode: Option<u32>, modified: Option<u32> },
     /// From the server into the File it carries, beginning at `offset`.
     Get { job: JobId, path: RemotePath, offset: u64, expected: Option<Mark> },
-    /// From the File it carries into a new file, or from `offset` into the one that is there. A new one is made 0600; `mode` is the
+    /// From the File it carries into a new file, or on into what an earlier one left. A new one is made 0600; `mode` is the
     /// final one, set (`FSETSTAT`) after the last byte and before the close. Its failure is `Done`'s `mode_refused`.
-    Put { job: JobId, path: RemotePath, offset: u64, mode: u32 },
+    Put { job: JobId, path: RemotePath, partial: Option<Partial>, mode: u32 },
     Stop { job: JobId },
 }
 pub enum FileEvent {
@@ -996,8 +1005,10 @@ pub enum FileEvent {
     Found { job: JobId, entry: RemoteEntry }, RealPath { job: JobId, path: RemotePath },
     Progress { job: JobId, bytes: u64 },                      // all before it has arrived, without a gap; 4 a second at most
     Done { job: JobId, bytes: u64, mode_refused: bool, left_behind: Option<RemotePath> },      // left_behind: the replaced file, if it could not be removed; the local file is flushed and closed by now
-    Trouble { job: JobId, what: FileFailure, bytes: u64 },
+    Trouble { job: JobId, what: FileFailure, bytes: u64, partial: Option<Partial> },
 }
+/// What an upload left: `offset` bytes arrived without a gap, `sent` were on their way; offset > 0 and sent >= offset.
+pub struct Partial { pub offset: u64, pub sent: u64, pub owner: Option<(u32, u32)>, pub modified: Option<u32> }
 pub struct RemoteEntry { pub name: RemoteName, pub kind: RemoteKind, pub size: Option<u64>, pub mode: Option<u32>, pub uid: Option<u32>, pub gid: Option<u32>, pub modified: Option<u32>, pub link: Option<RemotePath> }
 /// A page holds as many entries as fit one message.
 pub enum RemoteKind { File, Folder, Link { to: LinkTo }, Other }      // LinkTo: File, Folder, Nothing, Unknown: what STAT says
@@ -1006,8 +1017,11 @@ pub struct Extensions { pub posix_rename: bool, pub fsync: bool, pub hardlink: b
 pub enum NoSftp { Refused, NotSftp { text: bool }, TooOld { version: u32 }, Ended, NoAnswer }
 pub struct Mark { pub size: u64, pub modified: Option<u32> }
 pub enum FileFailure { NotFound, Denied, Exists, NoSpace, NotSupported, Changed, LocalDisk(i32), Timeout, Lost, Server { code: u32, text: Plain<256> },
-    NotAFile, TooLarge { most: u64 }, Busy, BadPath, Nonsense, Displaced { at: RemotePath } }      // Displaced: not replaced, and the old file lies at `at`
+    NotAFile, TooLarge { most: u64 }, Busy, BadPath, Nonsense, Displaced { at: RemotePath }, Short { stated: u64, arrived: u64 } }      // Displaced: not replaced, and the old file lies at `at`
 ```
+
+Version 3 follows links when it opens a file and has no flag against it. So an upload goes on only in a file that `LSTAT` shows as a regular one with the remembered owner, a possible size and a possible time, and that `FSTAT` on the open handle shows as
+the same. Nothing is written before. Every difference is `Changed`. `Set` follows a link only with `follow`, for a link the user chose as one. The three steps of a replacement follow no link, but have only names.
 
 ```rust
 // crates/sftp: no russh, no tokio runtime of its own
@@ -1115,7 +1129,7 @@ In the list every name is shown with `terminal_wire::text::plain`, and everythin
 Within one tab, by itself after reconnecting, and by **Try again** after an error:
 
 - the partial file stays, with size and time of the source as `Mark` and the last `Progress` without a gap. Requests are answered out of order, so what lies behind that point may have holes and is sent again;
-- before going on, the source is looked at: another size or time → `Changed`, and the transfer starts anew and says so; the partial file must be at least that long. The worker closed its handle with the loss and gets a new one; on Windows `given_back` is asked before (9.2);
+- before going on, the source is looked at: another size or time → `Changed`, and the transfer starts anew and says so; the partial file must be what `Trouble` described (`Partial`). On `Changed` the upload starts again under a new name, and what lies at the old one is not touched or removed, as it is somebody else's. Without a `Partial` it starts again too. The worker closed its handle with the loss and gets a new one; on Windows `given_back` is asked before (9.2);
 - Nothing goes on after Asya Connect was ended. Partial files of an earlier run are left alone: they have a name that says what they are.
 
 ### 9.5 Drop, and the file's way in and out
@@ -1247,7 +1261,7 @@ Only the user's own agent is forwarded; keys of our vault are not in it (the gui
   lines, the same on three systems, no program needed and no cookie in a file. **One authorization for each X11 connection**, so that OpenSSH's rule "no new windows after 20 minutes" falls away. **[measure: S2]**
 - **If the display cannot tell untrusted programs apart** (no SECURITY extension): no X11, with the reason. There is no silent step down; OpenSSH has none either.
 - **That a server made a cookie does not say that it uses it**: one that lets this user in by a host rule (`xhost +si:localuser`) takes an unknown cookie for a trusted program. So each untrusted connection is proven by a second one with the same cookie, from which the server must hide SECURITY. Without that proof there is no connection.
-- A cookie for any display (`FamilyWild`) is never sent to another computer, which is stricter than libXau. The specification's request layout puts the value mask after the method's name; `securproto.h` and the server have it before, and so do we. The time limit is 15 s, as Xwayland and XQuartz start on demand.
+- A cookie for any display (`FamilyWild`) is never sent to another computer, which is stricter than libXau. At a port of this computer only an entry with exactly this display's number is sent. On Linux the listener must belong to the user or root (`/proc/self/net/tcp`), otherwise nothing is sent; macOS and Windows do not ask. The specification's request layout puts the value mask after the method's name; `securproto.h` and the server have it before, and so do we. The time limit is 15 s, as Xwayland and XQuartz start on demand.
 - **The cookie**: the server gets 16 made-up random bytes with `x11-req`, as 32 hex digits (one cookie for each terminal). For each `x11` channel the worker reads the setup request (at most 12 + 64 + 64 bytes of names, 10 s), checks byte order, `MIT-MAGIC-COOKIE-1` and the made-up bytes in constant time (`x11_open_helper` [ossh-channels]), and cuts it off. It sends
   `Wants(Display { big_endian, major, minor })`. The main process connects, writes the setup request **itself** with the real cookie, and gives the worker the rest of the stream through `Way::to`. So neither server nor worker ever learns a real cookie, and the main process parses nothing of theirs. The way is a copy, so X's own passing of descriptors ends there.
 - At most 32 X11 connections.
@@ -1344,6 +1358,7 @@ One function, `core/src/ssh/words.rs`: `fn words(problem: &SshProblem, names: &N
 | Test connection | Works · Signed in as deploy in 0.8 s. / Stopped at the sign-in · *its own words* (E5) |
 | Notifications (desktop) | as to-draw, "Notifications": web-01: connection lost · Trying again. / *release.tar.gz* was sent · To web-01. / 3 files arrived · In Downloads. / A connection waits for you. An upload's name is the user's own; a download's comes from the server and is only counted |
 | Worker ended, stopped, broke the rules | I3; a broken rule is shown as "stopped" |
+| A file on the server ended early | *name* ended early: 1,024 of 4,096 bytes came · It may have been cut while it was read. Some system files always end like this. |
 
 ## 12. Parsers, limits and tests
 
@@ -1351,9 +1366,9 @@ One function, `core/src/ssh/words.rs`: `fn words(problem: &SshProblem, names: &N
 
 | Input | From | Where | Fuzz target |
 | --- | --- | --- | --- |
-| `SshEvent` | worker | main | `ssh_events` (decode, then `peer.rs` with any order of messages) |
+| `SshEvent` | worker | main | `ssh_events` (decode, every text of a server plain, then `peer.rs` with any order of messages) |
 | `SshCommand` | main | worker | `ssh_commands` |
-| SFTP answers | server | worker | `sftp_answers` (one packet), `sftp_session` (a whole server of bytes against `Client`) |
+| SFTP answers | server | worker | `sftp_answers` (one packet), `sftp_session` (a whole server of bytes against `Client`, going on with a partial upload, the numbers of `Short`) |
 | SOCKS | local programs | worker | `socks_greeting` |
 | Agent requests | server | worker | `agent_requests` |
 | Agent answers | agent | main | `agent_answers` |

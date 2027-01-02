@@ -423,6 +423,25 @@ async fn a_server_without_cookies_is_reached_without_one() {
     assert!(fixture.setups().iter().all(|s| s.method.is_empty()));
 }
 
+/// Any user of this computer may listen at a port, so a cookie that is not for this display is kept back.
+#[tokio::test]
+async fn a_cookie_for_every_display_is_not_sent_to_a_port() {
+    let fixture = Fixture::start_as(Kind::WithoutSecurity, false).await;
+    // `FamilyWild`, no address, no number.
+    let mut entry = vec![0xff, 0xff, 0, 0, 0, 0];
+    for field in [METHOD, &REAL] {
+        entry.extend_from_slice(&u16::try_from(field.len()).unwrap().to_be_bytes());
+        entry.extend_from_slice(field);
+    }
+    std::fs::write(fixture.folder.path().join("cookies"), entry).unwrap();
+    let display = fixture.find().await.unwrap();
+    let mut stream = display.open(X11Access::Full, PROGRAM).await.unwrap();
+    is_untrusted(&mut stream).await;
+    let setups = fixture.setups();
+    assert_eq!(setups.len(), 2);
+    assert!(setups.iter().all(|setup| setup.cookie.is_empty()));
+}
+
 #[tokio::test]
 async fn a_cookie_file_that_cannot_be_read_is_said() {
     let mut fixture = Fixture::start(Kind::Sound).await;

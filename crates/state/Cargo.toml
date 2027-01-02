@@ -22,6 +22,9 @@ rusqlite = { workspace = true, features = ["bundled", "limits"] }
 # The folder and its files on every system: the user's alone, never through a link, whether the
 # disk is a network's, renaming without replacing for damaged copies, the lock file.
 asya-connect-fs = { path = "../fs" }
+# The keys that servers announced: one is remembered only with the proof that the server holds it
+# (`ProvenKey`), and counts only while the key that was verified then is still saved (`SavedKey`).
+asya-connect-hostkeys = { path = "../hostkeys" }
 thiserror.workspace = true
 # Ids kept as their 16 bytes are read back through `Uuid::from_bytes`.
 uuid.workspace = true
@@ -30,6 +33,9 @@ tracing.workspace = true
 [dev-dependencies]
 asya-connect-model = { path = "../model", features = ["proptest"] }
 proptest = { workspace = true, features = ["std"] }
+# A server's proof that it holds a key, for the announced ones.
+signature.workspace = true
+ssh-key = { workspace = true, features = ["alloc", "ed25519"] }
 tempfile.workspace = true
 
 [lints]

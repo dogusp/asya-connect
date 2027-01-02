@@ -1,6 +1,6 @@
 //! Whether a host certificate is valid for a host now, after its CA was found trusted for that
 //! host: OpenSSH 10.6p1's `sshkey_cert_check_host` and `sshkey_cert_check_authority`, in their
-//! order (`sshkey.c`).
+//! order (`sshkey.c`). One rule is ours: an authority with an RSA key below 2,048 bits is not believed.
 
 use std::fmt;
 
@@ -44,6 +44,12 @@ pub enum CertificateProblem {
     /// The CA signed it with an algorithm not allowed (`CASignatureAlgorithms`), such as
     /// SHA-1 RSA.
     SignatureAlgorithm(String),
+    /// The CA's key is RSA below 2,048 bits, so anybody with enough computers can sign like it. OpenSSH
+    /// 10.6 accepts one from 1,024 bits on.
+    WeakAuthority {
+        /// The size of its key.
+        bits: u32,
+    },
 }
 
 impl fmt::Display for CertificateProblem {
@@ -60,6 +66,9 @@ impl fmt::Display for CertificateProblem {
                 "its signature algorithm {} is not allowed",
                 crate::error::algorithm_name(algorithm)
             ),
+            Self::WeakAuthority { bits } => {
+                write!(f, "its authority's key is too weak (RSA, {bits} bits)")
+            }
         }
     }
 }
@@ -106,6 +115,11 @@ pub(crate) fn check_host_certificate(
         return Err(CertificateProblem::CriticalOptions(
             certificate.critical_options().to_vec(),
         ));
+    }
+    if certificate.ca().is_short_rsa() {
+        return Err(CertificateProblem::WeakAuthority {
+            bits: certificate.ca().bits(),
+        });
     }
     let algorithm = certificate.signature_algorithm();
     if !certificate.signature_verified()

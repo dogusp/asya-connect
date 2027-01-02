@@ -76,7 +76,7 @@ impl From<&str> for LineError {
 }
 
 /// A value as `ssh` keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Value {
     /// One string (first one wins).
     Text(String),
@@ -94,6 +94,22 @@ pub(crate) enum Value {
     Forward(Box<ForwardLine>),
     /// Checked, not carried.
     Other,
+}
+
+impl std::fmt::Debug for Value {
+    /// Which kind it is, and never what it says: a command or a variable can hold a password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Text(_) => "Text",
+            Self::List(_) => "List",
+            Self::Port(_) => "Port",
+            Self::Jump(_) => "Jump",
+            Self::Number(_) => "Number",
+            Self::Flag(_) => "Flag",
+            Self::Forward(_) => "Forward",
+            Self::Other => "Other",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -29,8 +29,8 @@ mod sys;
 /// How long reaching an agent may take. A pipe can be busy with others.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// Which agent.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Which agent. Its `Debug` hides the path, which can hold the user's name or the value of a variable.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum AgentAddress {
     /// The one the user's system names.
     #[default]
@@ -39,6 +39,15 @@ pub enum AgentAddress {
     /// configuration has dealt with its special words: `none` is no agent, `SSH_AUTH_SOCK` is
     /// [`OfTheUser`](Self::OfTheUser), and `$NAME` and `~` are replaced.
     At(PathBuf),
+}
+
+impl std::fmt::Debug for AgentAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OfTheUser => "OfTheUser",
+            Self::At(_) => "At(..)",
+        })
+    }
 }
 
 /// Why there is no agent.
@@ -106,5 +115,17 @@ pub async fn connect(
     match tokio::time::timeout(LIMIT, sys::connect(which, variable)).await {
         Ok(result) => result.map(AgentStream),
         Err(_elapsed) => Err(AgentError::TimedOut),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_written_for_logs_names_no_path() {
+        let named = AgentAddress::At(PathBuf::from("/home/somebody/agent"));
+        assert_eq!(format!("{named:?}"), "At(..)");
+        assert_eq!(format!("{:?}", AgentAddress::default()), "OfTheUser");
     }
 }

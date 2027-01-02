@@ -181,8 +181,8 @@ pub struct NotUsed {
     pub which: Option<String>,
 }
 
-/// What the end of a way does with its session.
-#[derive(Debug, Default)]
+/// What the end of a way does with its session. No `Debug`: the variables have their values here.
+#[derive(Default)]
 pub(crate) struct Session {
     pub(crate) set_env: Vec<(String, String)>,
     pub(crate) send_env: Vec<String>,

@@ -34,14 +34,23 @@ pub const MAX_NAME: usize = 255;
 /// How many matching steps one `Include` pattern may use over the names it looks at.
 const GLOB_STEPS: u64 = 1 << 24;
 
-/// What a path holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a path holds. Its `Debug` shows how many bytes, and none of them.
+#[derive(Clone, PartialEq, Eq)]
 pub enum FileContent {
     /// A regular file's bytes.
     Text(Vec<u8>),
     /// A directory. `ssh` reads one named by `Include` as an empty file (`fopen` succeeds,
     /// reading fails), and so does this crate.
     Directory,
+}
+
+impl std::fmt::Debug for FileContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(bytes) => write!(f, "Text({} bytes)", bytes.len()),
+            Self::Directory => f.write_str("Directory"),
+        }
+    }
 }
 
 /// A file as read, with who could have written it.

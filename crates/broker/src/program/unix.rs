@@ -15,7 +15,7 @@ use rustix::process::{
 use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::sync::watch;
 
-use super::{ProgramExit, ProgramName, ProxyCommand, ProxyCommandError};
+use super::{ProgramExit, ProgramName, ProxyCommandError};
 use crate::raw::process;
 
 /// A backslash outside quotes takes the next sign's meaning away.
@@ -94,7 +94,8 @@ impl Drop for Program {
 }
 
 pub(super) fn start(
-    command: &ProxyCommand,
+    program: &Path,
+    arguments: &[OsString],
     environment: &[(OsString, OsString)],
     home: &Path,
 ) -> io::Result<Started> {
@@ -107,8 +108,8 @@ pub(super) fn start(
     let output = Receiver::from_owned_fd(OwnedFd::from(output))?;
     let errors = Receiver::from_owned_fd(OwnedFd::from(errors))?;
     let leader = process::start(
-        &command.program,
-        &command.arguments,
+        program,
+        arguments,
         environment,
         home,
         [its_input.into(), its_output.into(), its_errors.into()],

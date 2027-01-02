@@ -4,6 +4,8 @@
 //! own connections use it; one with the cookie of an untrusted program goes to the socket that XQuartz
 //! makes itself once it runs.
 
+use std::net::SocketAddr;
+
 use super::address::{Address, Place};
 use super::{DisplayError, Link, connect_tcp, socket};
 
@@ -42,6 +44,15 @@ pub(super) async fn connect(address: &Address, what_for: Use) -> Result<Link, Di
         (Place::Here, _) => socket::connect(&socket::path(address.number)).await,
         (Place::Tcp(host), _) => connect_tcp(host, address.port()).await,
     }
+}
+
+/// macOS has no documented call that says whose a listening port is, so the port is taken as it is. XQuartz itself
+/// is reached by its socket, whose owner is asked.
+pub(super) async fn check_listener(
+    _server: SocketAddr,
+    _ours: SocketAddr,
+) -> Result<(), DisplayError> {
+    Ok(())
 }
 
 #[cfg(test)]

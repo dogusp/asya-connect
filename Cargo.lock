@@ -536,11 +536,14 @@ name = "asya-connect-state"
 version = "1.0.0-dev"
 dependencies = [
  "asya-connect-fs",
+ "asya-connect-hostkeys",
  "asya-connect-model",
  "asya-connect-settings",
  "asya-connect-sources",
  "proptest",
  "rusqlite",
+ "signature",
+ "ssh-key",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

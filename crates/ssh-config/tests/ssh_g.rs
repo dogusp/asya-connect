@@ -960,9 +960,9 @@ Host plain
         Power::IdentityFile(home().join(".ssh/id_db")),
         Power::CertificateFile(PathBuf::from("/keys/db-cert.pub")),
         Power::HostKeyAlias("shared-alias".to_owned()),
-        Power::UserKnownHostsFile(PathBuf::from(format!("/keys/kh_{host}"))),
-        Power::GlobalKnownHostsFile(PathBuf::from("/keys/global")),
-        Power::RevokedHostKeys(PathBuf::from("/keys/revoked")),
+        Power::UserKnownHostsFile(vec![PathBuf::from(format!("/keys/kh_{host}"))]),
+        Power::GlobalKnownHostsFile(vec![PathBuf::from("/keys/global")]),
+        Power::RevokedHostKeys(vec![PathBuf::from("/keys/revoked")]),
     ];
     for power in &expected {
         assert!(powers.contains(&power), "{power:?} in {powers:?}");

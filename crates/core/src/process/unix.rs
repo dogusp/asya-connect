@@ -5,9 +5,8 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
-use asya_connect_broker::SharedFolder;
+use asya_connect_broker::{SharedFolder, raise_open_files};
 use asya_connect_sandbox::{EndSignal, GrantedFolder};
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
@@ -51,27 +50,10 @@ pub(super) fn granted(
 /// The most macOS lets a program ask for (`OPEN_MAX`).
 const OPEN_FILES: u64 = 10_240;
 
+/// By the broker, which gives a proxy command the limit back that there was before. The workers and the
+/// helpers set one of their own with their lock.
 pub(super) fn raise_open_files_limit() -> io::Result<()> {
-    let now = getrlimit(Resource::Nofile);
-    let Some(raised) = raised(now.current, now.maximum) else {
-        return Ok(());
-    };
-    setrlimit(
-        Resource::Nofile,
-        Rlimit {
-            current: Some(raised),
-            maximum: now.maximum,
-        },
-    )?;
-    Ok(())
-}
-
-/// The new soft limit, if the one there is lower. `None` in a limit means that there is none.
-fn raised(current: Option<u64>, maximum: Option<u64>) -> Option<u64> {
-    let wanted = maximum.map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
-    current
-        .is_some_and(|current| current < wanted)
-        .then_some(wanted)
+    raise_open_files(OPEN_FILES)
 }
 
 #[cfg(test)]
@@ -79,6 +61,7 @@ mod tests {
     use std::time::Duration;
 
     use asya_connect_sandbox::{ReducedIsolation, WorkerCommand, WorkerProgram};
+    use rustix::process::{Resource, getrlimit};
 
     use super::*;
     use crate::error::ProcessError;
@@ -87,21 +70,11 @@ mod tests {
     use crate::process::tests::{LOCKED_IN, NOT_LOCKED_IN};
 
     #[test]
-    fn the_limit_is_raised_and_never_lowered() {
-        assert_eq!(raised(Some(1024), Some(524_288)), Some(OPEN_FILES));
-        assert_eq!(raised(Some(256), None), Some(OPEN_FILES));
-        assert_eq!(raised(Some(1024), Some(4096)), Some(4096));
-        for enough in [Some(OPEN_FILES), Some(65_536), None] {
-            assert_eq!(raised(enough, None), None);
-        }
-        assert_eq!(raised(Some(4096), Some(4096)), None);
-    }
-
-    #[test]
     fn this_process_gets_it() {
         raise_open_files_limit().expect("a soft limit may always be raised to the hard one");
         let now = getrlimit(Resource::Nofile);
-        assert_eq!(raised(now.current, now.maximum), None);
+        let wanted = now.maximum.map_or(OPEN_FILES, |most| most.min(OPEN_FILES));
+        assert!(now.current.is_none_or(|current| current >= wanted));
     }
 
     /// A program of the system's that waits, or ends by itself, as a worker that is no worker.

@@ -419,7 +419,7 @@ fn check(version: u32, store: &Store) {
     assert_eq!(allowed.is_some(), version >= 3);
     let config = ConfigDigest::from_bytes([12; 32]);
     assert_eq!(store.is_config_approved(&config).unwrap(), version >= 3);
-    let announced = store.announced("db.example.org", &[10; 32]).unwrap();
+    let announced = store.all_announced().unwrap().pop();
     if version < 3 {
         assert!(remote.is_empty());
         assert!(!store.is_unencrypted_allowed(&kiosk, port).unwrap());

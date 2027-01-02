@@ -500,14 +500,12 @@ fn host_keys(
         .map_err(|problem| SkipReason::RevokedHostKeys { problem })?;
     let own = own_powers(resolved);
     // Unset lists hold OpenSSH's default files, and a connection that names none uses the same:
-    // only a list that was set is a power, and only `none` is empty.
-    let set = |files: &[PathBuf], is_it: fn(&Power) -> bool| {
-        files.is_empty() || own.iter().any(|power| is_it(power))
-    };
+    // only a list that was set is a power, an empty one for `none`.
+    let set = |is_it: fn(&Power) -> bool| own.iter().any(|power| is_it(power));
     let user = &resolved.user_known_hosts_files;
     let global = &resolved.global_known_hosts_files;
-    let user_set = set(user, |p| matches!(p, Power::UserKnownHostsFile(_)));
-    let global_set = set(global, |p| matches!(p, Power::GlobalKnownHostsFile(_)));
+    let user_set = set(|p| matches!(p, Power::UserKnownHostsFile(_)));
+    let global_set = set(|p| matches!(p, Power::GlobalKnownHostsFile(_)));
     let mut files = |field: Field, paths: &[PathBuf]| -> Vec<HostKeyFile> {
         paths
             .iter()
@@ -527,6 +525,8 @@ fn host_keys(
             .then(|| files(Field::GlobalKnownHosts, global))
             .and_then(|kept| list(kept, global)),
         revoked,
+        // No `ssh_config` has it: `HostKeyAlgorithms` is not carried.
+        accept_ssh_rsa: false,
     };
     settings.alias = resolved
         .host_key_alias
@@ -1240,6 +1240,7 @@ mod tests {
                 user_known_hosts: Some(vec![file("~/.ssh/team_hosts"), file("/srv/hosts")]),
                 global_known_hosts: Some(Vec::new()),
                 revoked: vec![file("~/.ssh/revoked")],
+                accept_ssh_rsa: false,
             },
             "its own settings, not its jump host's"
         );

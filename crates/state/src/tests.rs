@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use asya_connect_hostkeys::{ProvenKey, PublicKey, Snapshot, Source, Target, verify_proof};
 use asya_connect_model::{
     AllowedBySaving, AllowedCredential, ChosenCredential, ConfigDigest, Connection, ConnectionId,
     ConnectionIndex, CredentialKind, CredentialName, CredentialService, FieldName, Host, KvPath,
@@ -1574,6 +1575,86 @@ fn a_host_of_the_own_ssh_config_is_approved_by_its_digest() {
     store.approve_config(&config(5), &longest, at(6)).unwrap();
 }
 
+/// A key pair made for these tests from a number.
+fn host_key(seed: u8) -> (ssh_key::PrivateKey, PublicKey) {
+    let pair = ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]);
+    let pair = ssh_key::PrivateKey::from(pair);
+    let wire = pair.public_key().to_bytes().unwrap();
+    (pair, PublicKey::from_wire(&wire).unwrap())
+}
+
+/// A server's proof that it holds the key of this number.
+fn proven(seed: u8) -> ProvenKey {
+    let (pair, key) = host_key(seed);
+    let session = [6; 32];
+    let mut message = Vec::new();
+    for part in [
+        &b"hostkeys-prove-00@openssh.com"[..],
+        &session,
+        &key.to_wire().unwrap(),
+    ] {
+        message.extend(u32::try_from(part.len()).unwrap().to_be_bytes());
+        message.extend(part);
+    }
+    let signature = signature::Signer::<ssh_key::Signature>::sign(&pair, &message);
+    let signature = Vec::<u8>::try_from(signature).unwrap();
+    verify_proof(&key, &session, &signature).unwrap()
+}
+
+#[test]
+fn an_announced_key_counts_while_the_one_from_then_is_saved() {
+    let store = store();
+    let target = Target::new("web.example.org", 2222).unwrap();
+    let ((_, known), (_, new), (_, third)) = (host_key(1), host_key(2), host_key(3));
+    store.announce(&target, &known, &proven(2), at(1)).unwrap();
+
+    let line = |key: &PublicKey| {
+        let name = target.lookup_name();
+        format!("{name} {}\n", key.to_openssh().unwrap()).into_bytes()
+    };
+    // The keys saved for the server when these files have these keys.
+    let saved = |files: &[(Source, &[&PublicKey])]| {
+        let files = files.iter().map(|(source, keys)| {
+            let text: Vec<u8> = keys.iter().flat_map(|key| line(key)).collect();
+            (*source, PathBuf::from("known_hosts"), text)
+        });
+        let snapshot = Snapshot::from_contents(files.collect()).unwrap();
+        snapshot.saved_keys(&target)
+    };
+    let entry = AnnouncedKey {
+        target: "[web.example.org]:2222".to_owned(),
+        fingerprint: *new.fingerprint().as_bytes(),
+        known: *known.fingerprint().as_bytes(),
+        announced: at(1),
+    };
+    for still in [
+        saved(&[(Source::AsyaConnect, &[&known])]),
+        saved(&[(Source::AsyaConnect, &[&third, &known])]),
+    ] {
+        assert_eq!(
+            store.announced(&target, &new, &still).unwrap(),
+            Some(entry.clone())
+        );
+        // Another key, and the same host at another port.
+        assert_eq!(store.announced(&target, &third, &still).unwrap(), None);
+        let other = Target::new("web.example.org", 22).unwrap();
+        assert_eq!(store.announced(&other, &new, &still).unwrap(), None);
+    }
+    for gone in [
+        saved(&[]),
+        saved(&[(Source::AsyaConnect, &[&third])]),
+        saved(&[(Source::User, &[&known])]),
+        saved(&[
+            (Source::AsyaConnect, &[&third]),
+            (Source::System, &[&known]),
+        ]),
+    ] {
+        assert_eq!(store.announced(&target, &new, &gone).unwrap(), None);
+    }
+    // It is still in the list, where it can be forgotten.
+    assert_eq!(store.all_announced().unwrap(), [entry]);
+}
+
 #[test]
 fn announced_keys_are_remembered_by_server() {
     let store = store();
@@ -1584,18 +1665,18 @@ fn announced_keys_are_remembered_by_server() {
         announced: at(second),
     };
     let (web, other) = ("web.example.org", "[web.example.org]:2222");
-    assert_eq!(store.announced(web, &[1; 32]).unwrap(), None);
-    store.announce(&key(web, 1, 100, 1)).unwrap();
-    store.announce(&key(other, 2, 100, 2)).unwrap();
-    assert_eq!(store.announced(web, &[2; 32]).unwrap(), None);
-    assert_eq!(store.announced(other, &[1; 32]).unwrap(), None);
+    assert_eq!(store.find_announced(web, &[1; 32]).unwrap(), None);
+    store.remember_announced(&key(web, 1, 100, 1)).unwrap();
+    store.remember_announced(&key(other, 2, 100, 2)).unwrap();
+    assert_eq!(store.find_announced(web, &[2; 32]).unwrap(), None);
+    assert_eq!(store.find_announced(other, &[1; 32]).unwrap(), None);
     // Announced at every connection: the first date stays.
-    store.announce(&key(web, 1, 100, 9)).unwrap();
-    let found = store.announced(web, &[1; 32]).unwrap();
+    store.remember_announced(&key(web, 1, 100, 9)).unwrap();
+    let found = store.find_announced(web, &[1; 32]).unwrap();
     assert_eq!(found, Some(key(web, 1, 100, 1)));
     // Another key was verified this time: the date is of that one.
-    store.announce(&key(web, 1, 101, 10)).unwrap();
-    let found = store.announced(web, &[1; 32]).unwrap();
+    store.remember_announced(&key(web, 1, 101, 10)).unwrap();
+    let found = store.find_announced(web, &[1; 32]).unwrap();
     assert_eq!(found, Some(key(web, 1, 101, 10)));
     let all = store.all_announced().unwrap();
     assert_eq!(all, [key(other, 2, 100, 2), key(web, 1, 101, 10)]);
@@ -1604,7 +1685,7 @@ fn announced_keys_are_remembered_by_server() {
     store.forget_announced(web).unwrap();
     assert_eq!(store.all_announced().unwrap(), [key(other, 2, 100, 2)]);
     for bad in ["", "a\nb"] {
-        let refused = store.announce(&key(bad, 1, 100, 1));
+        let refused = store.remember_announced(&key(bad, 1, 100, 1));
         assert!(matches!(
             refused,
             Err(StateError::Invalid(InvalidValue::ServerName))
@@ -1621,10 +1702,12 @@ fn a_server_cannot_announce_without_end() {
         known: [0; 32],
         announced,
     };
-    store.announce(&key("other", 1, at(0))).unwrap();
+    store.remember_announced(&key("other", 1, at(0))).unwrap();
     for print in 1_u8..=16 {
         let announced = at(print.into());
-        store.announce(&key("web", print, announced)).unwrap();
+        store
+            .remember_announced(&key("web", print, announced))
+            .unwrap();
     }
     let prints = || -> Vec<u8> {
         let all = store.all_announced().unwrap();
@@ -1632,13 +1715,15 @@ fn a_server_cannot_announce_without_end() {
         of_web.map(|key| key.fingerprint[0]).collect()
     };
     assert_eq!(prints(), (1..=16).collect::<Vec<u8>>());
-    store.announce(&key("web", 17, at(17))).unwrap();
+    store.remember_announced(&key("web", 17, at(17))).unwrap();
     assert_eq!(prints(), (2..=17).collect::<Vec<u8>>());
     // With a clock that went back: it stays, and the oldest goes.
-    store.announce(&key("web", 18, UNIX_EPOCH)).unwrap();
+    store
+        .remember_announced(&key("web", 18, UNIX_EPOCH))
+        .unwrap();
     assert_eq!(prints()[..3], [18, 3, 4]);
     assert_eq!(prints().len(), usize::try_from(MAX_ANNOUNCED).unwrap());
-    assert!(store.announced("other", &[1; 32]).unwrap().is_some());
+    assert!(store.find_announced("other", &[1; 32]).unwrap().is_some());
 }
 
 #[test]
@@ -1651,7 +1736,7 @@ fn what_makes_the_alarm_come_back_waits_for_the_disk() {
         known: [2; 32],
         announced: at(1),
     };
-    store.announce(&key).unwrap();
+    store.remember_announced(&key).unwrap();
     store.forget_announced("web").unwrap();
     // It takes the place of what was approved under the name before.
     store.approve_config(&config(1), "web", at(1)).unwrap();

@@ -14,8 +14,13 @@
 //! - **The program is a full path before anything starts.** It is looked for in the folders of `PATH` that
 //!   are full paths, never in the current one, and no token may be part of it. On Windows it ends in `.exe`
 //!   or `.com`; never `.bat` or `.cmd`, whose arguments `cmd.exe` reads a second time (CVE-2024-24576).
-//! - **It gets nothing of ours**: three pipes and no other descriptor or handle, and the environment
-//!   without our own variables ([`environment`]). Asya Connect never puts a credential there.
+//! - **Nobody looks for it before the approval.** Looking is part of starting ([`run_proxy`]), and reading
+//!   a command ([`ProxyCommand::new`]) touches nothing. On Windows a program may not be on another computer
+//!   either (`\\server\share`), as `crates/model` has it for every path: only to look at one signs in there
+//!   with the user's account.
+//! - **It gets nothing of ours**: three pipes and no other descriptor or handle, the environment
+//!   without our own variables ([`environment`]), and the limit of open files that this process was
+//!   started with. Asya Connect never puts a credential there.
 //! - **It ends with its session.** When [`RunningProxy`] is dropped it has two seconds to end by itself, as
 //!   its input was closed; then its whole group is asked to, and two seconds later ended (Windows: its job
 //!   at once, which also holds when this process dies). On Linux and macOS a program that leaves its
@@ -28,7 +33,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -166,6 +171,12 @@ pub enum ProxyCommandError {
         /// The program.
         program: ProgramName,
     },
+    /// A program of another computer (Windows).
+    #[error("the program is on another computer: use one of this computer")]
+    OnAnotherComputer {
+        /// The program.
+        program: ProgramName,
+    },
     /// The path is no program that this user may run.
     #[error("the file is not a program that can be run")]
     NotAProgram {
@@ -216,14 +227,15 @@ enum Token {
     Alias,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A part of a word. Neither this nor what it is part of has a `Debug`: a command can have a password in it.
+#[derive(Clone, PartialEq, Eq)]
 enum Piece {
     Text(String),
     Token(Token),
 }
 
 /// One word as it was written, without its quotes.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 struct Word(Vec<Piece>);
 
 impl Word {
@@ -270,7 +282,7 @@ fn value(text: &str, what: TokenValue) -> Result<&str, ProxyCommandError> {
 }
 
 /// A command as it was written: the program, and its arguments with their tokens.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Written {
     program: String,
     arguments: Vec<Word>,
@@ -425,10 +437,11 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// A command whose program was found and whose tokens are replaced: what will run, to the letter.
+/// A command whose tokens are replaced: what will run, to the letter. Its program is as it was written and
+/// was not looked for.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyCommand {
-    program: PathBuf,
+    program: String,
     arguments: Vec<OsString>,
 }
 
@@ -440,23 +453,23 @@ impl fmt::Debug for ProxyCommand {
 }
 
 impl ProxyCommand {
-    /// Reads a command, replaces its tokens and finds its program. Looks at the disk.
+    /// Reads a command and replaces its tokens. This looks at nothing, neither on a disk nor at another
+    /// computer, so it may be done before the approval; [`run_proxy`] finds the program.
     ///
     /// # Errors
     ///
-    /// Every [`ProxyCommandError`] but `Start`.
+    /// What is wrong with the text or with a value.
     pub fn new(command: &str, tokens: &Tokens<'_>) -> Result<Self, ProxyCommandError> {
         let written = Written::read(command)?;
         let arguments = written.arguments(tokens)?;
-        let path = std::env::var_os("PATH");
         Ok(Self {
-            program: system::find(&written.program, path.as_deref())?,
+            program: written.program,
             arguments: arguments.into_iter().map(OsString::from).collect(),
         })
     }
 
     /// What can be said of a command while it is typed: whether it can be read, without its values and
-    /// without looking for the program, which may be on another computer.
+    /// without looking for the program.
     ///
     /// # Errors
     ///
@@ -556,15 +569,17 @@ async fn exited(exit: &mut watch::Receiver<Option<ProgramExit>>) -> ProgramExit 
     }
 }
 
-/// Starts a command in the folder `home`. Gives the worker's end of its input and output, the way between
-/// them, to be started among the session's [`Relays`](crate::Relays), and the program itself, which ends
-/// when that is dropped.
+/// Finds the program of a command and starts it in the folder `home`. Gives the worker's end of its input
+/// and output, the way between them, to be started among the session's [`Relays`](crate::Relays), and the
+/// program itself, which ends when that is dropped.
 ///
-/// **Only after the user approved this very command.** Starting takes a moment, in which the thread waits.
+/// **Only after the user approved this very command.** Here the program is looked at for the first time.
+/// That and starting it take a moment, in which the thread waits.
 ///
 /// # Errors
 ///
-/// [`ProxyCommandError::Start`]; nothing runs then.
+/// There is no such program, or none that may be run ([`ProxyCommandError::NotFound`] and those after
+/// it), or the system did not start it ([`ProxyCommandError::Start`]); nothing runs then.
 ///
 /// # Panics
 ///
@@ -574,13 +589,20 @@ pub fn run_proxy(
     home: &Path,
 ) -> Result<(Handover, Way, RunningProxy), ProxyCommandError> {
     let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    let path = std::env::var_os("PATH");
+    let found = system::find(&command.program, path.as_deref())?;
     let system::Started {
         input,
         output,
         errors,
         program,
         exit,
-    } = system::start(command, &environment(std::env::vars_os()), home)?;
+    } = system::start(
+        &found,
+        &command.arguments,
+        &environment(std::env::vars_os()),
+        home,
+    )?;
     let (handover, way) = Way::to(join(output, ClosedAtTheEnd::new(input)))?;
     let lines = Arc::new(Lines::default());
     let (alive, dropped) = oneshot::channel();

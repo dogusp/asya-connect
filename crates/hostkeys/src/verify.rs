@@ -25,8 +25,9 @@ use crate::key::{PublicKey, RSA_MAX_BITS, significant_bits};
 /// The longest signature looked at, in bytes, as in the worker's messages: RSA of 16,384 bits needs
 /// 2,048 and ML-DSA-44 with Ed25519 needs 2,484, both with their names.
 const MAX_SIGNATURE_BLOB: usize = 8 * 1024;
-/// The shortest RSA host key whose signatures hold (OpenSSH's `RequiredRSASize`).
-const MIN_RSA_BITS: u32 = 2048;
+/// The shortest RSA key whose signatures are believed: a server's, and an authority's under a certificate.
+/// `ssh` has 1,024 for both unless `RequiredRSASize` says more, which it asks of the server's key alone.
+pub(crate) const MIN_RSA_BITS: u32 = 2048;
 /// An Ed25519 signature: `R` and `S`.
 const ED25519_SIGNATURE: usize = 64;
 /// An ML-DSA-44 signature (FIPS 204), which comes before the Ed25519 one in the composite.

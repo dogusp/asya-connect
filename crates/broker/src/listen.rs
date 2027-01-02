@@ -252,7 +252,7 @@ impl Listeners {
         self.listeners.iter().map(|(address, _)| *address)
     }
 
-    /// How many there are: one or two.
+    /// How many there are: one to four, by how many addresses [`listen`]'s place stands for here.
     pub fn len(&self) -> usize {
         self.listeners.len()
     }

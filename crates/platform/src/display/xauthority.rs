@@ -42,8 +42,10 @@ struct Entry<'a> {
 /// name of this computer. The first entry that fits counts, as in libXau. One that is cut short ends the
 /// file.
 ///
-/// Stricter than libXau in one point: an entry for every server (`FamilyWild`), which a desktop writes for its
-/// own display, is used only for one on this computer and never sent to another.
+/// Stricter than libXau in two points. An entry for every server (`FamilyWild`), which a desktop writes for its
+/// own display, is used only for one on this computer and never sent to another. And at a port of this computer,
+/// where any of its users may listen, an entry counts only if it names this very display: one without a
+/// number, which fits every display, would open the user's real one to whoever listens at another.
 pub(super) fn cookie(
     file: &[u8],
     server: Server,
@@ -51,6 +53,7 @@ pub(super) fn cookie(
     host: Option<&[u8]>,
 ) -> Option<Zeroizing<Vec<u8>>> {
     let number = number.to_string();
+    let takes_any_number = !(server.here && server.address.is_some());
     let mut rest = file;
     while let Some(entry) = entry(&mut rest) {
         let is_server = match entry.family {
@@ -65,7 +68,7 @@ pub(super) fn cookie(
             _ => false,
         };
         if is_server
-            && (entry.number.is_empty() || entry.number == number.as_bytes())
+            && (entry.number == number.as_bytes() || (takes_any_number && entry.number.is_empty()))
             && entry.method == METHOD
             && (1..=MAX_COOKIE).contains(&entry.data.len())
         {
@@ -180,16 +183,41 @@ mod tests {
         );
         assert_eq!(found(&file, at(other, false), 0), None);
         assert_eq!(found(&file, at(there, false), 1), None);
-        // This computer over TCP has its own, as libXau gives it, and what is kept for the address.
-        assert_eq!(
-            found(&file, at(Ipv4Addr::LOCALHOST, true), 0),
-            Some(b"ours".to_vec())
-        );
-        let file = line(INTERNET, &[127, 0, 0, 1], "0", METHOD, b"loop");
-        assert_eq!(
-            found(&file, at(Ipv4Addr::LOCALHOST, true), 0),
-            Some(b"loop".to_vec())
-        );
+        // An entry for its address may leave the display open.
+        let file = line(INTERNET, &there.octets(), "", METHOD, b"theirs");
+        assert_eq!(found(&file, at(there, false), 3), Some(b"theirs".to_vec()));
+    }
+
+    #[test]
+    fn a_port_of_this_computer_gets_only_what_names_its_display() {
+        let loop_4 = Ipv4Addr::LOCALHOST;
+        let ports = [
+            at(loop_4, true),
+            at(loop_4.to_ipv6_mapped(), true),
+            at(Ipv6Addr::LOCALHOST, true),
+        ];
+        let any = [
+            line(WILD, b"", "", METHOD, b"1"),
+            line(LOCAL, b"desk", "", METHOD, b"2"),
+            line(INTERNET, &loop_4.octets(), "", METHOD, b"3"),
+            line(INTERNET_6, &Ipv6Addr::LOCALHOST.octets(), "", METHOD, b"4"),
+        ]
+        .concat();
+        for server in ports {
+            assert_eq!(found(&any, server, 10), None, "{server:?}");
+            // One that fits stands behind those that do not.
+            for (family, address) in [(WILD, &b""[..]), (LOCAL, b"desk")] {
+                let file = [any.clone(), line(family, address, "10", METHOD, b"5")].concat();
+                assert_eq!(found(&file, server, 10), Some(b"5".to_vec()), "{server:?}");
+                assert_eq!(found(&file, server, 1), None, "{server:?}");
+            }
+        }
+        let file = line(INTERNET, &loop_4.octets(), "10", METHOD, b"6");
+        assert_eq!(found(&file, ports[0], 10), Some(b"6".to_vec()));
+        assert_eq!(found(&file, ports[1], 10), Some(b"6".to_vec()));
+        assert_eq!(found(&file, ports[2], 10), None);
+        // A socket's owner was asked, so there it is as in libXau.
+        assert_eq!(found(&any, HERE, 10), Some(b"1".to_vec()));
     }
 
     #[test]

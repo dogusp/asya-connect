@@ -245,7 +245,8 @@ pub enum ConfigError {
     /// spaces, control characters…, or a leading `-`), or is longer than [`MAX_HOST_LEN`].
     #[error("a host name cannot be used{}", quoted(.0))]
     BadHost(Option<String>),
-    /// The user as given, or as expanded from `User`, has characters `ssh` refuses.
+    /// The user as given, or as expanded from `User` (quoted as it is written there), has characters
+    /// `ssh` refuses.
     #[error("a user name has characters that are not allowed{}", quoted(.0))]
     BadUser(Option<String>),
     /// The last jump host is the host itself, with the same port and user.
@@ -650,8 +651,8 @@ pub enum StrictHostKeyChecking {
     AcceptNew,
 }
 
-/// How the connection reaches the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How the connection reaches the host. Its `Debug` shows no command: one can hold a password.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Proxy {
     /// Directly.
     Direct,
@@ -662,18 +663,38 @@ pub enum Proxy {
     Command(String),
 }
 
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Jump(hops) => f.debug_tuple("Jump").field(hops).finish(),
+            Self::Command(_) => f.debug_tuple("Command").finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Something that was not evaluated: a `Match` criterion that needs a command run, the
 /// network or the client's version (`exec`, `localnetwork`, `version`), whose block was taken
 /// as not applying; an `Include` skipped because a `${VAR}` in it is not set, as `ssh` skips
 /// it, or because it matched none of the files an imported configuration came with
 /// (criterion `include`); or `CanonicalizeHostname` (criterion `canonicalizehostname`),
 /// which needs name lookups: the final pass ran with the name not canonicalised.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` shows no argument: a command can hold a password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Unevaluated {
     /// The criterion's keyword, such as `exec`.
     pub criterion: String,
     /// Its argument as written (a command for `exec`: show as plain text, never run).
     pub argument: String,
+}
+
+impl fmt::Debug for Unevaluated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unevaluated")
+            .field("criterion", &self.criterion)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A setting of a block that `ssh` may or may not apply ([`ResolvedHost::undecided`]), at a
@@ -689,7 +710,11 @@ pub struct Undecided {
 }
 
 /// Everything resolved for one host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` shows where it leads and which settings act here, and none of what may hold a secret:
+/// commands, variables' values, and everything a `${VAR}` can have been replaced in (the user, files,
+/// the agent).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedHost {
     /// The host as queried (`%n`).
     pub original_host: String,
@@ -701,7 +726,8 @@ pub struct ResolvedHost {
     pub user: String,
     /// How the host is reached.
     pub proxy: Proxy,
-    /// `IdentityFile`s, expanded. Empty when none is set (OpenSSH then tries its defaults).
+    /// `IdentityFile`s, expanded. Empty when none is set (OpenSSH then tries its defaults). `none` is
+    /// kept as it is written, as the path `none`: no file is meant, and the defaults are not tried.
     pub identity_files: Vec<PathBuf>,
     /// `CertificateFile`s, expanded.
     pub certificate_files: Vec<PathBuf>,
@@ -773,8 +799,25 @@ pub struct ResolvedHost {
     powers: Vec<Power>,
 }
 
-/// A value as written and as expanded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for ResolvedHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedHost")
+            .field("original_host", &self.original_host)
+            .field("host_name", &self.host_name)
+            .field("port", &self.port)
+            .field("proxy", &self.proxy)
+            .field("set_env", &self.set_env)
+            .field("unevaluated", &self.unevaluated)
+            .field("undecided", &self.undecided)
+            .field("not_used", &self.not_used)
+            .field("powers", &self.powers)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A value as written and as expanded. Its `Debug` shows the keyword alone: the value of a `${VAR}`
+/// may be a secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Expansion {
     /// The keyword, in lower case (`hostname`, `user`, `identityfile`…).
     pub keyword: &'static str,
@@ -784,11 +827,21 @@ pub struct Expansion {
     pub result: String,
 }
 
+impl fmt::Debug for Expansion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Expansion")
+            .field("keyword", &self.keyword)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A setting that acts on the user's computer rather than only on the server (ARCHITECTURE
 /// section 10.3). A configuration the user did not write (an import, a shared source) uses
 /// these only after the user approved them on this computer, keyed by a digest of them; the
 /// interface shows them as plain text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` shows no command, no path and no expanded value: each can hold a secret.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Power {
     /// `ProxyCommand`: a command run on this computer (never run here; tokens as written).
     ProxyCommand(String),
@@ -801,12 +854,14 @@ pub enum Power {
     /// `HostKeyAlias`: the name the host key is checked and saved under, so another host's
     /// saved key can vouch for this server. Host-key screens show it.
     HostKeyAlias(String),
-    /// `UserKnownHostsFile`, set: which files decide whether a host key is trusted.
-    UserKnownHostsFile(PathBuf),
+    /// `UserKnownHostsFile`, set: which files decide whether a host key is trusted, all of them and in
+    /// their order. None for `none`: then no key saved there counts, and no `@revoked` line.
+    UserKnownHostsFile(Vec<PathBuf>),
     /// `GlobalKnownHostsFile`, set: the same.
-    GlobalKnownHostsFile(PathBuf),
-    /// `RevokedHostKeys`: a file read; one that cannot be read stops the connection.
-    RevokedHostKeys(PathBuf),
+    GlobalKnownHostsFile(Vec<PathBuf>),
+    /// `RevokedHostKeys`, set: files read; one that cannot be read stops the connection. None for
+    /// `none`, which keeps a later line, one of the whole computer's too, from naming any.
+    RevokedHostKeys(Vec<PathBuf>),
     /// `IdentityAgent` at a path of its own: the program there is asked to sign, and learns which
     /// keys and servers the user has.
     IdentityAgent(AgentPath),
@@ -827,12 +882,55 @@ pub enum Power {
     Forwarding(Forwarding),
 }
 
+impl fmt::Debug for Power {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut files = |name: &str, files: &[PathBuf]| {
+            f.debug_struct(name)
+                .field("files", &files.len())
+                .finish_non_exhaustive()
+        };
+        let hidden = match self {
+            Self::UserKnownHostsFile(list) => return files("UserKnownHostsFile", list),
+            Self::GlobalKnownHostsFile(list) => return files("GlobalKnownHostsFile", list),
+            Self::RevokedHostKeys(list) => return files("RevokedHostKeys", list),
+            Self::HostKeyAlias(alias) => {
+                return f.debug_tuple("HostKeyAlias").field(alias).finish();
+            }
+            Self::Expansion(expansion) => return fmt::Debug::fmt(expansion, f),
+            Self::HostKeyAlgorithms(list) => {
+                return f.debug_tuple("HostKeyAlgorithms").field(list).finish();
+            }
+            Self::CaSignatureAlgorithms(list) => {
+                return f.debug_tuple("CaSignatureAlgorithms").field(list).finish();
+            }
+            Self::ForwardAgent => return f.write_str("ForwardAgent"),
+            Self::ForwardX11 => return f.write_str("ForwardX11"),
+            Self::Forwarding(forwarding) => {
+                return f.debug_tuple("Forwarding").field(forwarding).finish();
+            }
+            Self::ProxyCommand(_) => "ProxyCommand",
+            Self::MatchExec(_) => "MatchExec",
+            Self::IdentityFile(_) => "IdentityFile",
+            Self::CertificateFile(_) => "CertificateFile",
+            Self::IdentityAgent(_) => "IdentityAgent",
+        };
+        f.debug_tuple(hidden).finish_non_exhaustive()
+    }
+}
+
 impl Power {
     /// Its bytes in [`ResolvedHost::approval_digest`]: a byte that says which it is, and its values.
     fn encode(&self, typed: &str, out: &mut Vec<u8>) {
         let path = |out: &mut Vec<u8>, tag: u8, path: &Path| {
             out.push(tag);
             push_bytes(out, path.as_os_str().as_encoded_bytes());
+        };
+        let paths = |out: &mut Vec<u8>, tag: u8, paths: &[PathBuf]| {
+            out.push(tag);
+            push_count(out, paths.len());
+            for path in paths {
+                push_bytes(out, path.as_os_str().as_encoded_bytes());
+            }
         };
         let text = |out: &mut Vec<u8>, tag: u8, text: &str| {
             out.push(tag);
@@ -848,9 +946,9 @@ impl Power {
             Self::IdentityFile(file) => path(out, 3, file),
             Self::CertificateFile(file) => path(out, 4, file),
             Self::HostKeyAlias(alias) => text(out, 5, alias),
-            Self::UserKnownHostsFile(file) => path(out, 6, file),
-            Self::GlobalKnownHostsFile(file) => path(out, 7, file),
-            Self::RevokedHostKeys(file) => path(out, 8, file),
+            Self::UserKnownHostsFile(files) => paths(out, 6, files),
+            Self::GlobalKnownHostsFile(files) => paths(out, 7, files),
+            Self::RevokedHostKeys(files) => paths(out, 8, files),
             Self::IdentityAgent(agent) => text(out, 9, agent.as_str()),
             Self::Expansion(expansion) => {
                 text(out, 10, expansion.keyword);
@@ -1064,13 +1162,13 @@ impl ResolvedHost {
     /// host, port and user of the whole way, with the powers of each. Any change of those asks again.
     /// With no powers there is nothing to ask, and no need of it.
     ///
-    /// BLAKE2b-256 over `asya-connect-ssh-config-v1`, the number of hosts on the way, and for each its
+    /// BLAKE2b-256 over `asya-connect-ssh-config-v2`, the number of hosts on the way, and for each its
     /// host name, port and user, the number of its powers and each of them: a byte that says which it
-    /// is, and its values. Every text has its length before it, every number is big-endian, so no two
-    /// ways are written alike.
+    /// is, and its values. Every text has its length before it, every list of files its count (0 for
+    /// `none`), and every number is big-endian, so no two ways are written alike.
     #[must_use]
     pub fn approval_digest(&self) -> ConfigDigest {
-        let mut out = b"asya-connect-ssh-config-v1".to_vec();
+        let mut out = b"asya-connect-ssh-config-v2".to_vec();
         push_count(&mut out, self.way().count());
         for host in self.way() {
             push_bytes(&mut out, host.host_name.as_bytes());
@@ -1539,9 +1637,10 @@ impl SshConfig {
             (None, Some(user)) => {
                 let result = expand(user, TokenSet::User, &tokens, &environment)?;
                 record(&mut expansions, "user", user, &result);
-                // A user changed by expansion is checked as one typed would be.
+                // A user changed by expansion is checked as one typed would be. Quoted as it is
+                // written: the value of a variable may be a secret.
                 if result != *user && !jump::valid_ruser(&result) {
-                    return Err(ConfigError::BadUser(Some(excerpt(&result))));
+                    return Err(ConfigError::BadUser(Some(excerpt(user))));
                 }
                 result
             }
@@ -1679,28 +1778,23 @@ impl SshConfig {
                 .map(Power::CertificateFile),
         );
         powers.extend(host_key_alias.iter().cloned().map(Power::HostKeyAlias));
-        if options.user_known_hosts_files.is_some() {
-            powers.extend(
-                user_known_hosts_files
-                    .iter()
-                    .cloned()
-                    .map(Power::UserKnownHostsFile),
-            );
+        // Each whole, and with no file in it for `none`: that changes whom is trusted as well.
+        for (is_set, power) in [
+            (
+                options.user_known_hosts_files.is_some(),
+                Power::UserKnownHostsFile(user_known_hosts_files.clone()),
+            ),
+            (
+                options.global_known_hosts_files.is_some(),
+                Power::GlobalKnownHostsFile(global_known_hosts_files.clone()),
+            ),
+            (
+                options.revoked_host_keys.is_some(),
+                Power::RevokedHostKeys(revoked_host_keys.clone()),
+            ),
+        ] {
+            powers.extend(is_set.then_some(power));
         }
-        if options.global_known_hosts_files.is_some() {
-            powers.extend(
-                global_known_hosts_files
-                    .iter()
-                    .cloned()
-                    .map(Power::GlobalKnownHostsFile),
-            );
-        }
-        powers.extend(
-            revoked_host_keys
-                .iter()
-                .cloned()
-                .map(Power::RevokedHostKeys),
-        );
         if let Some(IdentityAgent::At(agent)) = &identity_agent {
             powers.push(Power::IdentityAgent(agent.clone()));
         }
@@ -1937,16 +2031,125 @@ mod tests {
     fn the_approval_digest_is_stable() {
         let text = "Host db\n  HostName db.example.org\n  User ops\n  ProxyJump gw.example.org:2222\n  \
                     ForwardAgent yes\n  LocalForward 8080 web.example.org:80\n  \
-                    HostKeyAlgorithms +ssh-rsa\n  HostKeyAlias alias\nHost gw*\n  User jump\n  \
-                    ProxyCommand nc %h %p\n";
+                    HostKeyAlgorithms +ssh-rsa\n  HostKeyAlias alias\n  \
+                    UserKnownHostsFile /h/hosts\nHost gw*\n  User jump\n  \
+                    ProxyCommand nc %h %p\n  UserKnownHostsFile none\n  \
+                    GlobalKnownHostsFile /etc/a /etc/b\n  RevokedHostKeys none\n";
         let config = SshConfig::from_text(text, local()).unwrap();
         let host = config.resolve(&Query::new("db")).unwrap();
-        // Computed with Python's `hashlib.blake2b(digest_size=32)`, independently of this code, over
-        // the text the documentation of `approval_digest` describes.
-        assert_eq!(
-            format!("{:?}", host.approval_digest()),
-            "ConfigDigest(15f4728c8d64050a…)"
-        );
+        // Written out by hand from the documentation of `approval_digest`, without the code above.
+        let number = |value: u64| value.to_be_bytes().to_vec();
+        let text = |text: &str| [number(as_u64(text.len())), text.into()].concat();
+        let expected = [
+            b"asya-connect-ssh-config-v2".to_vec(),
+            number(2),
+            // gw
+            text("gw.example.org"),
+            vec![0x08, 0xae],
+            text("jump"),
+            number(4),
+            vec![1],
+            text("nc %h %p"),
+            text("gw.example.org"),
+            vec![6],
+            number(0),
+            vec![7],
+            number(2),
+            text("/etc/a"),
+            text("/etc/b"),
+            vec![8],
+            number(0),
+            // db
+            text("db.example.org"),
+            vec![0, 22],
+            text("ops"),
+            number(5),
+            vec![5],
+            text("alias"),
+            vec![6],
+            number(1),
+            text("/h/hosts"),
+            vec![11, b'+'],
+            text("ssh-rsa"),
+            vec![13],
+            vec![15],
+            text("localhost"),
+            vec![0x1f, 0x90],
+            text("web.example.org"),
+            vec![0, 80],
+        ]
+        .concat();
+        assert_eq!(host.approval_digest(), ConfigDigest::of(&expected));
+    }
+
+    #[test]
+    fn a_list_of_files_that_is_set_is_a_power_and_none_is_an_empty_one() {
+        let powers = |text: &str| -> Vec<Power> {
+            let config = SshConfig::from_text(text, local()).unwrap();
+            let host = config.resolve(&Query::new("a")).unwrap();
+            host.powers().into_iter().cloned().collect()
+        };
+        let files = |files: &[&str]| files.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let lists: [(&str, fn(Vec<PathBuf>) -> Power); 3] = [
+            ("UserKnownHostsFile", Power::UserKnownHostsFile),
+            ("GlobalKnownHostsFile", Power::GlobalKnownHostsFile),
+            ("RevokedHostKeys", Power::RevokedHostKeys),
+        ];
+        for (keyword, power) in lists {
+            for none in ["none", "NONE"] {
+                assert_eq!(
+                    powers(&format!("Host a\n  {keyword} {none}\n")),
+                    [power(Vec::new())],
+                    "{keyword} {none}"
+                );
+                // On a jump host it is asked about as well.
+                assert_eq!(
+                    powers(&format!(
+                        "Host a\n  ProxyJump gw\nHost gw\n  {keyword} {none}\n"
+                    )),
+                    [power(Vec::new())],
+                    "{keyword} {none} on a jump host"
+                );
+            }
+            assert_eq!(
+                powers(&format!("Host a\n  {keyword} /k/1 /k/2\n")),
+                [power(files(&["/k/1", "/k/2"]))],
+                "{keyword}"
+            );
+            // The first line decides, so `none` there shuts a later one out.
+            assert_eq!(
+                powers(&format!(
+                    "Host a\n  {keyword} none\nHost *\n  {keyword} /k/1\n"
+                )),
+                [power(Vec::new())],
+                "{keyword}"
+            );
+        }
+        assert!(powers("Host a\n  Port 22\n").is_empty());
+    }
+
+    #[test]
+    fn the_approval_digest_tells_every_list_of_files_from_every_other() {
+        let digest = |lines: &str, hop: &str| {
+            let text = format!("Host a\n  ProxyJump gw\n{lines}Host gw\n  Port 22\n{hop}");
+            let config = SshConfig::from_text(&text, local()).unwrap();
+            config.resolve(&Query::new("a")).unwrap().approval_digest()
+        };
+        let mut seen = vec![digest("", "")];
+        for keyword in [
+            "UserKnownHostsFile",
+            "GlobalKnownHostsFile",
+            "RevokedHostKeys",
+        ] {
+            for value in ["none", "/k/1", "/k/2", "/k/1 /k/2", "/k/2 /k/1"] {
+                let line = format!("  {keyword} {value}\n");
+                seen.push(digest(&line, ""));
+                seen.push(digest("", &line));
+            }
+        }
+        for (index, one) in seen.iter().enumerate() {
+            assert!(!seen[..index].contains(one), "{index}");
+        }
     }
 
     #[test]

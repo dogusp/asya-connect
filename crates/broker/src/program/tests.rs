@@ -212,11 +212,25 @@ fn a_command_that_cannot_be_read_is_refused() {
     }
 }
 
+/// It can be done before the approval: whether there is such a program only `run_proxy` says.
+#[test]
+fn a_command_is_read_without_looking_for_its_program() {
+    for program in [
+        "no-such-program-anywhere",
+        "/no/such/program",
+        "relative/program",
+        r#""\\\\files.example.org\\tools\\proxy.exe""#,
+    ] {
+        let command = ProxyCommand::new(&format!("{program} %h"), &TOKENS).unwrap();
+        assert_eq!(command.arguments, [TOKENS.host], "{program}");
+    }
+}
+
 /// What a log may hold: neither the command, which can have a password in it, nor a path.
 #[test]
 fn nothing_of_the_command_is_in_a_log() {
     let command = ProxyCommand {
-        program: PathBuf::from("/opt/hidden"),
+        program: "/opt/hidden".to_owned(),
         arguments: vec!["hidden".into()],
     };
     assert!(!format!("{command:?} {TOKENS:?}").contains("hidden"));

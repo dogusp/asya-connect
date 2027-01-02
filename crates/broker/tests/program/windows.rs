@@ -26,6 +26,16 @@ pub(crate) fn let_it_be_inherited(end: &PipeWriter) -> io::Result<()> {
     Ok(())
 }
 
+/// There is no such limit here.
+pub(crate) fn open_files() -> String {
+    "no limit".to_owned()
+}
+
+/// Nothing to change.
+pub(crate) fn lower_and_raise_open_files() -> io::Result<String> {
+    Ok(open_files())
+}
+
 /// Ended processes are not collected here.
 pub(crate) fn no_child_is_left() -> bool {
     true

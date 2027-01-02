@@ -33,7 +33,8 @@
 //!   connection accepts it ([`RsaHashes`]).
 //! - A server that is known may announce further keys (`UpdateHostKeys`). [`Snapshot::news`] says which
 //!   of them may be remembered, [`verify_proof`] whether the server holds them, and only after the user
-//!   said so does [`KnownHosts::add_proven`] save one.
+//!   said so does [`KnownHosts::add_proven`] save one. What is remembered and what is saved is a
+//!   [`ProvenKey`], which only a checked signature makes.
 //! - [`PublicKey::fingerprint`] prints like `ssh-keygen -l`: `SHA256:` and unpadded Base64.
 //!
 //! Asya Connect's own file is used only where nobody else can change it
@@ -89,7 +90,7 @@ pub use known_hosts::{
 pub use krl::MAX_REVOKED_KEYS_FILE;
 pub use store::{
     CertificateOutcome, Check, DamagedLine, DamagedLines, EntryRef, KnownHosts, MAX_OFFERED_KEYS,
-    NotUpdated, Repaired, RevokedKey, Saved, SavedKey, SkippedLine, Snapshot, Source, Target,
-    TrustedBy, UnreadFile, Verdict, Written, verify_proof,
+    NotUpdated, ProvenKey, Repaired, RevokedKey, Saved, SavedKey, SkippedLine, Snapshot, Source,
+    Target, TrustedBy, UnreadFile, Verdict, Written, verify_exchange, verify_proof,
 };
 pub use verify::{RsaHashes, SignatureProblem, verify};

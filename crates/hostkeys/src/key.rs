@@ -8,7 +8,7 @@ use ssh_key::public::KeyData;
 use ssh_key::{Certificate, EcdsaCurve, HashAlg};
 
 use crate::error::{KeyError, algorithm_name};
-use crate::verify::{RsaHashes, verify_at_least};
+use crate::verify::{MIN_RSA_BITS, RsaHashes, verify_at_least};
 
 /// The largest key or certificate blob accepted, in bytes.
 ///
@@ -32,7 +32,8 @@ const VERIFIABLE_SIGNATURES: &[&str] = &[
 ];
 
 /// The RSA modulus sizes OpenSSH 10.6 reads: `SSH_RSA_MINIMUM_MODULUS_SIZE` and
-/// `SSHBUF_MAX_BIGNUM` bytes (`sshkey_check_rsa_length`).
+/// `SSHBUF_MAX_BIGNUM` bytes (`sshkey_check_rsa_length`). Reading says nothing about trust: below
+/// [`MIN_RSA_BITS`] no signature is believed, neither a server's nor an authority's.
 const RSA_MIN_BITS: u32 = 1024;
 pub(crate) const RSA_MAX_BITS: u32 = 16_384;
 
@@ -140,6 +141,11 @@ impl PublicKey {
             KeyData::MlDsa44Ed25519(_) => 512,
             _ => 0,
         }
+    }
+
+    /// Whether it is an RSA key whose signatures are not believed, as it is below [`MIN_RSA_BITS`].
+    pub(crate) fn is_short_rsa(&self) -> bool {
+        matches!(&self.data, KeyData::Rsa(_)) && self.bits() < MIN_RSA_BITS
     }
 
     /// The SHA-256 fingerprint of the key's wire encoding.
@@ -369,11 +375,14 @@ impl HostCertificate {
         // Signatures by an algorithm we can verify are verified now; others (SHA-1 RSA,
         // DSA, unknown) are kept unverified and can never be accepted
         // (`crate::cert::check_host_certificate` refuses them), so the plain key is checked
-        // instead, as OpenSSH does for a CA algorithm `CASignatureAlgorithms` refuses.
-        let signature_verified = VERIFIABLE_SIGNATURES.contains(&signature_algorithm.as_str());
-        if signature_verified {
+        // instead, as OpenSSH does for a CA algorithm `CASignatureAlgorithms` refuses. The same goes for
+        // an authority whose RSA key is too short: its signature is calculated, as a wrong one makes the
+        // certificate unreadable whoever made it, and then says nothing.
+        let is_verifiable = VERIFIABLE_SIGNATURES.contains(&signature_algorithm.as_str());
+        if is_verifiable {
             verify_signature(certificate, &ca, blob)?;
         }
+        let signature_verified = is_verifiable && !ca.is_short_rsa();
         Ok(Self {
             key,
             ca,
@@ -458,7 +467,8 @@ impl HostCertificate {
     }
 
     /// Whether the CA signature was verified. It is not for algorithms that are never
-    /// accepted (SHA-1 RSA, DSA, unknown ones); such a certificate is never trusted.
+    /// accepted (SHA-1 RSA, DSA, unknown ones), nor for an authority with an RSA key below 2,048
+    /// bits; such a certificate is never trusted.
     #[must_use]
     pub fn signature_verified(&self) -> bool {
         self.signature_verified
@@ -487,7 +497,8 @@ fn verify_signature(
     if usize::try_from(u32::from_be_bytes(*announced)).ok() != Some(inner) {
         return Err(bad());
     }
-    // OpenSSH reads certificates of every CA whose key it reads, from 1,024 bits on.
+    // A certificate is read when the signature of its authority holds, from 1,024 bits on as in OpenSSH.
+    // That a short one is not believed is for the caller to say.
     verify_at_least(ca, signed, signature, RsaHashes::Sha2, RSA_MIN_BITS).map_err(|_| bad())
 }
 

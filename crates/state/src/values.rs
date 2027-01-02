@@ -457,8 +457,9 @@ impl WithdrawnVault {
     }
 }
 
-/// A host key that a server announced while its known key was verified (docs/SSH.md section 4.4). It is
-/// not trusted for that: when the server shows it later, the question is a milder one.
+/// A host key that a server announced while its known key was verified (docs/SSH.md section 4.4), as it is
+/// remembered ([`Store::announce`](crate::Store::announce)). It is not trusted for that: when the server
+/// shows it later, the question is a milder one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnouncedKey {
     /// The name the server's keys are saved under (`asya_connect_hostkeys::Target::lookup_name`).
@@ -466,7 +467,7 @@ pub struct AnnouncedKey {
     /// The SHA-256 fingerprint of the announced key.
     pub fingerprint: [u8; 32],
     /// The fingerprint of the key that was verified when it was announced. The entry counts only while
-    /// that one is still saved for the target; whoever asks compares it.
+    /// that one is still saved for the target, which [`Store::announced`](crate::Store::announced) sees to.
     pub known: [u8; 32],
     /// When it was announced first.
     pub announced: SystemTime,

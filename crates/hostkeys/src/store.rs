@@ -29,7 +29,7 @@ use crate::time::{ADDED_PREFIX, added_at, format_rfc3339};
 mod lock;
 mod update;
 
-pub use update::{MAX_OFFERED_KEYS, NotUpdated, verify_proof};
+pub use update::{MAX_OFFERED_KEYS, NotUpdated, ProvenKey, verify_exchange, verify_proof};
 
 /// The SSH port; a host on it is written without a port (`put_host_port`).
 const DEFAULT_PORT: u16 = 22;

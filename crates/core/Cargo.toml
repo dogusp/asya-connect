@@ -50,10 +50,6 @@ tracing.workspace = true
 # Keys on their way between the vault and the system's credential store are wiped.
 zeroize = { workspace = true, features = ["std"] }
 
-[target.'cfg(unix)'.dependencies]
-# The soft limit of open files.
-rustix = { workspace = true, features = ["std", "process"] }
-
 [target.'cfg(windows)'.dependencies]
 # Waiting for a worker's end (`RegisterWaitForSingleObject`).
 windows-sys = { workspace = true, features = [
@@ -69,6 +65,10 @@ schannel.workspace = true
 core-foundation = { workspace = true, features = ["link"] }
 security-framework.workspace = true
 security-framework-sys.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# Limits and processes, looked at.
+rustix = { workspace = true, features = ["std", "process"] }
 
 [dev-dependencies]
 # Certificates of an authority and of a server, to tell them apart.

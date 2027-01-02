@@ -1,18 +1,23 @@
 //! Windows: a program in a job, which ends with the job's last handle.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::thread;
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::watch;
 use windows_sys::Win32::Foundation::ERROR_CANT_ACCESS_FILE;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+};
 
-use super::{ProgramExit, ProgramName, ProxyCommand, ProxyCommandError};
-use crate::raw::{self, Direction, OtherEnd, process};
+use super::{ProgramExit, ProgramName, ProxyCommandError};
+use crate::raw::{self, Direction, OtherEnd, files, process};
 
 /// Outside quotes a backslash only divides folders.
 pub(super) const BACKSLASH_ESCAPES: bool = false;
@@ -24,9 +29,16 @@ const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
 const SPACE: u16 = b' ' as u16;
 
-/// The full path of a program.
+/// `IO_REPARSE_TAG_APPEXECLINK` of `winnt.h`: an entry that stands for a program of the Store.
+const STORE_PROGRAM: u32 = 0x8000_001B;
+
+/// The full path of a program. A name that may lead to another computer is refused before anything is
+/// looked at, and a folder of `PATH` there is passed over.
 pub(super) fn find(word: &str, path: Option<&OsStr>) -> Result<PathBuf, ProxyCommandError> {
     let program = || ProgramName(word.to_owned());
+    if is_on_another_computer(word) {
+        return Err(ProxyCommandError::OnAnotherComputer { program: program() });
+    }
     // Windows leaves these out of a name's end.
     let name = word.trim_end_matches(['.', ' ']);
     let with_ending = match ending(Path::new(name)).as_deref() {
@@ -78,13 +90,24 @@ fn ending(file: &Path) -> Option<String> {
     Some(file.extension()?.to_str()?.to_ascii_lowercase())
 }
 
-/// A path on a drive or a share that depends on no current folder, without a stream (`x.txt:y.exe`) and
-/// without the prefixes (`\\?\`, `\\.\`) that switch off how names are read or lead to devices.
+/// Whether a path starts as one of another computer does (`\\server\share`, with either divider), for the
+/// message: whatever [`is_full`] does not take is refused. `\\?\` and `\\.\` name no computer.
+fn is_on_another_computer(path: &str) -> bool {
+    let divides = |c: char| matches!(c, '\\' | '/');
+    path.strip_prefix(divides)
+        .and_then(|rest| rest.strip_prefix(divides))
+        .is_some_and(|rest| !matches!(rest.split(divides).next(), Some("?" | ".")))
+}
+
+/// A path on a drive that depends on no current folder, without a stream (`x.txt:y.exe`). Nothing that
+/// starts with two dividers is one: neither a path of another computer nor the prefixes (`\\?\`, `\\.\`)
+/// that switch off how names are read or lead to devices. Written with `/`, those look like a share of a
+/// computer named `?` or `.` ([`Prefix::UNC`]).
 fn is_full(path: &Path) -> bool {
     let mut parts = path.components();
     matches!(
         parts.next(),
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..))
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
     ) && path.has_root()
         && parts.all(|part| {
             !part
@@ -106,11 +129,16 @@ enum Found {
 fn look(file: &Path) -> Found {
     let real = match file.canonicalize() {
         Ok(real) => real,
-        // A program of the Store: an entry that only starting it follows, and never a batch file.
+        // The system follows no entry of this kind. A program of the Store is one: only starting it does,
+        // and it is never a batch file. Nobody knows what another one would lead to.
         Err(error)
             if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_CANT_ACCESS_FILE) =>
         {
-            return Found::Program;
+            return if is_store_program(file) {
+                Found::Program
+            } else {
+                Found::Other
+            };
         }
         Err(_) => return Found::Nothing,
     };
@@ -122,6 +150,17 @@ fn look(file: &Path) -> Found {
         Some("bat" | "cmd") => Found::Batch,
         _ => Found::Other,
     }
+}
+
+/// Whether the entry itself, which is not followed, stands for a program of the Store.
+fn is_store_program(file: &Path) -> bool {
+    File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(files::SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(file)
+        .and_then(|entry| files::facts(entry.as_handle()))
+        .is_ok_and(|facts| facts.is_some_and(|facts| facts.tag == STORE_PROGRAM))
 }
 
 /// A program that runs, and this process's ends of its pipes.
@@ -148,7 +187,8 @@ impl Program {
 }
 
 pub(super) fn start(
-    command: &ProxyCommand,
+    file: &Path,
+    arguments: &[OsString],
     environment: &[(OsString, OsString)],
     home: &Path,
 ) -> io::Result<Started> {
@@ -161,8 +201,8 @@ pub(super) fn start(
     let errors = raw::register(errors)?;
     let program = Program(process::job()?);
     let process = process::start(
-        &command.program,
-        command_line(command.program.as_os_str(), &command.arguments),
+        file,
+        command_line(file.as_os_str(), arguments),
         &block(environment),
         home,
         &program.0,
@@ -319,13 +359,84 @@ mod tests {
         ));
     }
 
+    /// Two kinds of entries that the system does not follow.
     #[test]
-    fn only_a_full_path_of_a_drive_or_a_share_is_one() {
-        for full in [
-            r"C:\tools\proxy.exe",
-            "C:/tools/proxy.exe",
-            r"\\files\tools\proxy.exe",
+    fn of_what_cannot_be_followed_only_a_program_of_the_store_is_one() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, tag, is_program) in [
+            ("store.exe", STORE_PROGRAM, true),
+            // `IO_REPARSE_TAG_LX_FIFO`: nothing of Windows follows it.
+            ("other.exe", 0x8000_0024, false),
         ] {
+            let path = root.path().join(name);
+            let entry = File::create(&path).unwrap();
+            // `REPARSE_DATA_BUFFER`: the tag, the length of the data, reserved, and the data.
+            let mut data = tag.to_ne_bytes().to_vec();
+            data.extend(4_u16.to_ne_bytes());
+            data.extend([0, 0, 3, 0, 0, 0]);
+            files::set_reparse_point(entry.as_handle(), &data).unwrap();
+            drop(entry);
+            let error = path.canonicalize().unwrap_err().raw_os_error();
+            assert_eq!(
+                error.map(i32::cast_unsigned),
+                Some(ERROR_CANT_ACCESS_FILE),
+                "{name}"
+            );
+            let found = find(path.to_str().unwrap(), None);
+            if is_program {
+                assert_eq!(found, Ok(path), "{name}");
+            } else {
+                assert!(
+                    matches!(found, Err(ProxyCommandError::NotAProgram { .. })),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_of_another_computer_is_refused_by_its_name() {
+        for word in [
+            r"\\files.example.org\tools\proxy.exe",
+            "//files.example.org/tools/proxy.exe",
+            r"\/files.example.org/tools\proxy.exe",
+            r"/\192.0.2.1\tools\proxy",
+            r"\\files.example.org\tools\proxy.bat",
+        ] {
+            assert!(!is_full(Path::new(word)), "{word}");
+            assert!(
+                matches!(
+                    find(word, None),
+                    Err(ProxyCommandError::OnAnotherComputer { .. })
+                ),
+                "{word}"
+            );
+        }
+    }
+
+    /// The folder is there, and a name that leads to it by way of a share would find the program.
+    #[test]
+    fn a_folder_of_another_computer_in_the_path_is_passed_over() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("proxy.exe"), "").unwrap();
+        let folder = root.path().to_str().unwrap();
+        let share = format!(r"\\localhost\{}", folder.replacen(':', "$", 1));
+        for share in [share.replace('\\', "/"), share] {
+            assert!(!is_full(Path::new(&share)), "{share}");
+            assert!(
+                matches!(
+                    find("proxy", Some(OsStr::new(&share))),
+                    Err(ProxyCommandError::NotFound { .. })
+                ),
+                "{share}"
+            );
+        }
+        assert!(found_in(root.path(), "proxy").is_ok());
+    }
+
+    #[test]
+    fn only_a_full_path_of_a_drive_is_one() {
+        for full in [r"C:\tools\proxy.exe", "C:/tools/proxy.exe"] {
             assert!(is_full(Path::new(full)), "{full}");
         }
         for other in [
@@ -337,6 +448,15 @@ mod tests {
             r"\\?\C:\tools\proxy.exe",
             r"\\.\C:\tools\proxy.exe",
             r"\\.\pipe\proxy.exe",
+            "//?/C:/tools/proxy.exe",
+            "//?/pipe/proxy.exe",
+            "//./C:/tools/proxy.exe",
+            "//./pipe/proxy.exe",
+            r"\/?\C:\tools\proxy.exe",
+            r"/\.\pipe\proxy.exe",
+            r"\\?\UNC\files.example.org\tools\proxy.exe",
+            "//?/UNC/files.example.org/tools/proxy.exe",
+            r"\??\C:\tools\proxy.exe",
         ] {
             assert!(!is_full(Path::new(other)), "{other}");
             assert!(

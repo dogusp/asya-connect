@@ -75,6 +75,10 @@ fn main() -> ExitCode {
             ("bytes_lines_and_the_end", bytes_lines_and_the_end),
             ("it_gets_nothing_of_ours", it_gets_nothing_of_ours),
             (
+                "it_gets_the_limit_of_open_files_that_we_had",
+                it_gets_the_limit_of_open_files_that_we_had,
+            ),
+            (
                 "one_that_does_not_want_to_end_is_ended",
                 one_that_does_not_want_to_end_is_ended,
             ),
@@ -114,6 +118,13 @@ fn role(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             println!("ready");
             // Until its input ends.
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        // Says how many files it may have open.
+        Some("limit") => {
+            println!("{}", system::open_files());
+            println!("ready");
             std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
             Ok(ExitCode::SUCCESS)
         }
@@ -271,6 +282,21 @@ fn it_gets_nothing_of_ours() -> TestResult {
     })?
 }
 
+/// The application raises its own limit, and a program has the one from before. Windows has none.
+fn it_gets_the_limit_of_open_files_that_we_had() -> TestResult {
+    block_on(async {
+        let home = tempfile::tempdir()?;
+        let mut relays = Relays::default();
+        let before = system::lower_and_raise_open_files()?;
+        let (mut worker, _running) = start(&command("limit")?, home.path(), &mut relays)?;
+        let said = until_ready(&mut worker).await?;
+        if said != [before.as_str()] {
+            return Err(format!("it may open {said:?}, not {before}").into());
+        }
+        Ok(())
+    })?
+}
+
 fn one_that_does_not_want_to_end_is_ended() -> TestResult {
     block_on(async {
         let home = tempfile::tempdir()?;
@@ -332,7 +358,6 @@ fn one_that_cannot_be_started_is_an_error() -> TestResult {
     block_on(async {
         let home = tempfile::tempdir()?;
         let program = home.path().join("proxy.exe");
-        std::fs::copy(std::env::current_exe()?, &program)?;
         let text = program.to_str().ok_or("a path that is no text")?;
         let tokens = Tokens {
             host: "web-01",
@@ -342,10 +367,18 @@ fn one_that_cannot_be_started_is_an_error() -> TestResult {
             alias: None,
         };
         let command = ProxyCommand::new(&format!("\"{}\"", text.replace('%', "%%")), &tokens)?;
-        std::fs::remove_file(&program)?;
+        // It is looked for only now.
         match run_proxy(&command, home.path()) {
-            Err(ProxyCommandError::Start { kind, .. }) if kind == std::io::ErrorKind::NotFound => {}
-            other => return Err(format!("expected no such file, got {other:?}").into()),
+            Err(ProxyCommandError::NotFound { .. }) => {}
+            other => return Err(format!("expected no such program, got {other:?}").into()),
+        }
+        // One that may be run, as far as anybody can see, and cannot: its interpreter is missing, and for
+        // Windows it is no program. The copy is made for its mode.
+        std::fs::copy(std::env::current_exe()?, &program)?;
+        std::fs::write(&program, "#!/no/such/interpreter\n")?;
+        match run_proxy(&command, home.path()) {
+            Err(ProxyCommandError::Start { .. }) => {}
+            other => return Err(format!("expected that it does not start, got {other:?}").into()),
         }
         if system::no_child_is_left() {
             Ok(())

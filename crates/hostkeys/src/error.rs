@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use asya_connect_fs::{FsError, Unsafe};
 
+use crate::store::NotUpdated;
+
 /// A key or certificate could not be read.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -188,6 +190,10 @@ pub enum KnownHostsError {
     /// "Trust" was asked for a key that is revoked for this host. Nothing was written.
     #[error("this key is revoked for this host")]
     KeyRevoked,
+    /// A key that the server announced can no longer be added: a condition under which it was remembered
+    /// does not hold any more. Nothing was saved.
+    #[error("the new key cannot be added any more: {0}")]
+    NotAdded(NotUpdated),
     /// A `RevokedHostKeys` file is set but cannot be read or is not a valid key revocation
     /// list or key list. Like OpenSSH, no host key is accepted then.
     #[error("a revoked keys file cannot be used: {reason}")]
@@ -215,6 +221,7 @@ impl fmt::Debug for KnownHostsError {
             Self::SaveUnknown { source, .. } => with("SaveUnknown", "source", source),
             Self::Key(error) => with("Key", "error", error),
             Self::RevokedKeysFile { reason, .. } => with("RevokedKeysFile", "reason", reason),
+            Self::NotAdded(why) => with("NotAdded", "why", why),
             Self::NoPrivateDisk { .. } => f.write_str("NoPrivateDisk"),
             Self::OwnFileDamaged => f.write_str("OwnFileDamaged"),
             Self::DamageChangedMeanwhile => f.write_str("DamageChangedMeanwhile"),

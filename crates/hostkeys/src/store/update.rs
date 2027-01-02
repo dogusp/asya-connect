@@ -5,7 +5,10 @@
 //! that is all: somebody who has a server for an hour can announce a key of their own. So
 //! [`Snapshot::news`] only says which keys are worth remembering, [`verify_proof`] whether the server holds
 //! one, local state keeps it aside, and [`KnownHosts::add_proven`] saves it when the server used
-//! it and the user said yes. Nothing here takes a key away.
+//! it ([`verify_exchange`]) and the user said yes. Nothing here takes a key away.
+//!
+//! Both signatures make a [`ProvenKey`], and nothing else does. Local state and `add_proven` take no other,
+//! so neither can be given a key whose proof was forgotten.
 
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,8 +22,6 @@ use crate::verify::{RsaHashes, SignatureProblem, verify};
 /// The most keys of one announcement that are looked at. A server has one of each kind, and a few more
 /// while it changes them.
 pub const MAX_OFFERED_KEYS: usize = 16;
-/// The shortest RSA key whose proof can hold ([`verify`]).
-const MIN_RSA_BITS: u32 = 2048;
 /// The request whose answer is the proof, as it stands in the bytes that are signed.
 const PROVE_REQUEST: &[u8] = b"hostkeys-prove-00@openssh.com";
 /// A session id is the hash of the first key exchange: SHA-1 to SHA-512.
@@ -52,6 +53,25 @@ pub enum NotUpdated {
     /// One key came twice.
     #[error("the server announced a key twice")]
     Twice,
+    /// The key itself is not worth remembering: it is saved for another host already, or is of a kind that
+    /// no server is asked for. [`Snapshot::news`] passes over it without a word; only
+    /// [`KnownHosts::add_proven`] says it.
+    #[error("the new key is saved for another host, or is of a kind that is not used")]
+    NotNew,
+}
+
+/// A key that the server of this connection has proved to hold, by a signature that was checked here. It says
+/// nothing about who the server is.
+#[must_use = "a proof is for what is done with the key"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenKey(PublicKey);
+
+impl ProvenKey {
+    /// The key.
+    #[must_use]
+    pub fn key(&self) -> &PublicKey {
+        &self.0
+    }
 }
 
 impl Snapshot {
@@ -80,6 +100,18 @@ impl Snapshot {
         if (1..offered.len()).any(|index| offered[..index].contains(&offered[index])) {
             return Err(NotUpdated::Twice);
         }
+        self.may_learn(target, known)?;
+        Ok(offered
+            .iter()
+            .zip(self.saved_anywhere(offered))
+            .filter(|(key, saved)| self.is_new(target, key, *saved))
+            .map(|(key, _)| key.clone())
+            .collect())
+    }
+
+    /// Whether anything new may be learned from the server of `target`, which proved `known`: the
+    /// conditions for remembering what it announces, and again for saving it.
+    fn may_learn(&self, target: &Target, known: &PublicKey) -> Result<(), NotUpdated> {
         if target.alias.is_some() {
             return Err(NotUpdated::Alias);
         }
@@ -106,21 +138,19 @@ impl Snapshot {
         {
             return Err(NotUpdated::OwnFileDamaged);
         }
-        Ok(offered
-            .iter()
-            .zip(self.saved_anywhere(offered))
-            .filter(|(key, saved)| is_asked_for(key) && !saved)
-            .map(|(key, _)| key)
-            .filter(|key| {
-                let offered = HostKey::Plain((*key).clone());
-                // The time plays no part for a plain key. A new key beside a known one is "changed".
-                matches!(
-                    self.check(target, &offered, UNIX_EPOCH).verdict,
-                    Verdict::Changed { .. }
-                )
-            })
-            .cloned()
-            .collect())
+        Ok(())
+    }
+
+    /// Whether a key is new for `target`, of which another one is known. `saved`: some line has it already.
+    fn is_new(&self, target: &Target, key: &PublicKey, saved: bool) -> bool {
+        // The time plays no part for a plain key. A new key beside a known one is "changed".
+        is_asked_for(key)
+            && !saved
+            && matches!(
+                self.check(target, &HostKey::Plain(key.clone()), UNIX_EPOCH)
+                    .verdict,
+                Verdict::Changed { .. }
+            )
     }
 
     /// Whether a line without a marker that names `name` names more than one host (`hostspec_is_complex` in
@@ -160,43 +190,52 @@ impl Snapshot {
 }
 
 impl KnownHosts {
-    /// "Use the new key": saves `key`, which the server announced while it proved `known` and now uses, beside
-    /// `known`, which stays. Decided again on the files as they are now, under the writers' lock.
+    /// "Use the new key": saves a key that the server announced while it proved `known`, and now uses
+    /// ([`verify_exchange`]), beside `known`, which stays. Every condition of [`Snapshot::news`] is asked
+    /// again on the files as they are now, under the writers' lock. That it was announced is for the
+    /// caller to know, from local state.
     ///
     /// # Errors
     /// [`KnownHostsError::KeyChangedMeanwhile`] when `known` is no longer saved for the target in our own file:
     /// what was announced under it is worth nothing then. [`KnownHostsError::KeyRevoked`] when either of the
-    /// two is revoked, and [`KnownHostsError::OwnFileDamaged`] when a damaged line may have said so.
+    /// two is revoked, [`KnownHostsError::OwnFileDamaged`] when our own file has damaged lines, and
+    /// [`KnownHostsError::NotAdded`] when another condition no longer holds.
     /// Otherwise as [`KnownHosts::trust`].
     pub fn add_proven(
         &self,
         target: &Target,
         known: &PublicKey,
-        key: &PublicKey,
+        proven: &ProvenKey,
         now: SystemTime,
     ) -> Result<Saved, KnownHostsError> {
+        let key = proven.key();
         let name = target.savable_name()?;
         self.locked(|own| {
             let snapshot = self.snapshot_with(Some(own))?;
-            if !is_ours(&snapshot.collect(&name, &mut Vec::new()), known) {
-                return Err(KnownHostsError::KeyChangedMeanwhile);
-            }
-            let mut saved = false;
+            // First of all, as a revocation is also a reason for the conditions not to hold.
+            let mut is_saved = false;
             for key in [known, key] {
                 let offered = HostKey::Plain(key.clone());
-                saved = match snapshot.check(target, &offered, now).verdict {
+                is_saved = match snapshot.check(target, &offered, now).verdict {
                     Verdict::Revoked { .. } => return Err(KnownHostsError::KeyRevoked),
                     Verdict::OwnFileDamaged { .. } => return Err(KnownHostsError::OwnFileDamaged),
                     Verdict::Known(_) => true,
                     Verdict::Changed { .. } | Verdict::Unknown => false,
                 };
-                // Of a key that is not saved yet the verdict does not say this.
-                if !snapshot.own_damage(target, &offered).revoking.is_empty() {
-                    return Err(KnownHostsError::OwnFileDamaged);
-                }
             }
-            if saved {
+            snapshot
+                .may_learn(target, known)
+                .map_err(|problem| match problem {
+                    NotUpdated::NotOurs => KnownHostsError::KeyChangedMeanwhile,
+                    NotUpdated::OwnFileDamaged => KnownHostsError::OwnFileDamaged,
+                    other => KnownHostsError::NotAdded(other),
+                })?;
+            if is_saved {
                 return Ok(Saved::Confirmed);
+            }
+            let is_elsewhere = snapshot.saved_anywhere(std::slice::from_ref(key)) != [false];
+            if !snapshot.is_new(target, key, is_elsewhere) {
+                return Err(KnownHostsError::NotAdded(NotUpdated::NotNew));
             }
             let mut updated = own.read()?.unwrap_or_default();
             append_line(&mut updated, &name, key, now)?;
@@ -216,9 +255,29 @@ pub fn verify_proof(
     key: &PublicKey,
     session_id: &[u8],
     blob: &[u8],
-) -> Result<(), SignatureProblem> {
+) -> Result<ProvenKey, SignatureProblem> {
     let message = proof_message(key, session_id).ok_or(SignatureProblem::DoesNotHold)?;
-    verify(key, &message, blob, RsaHashes::Sha2)
+    verify(key, &message, blob, RsaHashes::Sha2)?;
+    Ok(ProvenKey(key.clone()))
+}
+
+/// Checks that the server used `key` in this connection: `blob` is its signature of the first key exchange,
+/// whose hash is the session id (RFC 4253 sections 7.2 and 8). For [`KnownHosts::add_proven`], when the
+/// server shows a key that it announced before. SHA-1 never holds, also where the connection accepts it:
+/// such a key exchange says too little to save a key for it.
+///
+/// # Errors
+/// [`SignatureProblem`]; the key is then not saved.
+pub fn verify_exchange(
+    key: &PublicKey,
+    session_id: &[u8],
+    blob: &[u8],
+) -> Result<ProvenKey, SignatureProblem> {
+    if !SESSION_ID.contains(&session_id.len()) {
+        return Err(SignatureProblem::DoesNotHold);
+    }
+    verify(key, session_id, blob, RsaHashes::Sha2)?;
+    Ok(ProvenKey(key.clone()))
 }
 
 /// The bytes a server signs to prove `key`; `None` for what is no session id.
@@ -246,7 +305,7 @@ fn is_ours(found: &[Found], key: &PublicKey) -> bool {
 fn is_asked_for(key: &PublicKey) -> bool {
     match KeyKind::of(key) {
         KeyKind::Ed25519 | KeyKind::Ecdsa(_) | KeyKind::MlDsa44Ed25519 => true,
-        KeyKind::Rsa => key.bits() >= MIN_RSA_BITS,
+        KeyKind::Rsa => !key.is_short_rsa(),
         KeyKind::SkEd25519 | KeyKind::SkEcdsa | KeyKind::Other => false,
     }
 }
@@ -552,7 +611,8 @@ mod tests {
         assert_eq!(message, wanted);
 
         let blob = proof(&message);
-        assert_eq!(verify_proof(&public, &session, &blob), Ok(()));
+        let proven = verify_proof(&public, &session, &blob).unwrap();
+        assert_eq!(proven.key(), &public);
         for (key, session) in [(&public, [7; 32]), (&key(5), session)] {
             assert_eq!(
                 verify_proof(key, &session, &blob),
@@ -572,6 +632,28 @@ mod tests {
             verify_proof(&public, &session, &proof(&session)),
             Err(SignatureProblem::DoesNotHold)
         );
+        // It says that the key was used, and that is not what the other one says.
+        assert_eq!(
+            verify_exchange(&public, &session, &proof(&session)),
+            Ok(ProvenKey(public.clone()))
+        );
+        for (key, session, blob) in [
+            (&public, [6; 32], &blob),
+            (&public, [7; 32], &proof(&session)),
+            (&key(5), [6; 32], &proof(&session)),
+        ] {
+            assert_eq!(
+                verify_exchange(key, &session, blob),
+                Err(SignatureProblem::DoesNotHold)
+            );
+        }
+        for length in [0, 19, 65] {
+            let session = vec![6; length];
+            assert_eq!(
+                verify_exchange(&public, &session, &proof(&session)),
+                Err(SignatureProblem::DoesNotHold)
+            );
+        }
     }
 
     fn store(text: &str) -> (tempfile::TempDir, KnownHosts) {
@@ -587,7 +669,8 @@ mod tests {
         let before = line(HOST, &known);
         let (_dir, store) = store(&before);
         let now = UNIX_EPOCH + Duration::from_secs(1_796_203_964);
-        store.add_proven(&target(), &known, &new, now).unwrap();
+        let proven = ProvenKey(new.clone());
+        store.add_proven(&target(), &known, &proven, now).unwrap();
         let after = fs::read_to_string(store.own_path()).unwrap();
         assert_eq!(
             after,
@@ -602,7 +685,7 @@ mod tests {
         }
         // Once more changes nothing.
         assert_eq!(
-            store.add_proven(&target(), &known, &new, now).unwrap(),
+            store.add_proven(&target(), &known, &proven, now).unwrap(),
             Saved::Confirmed
         );
         assert_eq!(fs::read_to_string(store.own_path()).unwrap(), after);
@@ -615,6 +698,7 @@ mod tests {
         let revoked = |key: &PublicKey| format!("@revoked {}", line("*", key));
         let broken = "@revoked a.example.org ssh-ed25519 AA?A\n";
         let now = SystemTime::now();
+        let proven = ProvenKey(new.clone());
         for (text, changed, is_revoked) in [
             (String::new(), true, false),
             (line(HOST, &key(7)), true, false),
@@ -624,7 +708,9 @@ mod tests {
             (plain.clone() + broken, false, false),
         ] {
             let (_dir, store) = store(&text);
-            let error = store.add_proven(&target(), &known, &new, now).unwrap_err();
+            let error = store
+                .add_proven(&target(), &known, &proven, now)
+                .unwrap_err();
             let as_wanted = match error {
                 KnownHostsError::KeyChangedMeanwhile => changed,
                 KnownHostsError::KeyRevoked => is_revoked,
@@ -640,8 +726,75 @@ mod tests {
         fs::write(&theirs, &plain).unwrap();
         let store = KnownHosts::new(dir.path().join("own"), vec![theirs], vec![]);
         assert!(matches!(
-            store.add_proven(&target(), &known, &new, now),
+            store.add_proven(&target(), &known, &proven, now),
             Err(KnownHostsError::KeyChangedMeanwhile)
+        ));
+    }
+
+    /// What [`Snapshot::news`] would not have remembered is not saved either, in whatever files the reason
+    /// came up since.
+    #[test]
+    fn a_new_key_is_saved_only_where_it_would_still_be_remembered() {
+        let (known, new) = (key(1), key(2));
+        let plain = line(HOST, &known);
+        let authority = "@cert-authority ".to_owned() + &line("*.example.org", &key(7));
+        let several = line("a.example.org,b.example.org", &known);
+        let elsewhere = line("b.example.org", &new);
+        for (own, theirs, wanted) in [
+            (
+                plain.clone() + &authority,
+                String::new(),
+                NotUpdated::Marked,
+            ),
+            (plain.clone(), authority, NotUpdated::Marked),
+            (several.clone(), String::new(), NotUpdated::Shared),
+            (plain.clone(), several, NotUpdated::Shared),
+            (
+                plain.clone() + &elsewhere,
+                String::new(),
+                NotUpdated::NotNew,
+            ),
+            (plain.clone(), elsewhere, NotUpdated::NotNew),
+        ] {
+            let (dir, _) = store(&own);
+            let users = dir.path().join("theirs");
+            fs::write(&users, &theirs).unwrap();
+            let store = KnownHosts::new(dir.path().join("known_hosts"), vec![users], vec![]);
+            let result = store.add_proven(
+                &target(),
+                &known,
+                &ProvenKey(new.clone()),
+                SystemTime::now(),
+            );
+            assert!(
+                matches!(&result, Err(KnownHostsError::NotAdded(why)) if *why == wanted),
+                "{wanted:?}: {result:?}"
+            );
+            assert_eq!(fs::read_to_string(store.own_path()).unwrap(), own);
+            // The same answer as before it was remembered.
+            let news =
+                store
+                    .snapshot()
+                    .unwrap()
+                    .news(&target(), &known, std::slice::from_ref(&new));
+            match wanted {
+                NotUpdated::NotNew => assert_eq!(news, Ok(vec![])),
+                wanted => assert_eq!(news, Err(wanted)),
+            }
+        }
+
+        // Damage that is about no key in particular, and a name that is an alias.
+        let (_dir, damaged) = store(&(plain.clone() + "garbage\n"));
+        let proven = ProvenKey(new);
+        assert!(matches!(
+            damaged.add_proven(&target(), &known, &proven, SystemTime::now()),
+            Err(KnownHostsError::OwnFileDamaged)
+        ));
+        let (_dir, store) = store(&plain);
+        let alias = target().with_alias(HOST).unwrap();
+        assert!(matches!(
+            store.add_proven(&alias, &known, &proven, SystemTime::now()),
+            Err(KnownHostsError::NotAdded(NotUpdated::Alias))
         ));
     }
 }

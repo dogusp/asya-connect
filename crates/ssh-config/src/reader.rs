@@ -117,7 +117,7 @@ fn too_complex(_: OverBudget) -> ConfigError {
 }
 
 /// What a file's content has become.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Content {
     /// Read, not parsed yet.
     Raw(Arc<[u8]>),
@@ -127,7 +127,7 @@ enum Content {
 
 /// A file as remembered: absent, read (with who could have written it), or refused; kept so it is
 /// not read again.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Cached {
     Missing,
     File { access: Access, content: Content },
@@ -416,8 +416,8 @@ pub(crate) enum JumpHost {
 }
 
 /// What the passes collected (`Options` in `readconf.h`, for the keywords this crate
-/// carries).
-#[derive(Debug, Clone, Default)]
+/// carries). No `Debug`: a command, a variable or a path in it can hold a secret.
+#[derive(Clone, Default)]
 pub(crate) struct Options {
     pub(crate) host_name: Option<String>,
     pub(crate) user: Option<String>,

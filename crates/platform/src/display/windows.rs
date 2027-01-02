@@ -1,7 +1,8 @@
 //! Windows has no X server of its own. The ones there are (VcXsrv, X410, Xming) listen at a port of this
-//! computer, and Windows does not say whose program has it: whatever listens there is taken for the user's X
-//! server and gets the user's cookie, if they have one (`XAUTHORITY`).
+//! computer, and whose program has it is not asked: whatever listens there is taken for the user's X
+//! server and gets the user's cookie for exactly that display, if they have one (`XAUTHORITY`).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use super::address::{Address, Place};
@@ -50,6 +51,14 @@ pub(super) async fn connect(address: &Address, _use: Use) -> Result<Link, Displa
         Place::Socket(_) => Err(DisplayError::BadAddress),
         Place::Tcp(host) => connect_tcp(host, address.port()).await,
     }
+}
+
+/// The port is taken as it is: Windows names the program that listens there by its number, not its user.
+pub(super) async fn check_listener(
+    _server: SocketAddr,
+    _ours: SocketAddr,
+) -> Result<(), DisplayError> {
+    Ok(())
 }
 
 #[cfg(test)]

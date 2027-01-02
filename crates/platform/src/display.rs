@@ -7,7 +7,14 @@
 //! | --- | --- | --- | --- |
 //! | Where | `DISPLAY`; under Wayland that is Xwayland | `DISPLAY`, a socket of launchd that starts XQuartz, or else display 0 | `DISPLAY`, or else `127.0.0.1:6000`: VcXsrv, X410, Xming |
 //! | The user's cookie | `XAUTHORITY`, or `~/.Xauthority` | the same | `XAUTHORITY` |
-//! | It must belong to | the user, or root | the user, or root | whoever listens there: Windows does not say |
+//! | A socket must belong to | the user, or root | the user, or root | – |
+//! | A port of this computer must belong to | the user, or root | not asked | not asked |
+//!
+//! Where a port's owner is not asked, another user of this computer who listens there first is taken for the X
+//! server. `DISPLAY` names a port on Windows always, and elsewhere as `localhost:N`. What such a listener
+//! can get is kept small: over TCP on this computer only a cookie that the user's file has for exactly
+//! that display is sent, so not one that is for every display. Another computer's X server is whoever
+//! has its address, and gets only what the file has for that address.
 //!
 //! # Untrusted and full access
 //!
@@ -119,8 +126,10 @@ pub enum DisplayError {
     /// `DISPLAY` is no name of a display.
     #[error("the variable DISPLAY does not name an X display")]
     BadAddress,
-    /// The display's socket belongs to another user. Nothing was sent.
-    #[error("the X display belongs to another user of this computer; nothing was sent to it")]
+    /// The display's socket or port belongs to another user, or its owner is not known. Nothing was sent.
+    #[error(
+        "the X display does not belong to you, or its owner is not known; nothing was sent to it"
+    )]
     NotTrusted,
     /// The X server did not accept the connection, with its words, which are escaped and short.
     #[error("the X server refused: {reason}")]
@@ -396,8 +405,9 @@ impl AsyncWrite for DisplayStream {
     }
 }
 
-/// Connects over TCP, and says whether that is this computer. The cookie goes over such a connection in the
-/// clear, as with every X program: to another computer only what the user's file has for its address.
+/// Connects over TCP, and says whether that is this computer, where the listener's owner is asked first if the
+/// system tells it. The cookie goes over such a connection in the clear, as with every X program: to
+/// another computer only what the user's file has for its address.
 async fn connect_tcp(host: &str, port: u16) -> Result<Link, DisplayError> {
     let stream = tokio::net::TcpStream::connect((host, port))
         .await
@@ -407,12 +417,17 @@ async fn connect_tcp(host: &str, port: u16) -> Result<Link, DisplayError> {
         })?;
     // Programs wait for each answer before they go on.
     stream.set_nodelay(true).map_err(DisplayError::Io)?;
-    let address = stream.peer_addr().map_err(DisplayError::Io)?.ip();
+    let server = stream.peer_addr().map_err(DisplayError::Io)?;
+    let here = server.ip().to_canonical().is_loopback();
+    if here {
+        let ours = stream.local_addr().map_err(DisplayError::Io)?;
+        sys::check_listener(server, ours).await?;
+    }
     Ok(Link {
         stream: Box::new(stream),
         server: xauthority::Server {
-            here: address.to_canonical().is_loopback(),
-            address: Some(address),
+            here,
+            address: Some(server.ip()),
         },
     })
 }
@@ -443,7 +458,11 @@ pub async fn fuzz_display(bytes: &[u8]) -> Result<(), &'static str> {
         here: false,
         address: Some(std::net::IpAddr::from([192_u8, 0, 2, 1])),
     };
-    for server in [here, there] {
+    let port = xauthority::Server {
+        here: true,
+        address: Some(std::net::IpAddr::from([127_u8, 0, 0, 1])),
+    };
+    for server in [here, there, port] {
         let cookie = xauthority::cookie(bytes, server, 0, Some(b"desk"));
         if cookie.is_some_and(|cookie| !(1..=xauthority::MAX_COOKIE).contains(&cookie.len())) {
             return Err("a cookie outside the limits was read");

@@ -15,8 +15,9 @@ pub(crate) struct Args {
 }
 
 impl std::fmt::Debug for Args {
+    /// How many there are, and none of them: a line can hold a password.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        write!(f, "Args({})", self.len())
     }
 }
 
@@ -73,7 +74,7 @@ impl Args {
 }
 
 /// A line, read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Lexed {
     /// Blank, a comment, or a line `ssh` skips (an unclosed quote in the keyword).
     Nothing,
@@ -86,6 +87,20 @@ pub(crate) enum Lexed {
     },
     /// A line `ssh` refuses.
     Error(LineError),
+}
+
+impl std::fmt::Debug for Lexed {
+    /// Without what the line says.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("Nothing"),
+            Self::Line { keyword, .. } => f
+                .debug_struct("Line")
+                .field("keyword", keyword)
+                .finish_non_exhaustive(),
+            Self::Error(error) => f.debug_tuple("Error").field(error).finish(),
+        }
+    }
 }
 
 /// Reads one line (without its newline).

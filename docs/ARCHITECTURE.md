@@ -109,7 +109,7 @@ launcher's activation token (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`) is re
 from the environment while the process still has one thread, and the environment is never
 written after that. Before the runtime starts, the soft `RLIMIT_NOFILE` is raised to the hard
 limit (a source folder tree and many sessions need descriptors; every worker sets its own lower
-limit). SIGTERM and SIGINT take the same path as closing the window, so later starts wait from that
+limit, and a proxy command gets back the one from before). SIGTERM and SIGINT take the same path as closing the window, so later starts wait from that
 moment. The single-instance name is released only after the sources have ended, so the next start reads
 what this one wrote, and the vault is closed before: beside the sources, in the same 4 seconds (Windows gives 5 at a
 sign-out). The protection of threads on Windows has a gap between a thread's making and its first step; a
@@ -1050,7 +1050,7 @@ anywhere before that the list is refused (`sshbuf_get_cstring`; the key id and t
 host certificate are read the same way); in a key list only spaces and tabs are skipped at the
 start of a line, so a line that starts with a carriage return, a vertical tab or a form feed
 makes the list unusable (`sshkey_in_file`). RSA keys of 1,024 to 16,384 bits
-are accepted as in OpenSSH. Bounds: known-hosts lines 64 KiB, files 64 MiB, key blobs 32 KiB,
+are read as in OpenSSH; below 2,048 bits no signature is believed, an authority's neither. Bounds: known-hosts lines 64 KiB, files 64 MiB, key blobs 32 KiB,
 256 principals, revocation lists 16 MiB; ssh_config files regular and at most 1 MiB, all files of one
 configuration at most 4 MiB together (counted before parsing), `Include` at most 16 deep and
 256 files, an `Include` path at most 4,096 bytes with components of at most 255, one pattern at
@@ -2005,12 +2005,12 @@ nothing in `crates/` depends on the interface toolkit).
   | `getrandom` | 0.4 | MIT/Apache-2.0 | vault, hashivault, platform | salts, nonces and keys from the kernel; the OIDC client nonce; the key of a Secret Service session |
   | `secrecy`, `zeroize` | 0.10, 1.9 | MIT/Apache-2.0 | vault, hashivault, import; `zeroize` also in ipc, worker, platform (later all) | secret types that print `[redacted]` and wipe on drop |
   | `serde_json` | 1 | MIT/Apache-2.0 | hashivault, import; vault, worker (tests only) | Vault's JSON answers (in the vault-client helper only; `raw_value` copies a KV field once into wiped memory); Remote Desktop Manager's JSON export (in the import helper only; its strings borrowed from the file or wiped; RUSTSEC-2026-0650, a stack overflow on deep nesting, fixed in 1.0.157, which the workspace requires); the vault's test vectors |
-  | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault; with SSH also credentials and ssh; worker (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses. `encryption` and `ppk` (key files) in credentials alone; `sha1` in hostkeys (and through russh), for the signature of an `ssh-rsa` host key in a connection that accepts one |
+  | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault, credentials; with SSH also ssh; worker, state and fido (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses. `encryption` and `ppk` (key files) in credentials alone; `sha1` in hostkeys (and through russh), for the signature of an `ssh-rsa` host key in a connection that accepts one |
   | `russh` | =0.67.1 | Apache-2.0 | ssh (worker only) | SSH (4.1); no default features: no compression, CBC, 3DES or DSA. Comes with SSH (docs/SSH.md) |
   | `pkcs1`, `pkcs8`, `sec1` | 0.8, 0.11, 0.8 | Apache-2.0/MIT | credentials | key files as cloud providers hand them out (RustCrypto; already under russh and `ssh-key`). Come with SSH |
   | `hmac`, `sha1` | 0.13, 0.11 | MIT/Apache-2.0 | hostkeys, ssh-config, import | hashed known-hosts names (HMAC-SHA1) and ssh's `%C`, both fixed by OpenSSH; mRemoteNG's PBKDF2-HMAC-SHA1 |
   | `base64ct` | 1 | MIT/Apache-2.0 | hostkeys, hashivault, import | constant-time Base64 of keys and fingerprints, and of the encrypted passwords other managers keep |
-  | `signature` | 3 | MIT/Apache-2.0 | hostkeys | the verification traits `ssh-key` uses |
+  | `signature` | 3 | MIT/Apache-2.0 | hostkeys, credentials; state (tests only) | the verification traits `ssh-key` uses |
   | `hyper`, `http`, `http-body-util`, `bytes` | 1.13, 1.6, 0.1, 1.12 | MIT (`http`, `bytes`: MIT/Apache-2.0) | hashivault; worker (tests only) | HTTP/1.1 over the broker's socket through hyper's connection API; the OIDC callback's one request (4.5); the vault-client tests' fake Vault |
   | `hyper-util` | 0.1 | MIT | hashivault; worker (tests only) | only `TokioIo` and `TokioTimer`, the adapters between tokio and hyper |
   | `rustls`, `tokio-rustls` | 0.23, 0.26 | Apache-2.0/ISC/MIT, MIT/Apache-2.0 | hashivault; worker (tests only) | TLS 1.3 and 1.2, verified, never optional (4.5) |
@@ -2131,6 +2131,10 @@ nothing in `crates/` depends on the interface toolkit).
   the classic attack of copying a harmless-looking command from a hostile terminal and pasting it
   into another session. Asya Connect marks such a copy and the paste review says so, but cannot know
   what the user meant to copy.
+- SFTP version 3 opens and changes files by path and follows links. In a folder of the server where somebody
+  else may write, they can put a link or a hard link to a file of the user's in the place of a partial upload;
+  it is written to only if its owner, size and time are also the expected ones. Between the look and a change of
+  rights or time, a link put there is followed. A pipe put there stops the file service until its time limit.
 - A path in a connection file can lead to another computer without looking like it: a drive letter
   the user gave to a network folder (`Z:\…`), a mounted share (`/Volumes/…`, `/mnt/…`), or a folder
   an automounter fills when it is opened. For the first two the server is one the user chose, and the
@@ -2295,7 +2299,8 @@ nothing in `crates/` depends on the interface toolkit).
 - **Jump hosts shared by tabs**: tabs behind the same one use one connection, so one of them can slow the others down.
 - **X11**: untrusted programs of one server can see each other. With full access, which is a power of its own, the
   server's programs read every key typed into any X11 window. On Windows whatever program listens on `127.0.0.1:6000`
-  gets the display's cookie, if the user has one.
+  gets the display's cookie, if the user has one. The same holds on macOS for `DISPLAY=localhost:N`; such a
+  listener gets at most a cookie for exactly that display.
 - **A `ProxyCommand`** has all the rights of the user.
 - Landlock has no right for reading file metadata: a worker can learn whether a path exists,
   its size, times and owner through `stat` (anywhere without namespaces; within an allowed

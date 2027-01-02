@@ -476,6 +476,54 @@ fn rsa_and_ml_dsa_certificate_authorities() {
     }
 }
 
+/// `ssh` believes an authority with an RSA key from 1,024 bits on. We do from 2,048: below that the
+/// certificate counts for nothing, and the plain key in it is looked up as any other.
+#[test]
+fn a_certificate_of_a_short_rsa_authority_is_not_believed() {
+    let target = Target::new("web.example.org", 22).unwrap();
+    for (bits, is_weak) in [(1024_u32, true), (2047, true), (2048, false)] {
+        let setup = CertSetup::new(&["-t", "rsa", "-b", &bits.to_string()]);
+        let blob = setup.certify(&["-h", "-n", "web.example.org"]);
+        let offered = HostKey::from_wire(&blob).unwrap();
+        assert_eq!(
+            offered.certificate().unwrap().signature_verified(),
+            !is_weak,
+            "{bits}"
+        );
+        let authority = setup.ca_line("web.example.org");
+        let check =
+            setup
+                .snapshot(std::slice::from_ref(&authority))
+                .check(&target, &offered, now());
+        if is_weak {
+            assert_eq!(check.verdict, Verdict::Unknown, "{bits}");
+            assert_eq!(
+                check.certificate,
+                Some(CertificateOutcome::Invalid(
+                    CertificateProblem::WeakAuthority { bits }
+                ))
+            );
+            // A user who saved the key itself is not disturbed.
+            let host = key(setup.path(), "host.pub").to_openssh().unwrap();
+            let check = setup
+                .snapshot(&[authority, format!("web.example.org {host}")])
+                .check(&target, &offered, now());
+            assert!(matches!(check.verdict, Verdict::Known(TrustedBy::Key(_))));
+        } else {
+            assert_eq!(check.certificate, Some(CertificateOutcome::Accepted));
+        }
+
+        // One that the authority did not sign is refused outright, whatever its size.
+        let mut changed = blob;
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        assert!(matches!(
+            HostKey::from_wire(&changed),
+            Err(KeyError::BadCertificateSignature)
+        ));
+    }
+}
+
 /// Finds `needle` in `haystack` (once).
 fn find(haystack: &[u8], needle: &[u8]) -> usize {
     haystack

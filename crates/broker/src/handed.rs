@@ -1,9 +1,12 @@
 //! One file that a worker writes or reads while this process keeps its own hands on it: a file that is
 //! being transferred (docs/SSH.md 9.2).
 //!
-//! - **Linux and macOS** (`handed/unix.rs`): a descriptor that was handed over cannot be asked back, and
-//!   whoever has it can change the content and nothing else of the file: not its name, and not what kind
-//!   of file it is. So there is nothing to wait for and nothing to look at.
+//! - **Linux and macOS** (`handed/unix.rs`): a descriptor that was handed over cannot be asked back.
+//!   Whoever has it can never change the file's name, nor what kind of file it is, so there is nothing to
+//!   wait for and nothing to look at. What a worker that was taken over can do at any time, also after it
+//!   said that it is done: change the content of a file that it may write; move the place where the next
+//!   read or write is, which both descriptors share; and, in a session with a shared folder, whose lock
+//!   has to allow that, change the file's mode and times.
 //! - **Windows** (`handed/windows.rs`): the right to write into a file is also the right to make a link
 //!   of it (docs/PORT.md 3.3). So before the file gets its name, the worker's handle must be closed, and
 //!   the file looked at again. A session's shared folders (`folder/windows.rs`) go by the same two

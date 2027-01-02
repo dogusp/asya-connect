@@ -59,7 +59,7 @@
 //! - **Ways** ([`Way`]) between a worker and something that is no server: the worker of a jump host, a
 //!   proxy command, a display. They are copied here, so that no two workers ever share anything.
 //! - **Proxy commands** ([`run_proxy`]): the user's own program, run without a shell after they approved
-//!   it, with nothing of ours, and ended with its session.
+//!   it, with nothing of ours, and ended with its session. Its program is looked for only then.
 //! - **Single files** ([`Handed`]) that a worker fills or reads, with no more rights than that takes.
 //! - **A session's folders** ([`SessionFolders`]): on Windows the worker can open no file, so it asks
 //!   and is handed files whose rights are fixed; on Linux and macOS its lock lets it into the folder.
@@ -97,6 +97,8 @@ mod handover;
 #[cfg(target_os = "linux")]
 pub mod helper;
 mod listen;
+#[cfg(unix)]
+mod open_files;
 mod program;
 #[cfg_attr(unix, path = "raw/unix.rs")]
 #[cfg_attr(windows, path = "raw/windows.rs")]
@@ -128,6 +130,8 @@ pub use listen::{
     Accepted, Limits, ListenError, ListenOn, Listeners, LoopbackHost, LoopbackListeners, Place,
     free_port_after, listen, listen_loopback,
 };
+#[cfg(unix)]
+pub use open_files::raise_open_files;
 pub use program::{
     ProgramExit, ProgramName, ProxyCommand, ProxyCommandError, RunningProxy, TokenValue, Tokens,
     run_proxy,
