@@ -57,7 +57,26 @@ size on `win`, 1280 wide and as high as needed, each with its name in `small` `m
 | I5 | `vault-trouble` | sheet | damaged, recovered, newer, open elsewhere |
 | I6 | `folder-properties` | screen | a folder's name, notes and defaults |
 
-35 boards.
+35 boards, approved by the owner. These came afterwards (2027-01-02) and **the owner has not seen them yet**. How they
+work and why is in `docs/DESIGN.md`, "Connecting, files and trust":
+
+| | Board | Kind | Shows |
+| --- | --- | --- | --- |
+| J1 | `host-key-revoked` | screen | a withdrawn key |
+| J2 | `known-hosts-damaged` | screen | our own file can't be read in places; Repair |
+| J3 | `host-key-states` | sheet | the other forms of the host key's questions |
+| J4 | `files-menu` | screen | the menu of a file beside the terminal |
+| J5 | `files-states` | sheet | the Files pane's states, renaming, permissions, transfers |
+| J6 | `delete-remote` | screen | deleting on a server |
+| J7 | `ssh-states` | sheet | several hops, what a server said, a proxy command that can't run |
+| J8 | `colour-schemes` | sheet | the terminal's colour schemes |
+| J9 | `vault-copies` | sheet | older copies, a save nobody can confirm, the screen's lock |
+| J10 | `tree-unreadable` | screen | what can't be read now |
+| J11 | `file-dialog` | sheet | waiting for the system's file window |
+
+Drawn again, with small changes: `host-key-new`, `host-key-changed`, `connecting`, `auth-failed`, `editor-tunnels`,
+`editor-advanced`, `editor-terminal`, and of the 35 D3, D6 (with `settings-states`), H1 and I2. Names, keys and the focus
+of all of them follow "What holds everywhere" below.
 
 ## For the owner
 
@@ -580,7 +599,7 @@ At the end: plain button "Back to the defaults" with Undo in the message.
   (no middle-click), on macOS "Off: ⌘C copies."
 - Switching the paste question off says at once in the message: "Pastes of several lines are no longer asked about."
   with Undo.
-- *Scheme missing* (removed in an update): "Not found: using Graphite".
+- *Scheme missing* (removed in an update): "Not found: using Graphite."
 - Preview name: "Preview of the terminal", picture; not in the tab order.
 
 ### D4 `settings-appearance`
@@ -631,15 +650,18 @@ Title "Security".
    - *Password* · "Always works, and is the only way back if the others are lost." · **Change…**
    - *This computer* · "Opens by itself when you log in. The key is in *the keyring*." · switch
    - *Security key* · "None" or "Blue key, added on 3 January" with its menu (Rename, Remove) · **Add a key…**
+   - *Older copies* · "3 copies, 412 KB. Each opens with the password it had then." · **Show** (`vault-copies`; only when
+     there are some)
 2. **Lock the vault**: list "After 15 minutes without use" (1, 5, 15, 30 minutes, 1 hour, Never) · switch on "When the
-   screen locks or the computer sleeps". Hint "Open sessions keep running."
+   screen locks or the computer sleeps", and under it whether that is heard (`vault-copies`). Hint "Open sessions keep
+   running."
 3. **Session isolation**: a card with the shield `pos`: "**Every session is locked in**", "A server that takes over its
    session can't reach your files, your vault or other sessions." · **Details**
 4. **Allowed on this computer**: one card row: "3 connections, 7 credentials for servers, 41 server keys" · **Show**
    (D7)
 
-**Change password**, 500 wide: Password now · New password with the strength of `welcome.png` · Repeat; note "A copy of
-the vault made before today still opens with the old password, as it was then."; Cancel · **Change password**.
+**Change password**, 500 wide: Password now · New password with the strength of `welcome.png` · Repeat; note "Older
+copies of the vault keep the old password. Afterwards you can see which, and delete them."; Cancel · **Change password**.
 While it works (up to 3 s): "Encrypting again…". Done: "The vault password was changed."
 
 **Turning "This computer" off or removing a key** asks for the vault password in the same small dialog: "Enter your
@@ -660,8 +682,7 @@ vault password to take this away", because the vault's key is replaced.
 
 **Other states.** *Vault locked:* the rows are readable, their buttons unlock first. *No vault:* "You have no vault yet."
 **Create a vault**. *No keyring:* the switch is unavailable, "This desktop has no keyring (Secret Service)." *The keyring
-lost the key:* "The keyring no longer opens the vault." **Set it up again**. *Old copies after a recovery:* "2 damaged
-copies of the vault are kept." **Show** · **Delete…**
+lost the key:* "The keyring no longer opens the vault." **Set it up again**.
 
 ### D7 `settings-allowed`
 
@@ -964,7 +985,8 @@ scrim is one layer of 60 % black, panes are told apart by lines, not by shade.
 **A Windows contrast theme** replaces every colour: surfaces `Window`, text `WindowText`, edges `WindowText`, selection and
 primary button `Highlight` with `HighlightText`, other buttons `ButtonFace` and `ButtonText`, unavailable `GrayText`,
 links `Hotlight`. `pos`, `warn` and `neg` become `WindowText`; the marks' shapes and the words carry the meaning
-(principle 2). The terminal keeps its own scheme, offered as "High contrast". Followed live.
+(principle 2). The terminal has schemes of its own for it, "High contrast dark" and "High contrast light".
+Followed live.
 
 Used when Linux' portal says high contrast, macOS "Increase contrast", Windows a contrast theme, or D4 "More".
 
@@ -1013,15 +1035,17 @@ circle of `unlock.png`.
 
 1. "**Add a security key**", "It opens the vault instead of the password. The password keeps working, so a lost key locks
    nobody out." Vault password · Name `Blue key` · Cancel · **Continue**
-2. "**Put in your key and touch it**" ring "Waiting for the key · 60 seconds" · Cancel
+2. Only while no key is in: "**Put in your security key**" ring "Waiting for the key · 60 seconds" · Cancel. Only with several
+   in: "**Touch the key you want**", "Several keys are in this computer."
 3. "**Enter the key's PIN**" field PIN (hidden) · `small` "The PIN of the key itself. Asya Connect doesn't keep it." ·
    Cancel · **Continue**
-4. "**Touch it once more**", "So the key can make the secret that opens the vault."
-5. Message: "Blue key now opens the vault. Keep a second key somewhere safe." · **Add another**
+4. "**Touch your key**", "It makes an entry for this vault. One more touch follows."
+5. "**Touch it once more**", "So the key can make the secret that opens the vault."
+6. Message: "Blue key now opens the vault. Keep a second key somewhere safe." · **Add another**
 
 **Unlocking:** `unlock.png` with, under the password, a separator and the row "Use the security key" (button). If a key is
-already in the computer, it is asked at once: "**Touch Blue key to unlock**", with PIN field first, and "Use the password"
-as the plain button. Enter in the password field always unlocks with the password.
+already in the computer, its PIN is asked at once ("**Enter the key's PIN**"), then "**Touch Blue key to unlock**", both with
+"Use the password" as the plain button. Not on Windows, which doesn't say whether a key is in: there the button begins. Enter in the password field always unlocks with the password.
 
 **SSH keys on a security key** (`sk-…`), in the connecting card, the current step: "**Touch your key to sign in to web-01**" ring
 `small` "Only if you started this connection." With a PIN: the PIN question above. Out of front, a desktop notification:
@@ -1030,20 +1054,25 @@ as the plain button. Enter in the password field always unlocks with the passwor
 | Trouble | Words |
 | --- | --- |
 | None found | No key found. Put it in, or try another port. |
-| Several | Several keys are in. Touch the one you want. |
 | Another key | This is not a key that opens this vault. |
 | Not capable | This key can't open a vault: it lacks "hmac-secret". Keys made for FIDO2 usually have it. |
 | No PIN | This key has no PIN. Set one first, then add it. **How** |
+| PIN must be changed | This key wants a new PIN before it does anything else. **How** |
+| PIN too short | This PIN is too short. It has at least 4 characters. No try was lost. |
 | Wrong PIN | The PIN is wrong. 5 tries left, then the key locks itself. |
 | Three wrong in a row | Take the key out and put it in again before the next try. |
 | Key locked | The key has locked itself. Only a reset opens it, which erases what is on it. Use your password. |
 | No touch | Nobody touched the key. **Try again** |
 | Taken out | The key was taken out. Put it in again. |
 | No right to use it (Linux) | This computer doesn't let you use the key. The guide says which udev rule is missing. **Open the guide** |
-| Added already | Blue key opens this vault already. |
+| Refused on the key | You refused on the key. **Try again** |
+| In use | Another program is using the key. Close it and try again. |
+| Full | The key has no room left. Remove something from it with its maker's program. |
+| An old Windows | This Windows can't get a secret from a security key. Windows 11 with its updates can. |
+| Added already | Blue key opens this vault already. On Windows, which doesn't say which: This key opens this vault already. |
 
-**Windows:** Windows shows its own window for PIN and touch. Ours stays behind it with "Follow Windows' window." and
-Cancel; the steps 2 to 4 are then one. **macOS and Linux:** ours, as drawn.
+**Windows:** Windows shows its own windows for PIN and touch. Ours stays behind them with "Follow Windows' window." and
+Cancel; the steps 2 to 5 are then one. **macOS and Linux:** ours, as drawn.
 
 Names: the waiting line is announced once, then every 15 seconds; "Touch" steps have the focus on Cancel. The PIN
 field has the tries left in its description.
@@ -1236,7 +1265,7 @@ What these screens need and the code or the documents do not have (read 2027-01-
 **Vault**
 
 15. (Answered 2027-01-02: format 1 has the slots, `docs/VAULT-FORMAT.md` 3.4; the client is our own, `crates/fido`. The PIN is
-    asked before the touch: the drawing follows.) FIDO2 was "a later version" in `docs/VAULT-FORMAT.md`: format 2 with a third kind of slot (several keys, each with name,
+    asked before the touch, and the drawing has it so.) FIDO2 was "a later version" in `docs/VAULT-FORMAT.md`: format 2 with a third kind of slot (several keys, each with name,
     credential id, salt), its vectors, and removal with a new vault key as 8.2 does. ARCHITECTURE names no crate for CTAP2;
     on Windows it must go through the system's WebAuthn service, whose use of `hmac-secret` is to be verified.
 16. Entries carry `hosts` in the vault while allowed servers are in local state, keyed with service and port: one of the two
@@ -1256,4 +1285,5 @@ What these screens need and the code or the documents do not have (read 2027-01-
 19. Messages for the questions of B3, tunnels' live state, the session log, monitors and the keyboard's state.
 20. macOS' permission for system shortcuts, and Windows' way to take them, are not in ARCHITECTURE 1.1's table.
 21. Qt's system buttons inside our strip on Windows and macOS are found in Qt 6.12's headers only; not tried.
-22. The terminal's colour schemes, "High contrast" among them, are not written down.
+22. (Answered 2027-01-02: `docs/DESIGN.md`, "The terminal's colour schemes". The values of Solarized, Gruvbox, Nord and
+    Tango are still to be compared with the projects' own files; three colours are open.)

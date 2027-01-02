@@ -91,8 +91,7 @@ the dark surround. The portal's high-contrast preference is read but has no toke
 
 Dialogs dim the window with both layers, `tint` under `scrim`, and carry the shadow
 `0 18px 48px rgba(0,0,0,.35)`. The terminal's 16 ANSI colours are a separate, user-selectable
-scheme; the default schemes are written down with the terminal milestone (M3), with their
-contrast measured against `term`.
+scheme, in "The terminal's colour schemes" below.
 
 ### Type
 
@@ -373,7 +372,7 @@ interface code follows them now. The decisions they carry, with their reasons:
   `alacritty_terminal` reads UTF-8 only (ARCHITECTURE 4.4), and converting other encodings would
   be one more parser of server bytes; Alacritty and kitty are UTF-8 only too.
 - **Colours** follow light and dark as in Settings; one connection can have a scheme of its own,
-  the usual way to tell a production server apart. The schemes themselves come with M3.
+  the usual way to tell a production server apart ("The terminal's colour schemes" below).
 - **Cursor**: block, bar or underline, block by default; blinking off by default (a blinking
   cursor is movement the user did not ask for; the check box is the way to have it).
 - **Scrollback**: 10,000 lines by default, at most 100,000 (Alacritty's own default and
@@ -428,7 +427,8 @@ interface code follows them now. The decisions they carry, with their reasons:
     file. The alias is a power: the host-key screens show it next to the real host.
   - *Keep-alive every* and *give up after* (`ServerAliveInterval`, `ServerAliveCountMax`; M3's
     keep-alives): 30 seconds and 3 by default (decided 2026-12-22), so a server that stops
-    answering is shown as lost after about 90 seconds. OpenSSH's own default is off, but then
+    answering is shown as lost after two minutes at most (`docs/SSH.md` 7.5; "about 90 seconds"
+    until 2027-01-02). OpenSSH's own default is off, but then
     NAT routers and firewalls drop an idle session's state and the session dies silently, found
     only at the next key press. The broker's TCP keep-alive already notices a vanished computer
     in two minutes; SSH's own keep-alive also keeps the idle state alive and finds a server whose
@@ -459,10 +459,9 @@ interface code follows them now. The decisions they carry, with their reasons:
   already had powers that were not allowed, saving allows nothing: a change that came from the share
   or an import would otherwise be approved by saving an unrelated field. The card also lists the
   powers of every jump host on the way, by connection, and every credential the connect will send,
-  with the host it goes to and what names it. Not drawn yet
-  (2026-12-22): that "Allowed on … · Withdraw" state of the card, and the approval question
-  asked when connecting; both are drawn and shown to the owner in M2, with the credential
-  questions asked at connect time, before they are built (ROADMAP M2).
+  with the host it goes to and what names it. That "Allowed on … · Withdraw" state
+  of the card, the approval question asked when connecting and the credential questions are the
+  boards `approval-states`, `approval` and `connect-questions` (approved 2027-01-02).
 - The picture shows `web-02` (saved as `web-02.toml`), because `web-01` goes through a jump
   host, and OpenSSH uses a jump host or a proxy command, never both (whichever is set first
   wins). A connection has one of the two: while one is set, the other's field is unavailable
@@ -612,17 +611,199 @@ file chooser through the portal.
   here (Enter), Move anyway is beside it, Cancel stays first. With a name clash too, both notes
   are shown, the clash first.
 
-### Not drawn yet (2026-12-22)
+### Drawn since (2027-01-02)
 
-Each is drawn in this style, light and dark, and shown to the owner at its own step before any
-code is written for it (ROADMAP):
+What was missing on 2026-12-22 (the approval question and its card, the RDP and VNC editors, the
+other Settings pages) is among the boards of `docs/design/to-draw.md`, which the owner approved on
+2027-01-02. The boards of the next section came after that approval.
 
-- the approval card's "Allowed on … · Withdraw" state and the approval question at connect time
-  (M2, with the credential questions asked at connect time);
-- the RDP editor's Performance and Advanced pages (M5);
-- the VNC editor's pages (M6);
-- the Settings pages not drawn yet, Settings › Terminal first (the defaults the editor's
-  Terminal page follows), with the place of the connect timeout (M3).
+## Connecting, files and trust: the boards of 2027-01-02
+
+Written as boards in `docs/design/boards/boards/`. **Not yet seen by the owner**: no interface code is
+written for them before that. A board with the name of an approved picture takes its place once the owner
+has approved it; until then the picture in `docs/design/screens` holds.
+
+| Board | Kind | What it settles | Takes the place of |
+| --- | --- | --- | --- |
+| `host-key-revoked` | screen | a key listed as withdrawn: no way on | new |
+| `known-hosts-damaged` | screen | the lines that can't be read, what Repair takes away | new |
+| `host-key-states` | sheet | a new key of a jump host, a certificate that does not hold, a withdrawn authority, an unreadable list, an unknown kind of key, what is said after saving | new |
+| `host-key-new`, `host-key-changed` | screens | the product's name; the focus on Cancel in the first | the same names |
+| `connecting` | screen | a way through a jump host, one line for each hop that is done | the same name |
+| `auth-failed` | screen | "db-primary says", folded | the same name |
+| `ssh-states` | sheet | two jump hosts, a hop that refuses, what the server said, hints of a proxy command | new |
+| `files-menu` | screen | `sftp.png` with the menu of a file | new; `sftp.png` stays |
+| `files-states` | sheet | the list's states, renaming, permissions, several rows, every end of a transfer | new |
+| `delete-remote` | screen | deleting on a server | new |
+| `editor-tunnels` | screen | the hints for remote tunnels and X11 | the same name |
+| `editor-advanced` | screen | lost "after two minutes at most" | the same name |
+| `editor-terminal`, `settings-terminal` | screens | the names *Graphite light* and *Graphite dark* | the same names |
+| `session-panels` | sheet | "no answer for 20 s", the lines of an ended and of a renewed shell, more states of a tunnel | the same name |
+| `colour-schemes` | sheet | every scheme, and the list they are chosen from | new |
+| `security-key` | sheet | the PIN before the touch, several keys, Windows | the same name |
+| `settings-security`, `settings-states` | screen, sheet | the row "Older copies", whether the screen's lock is heard | the same names |
+| `vault-copies` | sheet | the older copies, a save nobody can confirm, the three answers about the screen's lock | new |
+| `tree-unreadable` | screen | what can't be read now, and what can't be connected to because of it | new |
+| `file-dialog` | sheet | waiting for the system's file window, and stopping it | new |
+
+### Host keys (decided 2027-01-02)
+
+- **A withdrawn key has no way on**, not even by typing the host's name: whoever listed it said that it
+  is never to be trusted again, and a stolen key proves nothing. The card names the file and the line, and
+  offers Edit connection, as the list is set there.
+- **A list of withdrawn keys that can't be read stops the connection too.** Otherwise whoever can make the
+  file unreadable could bring a stolen key back.
+- **Repair says what it takes away before it does it**: what the lines said is forgotten, a withdrawal
+  too. Close has the focus and Enter; Repair is `neg`. The lines are shown in the card and not behind a
+  button, as the user decides about them. They are plain text, cut to one line, at most 100, scrolling after
+  five. They are kept beside the file, where nothing reads them. If the file changed meanwhile, nothing is done
+  and the new lines are shown.
+- **After a repair, for that day, every question about a new key says so**, since a "new" key may be one that
+  was known.
+- **A key of a kind this version does not know is no damage.** Repair is not offered, as it would change
+  nothing; the name can be typed to replace the key.
+- **The jump host's question names both** ("On the way to web-01."), or the user would compare the wrong
+  fingerprint.
+- **A certificate that does not hold is one `warn` line**, and the key is then asked about like any other.
+- **The focus is on Cancel** in `host-key-new`, as in every question about trust, so that Enter typed into a
+  terminal never answers it.
+- **After replacing a key that may not be on the disk yet**, one sentence says that the old one may count again
+  if the power fails in the next few seconds.
+
+### Connecting (decided 2027-01-02)
+
+- **A hop that is done is one line** ("Through bastion-01", with its host key and its sign-in under it); the
+  hop being made shows its steps. So three hops still fit, and a failing step is still seen.
+- **What a server says is folded** ("db-primary says"), plain, at most 8 lines and then scrolling. It is the
+  server's text, and next to our own words it could pass for them.
+- **"No answer for 20 s" stands in the header**, `warn`, in words, and is no banner: nothing is lost yet, and a
+  banner would move the terminal. A screen reader hears it once.
+- **An ended shell** leaves a line of our own in the output ("Ended with status 127 · Enter closes this tab").
+  A shell that ended with 0 closes its tab.
+- **A remote tunnel's hint** says that many servers keep it to their own programs and don't tell us: no error
+  comes back, so the user has to hear it before.
+- **A proxy command that needs a shell** is said while it is typed, not when it fails.
+
+### Files (decided 2027-01-02)
+
+- **The menu**: Download `Ctrl Enter` · Download to… · Rename `F2` · Permissions… `Alt Enter` · Copy path
+  `Ctrl C` · New folder `Ctrl Shift N` · Delete… `Delete`. Enter opens a folder and downloads nothing. The keys
+  hold only while the list has the focus; the terminal beside it gets every key when it has it. On a Mac they
+  are ⌘⏎, F2, ⌥⏎, ⌘C, ⇧⌘N and ⌘⌫.
+- **Deleting on a server asks** (against principle 8), because there is no Undo on a server. Cancel has the
+  focus. Files are counted for two seconds at most, then it says "more than". Links go, never what they lead
+  to, and the question says so.
+- **Downloading a folder asks first**, with its number of files and size, and "Keep permissions", off
+  (`docs/SSH.md` 9.3). Download has the focus: nothing is lost by it.
+- **Hidden files are counted** at the foot of the list ("12 hidden"), with Show them (`Ctrl H`, ⇧⌘. on a Mac).
+- **Renaming and permissions have Undo** instead of a question: both can be turned back.
+- **Renaming is in the row**, as in the connection list. A name that is taken keeps the field open and says why
+  at the foot of the list; nothing is ever replaced by a new name.
+- **Permissions**: nine boxes and the number, each following the other; for folders the words are List, Change
+  and Enter. Bits beyond the nine are kept and named in words. One file or folder at a time.
+- **Names that can't be shown** carry the boxed signs of the paste review (`U+202E`).
+- **A list that is cut, denied, empty or still being read says so in words.** After a loss the list stays, says
+  from when it is, and can't be used.
+- **Two transfers run, the others wait in order.** How one ended stays until the pane is closed: what was left
+  out, a name that was changed, which files failed, with Try again for those only.
+
+### The security key (decided 2027-01-02)
+
+- **Order**: put it in (only when none is in) · touch the one you want (only with several) · PIN · touch. Adding
+  takes two touches, one for the entry and one for its secret; unlocking takes one. The PIN comes first, as the
+  key does nothing without it. This is the order of `crates/fido`.
+- **The key's name is said only at the touch** ("Touch Blue key to unlock"). Before the PIN it is not known
+  which key it is.
+- **On Windows, Windows' own windows ask** for the PIN and the touch. Ours says "Follow Windows' window." and has
+  Cancel. As Windows does not tell whether a key is in, unlocking begins with the button there.
+- A PIN that is too short is refused here and costs no try.
+
+### The vault's older copies, and saving (decided 2027-01-02)
+
+- **They are a row on the page**, "Older copies", with their number and size; it is there only when there are
+  some. Show lists them by date, with kind, size and a check box. It takes the place of the card "2 damaged
+  copies of the vault are kept.": the user need not know two kinds.
+- **Deleting asks**, as it can't be undone, and Asya Connect never deletes one by itself.
+- **After a change of the password or the removal of a key**, a question says which copies still open the old way;
+  Keep them has the focus. When that can't be seen (a damaged copy), it says "may".
+- **Two sentences for two things.** *Not known whether it was saved* (`SaveUnknown`): a question that stays until
+  it is saved, "It isn't clear whether your vault was saved", with Save again; after a change of the password it
+  says to remember both. *Saved, but a power cut in the next seconds could undo it* (`Saved::Unconfirmed`): one
+  sentence in the message, and only after a change of a password, a key or the keyring. On Windows that is every
+  such change, so it is said calmly and no disk is blamed.
+
+### Whether the screen's lock is heard (decided 2027-01-02)
+
+Under the switch "When the screen locks or the computer sleeps", with an icon and in words, as it can change at any
+time: *yes*, "This desktop tells Asya Connect when it locks."; *perhaps*, "Only if your desktop reports it. To find out,
+lock the screen once and see whether the vault is locked."; *no*, "Nothing here tells when the screen locks. Only the time
+limit locks the vault." With the time limit on "Never" the last one says that the vault stays open. The switch stays
+usable, as sleep may still be heard. Reason: a promise that does not hold is worse than none.
+
+### What can't be read now (decided 2027-01-02)
+
+The rules are in `docs/source-format.md`, "Offline and read-only sources".
+
+- **"can't be read"** at the row's end: the item can still be used as it was last read. The tooltip and the
+  accessible description say since when: "Databases can't be read since 14:20. What was read before is used until it
+  can."
+- **"can't connect"** at the row's end: it is known to have changed, so nothing connects with the older version, which
+  may name another host. Every connection that uses it has the mark (in its folder, or through it as a jump
+  host), and opening it shows a card that says what is held and since when, when it was last looked at, and that
+  this goes on by itself. Connect is unavailable until then. There is no "Connect anyway": whoever can hold a file
+  in a share could otherwise keep everybody on the host that was just replaced.
+- Of several marks a row shows the one that stops the connection: "can't connect", then "no jump host", then
+  "can't be read", then "same name".
+
+### The system's file window (decided 2027-01-02)
+
+- It belongs to another program and can hang, or be lost behind ours. So our window says at once that it waits, with
+  **Stop waiting**, and there is no time limit, as a person may look for a file for long.
+- In a dialog this stands in the place of the button that opened it. A message at the window's foot would cover the
+  dialog's own buttons. Elsewhere it is a message without a cross, until the file window is closed.
+- A file chosen after Stop waiting is ignored.
+- Windows switches our window off while its file window is open. When that has not answered for ten seconds ours can be
+  used again, so Stop waiting works from then on.
+
+## The terminal's colour schemes (decided 2027-01-02)
+
+- **Ours are *Graphite dark* and *Graphite light***, the defaults. Every text colour is at least 4.5:1 on its background, except
+  black in the dark one (2.5:1), which programs use as a background. Bright black is 4.5:1 or more in both, as programs
+  write comments in it.
+- ***High contrast dark* and *High contrast light***: every colour at least 7:1 (WCAG AAA), but black in the dark one,
+  4.6:1. The selection is turned round, black on white or white on black. They take the place of the Graphite ones while the
+  window is in high contrast (`docs/SSH.md` 8.3), and can be chosen at any time.
+- **The others keep their makers' colours**, also where one is under 4.5:1: who chooses Solarized wants Solarized. The
+  list shows each with its colours.
+- **Names** are the same in the list and in the settings file. A name that is not known: "Not found: using Graphite.", and the
+  name is kept.
+
+Columns 0 to 7 are black, red, green, yellow, blue, magenta, cyan, white; 8 to 15 the same, bright.
+
+| Scheme | Background | Text | Cursor | Selection, and text on it | 0 to 7 | 8 to 15 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Graphite dark | `#0d0f12` | `#d7dce4` | `#d7dce4` | `#203f5f` `#e6e9ef` | `#4a5361` `#f15e5f` `#36c888` `#feca6e` `#62a9ef` `#c792ea` `#4fc1d6` `#c9cfd8` | `#7a8394` `#ff8080` `#5fe0a4` `#ffe08a` `#8cc4ff` `#dbb2f7` `#7fd8e8` `#ffffff` |
+| Graphite light | `#f8f9fb` | `#232831` | `#232831` | `#bfd2e6` `#232831` | `#232831` `#a11620` `#146c43` `#84550b` `#005db9` `#8a3aa8` `#0b6c80` `#565d6a` | `#3a414c` `#c0262f` `#0e7f4d` `#9a6400` `#1a6fd1` `#9c45bd` `#087e94` `#6b7381` |
+| High contrast light | `#ffffff` | `#000000` | `#000000` | `#000000` `#ffffff` | `#000000` `#a11620` `#0b5232` `#663f00` `#004a94` `#6f2a8a` `#07525f` `#4a5361` | `#3a414c` `#a91c28` `#0c6340` `#754900` `#0055aa` `#7f3399` `#085f6e` `#4f5763` |
+| High contrast dark | `#000000` | `#ffffff` | `#ffffff` | `#ffffff` `#000000` | `#767676` `#ff8080` `#36c888` `#feca6e` `#62a9ef` `#c792ea` `#4fc1d6` `#d9d9d9` | `#a6a6a6` `#ffa8a8` `#7cf0b6` `#ffe7a8` `#a8d2ff` `#e3c4fb` `#9be8f5` `#ffffff` |
+| Solarized dark | `#002b36` | `#839496` | `#839496` | `#073642` `#93a1a1` | `#073642` `#dc322f` `#859900` `#b58900` `#268bd2` `#d33682` `#2aa198` `#eee8d5` | `#002b36` `#cb4b16` `#586e75` `#657b83` `#839496` `#6c71c4` `#93a1a1` `#fdf6e3` |
+| Solarized light | `#fdf6e3` | `#657b83` | `#657b83` | `#eee8d5` `#586e75` | as Solarized dark | as Solarized dark |
+| Gruvbox dark | `#282828` | `#ebdbb2` | `#ebdbb2` | `#504945` `#ebdbb2` | `#282828` `#cc241d` `#98971a` `#d79921` `#458588` `#b16286` `#689d6a` `#a89984` | `#928374` `#fb4934` `#b8bb26` `#fabd2f` `#83a598` `#d3869b` `#8ec07c` `#ebdbb2` |
+| Gruvbox light | `#fbf1c7` | `#3c3836` | `#3c3836` | `#ebdbb2` `#3c3836` | `#fbf1c7` `#cc241d` `#98971a` `#d79921` `#458588` `#b16286` `#689d6a` `#7c6f64` | `#928374` `#9d0006` `#79740e` `#b57614` `#076678` `#8f3f71` `#427b58` `#3c3836` |
+| Nord | `#2e3440` | `#d8dee9` | `#d8dee9` | `#434c5e` `#d8dee9` | `#3b4252` `#bf616a` `#a3be8c` `#ebcb8b` `#81a1c1` `#b48ead` `#88c0d0` `#e5e9f0` | `#4c566a` `#bf616a` `#a3be8c` `#ebcb8b` `#81a1c1` `#b48ead` `#8fbcbb` `#eceff4` |
+| Tango dark | `#2e3436` | `#d3d7cf` | `#d3d7cf` | `#555753` `#eeeeec` | `#2e3436` `#cc0000` `#4e9a06` `#c4a000` `#3465a4` `#75507b` `#06989a` `#d3d7cf` | `#555753` `#ef2929` `#8ae234` `#fce94f` `#729fcf` `#ad7fa8` `#34e2e2` `#eeeeec` |
+| Tango light | `#eeeeec` | `#2e3436` | `#2e3436` | `#d3d7cf` `#2e3436` | as Tango dark | as Tango dark |
+
+The contrasts of our four were worked out by hand; the test of the palettes has to confirm them.
+
+**Where the values of the others come from**, each compared with the project's own file on 2027-01-02:
+
+| Scheme | The project | Licence | Compared with |
+| --- | --- | --- | --- |
+| Solarized | Ethan Schoonover, <https://github.com/altercation/solarized> | MIT | the table in its README (the column "16/8"); the selection is ours, from its greys |
+| Gruvbox | Pavel Pertsev, <https://github.com/morhetz/gruvbox> | MIT/X11, as its README says | the terminal colours of `colors/gruvbox.vim`, and the project's `gruvbox-contrib` for xresources (whose light background is an older one); the selection is ours |
+| Nord | Sven Greb, <https://www.nordtheme.com> | MIT | `nordtheme/xresources`, `src/nord`. It has no light form |
+| Tango | the Tango Desktop Project's palette | no licence of the palette itself was found; sixteen colour values | GNOME Terminal 3.38, `src/profile-editor.c`, background and text too; the selection is ours |
 
 ## Keyboard
 
@@ -648,9 +829,15 @@ The approved shortcuts (`shortcuts.png`):
 | | Filter | Ctrl+F |
 | | Lock the vault | Ctrl+Shift+L |
 | | Settings / this list | Ctrl+, / Ctrl+Shift+? |
+| Files (2027-01-02, not yet seen by the owner) | Download | Ctrl+Enter |
+| | Upload | Ctrl+U |
+| | New folder | Ctrl+Shift+N |
+| | Rename / permissions / delete | F2 / Alt+Enter / Delete |
+| | Copy the path / read again | Ctrl+C / F5 |
+| | Show hidden files | Ctrl+H |
 
 The connection-list keys without Shift work only while the list has the focus, never while a
-session has it.
+session has it. The keys of Files work only while its list has the focus, never in the terminal beside it.
 
 ## Words
 

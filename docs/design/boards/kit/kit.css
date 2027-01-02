@@ -279,5 +279,13 @@ html[data-theme="light"] .when-dark, html[data-theme="dark"] .when-light { displ
 .bigc { width: 44px; height: 44px; border-radius: 50%; background: var(--sel); color: var(--accent); display: flex; align-items: center; justify-content: center; margin-bottom: 16px; }
 .bigc.neg { background: var(--seli); color: var(--neg); } .bigc.warn { background: var(--seli); color: var(--warn); }
 .toast { background: var(--raised); border: 1px solid var(--bstrong); border-radius: 8px; padding: 11px 15px; display: flex; gap: 12px; align-items: center; }
+/* The Files pane of a session (sftp.png). */
+.files { background: var(--pane); display: flex; flex-direction: column; flex: none; overflow: hidden; }
+.fr { height: 30px; flex: none; display: flex; align-items: center; gap: 8px; margin: 0 6px; padding: 0 6px 0 5px; border-left: 3px solid transparent; border-radius: 6px; font: 400 13px/18px "Ubuntu Sans"; color: var(--text); }
+.fr .sz { width: 76px; text-align: right; flex: none; } .fr .dt { width: 88px; flex: none; white-space: nowrap; }
+.fr.sel { background: var(--sel); border-left-color: var(--accent); } .fr.sel .m { color: var(--text); }
+.fr.target { box-shadow: 0 0 0 1px var(--accent); }
+.says { display: flex; align-items: center; gap: 6px; font: 500 12px/16px "Ubuntu Sans"; color: var(--soft); }
+.tip { display: inline-block; background: var(--raised); border: 1px solid var(--bstrong); border-radius: 6px; padding: 6px 10px; font: 400 12px/17px "Ubuntu Sans"; color: var(--text); }
 /* Tabs at their narrowest (110): no badge, and the cross only on the open one. */
 .strip.narrow .tab { padding: 0 8px; } .strip.narrow .tab .badge { display: none; } .strip.narrow .tab .cut { margin-left: 8px; } .strip.narrow .tab:not(.on) .x { display: none; }

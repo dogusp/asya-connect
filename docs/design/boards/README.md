@@ -22,8 +22,10 @@ colour in `kit/kit.css` differs from `app/qml/Theme.qml`.
 - `kit/kit.mjs`: the window, the tree, the frames, the controls, the sheets.
 - `kit/icons.mjs`: the app's icons, read from `Icons.qml`, the ones the app still lacks, and the signs that the
   bundled fonts lack (⌘ ⇧ ⌥ ⌃ ⌫ ⏎ → ●).
-- The other files in `kit/`: parts that two boards share.
-- `check-settings` and `check-editor-advanced` draw two approved pictures again, to compare the kit with them.
+- The other files in `kit/`: parts that two boards share. `kit/schemes.mjs` holds the terminal's colour schemes; its
+  values are those of the table in `docs/DESIGN.md`, and change there and here together.
+- `check-settings` and `check-editor-advanced` draw two approved pictures again, to compare the kit with them
+  (`editor-advanced` is the new drawing).
   `import-states`, `approval-questions` and `settings-states` show states that the screens have no room for.
 
 The theme is `data-theme` on the page: `dark`, `light`, or `night-sky` (a Windows contrast theme), with

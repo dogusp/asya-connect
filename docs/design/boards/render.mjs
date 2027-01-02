@@ -51,7 +51,7 @@ const lint = () => {
       for (const r of range.getClientRects()) {
         if (e.closest("[data-scroll]") && r.bottom > e.closest("[data-scroll]").getBoundingClientRect().bottom) continue;
         if (r.right > box.right + 1 && !clip || r.bottom > box.bottom + 1) found.push(`outside its frame: "${text.slice(0, 50)}"`);
-        if (!e.closest("[data-over]")) rects.push({ text, r });
+        if (!e.closest("[data-over]")) rects.push({ text, r, node });
       }
       let p = e; while (p && p !== root) { const s = getComputedStyle(p); if (s.overflow === "hidden" && !p.closest(".cut,[data-scroll]")) { const pr = p.getBoundingClientRect(), t = range.getBoundingClientRect(); if (t.bottom > pr.bottom + 1 || t.right > pr.right + 1) found.push(`clipped: "${text.slice(0, 50)}"`); } p = p.parentElement; }
       if (!e.closest("[data-off]")) {
@@ -63,7 +63,7 @@ const lint = () => {
     for (const e of root.querySelectorAll("[data-cut]")) if (!(e.closest("[data-part]") && !e.closest("[data-part]").contains(root)) && e.scrollWidth > e.clientWidth + 1 && !e.hasAttribute("data-long")) found.push(`cut in a cell: "${e.textContent.trim().slice(0, 60)}"`);
     for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
       const a = rects[i].r, c = rects[j].r, w = Math.min(a.right, c.right) - Math.max(a.left, c.left), h = Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top);
-      if (w > 2 && h > 5) found.push(`over each other: "${rects[i].text.slice(0, 40)}" and "${rects[j].text.slice(0, 40)}"`);
+      if (w > 2 && h > 5 && rects[i].node !== rects[j].node) found.push(`over each other: "${rects[i].text.slice(0, 40)}" and "${rects[j].text.slice(0, 40)}"`);
     }
     for (const e of root.querySelectorAll(".page,.fb")) if (e.scrollHeight > e.clientHeight + 1) found.push(`the page is ${e.scrollHeight - e.clientHeight} px too high`);
   }

@@ -108,11 +108,11 @@ export const defaultTree = [
   fold(1, "Databases", true), conn(2, "SSH", "db-primary", { mark: "on" }), conn(2, "SSH", "db-replica"), conn(1, "RDP", "win-jump", { mark: "on" }), conn(1, "VNC", "kiosk-lobby"), fold(0, "Staging", false),
   { src: "Customer A", offline: true }, conn(0, "RDP", "ca-terminal", { off: true }), conn(0, "SSH", "ca-app-01", { off: true }),
 ];
-/** The tree: sel names the selected row, marks changes the marks by name. */
+/** The tree: sel names the selected row, marks changes the marks by name; a row's `word` stands at its end (tree-marks.png). */
 export const tree = (o = {}) => (o.rows ?? defaultTree).map((r) => {
   if (r.src) return `<div class="src"><span>${r.src}</span>${r.offline ? `<span class="kind warn" style="font-weight:500;color:var(--warn)">${icon("lock", { size: 13 })}Offline · read-only</span>` : `<span class="kind">${r.kind}</span>`}</div>`;
   const sel = r.t === (o.sel ?? "web-01"), m = o.marks && r.t in o.marks ? o.marks[r.t] : r.mark;
-  return `<div class="${cls("tr", sel && "sel", m && "open", r.off && "off")}" style="padding-left:${r.depth * 16}px"><span class="lead">${r.fold ? icon("chevron", { size: 14, turn: r.open ? 90 : 0 }) : ""}</span>${r.fold ? `<span class="ic">${icon("folder")}</span>` : badge(r.b)}<span class="cut">${r.t}</span>${m ? `<span class="end">${mark(m)}</span>` : ""}</div>`;
+  return `<div class="${cls("tr", sel && "sel", m && "open", r.off && "off")}" style="padding-left:${r.depth * 16}px"><span class="lead">${r.fold ? icon("chevron", { size: 14, turn: r.open ? 90 : 0 }) : ""}</span>${r.fold ? `<span class="ic">${icon("folder")}</span>` : badge(r.b)}<span class="cut">${r.t}</span>${r.word ? `<span class="end small ${sel ? "t" : "warn"} nw">${r.word}</span>` : ""}${m ? `<span class="end">${mark(m)}</span>` : ""}</div>`;
 }).join("");
 
 export const terminal = (o = {}) => {

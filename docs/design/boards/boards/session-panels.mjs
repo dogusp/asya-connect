@@ -1,5 +1,5 @@
 // I2: the tunnels of a session, its log, the menus, and more tabs than fit.
-import { btn, btns, cols, field, gap, icon, iconBtn, item, mark, menu, mono, row, seg, sheet, small, sp, sw, tab, tag, tree, sessionHead } from "../kit/kit.mjs";
+import { btn, btns, cols, field, gap, icon, iconBtn, item, mark, menu, mono, prompt, row, seg, sheet, small, sp, sw, tab, tag, terminal, tree, sessionHead } from "../kit/kit.mjs";
 
 const link = (t) => `<span class="link">${t}</span>`;
 const tun = (m, ends, about, state, on, o = {}) => `<div style="padding:9px 15px;border-bottom:1px solid var(--border)"><div class="row" style="gap:10px;align-items:flex-start"><span style="margin-top:6px;line-height:0">${mark(m)}</span><div class="grow" style="min-width:0"><div class="m12 t nw" style="line-height:18px">${ends}</div><div class="small m">${about}</div><div class="small" style="margin-top:1px">${state}</div></div>${o.end ?? sw(on)}</div></div>`;
@@ -13,6 +13,8 @@ const strip = `<div class="strip narrow" style="border:1px solid var(--border);b
 
 export default sheet("Panels and menus of a session", "The tunnels and the log of a session, every menu, and more tabs than fit.", cols([
   item("The header counts the open tunnels", `<div style="border:1px solid var(--border);border-bottom:0;width:1206px">${sessionHead({ buttons: ["Files", "Tunnels 2", "Split", "Search"] })}</div>`),
+  item("Nothing comes back from the server: the header says so, and the session goes on", `<div style="border:1px solid var(--border);border-bottom:0;width:1206px">${sessionHead({ about: 'web-01.example.internal · through bastion-01 · host key ED25519 verified <span class="warn">· no answer for 20 s</span>' })}</div>`),
+  item("In the terminal: a shell that ended with a mistake, and one that was made again after a loss", `<div style="border:1px solid var(--border);width:1206px;background:var(--term)">${terminal({ lines: [prompt + "exec ./start.sh", "bash: ./start.sh: No such file or directory", '<span class="d">── Ended with status 127 · Enter closes this tab ──</span>', "", '<span class="d">── Connection lost 10:41 · connected again 10:42 ──</span>', prompt + '<span class="cur"></span>'] })}</div>`),
 ]), cols([
   item("Tunnels, under its button", panel([
     tun("on", "127.0.0.1:5432 → db-primary…:5432", "Database · 2 connections · 1.4 MB", '<span class="pos">Open</span>', true),
@@ -24,6 +26,12 @@ export default sheet("Panels and menus of a session", "The tunnels and the log o
     `<div class="row" style="padding:9px 11px">${btn("Add a tunnel…", { size: "md" })}${btn("Edit in the connection…", { kind: "plain", size: "md" })}</div>`].join(""))),
 ], [
   item("Without one", panel(`<div style="padding:15px">${`<div class="ui s">No tunnels. A tunnel lets a program here reach something web-01 can reach.</div>`}<div class="row" style="gap:8px;margin-top:12px">${btn("Add a tunnel…", { size: "md" })}</div></div>`)),
+  item("The other states of a tunnel", panel([
+    tun("on", "*:8443 → 127.0.0.1:443", "For everyone on your network · no connections", '<span class="pos">Open</span> · If others can\'t reach it, allow Asya Connect in this computer\'s firewall.', true),
+    tun("ring", "127.0.0.1:5432 → db-primary…:5432", "Database", '<span class="s">Waits for the connection</span>', true),
+    tun("warn", "127.0.0.1:5432 → db-primary…:5432", "Database · 2.1 GB", '<span class="warn">This tunnel has 256 connections open. New ones wait.</span>', true),
+    tun("warn", "127.0.0.1:5432 → db-primary…:5432", "Database · no connections", '<span class="warn">db-primary refused the last connection, says web-01.</span>', true),
+  ].join("").replace(/border-bottom:1px solid var\(--border\)(?!.*border-bottom)/s, ""))),
   item("Open all, when there are more than 10", `<div class="dialog q" style="width:500px"><div class="title-m">Open all 12 connections of Production?</div>${btns([sp, btn("Cancel", { focus: true }), btn("Open all")])}</div>`),
 ]), cols([
   item("Show log", log),
