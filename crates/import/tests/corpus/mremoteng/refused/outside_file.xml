@@ -1,0 +1,2 @@
+<!DOCTYPE x [<!ENTITY a SYSTEM "file:///etc/hostname">]>
+<Connections ConfVersion="2.7"><Node Name="&a;"/></Connections>

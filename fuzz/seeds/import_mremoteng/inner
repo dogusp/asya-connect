@@ -1,0 +1,1 @@
+<Node Type="Container" Name="F" SSHTunnelConnectionName="b"><Node Type="Connection" Name="a" Hostname="192.0.2.1" Protocol="SSH2" InheritSSHTunnelConnectionName="True"/></Node><Node Type="Connection" Name="b" Hostname="192.0.2.2" Protocol="SSH2"/>

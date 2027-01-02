@@ -18,7 +18,7 @@ libfuzzer-sys = "0.4.13"
 asya-connect-broker = { path = "../crates/broker", features = ["fuzzing"] }
 asya-connect-hashivault = { path = "../crates/hashivault", features = ["fuzzing"] }
 asya-connect-hostkeys = { path = "../crates/hostkeys" }
-asya-connect-import = { path = "../crates/import" }
+asya-connect-import = { path = "../crates/import", features = ["fuzzing"] }
 asya-connect-ipc = { path = "../crates/ipc" }
 asya-connect-platform = { path = "../crates/platform", features = ["fuzzing"] }
 asya-connect-sources = { path = "../crates/sources" }

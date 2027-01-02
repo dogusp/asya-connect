@@ -7,8 +7,8 @@
 //! does, and is reported.
 //!
 //! Carried: `full address` (and `alternate full address` when it is missing), `server port`,
-//! `username`, `domain`, the gateway (`gatewayhostname` with `gatewayusagemethod` 1 or 2; FreeRDP
-//! does not use it for 0, 3 or 4), the screen (`screen mode id`, `desktopwidth` and
+//! `username`, `domain`, the gateway (`gatewayhostname` with `gatewayusagemethod` 1 or 2), the
+//! screen (`screen mode id`, `desktopwidth` and
 //! `desktopheight`, `dynamic resolution`, `smart sizing`), `use multimon`, `redirectclipboard`,
 //! `audiomode`, `redirectprinters`, `redirectsmartcards`, and drives (`drivestoredirect`,
 //! `redirectdrives`) as a folder chosen when connecting. Reported: a saved password (`password
@@ -16,19 +16,23 @@
 //! directory`, RemoteApp programs), the redirections Asya Connect does not have, a signature, and every
 //! setting it does not know. Display and performance settings (`session bpp`, `compression`…)
 //! are Asya Connect's own and are passed over with one note.
+//!
+//! A file that goes through a gateway is never imported as a direct connection: one that says to
+//! use a gateway and names none, or one Asya Connect does not take, or whose
+//! `gatewayusagemethod` is none of the documented values, is skipped. Values 0 and 4 mean no
+//! gateway; 3 means the system's own gateway settings, which a file does not hold, so the report
+//! tells the user to look there.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use asya_connect_model::{
-    Domain, Field, Host, Port, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings,
-};
+use asya_connect_model::{Domain, Field, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings};
 
-use crate::build::{Builder, Draft};
+use crate::build::{self, Builder, Draft};
 use crate::error::ImportError;
 use crate::limits::{MAX_FILE_BYTES, MAX_KEYS, MAX_VALUE_BYTES};
 use crate::report::{
     Adjustment, CredentialProblem, CredentialRole, FileNote, FileProblem, Label, NotCarriedReason,
-    Note, SkipReason,
+    Note, SkipReason, Weight,
 };
 use crate::text::{check_files, decode, flag, int, split_host_port};
 use crate::{Import, InputFile};
@@ -130,13 +134,13 @@ const HANDLED: &[&str] = &[
     "keyboard layout",
 ];
 
-/// One file's settings, by lower-case name.
-struct FileSettings {
-    values: HashMap<String, String>,
-    repeated: Vec<String>,
+/// One file's settings, by lower-case name; the values are parts of the file's text.
+struct FileSettings<'t> {
+    values: HashMap<String, &'t str>,
+    repeated: BTreeSet<String>,
 }
 
-impl FileSettings {
+impl FileSettings<'_> {
     fn get(&self, key: &str) -> Option<&str> {
         self.values
             .get(key)
@@ -154,10 +158,10 @@ impl FileSettings {
 }
 
 /// Reads a file's lines; the count of lines that are not settings.
-fn read(text: &str) -> Result<(FileSettings, usize), FileProblem> {
+fn read(text: &str) -> Result<(FileSettings<'_>, usize), FileProblem> {
     let mut settings = FileSettings {
         values: HashMap::new(),
-        repeated: Vec::new(),
+        repeated: BTreeSet::new(),
     };
     let mut unreadable = 0;
     for line in text.split(['\r', '\n']) {
@@ -181,13 +185,8 @@ fn read(text: &str) -> Result<(FileSettings, usize), FileProblem> {
         if settings.values.len() >= MAX_KEYS && !settings.values.contains_key(&name) {
             return Err(FileProblem::TooBig);
         }
-        if settings
-            .values
-            .insert(name.clone(), value.to_owned())
-            .is_some()
-            && !settings.repeated.contains(&name)
-        {
-            settings.repeated.push(name);
+        if settings.values.insert(name.clone(), value).is_some() {
+            settings.repeated.insert(name);
         }
     }
     if settings.values.is_empty() {
@@ -236,9 +235,7 @@ fn import_file(builder: &mut Builder, file: &InputFile<'_>) -> Result<(), SkipRe
     }
     let text = decode(file.bytes).map_err(|_| file_problem(FileProblem::NotText))?;
     let (settings, unreadable) = read(&text).map_err(file_problem)?;
-    if unreadable > 0 {
-        builder.file_note(FileNote::UnreadableLines { count: unreadable });
-    }
+    builder.unreadable_lines(unreadable);
     if settings.get("signature").is_some() {
         builder.file_note(FileNote::SignatureNotChecked);
     }
@@ -262,13 +259,12 @@ fn import_file(builder: &mut Builder, file: &InputFile<'_>) -> Result<(), SkipRe
     let domain = settings
         .get("domain")
         .and_then(|d| draft.typed(Field::RdpDomain, d, Domain::new));
-    let gateway = gateway(&settings, &mut draft);
+    let gateway = gateway(&settings, &mut draft)?;
     let screen = screen(&settings);
-    for name in &settings.repeated {
-        draft.note(Note::Repeated {
-            setting: Label::new(name),
-        });
-    }
+    let repeated: Vec<&String> = settings.repeated.iter().collect();
+    draft.note_all(Weight::Rest, &repeated, |name| Note::Repeated {
+        setting: Label::new(name),
+    });
     report(&settings, &mut draft);
     if let Settings::Rdp(rdp) = &mut draft.settings {
         rdp.domain = domain;
@@ -294,49 +290,40 @@ fn import_file(builder: &mut Builder, file: &InputFile<'_>) -> Result<(), SkipRe
     Ok(())
 }
 
-/// The gateway, when the file uses one (`gatewayusagemethod` 1, or 2 with a note).
-fn gateway(settings: &FileSettings, draft: &mut Draft) -> Option<RdpGateway> {
-    let method = settings.number("gatewayusagemethod")?;
-    if !matches!(method, 1 | 2) {
-        return None;
-    }
-    let address = settings.get("gatewayhostname")?;
-    let (host, port) = split_host_port(address);
-    let host = match Host::parse(host) {
-        Ok(host) => host,
-        Err(problem) => {
-            draft.note(Note::Dropped {
-                field: Field::RdpGatewayHost,
-                problem,
-                value: Label::new(address),
-            });
-            return None;
+/// The gateway, when the file uses one (`gatewayusagemethod` 1, or 2 with a note); an error when
+/// it uses one that cannot be told or kept.
+fn gateway(
+    settings: &FileSettings<'_>,
+    draft: &mut Draft,
+) -> Result<Option<RdpGateway>, SkipReason> {
+    let address = settings.get("gatewayhostname");
+    let Some(written) = settings.get("gatewayusagemethod") else {
+        if address.is_some() {
+            draft.not_carried("gatewayhostname", NotCarriedReason::Off);
         }
+        return Ok(None);
     };
-    let port = match port.map(|p| p.trim().parse::<u16>().ok().and_then(|n| Port::new(n).ok())) {
-        None => None,
-        Some(Some(port)) => (port != Port::HTTPS).then_some(port),
-        Some(None) => {
-            draft.note(Note::Dropped {
-                field: Field::RdpGatewayPort,
-                problem: asya_connect_model::FieldProblem::PortOutOfRange,
-                value: Label::new(address),
-            });
-            return None;
+    match int(written) {
+        Some(0 | 4) => Ok(None),
+        Some(3) => {
+            draft.not_carried("gatewayusagemethod", NotCarriedReason::KeptElsewhere);
+            Ok(None)
         }
-    };
-    if method == 2 {
-        draft.note(Note::Adjusted(Adjustment::GatewayAlways));
+        Some(method @ (1 | 2)) => {
+            let gateway = build::gateway(address.ok_or(SkipReason::GatewayMissing)?)?;
+            if method == 2 {
+                draft.note(Note::Adjusted(Adjustment::GatewayAlways));
+            }
+            Ok(Some(gateway))
+        }
+        _ => Err(SkipReason::GatewayUse {
+            value: Label::new(written),
+        }),
     }
-    Some(RdpGateway {
-        host,
-        port,
-        credential: None,
-    })
 }
 
 /// The screen: full screen, a fixed size, or fitted to the window.
-fn screen(settings: &FileSettings) -> RdpScreen {
+fn screen(settings: &FileSettings<'_>) -> RdpScreen {
     if settings.number("screen mode id") == Some(2) {
         return RdpScreen::FullScreen;
     }
@@ -354,7 +341,7 @@ fn screen(settings: &FileSettings) -> RdpScreen {
 }
 
 /// Notes what is not carried.
-fn report(settings: &FileSettings, draft: &mut Draft) {
+fn report(settings: &FileSettings<'_>, draft: &mut Draft) {
     use NotCarriedReason::{AlwaysChecked, Command, NotSupported, Unknown};
     if settings.get("password 51").is_some() {
         draft.credential_not_imported(CredentialRole::SignIn, CredentialProblem::WindowsAccount);
@@ -400,16 +387,20 @@ fn report(settings: &FileSettings, draft: &mut Draft) {
             draft.not_carried(key, NotSupported);
         }
     }
-    let mut keys: Vec<&String> = settings.values.keys().collect();
-    keys.sort();
-    let mut appearance = false;
-    for key in keys {
-        if APPEARANCE.contains(&key.as_str()) {
-            appearance = true;
-        } else if !HANDLED.contains(&key.as_str()) {
-            draft.not_carried(key, Unknown);
-        }
-    }
+    let appearance = settings
+        .values
+        .keys()
+        .any(|key| APPEARANCE.contains(&key.as_str()));
+    let mut unknown: Vec<&String> = settings
+        .values
+        .keys()
+        .filter(|key| !APPEARANCE.contains(&key.as_str()) && !HANDLED.contains(&key.as_str()))
+        .collect();
+    unknown.sort();
+    draft.note_all(Weight::Rest, &unknown, |key| Note::NotCarried {
+        setting: Label::new(key),
+        reason: Unknown,
+    });
     if appearance {
         draft.not_carried(
             "display and performance settings",
@@ -420,7 +411,7 @@ fn report(settings: &FileSettings, draft: &mut Draft) {
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_model::{FieldProblem, RdpShare};
+    use asya_connect_model::{FieldProblem, Host, Port, RdpShare};
     use proptest::prelude::*;
 
     use super::*;
@@ -480,10 +471,13 @@ mod tests {
         assert_eq!(gateway.port, None);
         assert_eq!(
             import.connections[0].notes,
-            [Note::NotCarried {
-                setting: Label::new("display and performance settings"),
-                reason: NotCarriedReason::Appearance
-            }]
+            [
+                Note::PowerOn(crate::ImportedPower::SharePrinters),
+                Note::NotCarried {
+                    setting: Label::new("display and performance settings"),
+                    reason: NotCarriedReason::Appearance
+                }
+            ]
         );
     }
 
@@ -555,14 +549,96 @@ mod tests {
         assert!(!shown.contains("D08C9DDF"));
     }
 
+    fn with_gateway(lines: &str) -> Import {
+        one(
+            "x.rdp",
+            format!("full address:s:192.0.2.1\n{lines}").as_bytes(),
+        )
+    }
+
     #[test]
     fn a_gateway_not_used_is_not_imported() {
+        let host = "gatewayhostname:s:gw.example.com\n";
         for method in ["0", "3", "4"] {
-            let text = format!(
-                "full address:s:192.0.2.1\ngatewayhostname:s:gw.example.com\ngatewayusagemethod:i:{method}\n"
+            let import = with_gateway(&format!("{host}gatewayusagemethod:i:{method}\n"));
+            assert_eq!(rdp(&import).gateway, None);
+            let elsewhere = Note::NotCarried {
+                setting: Label::new("gatewayusagemethod"),
+                reason: NotCarriedReason::KeptElsewhere,
+            };
+            assert_eq!(
+                import.connections[0].notes.contains(&elsewhere),
+                method == "3",
+                "the system's own gateway is not in the file"
             );
-            assert_eq!(rdp(&one("x.rdp", text.as_bytes())).gateway, None);
         }
+        let import = with_gateway(host);
+        assert_eq!(rdp(&import).gateway, None);
+        assert!(import.connections[0].notes.contains(&Note::NotCarried {
+            setting: Label::new("gatewayhostname"),
+            reason: NotCarriedReason::Off
+        }));
+    }
+
+    #[test]
+    fn a_gateway_that_cannot_be_kept_is_never_a_direct_connection() {
+        let reason = |lines: &str| {
+            let import = with_gateway(lines);
+            assert!(import.connections.is_empty(), "{lines}");
+            import.skipped[0].reason.clone()
+        };
+        for method in [1, 2] {
+            assert_eq!(
+                reason(&format!("gatewayusagemethod:i:{method}\n")),
+                SkipReason::GatewayMissing
+            );
+            for bad in ["-gw.example.com", "gw.example.com:0", "gw.example.com:x"] {
+                assert!(matches!(
+                    reason(&format!(
+                        "gatewayusagemethod:i:{method}\ngatewayhostname:s:{bad}\n"
+                    )),
+                    SkipReason::Gateway { .. }
+                ));
+            }
+        }
+        for method in ["5", "-1", "yes"] {
+            assert_eq!(
+                reason(&format!(
+                    "gatewayusagemethod:i:{method}\ngatewayhostname:s:gw.example.com\n"
+                )),
+                SkipReason::GatewayUse {
+                    value: Label::new(method)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_file_switches_on_is_asked_about() {
+        use crate::ImportedPower::{ShareFolder, SharePrinters, ShareSmartCards};
+        let import =
+            with_gateway("redirectprinters:i:1\nredirectsmartcards:i:1\ndrivestoredirect:s:*\n");
+        assert_eq!(
+            import.connections[0].approvals().powers,
+            [ShareFolder, SharePrinters, ShareSmartCards]
+        );
+        assert!(with_gateway("").connections[0].approvals().is_empty());
+    }
+
+    #[test]
+    fn an_address_with_junk_after_the_brackets_is_refused() {
+        let import = one("x.rdp", b"full address:s:[2001:db8::1]3390\n");
+        assert!(matches!(import.skipped[0].reason, SkipReason::Host { .. }));
+    }
+
+    #[test]
+    fn unreadable_lines_of_all_files_are_counted_together() {
+        let text = b"full address:s:192.0.2.1\njunk\njunk\n";
+        let files = ["a.rdp", "b.rdp"].map(|name| InputFile { name, bytes: text });
+        assert_eq!(
+            import(&files).unwrap().file_notes,
+            [FileNote::UnreadableLines { count: 4 }]
+        );
     }
 
     #[test]

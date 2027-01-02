@@ -11,18 +11,27 @@
 //! doubled quotes. A UTF-8 or UTF-16 byte order mark is read.
 //!
 //! A `password` column is read as a found secret, never as part of a connection, and the
-//! report says that the file holds passwords in clear text.
+//! report says that the file holds passwords in clear text. It is taken exactly as written,
+//! spaces at its ends included. A row that also names a `credential` or a `key_file` signs in
+//! with that, and the report says that its password was not used.
+//!
+//! The file is read row by row: a row's fields are parts of the file's text, and only one with a
+//! doubled quote is copied (and wiped), so the reading takes no memory in proportion to the file.
+
+use std::rc::Rc;
 
 use asya_connect_model::{CredentialName, Domain, Field, KeyPath, Protocol, Settings, SshSignIn};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::Import;
 use crate::build::{Builder, JumpRef};
 use crate::error::ImportError;
 use crate::limits::{MAX_ITEMS, MAX_VALUE_BYTES};
-use crate::report::{CredentialRole, FileNote, Label, NotCarriedReason, SkipReason};
+use crate::report::{
+    CredentialProblem, CredentialRole, FileNote, Label, NotCarriedReason, SkipReason,
+};
 use crate::secret::{RawSecret, SecretKind};
-use crate::text::{check_size, decode};
+use crate::text::{CleanNotes, Piece, check_size, decode};
 
 /// The most columns a row may have.
 const MAX_COLUMNS: usize = 256;
@@ -65,91 +74,122 @@ impl Column {
     }
 }
 
-/// One row's fields, wiped when dropped (a `password` field is a secret).
-struct Row(Vec<String>);
+/// The rows of a CSV text (RFC 4180, with LF line ends allowed too), read one at a time.
+struct Rows<'t> {
+    text: &'t str,
+    /// Where the next row starts: always at a character's start, as separators, quotes and line
+    /// ends are ASCII.
+    at: usize,
+    /// Its line, from 1.
+    line: usize,
+    separator: u8,
+}
 
-impl Drop for Row {
-    fn drop(&mut self) {
-        for field in &mut self.0 {
-            field.zeroize();
+impl<'t> Rows<'t> {
+    fn new(text: &'t str, separator: u8) -> Self {
+        Self {
+            text,
+            at: 0,
+            line: 1,
+            separator,
         }
+    }
+
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.text.as_bytes().get(at).copied()
+    }
+
+    /// Reads the next row into `row`, whose old fields are dropped (and wiped); `false` at the
+    /// end of the text.
+    fn next_into(&mut self, row: &mut Vec<Piece<'t>>) -> Result<bool, ImportError> {
+        row.clear();
+        if self.at >= self.text.len() {
+            return Ok(false);
+        }
+        loop {
+            let field = if self.byte(self.at) == Some(b'"') {
+                self.quoted()?
+            } else {
+                self.unquoted()
+            };
+            if field.len() > MAX_VALUE_BYTES || row.len() >= MAX_COLUMNS {
+                return Err(ImportError::TooLarge);
+            }
+            row.push(field);
+            match self.byte(self.at) {
+                None => return Ok(true),
+                Some(b'\r' | b'\n') => {
+                    self.at += if self.text.as_bytes()[self.at..].starts_with(b"\r\n") {
+                        2
+                    } else {
+                        1
+                    };
+                    self.line += 1;
+                    return Ok(true);
+                }
+                // The separator: both kinds of field end at one, a line end or the text's end.
+                Some(_) => self.at += 1,
+            }
+        }
+    }
+
+    /// The field at `at`, which does not start with a quote.
+    fn unquoted(&mut self) -> Piece<'t> {
+        let rest = &self.text[self.at..];
+        let separator = self.separator;
+        let len = rest
+            .bytes()
+            .position(|b| b == separator || b == b'\r' || b == b'\n')
+            .unwrap_or(rest.len());
+        self.at += len;
+        Piece::Borrowed(&rest[..len])
+    }
+
+    /// The field at `at`, which starts with a quote: the text up to the quote that ends it, a
+    /// doubled quote being one.
+    fn quoted(&mut self) -> Result<Piece<'t>, ImportError> {
+        let unclosed = ImportError::Csv { line: self.line };
+        let inner = &self.text[self.at + 1..];
+        let mut end = 0;
+        let mut doubled = 0;
+        loop {
+            let Some(quote) = inner[end..].find('"') else {
+                return Err(unclosed);
+            };
+            end += quote;
+            if inner[end + 1..].starts_with('"') {
+                doubled += 1;
+                end += 2;
+            } else {
+                break;
+            }
+        }
+        let inner = &inner[..end];
+        self.line += inner.bytes().filter(|&b| b == b'\n').count();
+        self.at += end + 2;
+        match self.byte(self.at) {
+            None | Some(b'\r' | b'\n') => {}
+            Some(b) if b == self.separator => {}
+            Some(_) => return Err(ImportError::Csv { line: self.line }),
+        }
+        if doubled == 0 {
+            return Ok(Piece::Borrowed(inner));
+        }
+        // Built at its final size: nothing of a password is left in an outgrown buffer.
+        let mut field = Zeroizing::new(String::with_capacity(inner.len() - doubled));
+        for (nth, part) in inner.split("\"\"").enumerate() {
+            if nth > 0 {
+                field.push('"');
+            }
+            field.push_str(part);
+        }
+        Ok(Piece::Owned(field))
     }
 }
 
-/// Splits CSV text into rows (RFC 4180, with LF line ends allowed too).
-fn rows(text: &str, separator: char) -> Result<Vec<Row>, ImportError> {
-    let mut rows = Vec::new();
-    let mut row = Row(Vec::new());
-    let mut field = String::new();
-    let mut chars = text.chars().peekable();
-    let mut line = 1usize;
-    let mut at_field_start = true;
-    loop {
-        let Some(c) = chars.next() else {
-            if !at_field_start || !field.is_empty() || !row.0.is_empty() {
-                row.0.push(std::mem::take(&mut field));
-                rows.push(row);
-            }
-            break;
-        };
-        if at_field_start && c == '"' {
-            at_field_start = false;
-            let start_line = line;
-            loop {
-                match chars.next() {
-                    None => return Err(ImportError::Csv { line: start_line }),
-                    Some('"') if chars.peek() == Some(&'"') => {
-                        chars.next();
-                        field.push('"');
-                    }
-                    Some('"') => break,
-                    Some(c) => {
-                        if c == '\n' {
-                            line += 1;
-                        }
-                        field.push(c);
-                    }
-                }
-                if field.len() > MAX_VALUE_BYTES {
-                    return Err(ImportError::TooLarge);
-                }
-            }
-            match chars.peek() {
-                None | Some('\r' | '\n') => {}
-                Some(&c) if c == separator => {}
-                Some(_) => return Err(ImportError::Csv { line }),
-            }
-            continue;
-        }
-        if c == separator {
-            row.0.push(std::mem::take(&mut field));
-            if row.0.len() > MAX_COLUMNS {
-                return Err(ImportError::TooLarge);
-            }
-            at_field_start = true;
-            continue;
-        }
-        if c == '\r' || c == '\n' {
-            if c == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            line += 1;
-            row.0.push(std::mem::take(&mut field));
-            rows.push(std::mem::replace(&mut row, Row(Vec::new())));
-            if rows.len() > MAX_ITEMS + 1 {
-                return Err(ImportError::TooLarge);
-            }
-            at_field_start = true;
-            continue;
-        }
-        at_field_start = false;
-        field.push(c);
-        if field.len() > MAX_VALUE_BYTES {
-            return Err(ImportError::TooLarge);
-        }
-    }
-    field.zeroize();
-    Ok(rows)
+/// Whether a row holds anything; blank lines are passed over and not counted.
+fn is_blank(row: &[Piece<'_>]) -> bool {
+    row.iter().all(|field| field.trim().is_empty())
 }
 
 /// Reads a CSV file of connections.
@@ -162,22 +202,23 @@ pub fn import(bytes: &[u8]) -> Result<Import, ImportError> {
     let text = decode(bytes)?;
     let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let separator = if first_line.contains(',') {
-        ','
+        b','
     } else if first_line.contains(';') {
-        ';'
+        b';'
     } else if first_line.contains('\t') {
-        '\t'
+        b'\t'
     } else {
-        ','
+        b','
     };
-    let all = rows(&text, separator)?;
-    let mut all = all
-        .into_iter()
-        .filter(|row| row.0.iter().any(|f| !f.trim().is_empty()));
-    let header = all.next().ok_or(ImportError::Empty)?;
-    let mut columns: Vec<Option<Column>> = Vec::with_capacity(header.0.len());
+    let mut rows = Rows::new(&text, separator);
+    let mut row = Vec::new();
+    while rows.next_into(&mut row)? && is_blank(&row) {}
+    if is_blank(&row) {
+        return Err(ImportError::Empty);
+    }
+    let mut columns: Vec<Option<Column>> = Vec::with_capacity(row.len());
     let mut builder = Builder::new();
-    for title in &header.0 {
+    for title in &row {
         let column = Column::from_header(title);
         if column.is_some() && columns.contains(&column) {
             return Err(ImportError::DuplicateColumn);
@@ -195,26 +236,32 @@ pub fn import(bytes: &[u8]) -> Result<Import, ImportError> {
     if columns.contains(&Some(Column::Password)) {
         builder.file_note(FileNote::PasswordsInClearText);
     }
-    for row in all {
+    let mut count = 0usize;
+    while rows.next_into(&mut row)? {
+        if is_blank(&row) {
+            continue;
+        }
+        count += 1;
+        if count > MAX_ITEMS {
+            return Err(ImportError::TooLarge);
+        }
         let get = |column: Column| -> &str {
             columns
                 .iter()
                 .position(|c| *c == Some(column))
-                .and_then(|at| row.0.get(at))
-                .map_or("", |f| f.trim())
+                .and_then(|at| row.get(at))
+                .map_or("", |field| &**field)
         };
-        let name = get(Column::Name);
-        let host = get(Column::Host);
-        let label = if name.is_empty() { host } else { name };
         if let Err(reason) = add_row(&mut builder, &get) {
-            builder.skip(label, reason);
+            builder.skip_connection(get(Column::Name).trim(), get(Column::Host).trim(), reason);
         }
     }
     Ok(builder.finish())
 }
 
-/// Adds one row as a connection.
-fn add_row<'r>(builder: &mut Builder, get: &dyn Fn(Column) -> &'r str) -> Result<(), SkipReason> {
+/// Adds one row as a connection; `exact` gives its fields as written.
+fn add_row<'r>(builder: &mut Builder, exact: &dyn Fn(Column) -> &'r str) -> Result<(), SkipReason> {
+    let get = |column: Column| exact(column).trim();
     let protocol_text = get(Column::Protocol);
     let protocol = match protocol_text {
         "" => Protocol::Ssh,
@@ -228,7 +275,7 @@ fn add_row<'r>(builder: &mut Builder, get: &dyn Fn(Column) -> &'r str) -> Result
     let mut draft = builder.draft(protocol, folder, get(Column::Name), get(Column::Host))?;
     draft.set_port_text(get(Column::Port))?;
     draft.set_user(get(Column::User));
-    draft.set_notes(get(Column::Notes));
+    draft.set_notes(&CleanNotes::new(get(Column::Notes)));
     let credential = draft.typed(
         Field::SshCredential,
         get(Column::Credential),
@@ -267,19 +314,28 @@ fn add_row<'r>(builder: &mut Builder, get: &dyn Fn(Column) -> &'r str) -> Result
             draft.not_carried("domain", NotCarriedReason::NotSupported);
         }
     }
-    let password = get(Column::Password);
-    if !password.is_empty() {
-        let user = draft.user.clone();
-        draft.secret(
-            SecretKind::Password { user },
-            RawSecret::new(password),
-            CredentialRole::SignIn,
-            None,
-        );
+    let password = exact(Column::Password);
+    if !password.trim().is_empty() {
+        let asks = match &draft.settings {
+            Settings::Ssh(ssh) => ssh.sign_in == SshSignIn::Ask,
+            Settings::Rdp(rdp) => rdp.credential.is_none(),
+            Settings::Vnc(vnc) => vnc.credential.is_none(),
+        };
+        if asks {
+            let user = draft.user.clone();
+            draft.secret(
+                SecretKind::Password { user },
+                Rc::new(RawSecret::new(password)),
+                CredentialRole::SignIn,
+                None,
+            );
+        } else {
+            draft.credential_not_imported(CredentialRole::SignIn, CredentialProblem::OtherSignIn);
+        }
     }
     let jump = get(Column::Jump);
     if !jump.is_empty() {
-        draft.jump = Some(JumpRef::Name(jump.to_owned()));
+        draft.jump = Some(JumpRef::named(jump));
     }
     builder.add(draft);
     Ok(())
@@ -452,6 +508,129 @@ mod tests {
     }
 
     #[test]
+    fn passwords_are_taken_exactly_as_written() {
+        let import = import(b"host,password\n192.0.2.1,\" spaced \"\n192.0.2.2,   \n").unwrap();
+        assert_eq!(import.secrets.len(), 1, "only spaces are no password");
+        assert_eq!(import.secrets[0].value.expose_secret(), " spaced ");
+    }
+
+    #[test]
+    fn a_named_credential_is_marked_for_the_question() {
+        let import = import(b"host,credential\n192.0.2.1,office\n").unwrap();
+        let name = CredentialName::new("office").unwrap();
+        assert!(
+            import.connections[0]
+                .notes
+                .contains(&Note::NamesCredential {
+                    role: CredentialRole::SignIn,
+                    name: name.clone()
+                })
+        );
+        assert_eq!(
+            import.connections[0].approvals().credentials,
+            [(CredentialRole::SignIn, name)]
+        );
+    }
+
+    #[test]
+    fn a_jump_host_that_was_skipped_is_not_another_of_its_name() {
+        let import = import(
+            b"name,host,port,jump\nbastion,192.0.2.1,99999,\nBastion,192.0.2.2,,\n\
+              gone,192.0.2.3,0,\na,192.0.2.4,,bastion\nb,192.0.2.5,,gone\nc,192.0.2.6,,x:y@gone\n",
+        )
+        .unwrap();
+        let reason = |item: &str| {
+            import
+                .skipped
+                .iter()
+                .find(|s| s.item.as_str() == item)
+                .map(|s| s.reason.clone())
+        };
+        let jump = |name: &str| Label::new(name);
+        assert_eq!(
+            reason("a"),
+            Some(SkipReason::JumpAmbiguous {
+                jump: jump("bastion")
+            })
+        );
+        assert_eq!(
+            reason("b"),
+            Some(SkipReason::JumpNotImported { jump: jump("gone") })
+        );
+        assert_eq!(
+            reason("c"),
+            Some(SkipReason::JumpNotFound { jump: jump("gone") }),
+            "and a password written into the address is not quoted"
+        );
+    }
+
+    #[test]
+    fn a_password_in_the_host_is_not_quoted() {
+        let import = import(b"host\nalice:hunter2@web.example.com\n").unwrap();
+        assert_eq!(import.skipped[0].item.as_str(), "web.example.com");
+        assert!(!format!("{import:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn notes_that_may_hold_a_secret_are_marked() {
+        let import = import(b"host,notes\n192.0.2.1,password=hunter2\n").unwrap();
+        assert!(import.connections[0].notes.contains(&Note::MayHoldSecret {
+            field: Field::Notes
+        }));
+    }
+
+    #[test]
+    fn fields_are_read_as_rfc_4180_writes_them() {
+        let read = |text: &str| -> Vec<Vec<String>> {
+            let mut rows = Rows::new(text, b',');
+            let mut row = Vec::new();
+            let mut all = Vec::new();
+            while rows.next_into(&mut row).unwrap() {
+                all.push(row.iter().map(|f| f.to_string()).collect());
+            }
+            all
+        };
+        assert_eq!(read("a,b\r\nc,d"), [["a", "b"], ["c", "d"]]);
+        assert_eq!(read("a,\n,b\n"), [["a", ""], ["", "b"]]);
+        assert_eq!(read("a\rb\n"), [["a"], ["b"]]);
+        assert_eq!(
+            read("\"\"\"\",\"x\"\"y\"\n\"\",\"1\n2\""),
+            [["\"", "x\"y"], ["", "1\n2"]]
+        );
+        assert_eq!(read("a\"b,c"), [["a\"b", "c"]]);
+        assert_eq!(read("\u{e9},\"\u{1F600}\"\n"), [["\u{e9}", "\u{1F600}"]]);
+        assert!(read("").is_empty());
+    }
+
+    #[test]
+    fn rows_columns_and_fields_are_bounded() {
+        let columns = |n: usize| format!("host{}\n192.0.2.1\n", ",x".repeat(n - 1));
+        assert!(import(columns(MAX_COLUMNS).as_bytes()).is_ok());
+        assert_eq!(
+            import(columns(MAX_COLUMNS + 1).as_bytes()).unwrap_err(),
+            ImportError::TooLarge
+        );
+        for quote in ["", "\""] {
+            let long = "x".repeat(MAX_VALUE_BYTES + 1);
+            assert_eq!(
+                import(format!("host\n{quote}{long}{quote}\n").as_bytes()).unwrap_err(),
+                ImportError::TooLarge
+            );
+        }
+        let rows = |n: usize| format!("host\n{}", "-\n\n".repeat(n));
+        let full = import(rows(MAX_ITEMS).as_bytes()).unwrap();
+        assert_eq!(
+            full.skipped.len() + full.skipped_unlisted,
+            MAX_ITEMS,
+            "blank lines are not rows"
+        );
+        assert_eq!(
+            import(rows(MAX_ITEMS + 1).as_bytes()).unwrap_err(),
+            ImportError::TooLarge
+        );
+    }
+
+    #[test]
     fn names_are_unique_per_folder() {
         let import =
             import(b"name,host,folder\nweb,192.0.2.1,a\nWEB,192.0.2.2,a\nweb,192.0.2.3,b\n")
@@ -514,6 +693,25 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn what_is_quoted_is_read_back(fields in proptest::collection::vec(
+            proptest::collection::vec("[a-z\"',;\n\r \u{e9}]{0,8}", 3), 1..6)) {
+            let text: String = fields.iter().map(|row| {
+                let quoted: Vec<String> = row.iter()
+                    .map(|f| format!("\"{}\"", f.replace('"', "\"\"")))
+                    .collect();
+                format!("{}\r\n", quoted.join(","))
+            }).collect();
+            let mut rows = Rows::new(&text, b',');
+            let mut row = Vec::new();
+            for expected in &fields {
+                prop_assert!(rows.next_into(&mut row).unwrap());
+                let read: Vec<&str> = row.iter().map(|f| &**f).collect();
+                prop_assert_eq!(&read, expected);
+            }
+            prop_assert!(!rows.next_into(&mut row).unwrap());
+        }
+
         #[test]
         fn any_bytes_are_read_or_refused(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
             let _ = import(&bytes);

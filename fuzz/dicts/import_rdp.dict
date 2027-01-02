@@ -25,3 +25,8 @@
 "\xff\xfe"
 "\xef\xbb\xbf"
 "\x1e"
+"gatewayusagemethod:i:1"
+"gatewayusagemethod:i:3"
+"redirectdrives:i:1"
+"gatewayaccesstoken:s:"
+"[2001:db8::1]:"

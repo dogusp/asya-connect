@@ -1,0 +1,6 @@
+[remmina]
+name=never-proxy
+protocol=RDP
+server=192.0.2.2
+proxy_type=http
+proxy_hostname=proxy.example.com

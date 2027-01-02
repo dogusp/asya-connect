@@ -1,56 +1,64 @@
 //! A bounded XML reader for mRemoteNG and Remote Desktop Manager files: the document becomes a
-//! small tree of owned elements, or a typed error.
+//! small tree of elements, or a typed error.
 //!
 //! Nothing outside the document is ever reached and nothing grows without bound. A document
 //! type declaration is refused outright, so no entity can be declared, expanded ("billion
 //! laughs") or fetched (XXE); the only references read are XML's five predefined entities and
-//! character references. Depth, element count, attributes per element and value lengths are
-//! capped by [`crate::limits`]. Values hold whatever characters the file has, as data; the
-//! readers check each one with the model's types. The tree's values are wiped when it is
-//! dropped, since a Remote Desktop Manager file can hold passwords in clear text.
+//! character references. Depth, element count, attributes (per element and together) and value
+//! lengths are capped by [`crate::limits`]. Values hold whatever characters the file has, as
+//! data; the readers check each one with the model's types.
+//!
+//! The tree borrows from the document wherever a value stands in it as it is ([`Piece`]), so it
+//! is not a second copy of the file, and a value that had to be copied (a reference in it, line
+//! ends made one) is wiped when it is dropped or outgrown: a Remote Desktop Manager file can hold
+//! passwords in clear text.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
-use zeroize::Zeroize;
 
 use crate::error::{ImportError, XmlProblem};
-use crate::limits::{MAX_VALUE_BYTES, MAX_XML_ATTRIBUTES, MAX_XML_DEPTH, MAX_XML_ELEMENTS};
+use crate::limits::{
+    MAX_FILE_BYTES, MAX_VALUE_BYTES, MAX_XML_ATTRIBUTES, MAX_XML_DEPTH, MAX_XML_ELEMENTS,
+    MAX_XML_TOTAL_ATTRIBUTES,
+};
+use crate::text::{Piece, within};
 
 /// One element: its local name (no namespace prefix), its attributes in order, its children
 /// and its text (the character data directly inside it, joined).
 #[derive(Debug, Default)]
-pub(crate) struct Element {
+pub(crate) struct Element<'t> {
     /// The local name.
-    pub(crate) name: String,
-    attributes: Vec<(String, String)>,
+    pub(crate) name: Cow<'t, str>,
+    attributes: Vec<(Cow<'t, str>, Piece<'t>)>,
     /// The child elements, in order.
-    pub(crate) children: Vec<Element>,
-    text: String,
+    pub(crate) children: Vec<Element<'t>>,
+    text: Piece<'t>,
 }
 
-impl Drop for Element {
-    fn drop(&mut self) {
-        for (_, value) in &mut self.attributes {
-            value.zeroize();
-        }
-        self.text.zeroize();
-    }
-}
-
-impl Element {
+impl Element<'_> {
     /// The value of the attribute named `key` exactly (with its prefix, if it has one).
     pub(crate) fn attribute(&self, key: &str) -> Option<&str> {
         self.attributes
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| &**v)
     }
 
     /// The text directly inside.
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
+}
+
+/// What the whole document has used of its bounds.
+#[derive(Default)]
+struct Used {
+    elements: usize,
+    attributes: usize,
 }
 
 /// The line, from 1, of a byte offset.
@@ -65,15 +73,25 @@ fn line_of(text: &str, offset: u64) -> usize {
 }
 
 /// Reads a whole document into its root element.
-pub(crate) fn parse(text: &str) -> Result<Element, ImportError> {
+pub(crate) fn parse(text: &str) -> Result<Element<'_>, ImportError> {
+    read(text, MAX_VALUE_BYTES)
+}
+
+/// [`parse`] for a document whose root element may hold one long text: the encrypted list of an
+/// mRemoteNG file, up to the size of a whole file.
+pub(crate) fn parse_with_long_root(text: &str) -> Result<Element<'_>, ImportError> {
+    read(text, MAX_FILE_BYTES)
+}
+
+fn read(text: &str, root_text: usize) -> Result<Element<'_>, ImportError> {
     let mut reader = Reader::from_str(text);
     let config = reader.config_mut();
     config.check_end_names = true;
     config.expand_empty_elements = false;
     config.trim_text(false);
-    let mut stack: Vec<Element> = Vec::new();
-    let mut root: Option<Element> = None;
-    let mut elements = 0usize;
+    let mut stack: Vec<Element<'_>> = Vec::new();
+    let mut root: Option<Element<'_>> = None;
+    let mut used = Used::default();
     loop {
         let position = reader.buffer_position();
         let fail = |problem| ImportError::Xml {
@@ -96,11 +114,13 @@ pub(crate) fn parse(text: &str) -> Result<Element, ImportError> {
         match event {
             Event::DocType(_) => return Err(fail(XmlProblem::DocumentType)),
             Event::Start(start) => {
-                let element = open(&start, &stack, root.is_some(), &mut elements).map_err(fail)?;
+                let element =
+                    open(text, &start, &stack, root.is_some(), &mut used).map_err(fail)?;
                 stack.push(element);
             }
             Event::Empty(start) => {
-                let element = open(&start, &stack, root.is_some(), &mut elements).map_err(fail)?;
+                let element =
+                    open(text, &start, &stack, root.is_some(), &mut used).map_err(fail)?;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(element),
                     None => root = Some(element),
@@ -113,8 +133,14 @@ pub(crate) fn parse(text: &str) -> Result<Element, ImportError> {
                     None => root = Some(done),
                 }
             }
-            Event::Text(t) => push_text(&mut stack, &t.xml10_content()).map_err(fail)?,
-            Event::CData(c) => push_text(&mut stack, &c.xml10_content()).map_err(fail)?,
+            Event::Text(t) => {
+                let more = Piece::from_cow(text, t.xml10_content());
+                push_text(&mut stack, more, root_text).map_err(fail)?;
+            }
+            Event::CData(c) => {
+                let more = Piece::from_cow(text, c.xml10_content());
+                push_text(&mut stack, more, root_text).map_err(fail)?;
+            }
             Event::GeneralRef(r) => {
                 let resolved = match r.resolve_char_ref() {
                     Ok(Some(c)) => c,
@@ -122,7 +148,8 @@ pub(crate) fn parse(text: &str) -> Result<Element, ImportError> {
                     Err(_) => return Err(fail(XmlProblem::BadCharacterReference)),
                 };
                 let mut buffer = [0u8; 4];
-                push_text(&mut stack, resolved.encode_utf8(&mut buffer)).map_err(fail)?;
+                let more = Piece::copy(resolved.encode_utf8(&mut buffer));
+                push_text(&mut stack, more, root_text).map_err(fail)?;
             }
             Event::Decl(_) | Event::PI(_) | Event::Comment(_) => {}
             Event::Eof => break,
@@ -140,15 +167,21 @@ pub(crate) fn parse(text: &str) -> Result<Element, ImportError> {
     })
 }
 
-/// A new element, within the bounds: depth, count, one root.
-fn open(
+/// A name of the document, borrowed from it.
+fn name_in<'t>(text: &'t str, name: &str) -> Cow<'t, str> {
+    within(text, name).map_or_else(|| Cow::Owned(name.to_owned()), Cow::Borrowed)
+}
+
+/// A new element, within the bounds: depth, count, attributes, one root.
+fn open<'t>(
+    text: &'t str,
     start: &BytesStart<'_>,
-    stack: &[Element],
+    stack: &[Element<'t>],
     has_root: bool,
-    elements: &mut usize,
-) -> Result<Element, XmlProblem> {
-    *elements += 1;
-    if *elements > MAX_XML_ELEMENTS {
+    used: &mut Used,
+) -> Result<Element<'t>, XmlProblem> {
+    used.elements += 1;
+    if used.elements > MAX_XML_ELEMENTS {
         return Err(XmlProblem::TooLarge);
     }
     if stack.len() >= MAX_XML_DEPTH {
@@ -158,19 +191,27 @@ fn open(
         return Err(XmlProblem::NotWellFormed);
     }
     let mut element = Element {
-        name: String::from(start.local_name().as_ref()),
-        attributes: Vec::new(),
-        children: Vec::new(),
-        text: String::new(),
+        name: name_in(text, start.local_name().as_ref()),
+        ..Element::default()
     };
-    for attribute in start.attributes() {
+    // An attribute twice is found with a set: the parser's own check compares each name with all
+    // the ones before it.
+    let mut names: HashSet<Cow<'t, str>> = HashSet::new();
+    for attribute in start.attributes().with_checks(false) {
         let attribute = attribute.map_err(|_| XmlProblem::NotWellFormed)?;
-        if element.attributes.len() >= MAX_XML_ATTRIBUTES {
+        used.attributes += 1;
+        if element.attributes.len() >= MAX_XML_ATTRIBUTES
+            || used.attributes > MAX_XML_TOTAL_ATTRIBUTES
+        {
             return Err(XmlProblem::TooLarge);
         }
         let key: &str = attribute.key.as_ref();
         if key.len() > MAX_VALUE_BYTES {
             return Err(XmlProblem::TooLarge);
+        }
+        let key = name_in(text, key);
+        if !names.insert(key.clone()) {
+            return Err(XmlProblem::NotWellFormed);
         }
         let value = attribute
             .normalized_value(XmlVersion::Implicit1_0)
@@ -178,27 +219,36 @@ fn open(
                 quick_xml::Error::Escape(_) => XmlProblem::UnknownEntity,
                 _ => XmlProblem::NotWellFormed,
             })?;
+        let value = Piece::from_cow(text, value);
         if value.len() > MAX_VALUE_BYTES {
             return Err(XmlProblem::TooLarge);
         }
-        element
-            .attributes
-            .push((key.to_owned(), value.into_owned()));
+        element.attributes.push((key, value));
     }
     Ok(element)
 }
 
-/// Adds character data to the open element; outside the root only white space may stand.
-fn push_text(stack: &mut [Element], text: &str) -> Result<(), XmlProblem> {
+/// Adds character data to the open element, at most `root_text` bytes of it in the root;
+/// outside the root only white space may stand.
+fn push_text<'t>(
+    stack: &mut [Element<'t>],
+    more: Piece<'t>,
+    root_text: usize,
+) -> Result<(), XmlProblem> {
+    let limit = if stack.len() == 1 {
+        root_text
+    } else {
+        MAX_VALUE_BYTES
+    };
     match stack.last_mut() {
         Some(element) => {
-            if element.text.len() + text.len() > MAX_VALUE_BYTES {
+            if element.text.len().saturating_add(more.len()) > limit {
                 return Err(XmlProblem::TooLarge);
             }
-            element.text.push_str(text);
+            element.text.append(more);
             Ok(())
         }
-        None if text.trim().is_empty() => Ok(()),
+        None if more.trim().is_empty() => Ok(()),
         None => Err(XmlProblem::NotWellFormed),
     }
 }
@@ -280,6 +330,44 @@ mod tests {
             .map(|i| format!(" a{i}=\"\""))
             .collect();
         assert_eq!(problem(&format!("<a{many}/>")), XmlProblem::TooLarge);
+    }
+
+    #[test]
+    fn attributes_are_bounded_together() {
+        let element = format!(
+            "<b{}/>",
+            (0..1000).map(|i| format!(" a{i}=''")).collect::<String>()
+        );
+        let fine = element.repeat(MAX_XML_TOTAL_ATTRIBUTES / 1000);
+        assert!(parse(&format!("<a>{fine}</a>")).is_ok());
+        assert_eq!(
+            problem(&format!("<a>{fine}<b x=''/></a>")),
+            XmlProblem::TooLarge
+        );
+    }
+
+    #[test]
+    fn only_the_root_may_hold_a_long_text_and_only_when_asked() {
+        let long = "x".repeat(MAX_VALUE_BYTES + 1);
+        let root = format!("<a>{long}</a>");
+        assert_eq!(problem(&root), XmlProblem::TooLarge);
+        assert_eq!(parse_with_long_root(&root).unwrap().text(), long);
+        assert!(parse_with_long_root(&format!("<a><b>{long}</b></a>")).is_err());
+    }
+
+    #[test]
+    fn values_are_borrowed_from_the_document() {
+        let text = "<a k=\"plain\" e=\"x&amp;y\">password<b/></a>";
+        let root = parse(text).unwrap();
+        assert!(matches!(root.name, Cow::Borrowed("a")));
+        assert!(matches!(
+            root.attributes[0],
+            (Cow::Borrowed("k"), Piece::Borrowed("plain"))
+        ));
+        assert!(matches!(root.attributes[1].1, Piece::Owned(_)));
+        assert!(matches!(root.text, Piece::Borrowed("password")));
+        // And nothing of them is printed.
+        assert!(!format!("{root:?}").contains("password"));
     }
 
     #[test]

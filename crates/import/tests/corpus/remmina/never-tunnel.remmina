@@ -1,0 +1,6 @@
+[remmina]
+name=never-tunnel
+protocol=RDP
+server=192.0.2.3
+ssh_tunnel_enabled=1
+ssh_tunnel_server=alice:hunter2-13@bastion.example.com:x

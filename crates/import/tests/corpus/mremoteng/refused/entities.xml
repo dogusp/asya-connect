@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<!DOCTYPE lolz [<!ENTITY a "hunter2-8"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;">]>
+<Connections ConfVersion="2.7"><Node Type="Connection" Name="&b;" Hostname="192.0.2.1"/></Connections>

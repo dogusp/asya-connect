@@ -1,0 +1,4 @@
+[remmina]
+name=never-socket
+protocol=VNC
+server=unix:///run/x.sock

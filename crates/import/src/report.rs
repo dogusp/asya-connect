@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use asya_connect_model::{Field, FieldProblem, sanitize_line};
+use asya_connect_model::{ConnectionRef, CredentialName, Field, FieldProblem, sanitize_line};
 
 use crate::limits::MAX_LABEL_CHARS;
 
@@ -29,11 +29,39 @@ impl Label {
         Self(label)
     }
 
+    /// The label of an address (a host, a port, a gateway) as a file writes it. Some programs'
+    /// users write `user:password@host` there, so everything up to the last `@` is left out: a
+    /// report never quotes it.
+    #[must_use]
+    pub fn address(text: &str) -> Self {
+        Self::new(without_sign_in(text))
+    }
+
+    /// The label of a jump host's name. A name may hold an `@` of its own; only one written as
+    /// an address with a password (`user:password@host`) is cut as [`Label::address`] cuts it.
+    #[must_use]
+    pub fn jump(text: &str) -> Self {
+        match text.rsplit_once('@') {
+            Some((sign_in, host)) if sign_in.contains(':') => Self::new(host),
+            _ => Self::new(text),
+        }
+    }
+
+    /// How many bytes it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// The text, safe to show on one line.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// `text` after its last `@`: an address without the user and password written before it.
+pub(crate) fn without_sign_in(text: &str) -> &str {
+    text.rsplit_once('@').map_or(text, |(_, host)| host)
 }
 
 impl fmt::Display for Label {
@@ -58,6 +86,36 @@ pub enum CredentialRole {
     /// The passphrase of the key file it signs in with: kept in the vault with the key file's
     /// path and found by it, so the connection does not name it.
     KeyPassphrase,
+}
+
+/// A setting of an imported connection that acts on the user's own computer (a "power",
+/// ARCHITECTURE 10.3; `asya_connect_model::Connection::powers` has their full contents). The
+/// file's writer chose it, not the user, so it is used only after the user allowed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum ImportedPower {
+    /// It goes through another of the connections.
+    Jump,
+    /// It looks the server's key up under another name or in files the import names.
+    HostKeyLookup,
+    /// It lets the server use the user's SSH agent.
+    AgentForwarding,
+    /// It opens windows of the server on the user's display.
+    X11Forwarding,
+    /// It reads a private key file of the user's.
+    KeyFile,
+    /// It runs a command on the user's computer.
+    ProxyCommand,
+    /// It opens tunnels.
+    Tunnels,
+    /// It shares a folder with the remote computer.
+    ShareFolder,
+    /// It shares the printers.
+    SharePrinters,
+    /// It shares the smart cards.
+    ShareSmartCards,
+    /// It shares the clipboard with a VNC server.
+    VncClipboard,
 }
 
 /// Something said about one imported connection or folder.
@@ -98,6 +156,32 @@ pub enum Note {
     /// A `ProxyCommand` was imported. It is switched off: it runs only after the user allowed
     /// it in that connection on this computer (ARCHITECTURE 10.3).
     ProxyCommandOff,
+    /// The file switches this power on: it is used only after the user allowed it in that
+    /// connection on this computer (ARCHITECTURE 10.3). A jump host, a `ProxyCommand` and a
+    /// shared folder have no such note: the connection's row shows the first, and
+    /// [`Note::ProxyCommandOff`] and [`Adjustment::DrivesAsFolder`] say the others.
+    PowerOn(ImportedPower),
+    /// The file names a credential for this connection to sign in with. The name may be one the
+    /// user has: it is used with this server only after the user said so (ARCHITECTURE 10.3).
+    NamesCredential {
+        /// What it is for.
+        role: CredentialRole,
+        /// The name.
+        name: CredentialName,
+    },
+    /// Text that goes into the connection, and so into its source, looks as if it holds a
+    /// password or a key (`asya_connect_model::looks_like_secret`). Everybody who reads the
+    /// source reads it.
+    MayHoldSecret {
+        /// Where: the notes or the proxy command.
+        field: Field,
+    },
+    /// This connection was not ticked, and was taken because a ticked one goes through it
+    /// ([`crate::Import::take_only`]).
+    TakenAsJumpHost {
+        /// The first connection that goes through it.
+        of: Label,
+    },
     /// This connection was added as the jump host (or SSH tunnel) of another one, because the
     /// file names a host that is not one of its own connections.
     AddedAsJumpHost {
@@ -111,7 +195,8 @@ pub enum Note {
     Unevaluated {
         /// The criterion (`exec`).
         criterion: Label,
-        /// Its argument as written (a command for `exec`: never run).
+        /// Its argument as written (a command for `exec`: never run); empty when it looks as if
+        /// it holds a password.
         argument: Label,
     },
     /// A `%` token, `${VAR}` or `~` of an `ssh_config` was expanded with this computer's values.
@@ -136,6 +221,72 @@ pub enum Note {
     },
 }
 
+/// How much a note matters, from the most to the least. Notes are kept to
+/// [`crate::limits::MAX_NOTES_PER_ITEM`]; the ones left out come from the end of this order, so
+/// that no number of unknown settings hides what the user has to decide or has lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Weight {
+    /// What the user is asked about, or has to do by hand: powers, credentials, jump hosts,
+    /// where a route may be kept elsewhere.
+    Decide,
+    /// What changed the connection: a value left out or changed, a command not imported.
+    Changed,
+    /// What decided its values.
+    Explained,
+    /// What Asya Connect has no use for.
+    Rest,
+}
+
+impl Weight {
+    /// How many there are.
+    pub(crate) const COUNT: usize = 4;
+}
+
+impl Note {
+    /// How much it matters.
+    pub(crate) fn weight(&self) -> Weight {
+        match self {
+            Self::PowerOn(_)
+            | Self::NamesCredential { .. }
+            | Self::MayHoldSecret { .. }
+            | Self::TakenAsJumpHost { .. }
+            | Self::AddedAsJumpHost { .. }
+            | Self::ProxyCommandOff
+            | Self::CredentialNotImported { .. } => Weight::Decide,
+            Self::NotCarried { reason, .. } => reason.weight(),
+            Self::Renamed { .. } | Self::Dropped { .. } | Self::Adjusted(_) => Weight::Changed,
+            Self::Unevaluated { .. } | Self::Expanded { .. } => Weight::Explained,
+            Self::Repeated { .. } | Self::More { .. } => Weight::Rest,
+        }
+    }
+
+    /// How many bytes of text it holds.
+    pub(crate) fn text_len(&self) -> usize {
+        match self {
+            Self::NotCarried { setting, .. } | Self::Repeated { setting } => setting.len(),
+            Self::Renamed { from, .. } => from.len(),
+            Self::Dropped { value, .. } => value.len(),
+            Self::NamesCredential { name, .. } => name.as_str().len(),
+            Self::AddedAsJumpHost { of } | Self::TakenAsJumpHost { of } => of.len(),
+            Self::Unevaluated {
+                criterion,
+                argument,
+            } => criterion.len() + argument.len(),
+            Self::Expanded {
+                keyword,
+                written,
+                result,
+            } => keyword.len() + written.len() + result.len(),
+            Self::CredentialNotImported { .. }
+            | Self::ProxyCommandOff
+            | Self::PowerOn(_)
+            | Self::MayHoldSecret { .. }
+            | Self::Adjusted(_)
+            | Self::More { .. } => 0,
+        }
+    }
+}
+
 /// Why a setting is not carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -155,6 +306,23 @@ pub enum NotCarriedReason {
     AlwaysChecked,
     /// Shown only by the program that wrote the file (its window, colours, icons, tabs).
     Appearance,
+    /// The file only names a place where the program keeps more settings (a PuTTY session, the
+    /// system's own gateway settings), which the import cannot see: a proxy or a gateway may be
+    /// among them.
+    KeptElsewhere,
+    /// The file has it switched off (a gateway's address without the setting that uses it).
+    Off,
+}
+
+impl NotCarriedReason {
+    fn weight(self) -> Weight {
+        match self {
+            Self::KeptElsewhere => Weight::Decide,
+            Self::Command | Self::AlwaysChecked => Weight::Changed,
+            Self::NotYet => Weight::Explained,
+            Self::NotSupported | Self::Unknown | Self::Appearance | Self::Off => Weight::Rest,
+        }
+    }
 }
 
 /// Why an item was renamed.
@@ -234,6 +402,14 @@ pub enum CredentialProblem {
     NoKeyFile,
     /// A smart card PIN: Asya Connect asks for it when the card is used.
     SmartCardPin,
+    /// The file also says to sign in with a named credential or a key file, and that is what
+    /// the connection does; the password beside it is not used.
+    OtherSignIn,
+    /// It is kept in a field whose meaning is not documented, so what it opens is not known.
+    UnknownUse,
+    /// The import already carries as many secrets as a vault holds
+    /// ([`crate::limits::MAX_SECRETS`], [`crate::limits::MAX_SECRETS_BYTES`]).
+    TooMany,
 }
 
 /// An item that was not imported.
@@ -295,14 +471,41 @@ pub enum SkipReason {
     /// Its jump hosts go round in a circle, or are more than
     /// [`asya_connect_model::MAX_JUMP_HOPS`] deep.
     JumpChain,
-    /// An `ssh_config` chain of jump hosts that one connection per hop cannot say: a hop that is
-    /// one of the file's hosts reaches it through other jump hosts than its own.
-    JumpChainNotRepresentable,
+    /// It goes through a gateway, and the file does not say which: never connected to without
+    /// it.
+    GatewayMissing,
+    /// It goes through a gateway whose address Asya Connect does not take.
+    Gateway {
+        /// What is wrong with the address.
+        problem: FieldProblem,
+        /// The address as written.
+        value: Label,
+    },
+    /// Whether it goes through its gateway cannot be told: the setting that says so has a value
+    /// the program does not document.
+    GatewayUse {
+        /// The value.
+        value: Label,
+    },
+    /// It (or its SSH tunnel) goes through a `ProxyCommand` that a connection cannot hold. The
+    /// command is not quoted: it may hold a password.
+    ProxyCommand {
+        /// What is wrong with it.
+        problem: FieldProblem,
+    },
+    /// It goes through a proxy or a gateway of a kind Asya Connect does not have or does not read
+    /// from this format.
+    RouteNotSupported {
+        /// The setting that says so, as the file names it.
+        setting: Label,
+    },
+    /// The entry has more fields than [`crate::limits::MAX_ENTRY_FIELDS`].
+    TooManyFields,
     /// The `ssh_config` reader refused the host (a bad value, a loop, a bound passed); the
     /// message quotes nothing from the file.
     SshConfig {
         /// The reader's message.
-        message: String,
+        message: Label,
     },
     /// A file of the import that could not be read.
     File {
@@ -311,11 +514,13 @@ pub enum SkipReason {
     },
     /// Asya Connect already has this connection ([`crate::Import::skip_present`]).
     AlreadyPresent {
-        /// The connection Asya Connect has.
-        existing: asya_connect_model::ConnectionId,
+        /// The connection Asya Connect has, and the source it is in.
+        existing: ConnectionRef,
     },
     /// The import already holds [`crate::limits::MAX_ITEMS`] items.
     TooMany,
+    /// The import already holds [`crate::limits::MAX_KEPT_BYTES`] of text.
+    TooMuchText,
     /// The folder it is in is more than [`crate::limits::MAX_FOLDER_DEPTH`] deep.
     TooDeep,
 }
@@ -342,7 +547,7 @@ pub enum FileProblem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileNote {
-    /// Lines that are not settings of the format were passed over.
+    /// Lines that are not settings of the format were passed over, in all the files together.
     UnreadableLines {
         /// How many.
         count: usize,
@@ -351,6 +556,10 @@ pub enum FileNote {
     /// Manager `Password`): whoever can read the file can read them. The interface suggests
     /// deleting it once the import is done.
     PasswordsInClearText,
+    /// The file's passwords (or, encrypted as a whole, the file) open with mRemoteNG's built-in
+    /// password, which everybody has: whoever can read the file can read them. The interface
+    /// suggests deleting it once the import is done.
+    BuiltInPassword,
     /// The `.rdp` file is signed; Asya Connect does not check the signature, and reads it as any
     /// other file.
     SignatureNotChecked,
@@ -364,4 +573,47 @@ pub enum FileNote {
         /// The column or setting.
         setting: Label,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_quoted_without_its_sign_in() {
+        for (written, shown) in [
+            ("alice:hunter2@host.example.com", "host.example.com"),
+            ("alice:p@ss@host.example.com", "host.example.com"),
+            ("bad host", "bad host"),
+            ("hunter2@", ""),
+        ] {
+            assert_eq!(Label::address(written).as_str(), shown);
+        }
+        assert_eq!(Label::jump("alice:hunter2@bastion").as_str(), "bastion");
+        assert_eq!(Label::jump("bastion @ work").as_str(), "bastion @ work");
+    }
+
+    #[test]
+    fn what_needs_the_user_matters_most() {
+        let role = CredentialRole::SignIn;
+        assert!(
+            Note::CredentialNotImported {
+                role,
+                problem: CredentialProblem::NoKey
+            }
+            .weight()
+                < Note::Adjusted(Adjustment::DrivesAsFolder).weight()
+        );
+        let not_carried = |reason| {
+            Note::NotCarried {
+                setting: Label::new("x"),
+                reason,
+            }
+            .weight()
+        };
+        assert!(not_carried(NotCarriedReason::Command) < not_carried(NotCarriedReason::Unknown));
+        assert!(
+            not_carried(NotCarriedReason::KeptElsewhere) < not_carried(NotCarriedReason::Command)
+        );
+    }
 }

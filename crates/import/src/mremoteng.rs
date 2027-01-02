@@ -16,9 +16,17 @@
 //!
 //! Settings marked `Inherit…="True"` take the value of the folder above, as in mRemoteNG; a
 //! password shared that way is one found secret, named after the folder that holds it. An
-//! `SSHTunnelConnectionName` names the SSH connection to go through.
+//! `SSHTunnelConnectionName` names the SSH connection to go through. However many connections
+//! inherit a value, it is opened, cleaned and compared once.
+//!
+//! A way to the server that a connection cannot hold skips it, as without it mRemoteNG would not
+//! connect directly either: a gateway without a usable host, a VNC proxy, and a `-proxycmd`
+//! among the `SSHOptions` (they are arguments of PuTTY). A saved PuTTY session keeps its settings in
+//! the registry, where a proxy may be among them: the report tells the user to look there.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::U16;
@@ -28,10 +36,10 @@ use asya_connect_model::{Domain, Field, Protocol, RdpGateway, RdpScreen, ScreenS
 use base64ct::{Base64, Encoding};
 use secrecy::{ExposeSecret, SecretString};
 use sha1::Sha1;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::Import;
-use crate::build::{Builder, Draft, JumpRef};
+use crate::build::{self, Builder, Draft, JumpRef};
 use crate::error::ImportError;
 use crate::limits::MAX_KDF_ITERATIONS;
 use crate::report::{
@@ -39,14 +47,14 @@ use crate::report::{
     SkipReason,
 };
 use crate::secret::{RawSecret, SecretKind};
-use crate::text::{check_size, decode, dotnet_bool};
+use crate::text::{CleanNotes, check_size, decode, dotnet_bool};
 use crate::xml::{self, Element};
 
 /// mRemoteNG's built-in password, used when the user set none.
-const DEFAULT_PASSWORD: &[u8] = b"mR3m";
+pub(crate) const DEFAULT_PASSWORD: &[u8] = b"mR3m";
 
 /// What `Protected` opens to.
-const NOT_PROTECTED: &str = "ThisIsNotProtected";
+pub(crate) const NOT_PROTECTED: &str = "ThisIsNotProtected";
 const PROTECTED: &str = "ThisIsProtected";
 
 /// The range of `KdfIterations` mRemoteNG allows (its key generator refuses fewer than 1,000;
@@ -56,8 +64,15 @@ const KDF_RANGE: std::ops::RangeInclusive<u32> = 1000..=50_000;
 /// AES-256-GCM with mRemoteNG's 128-bit nonce.
 type Cipher = AesGcm<Aes256, U16>;
 
+/// Each setting with the attribute that says it is inherited.
+macro_rules! inherited {
+    ($($setting:literal),* $(,)?) => {
+        &[$(($setting, concat!("Inherit", $setting))),*]
+    };
+}
+
 /// The settings read through inheritance.
-const INHERITED: &[&str] = &[
+const INHERITED: &[(&str, &str)] = inherited![
     "Description",
     "Username",
     "Password",
@@ -100,38 +115,36 @@ fn attribute_of(setting: &str) -> &str {
     }
 }
 
-/// A setting's value after inheritance, and the name of the node it comes from.
-#[derive(Clone)]
-struct Value {
-    text: String,
-    origin: String,
-}
-
-impl Drop for Value {
-    fn drop(&mut self) {
-        self.text.zeroize();
-    }
+/// A setting's value after inheritance, and the name of the node it comes from: one for all the
+/// nodes that inherit it, with what was made of it.
+struct Value<'t> {
+    text: &'t str,
+    origin: &'t str,
+    /// The password it holds, once it was opened.
+    opened: OnceCell<Result<Rc<RawSecret>, CredentialProblem>>,
+    /// The notes it holds, once they were cleaned.
+    notes: OnceCell<CleanNotes>,
 }
 
 /// The settings of one node after inheritance.
-#[derive(Clone, Default)]
-struct Resolved(HashMap<&'static str, Value>);
+#[derive(Default)]
+struct Resolved<'t>(HashMap<&'static str, Rc<Value<'t>>>);
 
-impl Resolved {
-    fn of(node: &Element, parent: Option<&Resolved>) -> Self {
-        let name = node.attribute("Name").unwrap_or("");
+impl<'t> Resolved<'t> {
+    fn of(node: &'t Element<'_>, parent: Option<&Resolved<'t>>) -> Self {
+        let origin = node.attribute("Name").unwrap_or("");
         let mut resolved = HashMap::new();
-        for &setting in INHERITED {
-            let inherit = node
-                .attribute(&format!("Inherit{setting}"))
-                .and_then(dotnet_bool)
-                == Some(true);
-            let value = if inherit {
-                parent.and_then(|p| p.0.get(setting)).cloned()
+        for &(setting, inherit) in INHERITED {
+            let value = if node.attribute(inherit).and_then(dotnet_bool) == Some(true) {
+                parent.and_then(|p| p.0.get(setting)).map(Rc::clone)
             } else {
-                node.attribute(attribute_of(setting)).map(|text| Value {
-                    text: text.to_owned(),
-                    origin: name.to_owned(),
+                node.attribute(attribute_of(setting)).map(|text| {
+                    Rc::new(Value {
+                        text,
+                        origin,
+                        opened: OnceCell::new(),
+                        notes: OnceCell::new(),
+                    })
                 })
             };
             if let Some(value) = value {
@@ -141,15 +154,22 @@ impl Resolved {
         Self(resolved)
     }
 
-    fn get(&self, setting: &str) -> Option<&str> {
+    /// A setting that is set and not empty.
+    fn value(&self, setting: &str) -> Option<&Value<'t>> {
         self.0
             .get(setting)
-            .map(|v| v.text.trim())
-            .filter(|v| !v.is_empty())
+            .map(|value| &**value)
+            .filter(|value| !value.text.trim().is_empty())
     }
 
-    fn origin(&self, setting: &str) -> Option<&str> {
-        self.0.get(setting).map(|v| v.origin.as_str())
+    fn get(&self, setting: &str) -> Option<&str> {
+        self.value(setting).map(|value| value.text.trim())
+    }
+
+    /// The description as notes.
+    fn notes(&self) -> Option<&CleanNotes> {
+        let value = self.value("Description")?;
+        Some(value.notes.get_or_init(|| CleanNotes::new(value.text)))
     }
 
     fn is(&self, setting: &str) -> bool {
@@ -169,6 +189,10 @@ enum Keys {
         password: Zeroizing<Vec<u8>>,
         rounds: u32,
         budget: u64,
+        /// It is mRemoteNG's built-in password.
+        built_in: bool,
+        /// It opened something.
+        used: bool,
     },
     /// Not at all, for this reason.
     Closed(CredentialProblem),
@@ -182,12 +206,15 @@ impl Keys {
                 password,
                 rounds,
                 budget,
+                used,
+                ..
             } => {
                 if *budget < u64::from(*rounds) {
                     return Err(CredentialProblem::WorkLimit);
                 }
                 *budget -= u64::from(*rounds);
                 let plain = decrypt(value, password, *rounds).ok_or(CredentialProblem::WrongKey)?;
+                *used = true;
                 RawSecret::from_bytes(&plain).ok_or(CredentialProblem::Unusable)
             }
         }
@@ -212,6 +239,26 @@ fn decrypt(value: &str, password: &[u8], rounds: u32) -> Option<Zeroizing<Vec<u8
     Some(plain)
 }
 
+/// Encrypts as mRemoteNG's `AeadCryptographyProvider` does, with a salt and a nonce made from
+/// `seed`: for the tests and the fuzz targets only, as a real one draws them at random.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn encrypt(plain: &str, password: &[u8], rounds: u32, seed: u8) -> Option<String> {
+    let salt = [seed; 16];
+    let nonce = [seed.wrapping_add(1); 16];
+    let mut key = Zeroizing::new([0u8; 32]);
+    pbkdf2::pbkdf2_hmac::<Sha1>(password, &salt, rounds, key.as_mut_slice());
+    let cipher = Cipher::new_from_slice(key.as_slice()).ok()?;
+    let mut buffer = plain.as_bytes().to_vec();
+    let tag = cipher
+        .encrypt_inout_detached((&nonce).into(), &salt, buffer.as_mut_slice().into())
+        .ok()?;
+    let mut out = salt.to_vec();
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&buffer);
+    out.extend_from_slice(&tag);
+    Some(Base64::encode_string(&out))
+}
+
 /// A password as mRemoteNG's key generator takes it: one byte per character
 /// (`Pkcs5PasswordToBytes`), so a character above U+00FF cannot be in one.
 fn password_bytes(password: &str) -> Option<Zeroizing<Vec<u8>>> {
@@ -232,7 +279,7 @@ struct Root {
 }
 
 impl Root {
-    fn read(root: &Element) -> Result<Self, ImportError> {
+    fn read(root: &Element<'_>) -> Result<Self, ImportError> {
         let version = match root.attribute("ConfVersion") {
             Some(v) => v
                 .trim()
@@ -282,7 +329,7 @@ impl Root {
 pub fn import(bytes: &[u8], password: Option<&SecretString>) -> Result<Import, ImportError> {
     check_size(bytes)?;
     let text = decode(bytes)?;
-    let root = xml::parse(&text)?;
+    let root = xml::parse_with_long_root(&text)?;
     if root.name != "Connections" {
         return Err(ImportError::NotTheFormat {
             expected: "an mRemoteNG connection file",
@@ -295,10 +342,18 @@ pub fn import(bytes: &[u8], password: Option<&SecretString>) -> Result<Import, I
         builder.file_note(FileNote::CredentialsNotOpened { problem });
     }
     if settings.full_file {
-        let mut inner = match &mut keys {
+        let inner = match &mut keys {
             Keys::Open {
-                password, rounds, ..
-            } => decrypt(root.text(), password, *rounds).ok_or(ImportError::WrongPassword)?,
+                password,
+                rounds,
+                used,
+                ..
+            } => {
+                let inner =
+                    decrypt(root.text(), password, *rounds).ok_or(ImportError::WrongPassword)?;
+                *used = true;
+                inner
+            }
             Keys::Closed(CredentialProblem::NoKey) => return Err(ImportError::NeedsPassword),
             Keys::Closed(CredentialProblem::WrongKey) => return Err(ImportError::WrongPassword),
             Keys::Closed(CredentialProblem::WindowsAccount) => {
@@ -312,11 +367,19 @@ pub fn import(bytes: &[u8], password: Option<&SecretString>) -> Result<Import, I
         wrapped.push_str("<Connections>");
         wrapped.push_str(inner_text);
         wrapped.push_str("</Connections>");
-        inner.zeroize();
+        drop(inner);
         let nodes = xml::parse(&wrapped)?;
         walk(&mut builder, &mut keys, &nodes, None, None);
     } else {
         walk(&mut builder, &mut keys, &root, None, None);
+    }
+    if let Keys::Open {
+        built_in: true,
+        used: true,
+        ..
+    } = keys
+    {
+        builder.file_note(FileNote::BuiltInPassword);
     }
     Ok(builder.finish())
 }
@@ -324,7 +387,7 @@ pub fn import(bytes: &[u8], password: Option<&SecretString>) -> Result<Import, I
 /// How the file's passwords are opened: checks `Protected` with the password given, then with
 /// mRemoteNG's own.
 fn keys(
-    root: &Element,
+    root: &Element<'_>,
     settings: &Root,
     password: Option<&SecretString>,
 ) -> Result<Keys, ImportError> {
@@ -358,9 +421,11 @@ fn keys(
         // Nothing to check against: the password given, or mRemoteNG's own.
         let password = candidates.swap_remove(0);
         return Ok(Keys::Open {
+            built_in: password.as_slice() == DEFAULT_PASSWORD,
             password,
             rounds: settings.rounds,
             budget,
+            used: false,
         });
     }
     for candidate in candidates {
@@ -369,9 +434,11 @@ fn keys(
             && matches!(std::str::from_utf8(&marker), Ok(NOT_PROTECTED | PROTECTED))
         {
             return Ok(Keys::Open {
+                built_in: candidate.as_slice() == DEFAULT_PASSWORD,
                 password: candidate,
                 rounds: settings.rounds,
                 budget,
+                used: false,
             });
         }
     }
@@ -381,34 +448,45 @@ fn keys(
     }))
 }
 
-/// Reads the nodes inside `parent_element`.
-fn walk(
+/// Reads the nodes inside `parent_element`. Folders nest at most
+/// [`crate::limits::MAX_XML_DEPTH`] deep, and so does this.
+fn walk<'t>(
     builder: &mut Builder,
     keys: &mut Keys,
-    parent_element: &Element,
+    parent_element: &'t Element<'_>,
     folder: Option<usize>,
-    inherited: Option<&Resolved>,
+    inherited: Option<&Resolved<'t>>,
 ) {
     for node in parent_element.children.iter().filter(|c| c.name == "Node") {
         let name = node.attribute("Name").unwrap_or("");
         let resolved = Resolved::of(node, inherited);
         let kind = node.attribute("Type").unwrap_or("");
         if kind.eq_ignore_ascii_case("Container") {
-            match builder.new_folder(folder, name, resolved.get("Description")) {
+            let none = CleanNotes::default();
+            match builder.new_folder(folder, name, resolved.notes().unwrap_or(&none)) {
                 Ok(at) => walk(builder, keys, node, Some(at), Some(&resolved)),
                 Err(reason) => skip_all(builder, node, &reason),
             }
         } else if kind.eq_ignore_ascii_case("Connection")
             && let Err(reason) = connection(builder, keys, node, folder, &resolved)
         {
-            builder.skip(name, reason);
+            builder.skip_connection(name, node.attribute("Hostname").unwrap_or(""), reason);
         }
     }
 }
 
 /// Skips a folder that cannot be made and everything in it.
-fn skip_all(builder: &mut Builder, node: &Element, reason: &SkipReason) {
-    builder.skip(node.attribute("Name").unwrap_or(""), reason.clone());
+fn skip_all(builder: &mut Builder, node: &Element<'_>, reason: &SkipReason) {
+    let name = node.attribute("Name").unwrap_or("");
+    if node
+        .attribute("Type")
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("Connection"))
+    {
+        let host = node.attribute("Hostname").unwrap_or("");
+        builder.skip_connection(name, host, reason.clone());
+    } else {
+        builder.skip(name, reason.clone());
+    }
     for child in node.children.iter().filter(|c| c.name == "Node") {
         skip_all(builder, child, reason);
     }
@@ -427,9 +505,9 @@ fn protocol(text: &str) -> Option<Protocol> {
 fn connection(
     builder: &mut Builder,
     keys: &mut Keys,
-    node: &Element,
+    node: &Element<'_>,
     folder: Option<usize>,
-    resolved: &Resolved,
+    resolved: &Resolved<'_>,
 ) -> Result<(), SkipReason> {
     let protocol_text = resolved.get("Protocol").unwrap_or("RDP");
     let protocol = protocol(protocol_text).ok_or_else(|| SkipReason::UnsupportedProtocol {
@@ -448,7 +526,7 @@ fn connection(
     if let Some(user) = resolved.get("Username") {
         draft.set_user(user);
     }
-    if let Some(notes) = resolved.get("Description") {
+    if let Some(notes) = resolved.notes() {
         draft.set_notes(notes);
     }
     let user = draft.user.clone();
@@ -461,12 +539,12 @@ fn connection(
         CredentialRole::SignIn,
     );
     match protocol {
-        Protocol::Rdp => rdp(keys, resolved, &mut draft),
-        Protocol::Vnc => vnc(resolved, &mut draft),
-        Protocol::Ssh => ssh(resolved, &mut draft),
+        Protocol::Rdp => rdp(keys, resolved, &mut draft)?,
+        Protocol::Vnc => vnc(resolved, &mut draft)?,
+        Protocol::Ssh => ssh(resolved, &mut draft)?,
     }
     if let Some(jump) = resolved.get("SSHTunnelConnectionName") {
-        draft.jump = Some(JumpRef::Name(jump.to_owned()));
+        draft.jump = Some(JumpRef::named(jump));
     }
     for (setting, value) in [
         ("PreExtApp", resolved.get("PreExtApp")),
@@ -497,28 +575,30 @@ fn connection(
 /// Opens the password kept in `setting`.
 fn password(
     keys: &mut Keys,
-    resolved: &Resolved,
+    resolved: &Resolved<'_>,
     setting: &str,
     draft: &mut Draft,
     kind: SecretKind,
     role: CredentialRole,
 ) {
-    let Some(value) = resolved.get(setting) else {
+    let Some(value) = resolved.value(setting) else {
         return;
     };
-    match keys.open(value) {
+    let opened = value
+        .opened
+        .get_or_init(|| keys.open(value.text).map(Rc::new));
+    match opened {
         Ok(secret) => {
             // A password inherited from a folder is named after the folder.
-            let origin = resolved
-                .origin(setting)
-                .filter(|o| draft.label().as_str() != *o && !o.trim().is_empty());
-            draft.secret(kind, secret, role, origin);
+            let origin = Some(value.origin)
+                .filter(|origin| draft.raw_name() != *origin && !origin.trim().is_empty());
+            draft.secret(kind, Rc::clone(secret), role, origin);
         }
-        Err(problem) => draft.credential_not_imported(role, problem),
+        Err(problem) => draft.credential_not_imported(role, *problem),
     }
 }
 
-fn rdp(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) {
+fn rdp(keys: &mut Keys, resolved: &Resolved<'_>, draft: &mut Draft) -> Result<(), SkipReason> {
     let domain = resolved
         .get("Domain")
         .and_then(|d| draft.typed(Field::RdpDomain, d, Domain::new));
@@ -540,7 +620,7 @@ fn rdp(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) {
     if drives {
         draft.note(Note::Adjusted(Adjustment::DrivesAsFolder));
     }
-    let gateway = gateway(keys, resolved, draft);
+    let gateway = gateway(keys, resolved, draft)?;
     if resolved.is_value("RDPAuthenticationLevel", "NeverAuthenticate") {
         draft.not_carried("RDPAuthenticationLevel", NotCarriedReason::AlwaysChecked);
     }
@@ -562,6 +642,7 @@ fn rdp(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) {
         rdp.share.smart_cards = resolved.is("RedirectSmartCards");
         rdp.share.folder = drives;
     }
+    Ok(())
 }
 
 /// `Res800x600` and the like, written by older versions.
@@ -572,16 +653,30 @@ fn fixed_size(text: &str) -> Option<RdpScreen> {
     Some(RdpScreen::Fixed(size))
 }
 
-fn gateway(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) -> Option<RdpGateway> {
-    let method = resolved.get("RDGatewayUsageMethod")?;
-    let detect = method.eq_ignore_ascii_case("Detect");
-    if !(detect || method.eq_ignore_ascii_case("Always")) {
-        return None;
-    }
-    let host = resolved.get("RDGatewayHostname")?;
-    let host = draft.typed(Field::RdpGatewayHost, host, |h| {
-        asya_connect_model::Host::parse(&h)
-    })?;
+/// The gateway, when it goes through one: an error when it cannot be told or kept.
+fn gateway(
+    keys: &mut Keys,
+    resolved: &Resolved<'_>,
+    draft: &mut Draft,
+) -> Result<Option<RdpGateway>, SkipReason> {
+    let host = resolved.get("RDGatewayHostname");
+    let Some(method) = resolved.get("RDGatewayUsageMethod") else {
+        return Ok(None);
+    };
+    // By name, or by its number as .NET reads one too.
+    let detect = match method.to_ascii_lowercase().as_str() {
+        "never" | "0" => return Ok(None),
+        "always" | "1" => false,
+        "detect" | "2" => true,
+        // Without a host there is no gateway to go through.
+        _ if host.is_none() => return Ok(None),
+        _ => {
+            return Err(SkipReason::GatewayUse {
+                value: Label::new(method),
+            });
+        }
+    };
+    let gateway = build::gateway(host.ok_or(SkipReason::GatewayMissing)?)?;
     if detect {
         draft.note(Note::Adjusted(Adjustment::GatewayAlways));
     }
@@ -609,19 +704,17 @@ fn gateway(keys: &mut Keys, resolved: &Resolved, draft: &mut Draft) -> Option<Rd
             NotCarriedReason::NotSupported,
         );
     }
-    Some(RdpGateway {
-        host,
-        port: None,
-        credential: None,
-    })
+    Ok(Some(gateway))
 }
 
-fn vnc(resolved: &Resolved, draft: &mut Draft) {
+fn vnc(resolved: &Resolved<'_>, draft: &mut Draft) -> Result<(), SkipReason> {
     if resolved
         .get("VNCProxyType")
         .is_some_and(|p| !p.eq_ignore_ascii_case("ProxyNone"))
     {
-        draft.not_carried("VNCProxyType", NotCarriedReason::NotSupported);
+        return Err(SkipReason::RouteNotSupported {
+            setting: Label::new("VNCProxyType"),
+        });
     }
     if let Settings::Vnc(vnc) = &mut draft.settings {
         vnc.view_only = resolved.is("VNCViewOnly");
@@ -629,18 +722,37 @@ fn vnc(resolved: &Resolved, draft: &mut Draft) {
             .get("VNCSmartSizeMode")
             .is_none_or(|m| !m.eq_ignore_ascii_case("SmartSNo"));
     }
+    Ok(())
 }
 
-fn ssh(resolved: &Resolved, draft: &mut Draft) {
+fn ssh(resolved: &Resolved<'_>, draft: &mut Draft) -> Result<(), SkipReason> {
     if resolved
         .get("PuttySession")
         .is_some_and(|s| !s.eq_ignore_ascii_case("Default Settings"))
     {
-        draft.not_carried("PuttySession", NotCarriedReason::NotSupported);
+        draft.not_carried("PuttySession", NotCarriedReason::KeptElsewhere);
     }
-    if resolved.get("SSHOptions").is_some() {
-        draft.not_carried("SSHOptions", NotCarriedReason::NotSupported);
+    if let Some(options) = resolved.get("SSHOptions") {
+        // Arguments of PuTTY, which drops the quotes around and inside them.
+        let options = options.replace('"', "");
+        let has = |name: &str| {
+            options
+                .split_whitespace()
+                .any(|option| option.trim_start_matches('-').eq_ignore_ascii_case(name))
+        };
+        if has("proxycmd") {
+            return Err(SkipReason::RouteNotSupported {
+                setting: Label::new("SSHOptions"),
+            });
+        }
+        let reason = if has("load") {
+            NotCarriedReason::KeptElsewhere
+        } else {
+            NotCarriedReason::NotSupported
+        };
+        draft.not_carried("SSHOptions", reason);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -649,24 +761,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::FileProblem;
 
-    /// Encrypts as mRemoteNG's `AeadCryptographyProvider` does, with a given salt and nonce.
     fn encrypt(plain: &str, password: &[u8], rounds: u32, seed: u8) -> String {
-        let salt = [seed; 16];
-        let nonce = [seed.wrapping_add(1); 16];
-        let mut key = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<Sha1>(password, &salt, rounds, &mut key);
-        let cipher = Cipher::new_from_slice(&key).unwrap();
-        let mut buffer = plain.as_bytes().to_vec();
-        let tag = cipher
-            .encrypt_inout_detached((&nonce).into(), &salt, buffer.as_mut_slice().into())
-            .unwrap();
-        let mut out = salt.to_vec();
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&buffer);
-        out.extend_from_slice(&tag);
-        Base64::encode_string(&out)
+        super::encrypt(plain, password, rounds, seed).unwrap()
     }
 
     fn file(protected_with: &[u8], extra: &str, nodes: &str) -> String {
@@ -814,6 +911,200 @@ mod tests {
         assert_eq!(opened.connections[0].connection.name.as_str(), "A");
     }
 
+    fn whole_file(password: &[u8], nodes: &str) -> String {
+        let body = encrypt(nodes, password, 1000, 5);
+        file(password, "", &body).replace(
+            "FullFileEncryption=\"false\"",
+            "FullFileEncryption=\"true\"",
+        )
+    }
+
+    #[test]
+    fn a_whole_encrypted_file_of_any_size_is_read() {
+        let pw = encrypt("hunter2", b"pw", 1000, 7);
+        let nodes: String = (0..1000)
+            .map(|i| {
+                node(&format!(
+                    "Name=\"n{i}\" Hostname=\"192.0.2.1\" Port=\"{}\" Protocol=\"RDP\" \
+                     Descr=\"{}\" Password=\"{pw}\"",
+                    i + 1,
+                    "x".repeat(100)
+                ))
+            })
+            .collect();
+        let text = whole_file(b"pw", &nodes);
+        assert!(
+            text.len() > 4 * crate::limits::MAX_VALUE_BYTES,
+            "far more text in the root than any other value may have"
+        );
+        let given = SecretString::from("pw");
+        let import = import(text.as_bytes(), Some(&given)).unwrap();
+        assert_eq!(import.connections.len(), 1000);
+        assert_eq!(import.secrets.len(), 1);
+        assert_eq!(import.secrets[0].value.expose_secret(), "hunter2");
+        assert!(import.file_notes.is_empty());
+    }
+
+    #[test]
+    fn the_bounds_hold_inside_a_whole_encrypted_file_too() {
+        let given = SecretString::from("pw");
+        let read = |nodes: &str| import(whole_file(b"pw", nodes).as_bytes(), Some(&given));
+        for hostile in [
+            "<!DOCTYPE x [<!ENTITY a \"b\">]>".to_owned(),
+            "<Node>".repeat(crate::limits::MAX_XML_DEPTH + 1),
+            format!(
+                "<Node Name=\"{}\"/>",
+                "x".repeat(crate::limits::MAX_VALUE_BYTES + 1)
+            ),
+            "</Connections><Connections>".to_owned(),
+        ] {
+            assert!(matches!(
+                read(&hostile).unwrap_err(),
+                ImportError::Xml { .. }
+            ));
+        }
+        assert!(read("").unwrap().connections.is_empty());
+    }
+
+    #[test]
+    fn passwords_everybody_can_open_are_warned_about() {
+        let one = |password: &[u8]| {
+            let pw = encrypt("hunter2", password, 1000, 3);
+            node(&format!(
+                "Name=\"A\" Hostname=\"192.0.2.1\" Protocol=\"RDP\" Password=\"{pw}\""
+            ))
+        };
+        let warned = |text: &str, password: Option<&str>| {
+            let given = password.map(SecretString::from);
+            import(text.as_bytes(), given.as_ref())
+                .unwrap()
+                .file_notes
+                .contains(&FileNote::BuiltInPassword)
+        };
+        assert!(warned(
+            &file(DEFAULT_PASSWORD, "", &one(DEFAULT_PASSWORD)),
+            None
+        ));
+        assert!(warned(
+            &file(DEFAULT_PASSWORD, "", &one(DEFAULT_PASSWORD)),
+            Some("not needed")
+        ));
+        assert!(warned(&whole_file(DEFAULT_PASSWORD, &node("")), None));
+        assert!(!warned(&file(b"pw", "", &one(b"pw")), Some("pw")));
+        let without = node("Name=\"A\" Hostname=\"192.0.2.1\"");
+        assert!(!warned(&file(DEFAULT_PASSWORD, "", &without), None));
+    }
+
+    #[test]
+    fn an_inherited_password_is_opened_once() {
+        // Two rounds of work are left: enough for one password, not for three.
+        let pw = encrypt("hunter2", DEFAULT_PASSWORD, 1000, 3);
+        let leaf = node("Name=\"A\" Hostname=\"192.0.2.1\" InheritPassword=\"True\"");
+        let text = format!(
+            "<Connections><Node Type=\"Container\" Name=\"F\" Password=\"{pw}\">{}</Node></Connections>",
+            leaf.repeat(3)
+        );
+        let root = xml::parse(&text).unwrap();
+        let mut keys = Keys::Open {
+            password: Zeroizing::new(DEFAULT_PASSWORD.to_vec()),
+            rounds: 1000,
+            budget: 1999,
+            built_in: true,
+            used: false,
+        };
+        let mut builder = Builder::new();
+        walk(&mut builder, &mut keys, &root, None, None);
+        let import = builder.finish();
+        assert_eq!(import.connections.len(), 3);
+        assert!(import.connections.iter().all(|c| c.credentials.len() == 1));
+        assert_eq!(import.secrets.len(), 1);
+    }
+
+    #[test]
+    fn a_route_that_cannot_be_kept_is_never_a_direct_connection() {
+        let read = |attributes: &str| {
+            let text = file(
+                DEFAULT_PASSWORD,
+                "",
+                &node(&format!("Name=\"A\" Hostname=\"192.0.2.1\" {attributes}")),
+            );
+            import(text.as_bytes(), None).unwrap()
+        };
+        let reason = |attributes: &str| {
+            let import = read(attributes);
+            assert!(import.connections.is_empty(), "{attributes}");
+            import.skipped[0].reason.clone()
+        };
+        let gw = "Protocol=\"RDP\" RDGatewayHostname=\"gw.example.com\"";
+        for method in ["Always", "Detect", "1"] {
+            let used = format!("RDGatewayUsageMethod=\"{method}\"");
+            assert_eq!(
+                reason(&format!("Protocol=\"RDP\" {used}")),
+                SkipReason::GatewayMissing
+            );
+            assert!(matches!(
+                reason(&format!(
+                    "Protocol=\"RDP\" {used} RDGatewayHostname=\"-gw.example.com\""
+                )),
+                SkipReason::Gateway { .. }
+            ));
+            assert_eq!(read(&format!("{gw} {used}")).connections.len(), 1);
+        }
+        assert!(matches!(
+            reason(&format!("{gw} RDGatewayUsageMethod=\"Sometimes\"")),
+            SkipReason::GatewayUse { .. }
+        ));
+        for direct in [
+            gw.to_owned(),
+            format!("{gw} RDGatewayUsageMethod=\"Never\""),
+            "Protocol=\"VNC\" VNCProxyType=\"ProxyNone\"".to_owned(),
+        ] {
+            assert_eq!(read(&direct).connections.len(), 1, "{direct}");
+        }
+        for route in [
+            "Protocol=\"VNC\" VNCProxyType=\"ProxySocks5\"",
+            "Protocol=\"SSH2\" SSHOptions=\"-C -proxycmd &quot;nc %host %port&quot;\"",
+            "Protocol=\"SSH2\" SSHOptions=\"--PROXYCMD x\"",
+        ] {
+            assert!(
+                matches!(reason(route), SkipReason::RouteNotSupported { .. }),
+                "{route}"
+            );
+        }
+        for (elsewhere, setting) in [
+            ("SSHOptions=\"-load work\"", "SSHOptions"),
+            ("PuttySession=\"work\"", "PuttySession"),
+        ] {
+            let import = read(&format!("Protocol=\"SSH2\" {elsewhere}"));
+            assert!(import.connections[0].notes.contains(&Note::NotCarried {
+                setting: Label::new(setting),
+                reason: NotCarriedReason::KeptElsewhere
+            }));
+        }
+    }
+
+    #[test]
+    fn a_jump_host_in_a_folder_too_deep_is_not_another_of_its_name() {
+        let depth = crate::limits::MAX_FOLDER_DEPTH + 1;
+        let open = "<Node Name=\"f\" Type=\"Container\">".repeat(depth);
+        let close = "</Node>".repeat(depth);
+        let text = format!(
+            "<Connections ConfVersion=\"2.9\">{open}{}{close}{}{}</Connections>",
+            node("Name=\"bastion\" Hostname=\"192.0.2.1\" Protocol=\"SSH2\""),
+            node("Name=\"bastion\" Hostname=\"192.0.2.2\" Protocol=\"SSH2\""),
+            node(
+                "Name=\"web\" Hostname=\"192.0.2.3\" Protocol=\"SSH2\" \
+                 SSHTunnelConnectionName=\"bastion\""
+            ),
+        );
+        let import = import(text.as_bytes(), None).unwrap();
+        assert_eq!(import.connections.len(), 1);
+        assert!(
+            import.skipped.iter().any(|s| s.item.as_str() == "web"
+                && matches!(s.reason, SkipReason::JumpAmbiguous { .. }))
+        );
+    }
+
     #[test]
     fn unreadable_encryption_is_reported_or_refused() {
         let pw = encrypt("x", DEFAULT_PASSWORD, 1000, 3);
@@ -869,6 +1160,8 @@ mod tests {
             password: Zeroizing::new(DEFAULT_PASSWORD.to_vec()),
             rounds: 1000,
             budget: 2500,
+            built_in: true,
+            used: false,
         };
         assert_eq!(limited.open(&value).unwrap().as_str(), "x");
         assert_eq!(limited.open(&value).unwrap().as_str(), "x");
@@ -926,7 +1219,6 @@ mod tests {
             import(b"<!DOCTYPE x []><Connections/>", None).unwrap_err(),
             ImportError::Xml { .. }
         ));
-        let _ = FileProblem::Empty;
     }
 
     #[test]

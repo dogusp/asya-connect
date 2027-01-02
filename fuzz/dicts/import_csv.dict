@@ -11,3 +11,8 @@
 "\"\""
 "\x0d\x0a"
 ";"
+"credential"
+"key_file"
+"[2001:db8::1]"
+"alice:x@"
+"gateway"

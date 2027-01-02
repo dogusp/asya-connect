@@ -9,10 +9,19 @@
 //! `ProxyJump` and `ProxyCommand`, and how the host key is looked up: `HostKeyAlias`,
 //! `UserKnownHostsFile`, `GlobalKnownHostsFile` and `RevokedHostKeys`, of each jump host too
 //! (without its alias a host would show another one's key as changed). A `ProxyCommand` is imported
-//! switched off: it runs only after the user allowed it in that connection (ARCHITECTURE 10.3). A
-//! jump host is the imported connection of that name when the file has a `Host` block for it, and
-//! otherwise a connection the import adds; a chain of jump hosts one connection per hop cannot say
-//! is not imported, and neither is a connection whose jump host is not (a jump is never dropped).
+//! switched off: it runs only after the user allowed it in that connection (ARCHITECTURE 10.3), and
+//! a host whose command a connection cannot hold is not imported.
+//!
+//! A jump host is the connection of the file's own host of that name when `ssh` would reach it in
+//! the same way: with the same address, port, user, key and host-key settings, and through the
+//! same jump hosts before it. Otherwise (`ProxyJump carol@bastion`, or `b,j` where `j` on its own
+//! is reached directly) it is a connection the import adds, so every chain `ssh` would use can be
+//! said and none is guessed. A connection whose jump host is not imported is not imported either
+//! (a jump is never dropped).
+//!
+//! The hosts are read in two steps: first each is resolved once, and every hop on its way becomes
+//! a [`Node`] that all the hosts sharing that way share; then the connections are added. What is
+//! held between the two is bounded ([`crate::limits::MAX_KEPT_BYTES`]), and nothing here recurses.
 //!
 //! Reported: every keyword `crates/ssh-config` reads but does not carry (agent and X11 forwarding,
 //! forwardings, algorithms…), `CertificateFile`, a host-key setting that is not valid in a
@@ -24,8 +33,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use asya_connect_model::{
-    Field, HostKeyAlias, HostKeyFile, HostKeySettings, KeyPath, Protocol, ProxyCommand, Settings,
-    SshSignIn,
+    Field, HostKeyAlias, HostKeyFile, HostKeySettings, KeyPath, MAX_JUMP_HOPS, Protocol, Settings,
+    SshSignIn, looks_like_secret, name_key,
 };
 use asya_connect_ssh_config::{
     LocalContext, Power, Proxy, Query, ResolvedHost, SshConfig, StrictHostKeyChecking,
@@ -33,141 +42,265 @@ use asya_connect_ssh_config::{
 
 use crate::Import;
 use crate::build::{Builder, Draft, JumpRef};
-use crate::report::{Adjustment, Label, NotCarriedReason, Note, SkipReason};
+use crate::limits::{MAX_ITEMS, MAX_KEPT_BYTES, MAX_RAW_NAME_BYTES};
+use crate::report::{Adjustment, Label, NotCarriedReason, Note, SkipReason, Weight};
+use crate::text::cut;
+
+/// The keywords that are not carried from this format yet, sorted.
+const NOT_YET: [&str; 6] = [
+    "dynamicforward",
+    "forwardagent",
+    "forwardx11",
+    "forwardx11trusted",
+    "localforward",
+    "remoteforward",
+];
 
 /// Imports every concrete host of `config`. `local` is the context it was read with (its
 /// user and home folder decide what is left out as a default and how key paths are written).
 #[must_use]
 pub fn import(config: &SshConfig, local: &LocalContext) -> Import {
-    let names = config.host_names();
     let mut reader = Reader {
         config,
         local,
         builder: Builder::new(),
-        aliases: names.iter().cloned().collect(),
-        done: HashMap::new(),
-        implied: HashMap::new(),
-        visiting: HashSet::new(),
+        nodes: Vec::new(),
+        known: HashMap::new(),
+        held: 0,
     };
-    for name in &names {
-        // A host that cannot be imported is listed in the report by `alias` itself, once.
-        let _ = reader.alias(name);
+    let mut seen = HashSet::new();
+    let mut hosts = Vec::new();
+    for name in config.host_names() {
+        if seen.insert(name.clone()) {
+            let node = reader.read(&name);
+            hosts.push((name, node));
+        }
     }
-    reader.builder.finish()
+    reader.add(hosts)
 }
 
-/// A host whose failure was already listed.
-#[derive(Debug, Clone, Copy)]
-struct Listed;
+/// One host as `ssh` reaches it: a host of the file or a jump host, after the one before it.
+struct Node {
+    /// The jump host it is reached through.
+    before: Option<usize>,
+    /// Its name as `ssh` was given it.
+    name: String,
+    /// Whether it is how a host of the file is reached when it is connected to itself.
+    own: bool,
+    state: State,
+}
+
+/// What became of a [`Node`].
+enum State {
+    /// Read, and not added to the import yet.
+    Read(Box<Draft>),
+    /// A connection cannot hold it.
+    Failed(SkipReason),
+    /// Added, with its index, or `None` when the import was full.
+    Added(Option<usize>),
+}
 
 struct Reader<'c> {
     config: &'c SshConfig,
     local: &'c LocalContext,
     builder: Builder,
-    aliases: HashSet<String>,
-    /// Hosts of the file already read: their draft, or that they failed.
-    done: HashMap<String, Result<usize, Listed>>,
-    /// Jump hosts the import added, by name: their draft and its own jump host.
-    implied: HashMap<String, (usize, Option<usize>)>,
-    visiting: HashSet<String>,
+    nodes: Vec<Node>,
+    /// The nodes by what makes them one: the node before, and [`identity`].
+    known: HashMap<(Option<usize>, String), usize>,
+    /// How many bytes of text the nodes hold.
+    held: usize,
 }
 
 impl Reader<'_> {
-    /// The connection of one of the file's hosts, read once.
-    fn alias(&mut self, alias: &str) -> Result<usize, SkipReason> {
-        match self.done.get(alias) {
-            Some(Ok(at)) => return Ok(*at),
-            Some(Err(Listed)) => {
-                return Err(SkipReason::JumpNotImported {
-                    jump: Label::new(alias),
-                });
-            }
-            None => {}
-        }
-        if !self.visiting.insert(alias.to_owned()) {
-            return Err(SkipReason::JumpChain);
-        }
-        let result = self.read_alias(alias);
-        self.visiting.remove(alias);
-        match &result {
-            Ok(at) => {
-                self.done.insert(alias.to_owned(), Ok(*at));
-            }
-            Err(reason) => {
-                self.builder.skip(alias, reason.clone());
-                self.done.insert(alias.to_owned(), Err(Listed));
-            }
-        }
-        result
-    }
-
-    fn read_alias(&mut self, alias: &str) -> Result<usize, SkipReason> {
+    /// Resolves one of the file's hosts, and gives its node; the nodes of its jump hosts are
+    /// made on the way.
+    fn read(&mut self, name: &str) -> Result<usize, SkipReason> {
         let resolved =
             self.config
-                .resolve(&Query::new(alias))
+                .resolve(&Query::new(name))
                 .map_err(|e| SkipReason::SshConfig {
-                    message: e.to_string(),
+                    message: Label::new(&e.to_string()),
                 })?;
-        let jump = self.chain(resolved.jump(), alias)?;
-        let mut draft = self.draft(&resolved, alias)?;
-        draft.jump = jump.map(JumpRef::Draft);
-        self.builder.add(draft).ok_or(SkipReason::TooMany)
+        let mut before = None;
+        for hop in resolved.jump() {
+            before = Some(self.node(before, hop)?);
+        }
+        let at = self.node(before, &resolved)?;
+        if let Some(node) = self.nodes.get_mut(at) {
+            node.own = true;
+        }
+        Ok(at)
     }
 
-    /// The connection for the last of `hops`, its own jump host being the rest (or, for a first
-    /// hop, its own jump hosts); `None` when there are no hops.
-    fn chain(&mut self, hops: &[ResolvedHost], of: &str) -> Result<Option<usize>, SkipReason> {
-        let Some((last, before)) = hops.split_last() else {
-            return Ok(None);
-        };
-        let expected = if before.is_empty() {
-            self.chain(last.jump(), of)?
-        } else {
-            self.chain(before, of)?
-        };
-        let name = last.original_host.as_str();
-        if self.aliases.contains(name) {
-            let at = self.alias(name).map_err(|reason| match reason {
-                SkipReason::JumpChain => SkipReason::JumpChain,
-                _ => SkipReason::JumpNotImported {
-                    jump: Label::new(name),
-                },
-            })?;
-            let own = self.builder.draft_mut(at).and_then(|d| match d.jump {
-                Some(JumpRef::Draft(j)) => Some(j),
-                _ => None,
-            });
-            if own != expected {
-                return Err(SkipReason::JumpChainNotRepresentable);
-            }
-            return Ok(Some(at));
+    /// The node of `resolved` reached through `before`, made when there is none yet.
+    fn node(
+        &mut self,
+        before: Option<usize>,
+        resolved: &ResolvedHost,
+    ) -> Result<usize, SkipReason> {
+        let key = (before, identity(resolved));
+        if let Some(&at) = self.known.get(&key) {
+            return Ok(at);
         }
-        if let Some(&(at, own)) = self.implied.get(name) {
-            if own != expected {
-                return Err(SkipReason::JumpChainNotRepresentable);
-            }
-            return Ok(Some(at));
+        if self.nodes.len() >= MAX_ITEMS {
+            return Err(SkipReason::TooMany);
         }
-        let mut draft = self.draft(last, name).map_err(|reason| match reason {
-            SkipReason::Host { .. } | SkipReason::Port { .. } | SkipReason::NoHost => {
-                SkipReason::JumpNotFound {
-                    jump: Label::new(name),
+        let mut held = key.1.len() + resolved.original_host.len();
+        let state = match self.draft(resolved) {
+            Ok(draft) => {
+                held += draft.text_len();
+                State::Read(Box::new(draft))
+            }
+            Err(reason) => State::Failed(reason),
+        };
+        if self.held.saturating_add(held) > MAX_KEPT_BYTES {
+            return Err(SkipReason::TooMuchText);
+        }
+        self.held += held;
+        let at = self.nodes.len();
+        self.nodes.push(Node {
+            before,
+            name: resolved.original_host.clone(),
+            own: false,
+            state,
+        });
+        self.known.insert(key, at);
+        Ok(at)
+    }
+
+    /// Adds the hosts of the file, each after the jump hosts that only it brings, and makes the
+    /// import.
+    fn add(mut self, hosts: Vec<(String, Result<usize, SkipReason>)>) -> Import {
+        let mut names: HashSet<String> = hosts.iter().map(|(name, _)| key_of(name)).collect();
+        for (name, node) in hosts {
+            let added = node.and_then(|at| {
+                let way = self.way(at)?;
+                for hop in way {
+                    self.add_jump_host(hop, &name, &mut names);
                 }
+                self.add_node(at, |_| {});
+                Ok(())
+            });
+            if let Err(reason) = added {
+                self.builder.skip_connection(&name, "", reason);
             }
-            other => other,
-        })?;
-        draft.jump = expected.map(JumpRef::Draft);
-        draft.note(Note::AddedAsJumpHost { of: Label::new(of) });
-        let at = self.builder.add(draft).ok_or(SkipReason::TooMany)?;
-        self.implied.insert(name.to_owned(), (at, expected));
-        Ok(Some(at))
+        }
+        // Every connection is there: each is given its jump host.
+        for node in &self.nodes {
+            let (State::Added(Some(at)), Some(before)) = (&node.state, node.before) else {
+                continue;
+            };
+            let Some(before) = self.nodes.get(before) else {
+                continue;
+            };
+            let jump = match before.state {
+                State::Added(Some(jump)) => JumpRef::Draft(jump),
+                _ => JumpRef::NotImported(Label::new(&before.name)),
+            };
+            if let Some(draft) = self.builder.draft_mut(*at) {
+                draft.jump = Some(jump);
+            }
+        }
+        self.builder.finish()
+    }
+
+    /// The jump hosts on the way to a node, the outermost first; an error when the node or one
+    /// of them cannot be a connection, or there are more than a connection goes through.
+    fn way(&self, at: usize) -> Result<Vec<usize>, SkipReason> {
+        let mut way = Vec::new();
+        let mut next = self.nodes.get(at);
+        if let Some(Node {
+            state: State::Failed(reason),
+            ..
+        }) = next
+        {
+            return Err(reason.clone());
+        }
+        while let Some(before) = next.and_then(|node| node.before) {
+            // A node comes after the one before it, so this ends.
+            way.push(before);
+            next = self.nodes.get(before);
+        }
+        if way.len() > MAX_JUMP_HOPS {
+            return Err(SkipReason::JumpChain);
+        }
+        way.reverse();
+        for hop in way.iter().filter_map(|&hop| self.nodes.get(hop)) {
+            if let State::Failed(reason) = &hop.state {
+                let jump = Label::new(&hop.name);
+                return Err(match reason {
+                    SkipReason::ProxyCommand { .. } => reason.clone(),
+                    SkipReason::Host { .. } | SkipReason::Port { .. } | SkipReason::NoHost
+                        if !hop.own =>
+                    {
+                        SkipReason::JumpNotFound { jump }
+                    }
+                    _ => SkipReason::JumpNotImported { jump },
+                });
+            }
+        }
+        Ok(way)
+    }
+
+    /// Adds the jump host `at` of the host `of`, unless it is added already or is a host of the
+    /// file, which is added in its own place. `names` are the names used so far, all the file's
+    /// own among them: a jump host whose name is used says how it differs.
+    fn add_jump_host(&mut self, at: usize, of: &str, names: &mut HashSet<String>) {
+        let Some(node) = self.nodes.get(at).filter(|node| !node.own) else {
+            return;
+        };
+        let before = node
+            .before
+            .and_then(|before| self.nodes.get(before))
+            .map(|before| before.name.clone());
+        let local_user = self.local.user();
+        self.add_node(at, |draft| {
+            if !names.insert(key_of(draft.raw_name())) {
+                let mut name = draft.raw_name().to_owned();
+                // The local user is left out of a connection, but here it may be the difference.
+                let user = match &draft.user {
+                    Some(user) => Some(user.as_str()),
+                    None if draft.port.is_none() && before.is_none() => Some(local_user),
+                    None => None,
+                };
+                if let Some(user) = user {
+                    name = format!("{user}@{name}");
+                }
+                if let Some(port) = draft.port {
+                    name = format!("{name}:{}", port.get());
+                }
+                if let Some(before) = before {
+                    name = format!("{name} via {before}");
+                }
+                names.insert(key_of(&name));
+                draft.set_raw_name(&name);
+            }
+            draft.note(Note::AddedAsJumpHost { of: Label::new(of) });
+        });
+    }
+
+    /// Adds a node that was read, after `change`; nothing for one added before.
+    fn add_node(&mut self, at: usize, change: impl FnOnce(&mut Draft)) {
+        let Some(node) = self.nodes.get_mut(at) else {
+            return;
+        };
+        if !matches!(node.state, State::Read(_)) {
+            return;
+        }
+        if let State::Read(mut draft) = std::mem::replace(&mut node.state, State::Added(None)) {
+            change(&mut draft);
+            node.state = State::Added(self.builder.add(*draft));
+        }
     }
 
     /// A connection from a resolved host, without its jump host.
-    fn draft(&self, resolved: &ResolvedHost, alias: &str) -> Result<Draft, SkipReason> {
-        let mut draft = self
-            .builder
-            .draft(Protocol::Ssh, None, alias, &resolved.host_name)?;
+    fn draft(&self, resolved: &ResolvedHost) -> Result<Draft, SkipReason> {
+        let mut draft = self.builder.draft(
+            Protocol::Ssh,
+            None,
+            &resolved.original_host,
+            &resolved.host_name,
+        )?;
         draft.set_port(resolved.port, &resolved.port.to_string())?;
         if resolved.user != self.local.user() {
             draft.set_user(&resolved.user);
@@ -182,22 +315,68 @@ impl Reader<'_> {
                 draft.note(Note::Adjusted(Adjustment::FirstKeyFile));
             }
         }
-        let proxy_command = match &resolved.proxy {
-            Proxy::Command(command) => draft.typed(Field::ProxyCommand, command, ProxyCommand::new),
-            Proxy::Direct | Proxy::Jump(_) => None,
-        };
-        if proxy_command.is_some() {
-            draft.note(Note::ProxyCommandOff);
+        if let Proxy::Command(command) = &resolved.proxy {
+            draft.set_proxy_command(command)?;
         }
         let host_keys = host_keys(resolved, self.local.home(), &mut draft);
         if let Settings::Ssh(ssh) = &mut draft.settings {
             ssh.sign_in = sign_in;
-            ssh.proxy_command = proxy_command;
             ssh.host_keys = host_keys;
         }
         report(resolved, &mut draft);
         Ok(draft)
     }
+}
+
+/// A name as names are compared; one too long to be a name as it is.
+fn key_of(name: &str) -> String {
+    if name.len() <= MAX_RAW_NAME_BYTES {
+        name_key(name)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Everything of a resolved host that its connection carries, as one text in which no two
+/// different hosts are the same (each part has its length before it): hosts with the same
+/// identity behind the same jump hosts are one connection.
+fn identity(resolved: &ResolvedHost) -> String {
+    let mut identity = String::new();
+    let mut part = |text: &str| {
+        identity.push_str(&text.len().to_string());
+        identity.push(':');
+        identity.push_str(text);
+    };
+    part(&resolved.original_host);
+    part(&resolved.host_name);
+    part(&resolved.port.to_string());
+    part(&resolved.user);
+    match &resolved.proxy {
+        Proxy::Command(command) => {
+            part("command");
+            part(command);
+        }
+        Proxy::Direct | Proxy::Jump(_) => part(""),
+    }
+    match &resolved.host_key_alias {
+        Some(alias) => {
+            part("alias");
+            part(alias);
+        }
+        None => part(""),
+    }
+    for files in [
+        resolved.identity_files.get(..1).unwrap_or_default(),
+        &resolved.user_known_hosts_files,
+        &resolved.global_known_hosts_files,
+        &resolved.revoked_host_keys,
+    ] {
+        part(&files.len().to_string());
+        for file in files {
+            part(&file.to_string_lossy());
+        }
+    }
+    identity
 }
 
 /// A path under the home folder written `~/…`, as `IdentityFile` lines usually are, so the
@@ -274,14 +453,26 @@ fn host_keys(resolved: &ResolvedHost, home: &Path, draft: &mut Draft) -> HostKey
 
 /// Notes what the resolution holds that the connection does not carry.
 fn report(resolved: &ResolvedHost, draft: &mut Draft) {
-    for keyword in &resolved.unsupported {
-        let reason = match keyword.as_str() {
-            "forwardagent" | "forwardx11" | "forwardx11trusted" | "localforward"
-            | "remoteforward" | "dynamicforward" => NotCarriedReason::NotYet,
-            _ => NotCarriedReason::NotSupported,
-        };
-        draft.not_carried(keyword, reason);
+    // A file can set any number of keywords nobody knows, for every host: the ones that matter
+    // are looked for, and of the others only as many as are listed are quoted.
+    for keyword in NOT_YET {
+        if resolved
+            .unsupported
+            .binary_search_by(|known| known.as_str().cmp(keyword))
+            .is_ok()
+        {
+            draft.not_carried(keyword, NotCarriedReason::NotYet);
+        }
     }
+    let rest: Vec<&String> = resolved
+        .unsupported
+        .iter()
+        .filter(|keyword| !NOT_YET.contains(&keyword.as_str()))
+        .collect();
+    draft.note_all(Weight::Rest, &rest, |keyword| Note::NotCarried {
+        setting: Label::new(keyword),
+        reason: NotCarriedReason::NotSupported,
+    });
     if matches!(
         resolved.strict_host_key_checking,
         Some(StrictHostKeyChecking::No | StrictHostKeyChecking::AcceptNew)
@@ -310,12 +501,17 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
             | Power::Expansion(_) => {}
         }
     }
-    for criterion in &resolved.unevaluated {
-        draft.note(Note::Unevaluated {
+    draft.note_all(Weight::Explained, &resolved.unevaluated, |criterion| {
+        let argument = cut(&criterion.argument, MAX_RAW_NAME_BYTES);
+        Note::Unevaluated {
             criterion: Label::new(&criterion.criterion),
-            argument: Label::new(&criterion.argument),
-        });
-    }
+            argument: Label::new(if looks_like_secret(argument) {
+                ""
+            } else {
+                argument
+            }),
+        }
+    });
     for expansion in &resolved.expansions {
         if matches!(expansion.keyword, "hostname" | "user") {
             draft.note(Note::Expanded {
@@ -428,24 +624,163 @@ mod tests {
         assert!(import.skipped.is_empty(), "{:?}", import.skipped);
     }
 
+    /// The names on the way to a connection, the outermost first.
+    fn way(import: &Import, name: &str) -> Vec<String> {
+        let mut way = Vec::new();
+        let mut next = named(import, name).connection.jump;
+        while let Some(jump) = next {
+            let hop = import
+                .connections
+                .iter()
+                .find(|c| c.connection.id == jump)
+                .unwrap_or_else(|| panic!("a jump host is missing"));
+            way.insert(0, hop.connection.name.as_str().to_owned());
+            next = hop.connection.jump;
+        }
+        way
+    }
+
     #[test]
-    fn a_jump_used_two_ways_is_not_guessed() {
+    fn a_host_used_as_a_jump_host_in_two_ways_is_two_connections() {
         // `j` reaches 192.0.2.9 directly as its own host, but `t` asks for it behind `b`.
         let import = import_text(
             "Host b\n  HostName 192.0.2.1\nHost j\n  HostName 192.0.2.9\n\
-             Host t\n  HostName 192.0.2.2\n  ProxyJump b,j\n",
+             Host t\n  HostName 192.0.2.2\n  ProxyJump b,j\n\
+             Host u\n  HostName 192.0.2.3\n  ProxyJump b,j\n\
+             Host v\n  HostName 192.0.2.4\n  ProxyJump j\n",
+        );
+        assert!(import.skipped.is_empty());
+        assert_eq!(way(&import, "t"), ["b", "j via b"]);
+        assert_eq!(way(&import, "u"), ["b", "j via b"], "one for both");
+        assert_eq!(way(&import, "v"), ["j"]);
+        assert_eq!(way(&import, "j"), [""; 0]);
+        assert_eq!(import.connections.len(), 6);
+        assert!(
+            named(&import, "j via b")
+                .notes
+                .contains(&Note::AddedAsJumpHost {
+                    of: Label::new("t")
+                })
+        );
+    }
+
+    #[test]
+    fn a_jump_host_with_another_user_or_port_is_not_the_files_own() {
+        let import = import_text(
+            "Host b\n  HostName 192.0.2.1\n  User alice\n\
+             Host t\n  HostName 192.0.2.2\n  ProxyJump carol@b:2200\n\
+             Host u\n  HostName 192.0.2.3\n  ProxyJump b\n",
+        );
+        assert_eq!(way(&import, "t"), ["carol@b:2200"]);
+        assert_eq!(way(&import, "u"), ["b"]);
+        let other = &named(&import, "carol@b:2200").connection;
+        assert_eq!(other.host, Host::parse("192.0.2.1").unwrap());
+        assert_eq!(other.user.as_ref().unwrap().as_str(), "carol");
+        assert_eq!(other.port, Some(Port::new(2200).unwrap()));
+    }
+
+    #[test]
+    fn a_jump_host_later_in_the_file_is_the_files_own() {
+        let import = import_text(
+            "Host t\n  HostName 192.0.2.2\n  ProxyJump b\nHost b\n  HostName 192.0.2.1\n",
+        );
+        assert_eq!(import.connections.len(), 2);
+        assert_eq!(way(&import, "t"), ["b"]);
+        assert!(named(&import, "b").notes.is_empty());
+    }
+
+    #[test]
+    fn a_long_row_of_hosts_that_lean_on_each_other_is_read() {
+        // Each host goes through the one before it, as a later hop, so its own chain is short.
+        // Reading one host inside the reading of another would nest as deep as the file is long.
+        let count = 600;
+        let text: String = (0..count)
+            .map(|i| {
+                let jump = match i {
+                    0 => String::new(),
+                    _ => format!("  ProxyJump x,h{}\n", i - 1),
+                };
+                format!("Host h{i}\n  HostName 192.0.2.1\n{jump}")
+            })
+            .collect();
+        let import = import_text(&text);
+        assert!(import.skipped.is_empty(), "{:?}", import.skipped);
+        assert_eq!(import.check(), Ok(()));
+        // The hosts, `x`, and each but the last again behind `x`.
+        assert_eq!(import.connections.len(), count + 1 + count - 1);
+    }
+
+    #[test]
+    fn a_route_that_cannot_be_kept_skips_the_host_and_those_behind_it() {
+        let long = "x".repeat(2000);
+        let import = import_text(&format!(
+            "Host p\n  HostName 192.0.2.1\n  ProxyCommand {long}\n\
+             Host web\n  HostName 192.0.2.2\n  ProxyJump p\n\
+             Host ok\n  HostName 192.0.2.3\n"
+        ));
+        assert_eq!(import.connections.len(), 1);
+        for name in ["p", "web"] {
+            assert!(
+                import.skipped.iter().any(|s| s.item.as_str() == name
+                    && matches!(s.reason, SkipReason::ProxyCommand { .. })),
+                "{name}: {:?}",
+                import.skipped
+            );
+        }
+        assert!(!format!("{import:?}").contains("xxx"), "never quoted");
+    }
+
+    #[test]
+    fn a_chain_longer_than_a_connection_goes_adds_no_jump_hosts() {
+        let hops: Vec<String> = (0..=MAX_JUMP_HOPS).map(|i| format!("j{i}")).collect();
+        let import = import_text(&format!(
+            "Host t\n  HostName 192.0.2.1\n  ProxyJump {}\n",
+            hops.join(",")
+        ));
+        assert!(import.connections.is_empty(), "{:?}", import.connections);
+        assert_eq!(import.skipped.len(), 1);
+    }
+
+    #[test]
+    fn unknown_keywords_do_not_hide_the_ones_that_matter() {
+        let unknown: String = (0..500).map(|i| format!("  Aaa{i:03} x\n")).collect();
+        let import = import_text(&format!(
+            "Host k\n  HostName 192.0.2.3\n{unknown}  RemoteForward 1 192.0.2.4:1\n"
+        ));
+        let notes = &import.connections[0].notes;
+        assert!(notes.contains(&Note::NotCarried {
+            setting: Label::new("remoteforward"),
+            reason: NotCarriedReason::NotYet
+        }));
+        assert_eq!(notes.len(), crate::limits::MAX_NOTES_PER_ITEM);
+        let Some(Note::More { count }) = notes.last() else {
+            panic!("{notes:?}")
+        };
+        assert_eq!(notes.len() - 1 + count, 501);
+    }
+
+    #[test]
+    fn a_password_in_an_exec_criterion_is_not_quoted() {
+        let import = import_text(
+            "Match exec \"check --password=hunter2\"\n  User root\nHost k\n  HostName 192.0.2.3\n",
         );
         assert!(
-            import.skipped.iter().any(
-                |s| s.item.as_str() == "t" && s.reason == SkipReason::JumpChainNotRepresentable
-            )
-        );
-        assert!(
-            import
-                .connections
+            import.connections[0]
+                .notes
                 .iter()
-                .all(|c| c.connection.name.as_str() != "t")
+                .any(|n| matches!(n, Note::Unevaluated { .. }))
         );
+        assert!(!format!("{import:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn a_secret_in_a_proxy_command_is_marked() {
+        let import = import_text(
+            "Host k\n  HostName 192.0.2.3\n  ProxyCommand sshpass -p hunter2 ssh -W %h:%p b\n",
+        );
+        assert!(import.connections[0].notes.contains(&Note::MayHoldSecret {
+            field: Field::ProxyCommand
+        }));
     }
 
     #[test]
@@ -496,9 +831,10 @@ mod tests {
             HostKeySettings::default(),
             "the default files are not written down"
         );
-        for connection in &import.connections {
-            assert!(connection.notes.is_empty(), "{:?}", connection.notes);
-        }
+        let asked = [Note::PowerOn(crate::ImportedPower::HostKeyLookup)];
+        assert_eq!(named(&import, "bastion").notes, asked);
+        assert_eq!(named(&import, "web").notes, asked);
+        assert!(named(&import, "plain").notes.is_empty());
     }
 
     #[test]

@@ -489,10 +489,10 @@ they open no file, reach no network, log nothing and run nothing.
 | Format | Read | Not read (the import says so) |
 | --- | --- | --- |
 | `~/.ssh/config` | every concrete `Host` name, resolved by `crates/ssh-config` as `ssh` would: `HostName`, `Port`, `User` (empty when it is the local user), the first `IdentityFile` by path (home written `~/`), `ProxyJump`, `ProxyCommand`, and the host-key settings (`HostKeyAlias`, the known-hosts files, `RevokedHostKeys`) | patterns; the keywords `crates/ssh-config` reads but does not carry (`NOT_CARRIED`: agent and X11 forwarding, forwardings, algorithms…); a host-key setting a connection cannot hold; unevaluated `Match` criteria, which are listed |
-| `.rdp` (one connection per file, named after it) | UTF-16LE with its byte order mark, or UTF-8; `full address`, `alternate full address`, `server port`, `username`, `domain`, the gateway (`gatewayusagemethod` 1, or 2 always used), the screen, `use multimon`, clipboard, sound, printers, smart cards, drives as a chosen folder | `password 51` (DPAPI, one Windows account), commands and RemoteApp, the redirections Asya Connect lacks, unknown settings (each listed), display and performance settings (one note); a signature is not checked |
-| Remmina `.remmina` (one connection per file) and `remmina.pref` | SSH, SFTP (as SSH), RDP, VNC; `group` as folders; SSH sign-in (password, identity file with passphrase, agent); the SSH tunnel as a jump host shared by the profiles that use it; RDP and VNC settings; passwords (3DES-CBC under `remmina.pref`'s `secret`) | SPICE, X2Go, web, commands, local sockets (`unix://`); passwords kept in the desktop keyring (`.`) |
-| mRemoteNG `confCons.xml`, format 2.6 to 2.9 (mRemoteNG 1.75 and later) | folders, RDP, VNC and SSH-2 connections, inheritance, `SSHTunnelConnectionName` as the jump host; passwords (AES-256-GCM, PBKDF2-HMAC-SHA1) under mRemoteNG's built-in password or the user's; full-file encryption with the user's password | Telnet, rlogin, raw, SSH-1, web, PowerShell and the other protocols; passwords under a Windows (DPAPI) key, Twofish, Serpent, CCM, EAX, or the encryption of files older than 2.6 (the connections are imported without them) |
-| Remote Desktop Manager `.rdm` (XML) and its JSON form | `RDPConfigured`, `SSHShell` and `VNC` entries, `Group` folders and paths, `Url`/`Host`, user, domain, description, a password in clear text, `CredentialConnectionID` to a `Credential` entry; `Terminal/Host`, `Terminal/HostPort`, `VNC/Host`, `VNC/Port` and `RDP/UserName` from exported files (Devolutions publishes no schema) | `SafePassword` (encrypted by a scheme Devolutions does not document), files encrypted with a master key (refused with a hint to export without one), other entry types; unknown fields listed |
+| `.rdp` (one connection per file, named after it) | UTF-16LE with its byte order mark, or UTF-8; `full address`, `alternate full address`, `server port`, `username`, `domain`, the gateway (`gatewayusagemethod` 1, or 2 always used; 0 and 4 are none; 3 is the system's own setting, which the report names), the screen, `use multimon`, clipboard, sound, printers, smart cards, drives as a chosen folder | `password 51` (DPAPI, one Windows account), commands and RemoteApp, the redirections Asya Connect lacks, unknown settings (each listed), display and performance settings (one note); a signature is not checked |
+| Remmina `.remmina` (one connection per file) and `remmina.pref` | SSH, SFTP (as SSH), RDP, VNC; `group` as folders; SSH sign-in (password, identity file with passphrase, agent); the SSH tunnel as a jump host shared by the profiles whose tunnels are the same in everything, sign-in and command included; profiles from before Remmina 1.4; RDP and VNC settings; passwords (3DES-CBC under `remmina.pref`'s `secret`) | SPICE, X2Go, web, commands, local sockets (`unix://`); an RDP proxy or a VNC repeater (the profile is skipped); passwords kept in the desktop keyring (`.`) |
+| mRemoteNG `confCons.xml`, format 2.6 to 2.9 (mRemoteNG 1.75 and later) | folders, RDP, VNC and SSH-2 connections, inheritance, `SSHTunnelConnectionName` as the jump host; passwords (AES-256-GCM, PBKDF2-HMAC-SHA1) under mRemoteNG's built-in password or the user's; full-file encryption with the user's password | Telnet, rlogin, raw, SSH-1, web, PowerShell and the other protocols; a VNC proxy or PuTTY's `-proxycmd` (the connection is skipped); passwords under a Windows (DPAPI) key, Twofish, Serpent, CCM, EAX, or the encryption of files older than 2.6 (the connections are imported without them) |
+| Remote Desktop Manager `.rdm` (XML) and its JSON form | `RDPConfigured`, `SSHShell` and `VNC` entries, `Group` folders and paths, `Url`/`Host`, user, domain, description, a password in clear text, `CredentialConnectionID` to a `Credential` entry; `Terminal/Host`, `Terminal/HostPort`, `VNC/Host`, `VNC/Port` and `RDP/UserName` from exported files (Devolutions publishes no schema) | `SafePassword` (encrypted by a scheme Devolutions does not document), files encrypted with a master key (refused with a hint to export without one), other entry types; an entry with a gateway, proxy or jump host that is not switched off (skipped); unknown fields listed |
 | CSV (`docs/import-csv.md`) | a header row naming `host` and any of `name`, `protocol`, `port`, `user`, `folder`, `domain`, `key_file`, `credential`, `notes`, `jump`, `password`; RFC 4180 quoting; comma, or semicolon or tab | other columns (listed) |
 
 - **Credentials** found in a file (mRemoteNG, Remmina and RDM passwords, Remmina key
@@ -503,38 +503,87 @@ they open no file, reach no network, log nothing and run nothing.
   connections that use it and for what (sign-in, gateway, key passphrase). The import screen
   offers to keep each in the user's vault under a credential name; once kept, the import writes
   that name into the connections (`Import::assign_credential`), which then reference it as any
-  connection does (3.1). A key passphrase goes into a `key_passphrase` entry with its key file's
-  path and is found by it; the connection keeps signing in with the key file. A secret the user
-  does not keep is dropped with the import. A password the reader cannot open (no key, a wrong
-  key, a Windows-only key, an unsupported cipher, past the work bound below) leaves its
-  connection without it, with a note saying why; a file encrypted as a whole fails with a typed
-  error asking for its password. Every buffer that held a secret or the file's text of one is
-  wiped (`zeroize`); the caller wipes the input bytes it handed over.
+  connection does (3.1); a credential or key file the file itself named is never replaced. A key
+  passphrase goes into a `key_passphrase` entry with its key file's path and is found by it; the
+  connection keeps signing in with the key file. A secret the user does not keep is dropped with
+  the import. A password the reader cannot open (no key, a wrong key, a Windows-only key, an
+  unsupported cipher, past the work bound below) leaves its connection without it, with a note
+  saying why; a file encrypted as a whole fails with a typed error asking for its password.
+  Passwords are taken exactly as written, spaces at their ends included. The report warns of a
+  file anyone can read the passwords of: in clear text anywhere in it, or under mRemoteNG's
+  built-in password. A command or a note that looks as if it holds a password is carried, as it
+  is the user's own text, and marked (`Note::MayHoldSecret`). Values are borrowed from the file's
+  text rather than copied; what has to be copied (an escape, a decryption) is wiped (`zeroize`),
+  except `serde_json`'s scratch buffer for escaped strings (10.5), and the caller wipes the input
+  bytes it handed over.
 - **Bounds** (`crates/import/src/limits.rs`): 16 MiB per file, 10,000 files and 64 MiB per
-  import; 100,000 items and 32 folder levels (a source's limits); XML 48 levels deep,
-  1,000,000 elements, 1,024 attributes per element; 64 KiB per value; 4,096 keys per `.rdp` or
-  Remmina file; JSON nesting by `serde_json`'s limit of 128; mRemoteNG's key derivation 1,000 to
-  50,000 rounds per value (its own range) and 2^25 rounds per import in all, after which the
-  remaining passwords are reported, not opened. XML is read by `quick-xml` with any document
-  type declaration refused, so no entity can be declared, expanded or fetched; only XML's five
-  entities and character references are read. Control, direction and invisible characters are
-  data: a value that becomes a model field is checked by its type (names and notes have them
-  replaced with U+FFFD and say so; a host, user or path with them is refused), and whatever a
-  report quotes from a file is a `Label`, sanitised and cut at 128 characters. Errors quote no
-  file content, only positions.
+  import; 100,000 items and 32 folder levels (a source's limits); XML 48 levels deep, 1,000,000
+  elements and as many attributes, 1,024 attributes per element; 64 KiB per value (the encrypted
+  list of an mRemoteNG file: a whole file); 4,096 keys per `.rdp` or Remmina file and per Remote
+  Desktop Manager entry, 1,000,000 fields per Remote Desktop Manager file; JSON nesting by
+  `serde_json`'s limit of 128; 10,000 secrets (what a vault holds) of at most 16 KiB, 32 MiB
+  together; 64 notes per item, 512 about the file and 10,000 skipped items listed, the rest
+  counted; mRemoteNG's key derivation 1,000 to 50,000 rounds per value (its own range) and 2^25
+  rounds per import in all, after which the remaining passwords are reported, not opened.
+  **A value many connections share is read once**: mRemoteNG's inherited values, a Remote Desktop
+  Manager credential and a tunnel are held once, a found secret is looked up by a keyed hash and
+  then compared exactly, and all the text that connections do keep for themselves is at most
+  256 MiB; a connection past it is skipped. CSV is read row by row and JSON entry by entry, so no
+  second copy of the file is built. When an item has more notes than are kept, the ones the user
+  has to decide about stay, then what was changed, then the rest. XML is read by `quick-xml` with
+  any document type declaration refused, so no entity can be declared, expanded or fetched; only
+  XML's five entities and character references are read. Control, direction and invisible
+  characters are data: a value that becomes a model field is checked by its type (names and notes
+  have them replaced with U+FFFD and say so; a host, user or path with them is refused), and
+  whatever a report quotes from a file is a `Label`, sanitised and cut at 128 characters, an
+  address without what stands before its `@`. Errors quote no file content, only positions.
 - **What a connection becomes**: fresh ids (a file's own ids are never reused); a host the
   model refuses skips the connection with the reason; a refused user, domain or path is left
   out with a note and asked for when connecting; a port that is the protocol's default is no
-  port. A jump host is never dropped: a connection whose jump host (an `ssh_config` hop, a
-  Remmina tunnel, an mRemoteNG tunnel name, a CSV `jump`) cannot be imported is skipped with
-  the reason, and a chain one connection per hop cannot say (an `ssh_config` hop reached in two
-  ways) is not guessed at. A `ProxyCommand` is imported switched off (10.3).
+  port.
+- **A route is carried whole or the connection is skipped** (2027-01-02, from the review of the
+  imports): what goes through a jump host, a gateway, a proxy, a repeater or a proxy command that
+  cannot be carried is never imported as a direct connection, with or without a note, because its
+  sign-in would go to whatever answers for that name on the local network. So a connection is
+  skipped, with the reason, when its jump host (an `ssh_config` hop, a Remmina tunnel, an mRemoteNG
+  tunnel name, a CSV `jump`) is missing, skipped or cannot be told apart from another of that
+  name; when its gateway is on but has no host, one the model refuses, or a use that is not
+  documented; and when its proxy command is too long or holds control characters. Only a route the
+  file itself switches off is left out with a note, and only its own switch counts: one for the
+  proxy says nothing about a jump host beside it. A route kept outside the file (PuTTY's saved
+  sessions, Windows' own gateway setting) cannot be known, and the report tells the user to look
+  there. A `ProxyCommand` is imported switched off (10.3); until the user approved it the
+  connection is not opened at all, not directly either.
+- **Jump hosts of `ssh_config`** become one connection per way: `ProxyJump root@bastion:2200`
+  beside a `Host bastion` with another user and port makes a second jump host, named
+  `root@bastion:2200`, and a hop reached through different hops before it is a connection for
+  each. Hosts that are the same in everything carried, behind the same hops, are one.
+- **What the user is asked about**: each connection lists its powers and the credentials its
+  file names (`ImportedConnection::approvals`), read from the connection itself and not from what
+  the file or the helper says, and the report has a note for each. The core asks (10.3).
 - **Names** follow DESIGN "Names": unique per folder under Unicode's canonical caseless match
   (`NFD(fold(NFD(x)))`, full case folding without the Turkic mappings), written in NFC; a name
   taken in the import gets " (2)", " (3)"…, and `Import::place_into` does the same against the
-  folder the import goes into. `Import::skip_present` leaves out connections Asya Connect has (same
-  protocol, host, port and user) and points jump hosts at them. The comparison is the
-  model's (3.1, "Names").
+  folder the import goes into. The comparison is the model's (3.1, "Names").
+- **What Asya Connect has already** (`Import::skip_present`) is left out, and connections that went
+  through it go through the existing one. The same means the same server by the same way: protocol,
+  host, port, user, gateway, proxy command and host-key name, and all of that for every jump host
+  before it. 192.0.2.5 behind one site's jump host is not 192.0.2.5 behind another's. An imported
+  jump host stays where the existing one could not be found without doubt from the source the
+  import goes into.
+- **What the screen needs** (`docs/design/to-draw.md`, boards A1 to A3):
+  `Import::needed_jump_hosts` gives the jump hosts that ticked connections go through and the user
+  did not tick, with who needs them; `Import::take_only` takes the ticked ones and those jump
+  hosts, each with a note saying for whom, and leaves out the rest with the folders and secrets
+  only it used; `Import::not_carried` groups what was not carried by setting and reason, one row
+  each with the connections it concerns. The order is: tick (`take_only`), leave out what is there
+  (`skip_present`), name (`place_into`), keep credentials (`assign_credential`), write.
+- **Undo of an import** belongs to the core. It needs nothing but what an import already has: every
+  connection's id is new and is the id that is written, so the core records the source, the ids
+  and paths of the folders and connections it wrote, each file as written, and the vault entries
+  the user had it make, and takes back exactly those. One that was edited since, or that another
+  connection goes through by now, is the user's and is asked about, never removed silently; a
+  connection `skip_present` left out was not written and is not touched.
 - **The import helper** (2.3) runs these readers. Planned messages, in `crates/ipc` beside the
   vault-client role (`ImportRequest`, `ImportAnswer`):
   - main → helper: one request naming the format, the files' names and, for `ssh_config`, the
@@ -548,8 +597,9 @@ they open no file, reach no network, log nothing and run nothing.
     needed, then a done message with the counts; the found secrets' values in one sealed `memfd`
     (length-prefixed, wiped by the main process after reading), never in a message.
   - The main process decodes every record through the model's types again, rebuilds the
-    `Import`, and takes it only if `Import::check` holds (indices, connection checks, jump
-    chains, names once per folder, ids, bounds); then the user picks what to import.
+    `Import`, and takes it only if `Import::check` holds (indices, connection checks, every jump
+    host there and its chain, names once per folder, ids, each secret's size, kind and use, and
+    the bounds of secrets, notes and skipped items); then the user picks what to import.
   The helper needs no network and no files: Landlock with no file access, seccomp, and it ends
   when it has answered.
 
@@ -1517,7 +1567,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `tempfile` | 3 | MIT/Apache-2.0 | tests only | private folders for test buses |
   | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox | the syscall layer: safe wrappers, no libc needed |
   | `postcard` | 1.2 | MIT/Apache-2.0 | ipc | compact serde encoding, no allocation when decoding from a slice |
-  | `serde` | 1 | MIT/Apache-2.0 | ipc, hashivault | message types; Vault's answers |
+  | `serde` | 1 | MIT/Apache-2.0 | ipc, hashivault, import | message types; Vault's answers; the bounded visitor of the JSON import (no derive there) |
   | `proptest` | 1.12 | MIT/Apache-2.0 | tests only | property tests |
   | `libfuzzer-sys` | 0.4 | MIT/Apache-2.0/NCSA | `fuzz/` only | cargo-fuzz targets |
   | `landlock` | 0.4.8 | MIT/Apache-2.0 | sandbox | Landlock rulesets, by the Landlock maintainers |
@@ -1534,7 +1584,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `ciborium` | 0.2 | Apache-2.0 | vault (tests only) | builds non-canonical and hostile CBOR for the decoder's tests |
   | `getrandom` | 0.4 | MIT/Apache-2.0 | vault, hashivault, platform | salts, nonces and keys from the kernel; the OIDC client nonce; the key of a Secret Service session |
   | `secrecy`, `zeroize` | 0.10, 1.9 | MIT/Apache-2.0 | vault, hashivault, import; `zeroize` also in ipc, worker, platform (later all) | secret types that print `[redacted]` and wipe on drop |
-  | `serde_json` | 1 | MIT/Apache-2.0 | hashivault, import; vault, worker (tests only) | Vault's JSON answers (in the vault-client helper only; `raw_value` copies a KV field once into wiped memory); Remote Desktop Manager's JSON export (in the import helper only; its strings wiped after reading; RUSTSEC-2026-0650, a stack overflow on deep nesting, fixed in 1.0.157, which the workspace requires); the vault's test vectors |
+  | `serde_json` | 1 | MIT/Apache-2.0 | hashivault, import; vault, worker (tests only) | Vault's JSON answers (in the vault-client helper only; `raw_value` copies a KV field once into wiped memory); Remote Desktop Manager's JSON export (in the import helper only; its strings borrowed from the file or wiped; RUSTSEC-2026-0650, a stack overflow on deep nesting, fixed in 1.0.157, which the workspace requires); the vault's test vectors |
   | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault; worker (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses |
   | `hmac`, `sha1` | 0.13, 0.11 | MIT/Apache-2.0 | hostkeys, ssh-config, import | hashed known-hosts names (HMAC-SHA1) and ssh's `%C`, both fixed by OpenSSH; mRemoteNG's PBKDF2-HMAC-SHA1 |
   | `base64ct` | 1 | MIT/Apache-2.0 | hostkeys, hashivault, import | constant-time Base64 of keys and fingerprints, and of the encrypted passwords other managers keep |
@@ -1602,8 +1652,9 @@ nothing in `crates/` depends on the interface toolkit).
 | A server or network attacker impersonates a host | host keys and certificates checked against our stores, no way to switch the check off; a changed key cannot be accepted in one click (DESIGN principle 6) |
 | Terminal output acts outside the screen | dangerous sequences off or filtered (untrusted-remote skill): no clipboard write by default, no reports that echo input, links only on click |
 | A shared source or import carries a command | nothing in a source or import runs by itself; a command such as `ProxyCommand` runs only after the user approved that exact command on this computer |
-| A shared source turns on settings that act on the user's computer (2026-12-22, from the review of `crates/sources`) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP printer and smart card sharing, and commands are **powers**: a connection from a shared source uses them only after the user approved them locally, keyed by (source, connection id, digest of exactly those settings) and asked again whenever the digest changes; until then its tunnels start by hand. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
-| A shared source names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a shared connection uses a credential name with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
+| An imported file gives its connections powers or names one of the user's credentials (2027-01-02, from the review of the imports) | the two rows below hold for every imported connection, also one in the user's own source: the user chose the file, not each setting in it. The import marks both on each connection (`ImportedConnection::approvals`, 3.3), and the core must (1) keep a local record, by (source, connection id), that the connection was imported, from before its file is written until its powers are approved, so that a crash in between never leaves it trusted; (2) use none of its powers before the user allowed them for that digest; (3) give none of the credentials its file names, sign-in or gateway, nor a HashiCorp Vault role, to its service, host and port before the user allowed it; (4) take "import" itself as neither answer, though the import screen may ask both at once, listing each. A credential the user kept from the file for that connection (`assign_credential`) is the user's own choice and is recorded as allowed for it |
+| A shared source turns on settings that act on the user's computer (2026-12-22, from the review of `crates/sources`) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP printer and smart card sharing, and commands are **powers**: a connection from a shared source, and an imported one in any source, uses them only after the user approved them locally, keyed by (source, connection id, digest of exactly those settings) and asked again whenever the digest changes; until then its tunnels start by hand. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
+| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a shared or imported connection uses a credential name with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |
@@ -1724,6 +1775,9 @@ nothing in `crates/` depends on the interface toolkit).
   it is not used while the default keyring has one, and a sign-out asks to unlock it.
 - A secret handed to a vault-client helper that dies before reading it is not overwritten by us; the
   kernel frees the pages with the last descriptor and clears them before anyone gets them again.
+- **The import helper cannot wipe `serde_json`'s scratch buffer** for strings with escapes (2027-01-02): a
+  password from a Remote Desktop Manager export may stay in the helper's freed memory until the helper ends,
+  which is right after the import was read.
 - A user can allow reduced isolation on a kernel without Landlock; Asya Connect then says so on
   every session.
 

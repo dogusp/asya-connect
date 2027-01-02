@@ -1,8 +1,8 @@
 //! Text helpers shared by the readers: decoding a file's bytes (UTF-8 or UTF-16 by its byte
-//! order mark), splitting `host:port`, reading the booleans and numbers other programs write,
-//! and making free text fit the model's notes.
+//! order mark), values that borrow from it ([`Piece`]), splitting `host:port`, reading the
+//! booleans and numbers other programs write, and making free text fit the model's notes.
 
-use asya_connect_model::{Notes, sanitize_line};
+use asya_connect_model::{Notes, looks_like_secret, sanitize_line};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
@@ -60,6 +60,95 @@ fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Result<Zeroizing<Stri
     Ok(text)
 }
 
+/// One value of a file: a part of the file's own text wherever it stands there as it is, and
+/// otherwise (an escape undone, two parts joined) a copy that is wiped when dropped. Any value
+/// may be a password; none is copied without need, and no copy is left behind.
+pub(crate) enum Piece<'t> {
+    /// A part of the file's text.
+    Borrowed(&'t str),
+    /// A copy, wiped on drop.
+    Owned(Zeroizing<String>),
+}
+
+impl Default for Piece<'_> {
+    fn default() -> Self {
+        Self::Borrowed("")
+    }
+}
+
+impl std::ops::Deref for Piece<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Owned(text) => text,
+        }
+    }
+}
+
+impl std::fmt::Debug for Piece<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // It may be a password: only its size is shown.
+        write!(f, "Piece({} bytes)", self.len())
+    }
+}
+
+impl<'t> Piece<'t> {
+    /// A copy of `text`, of its exact size.
+    pub(crate) fn copy(text: &str) -> Self {
+        Self::Owned(Zeroizing::new(text.to_owned()))
+    }
+
+    /// What a parser gives for a value of `text`: the part of `text` it borrowed, or the copy
+    /// it made.
+    pub(crate) fn from_cow(text: &'t str, value: std::borrow::Cow<'_, str>) -> Self {
+        match value {
+            std::borrow::Cow::Borrowed(part) => {
+                within(text, part).map_or_else(|| Self::copy(part), Self::Borrowed)
+            }
+            std::borrow::Cow::Owned(copy) => Self::Owned(Zeroizing::new(copy)),
+        }
+    }
+
+    /// Adds `more` at its end. Where the text has to move to a larger buffer, the old one is
+    /// wiped.
+    pub(crate) fn append(&mut self, more: Piece<'t>) {
+        if more.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = more;
+            return;
+        }
+        let needed = self.len().saturating_add(more.len());
+        if let Self::Owned(text) = self
+            && text.capacity() >= needed
+        {
+            text.push_str(&more);
+            return;
+        }
+        let mut grown = Zeroizing::new(String::with_capacity(needed.saturating_mul(2)));
+        grown.push_str(self);
+        grown.push_str(&more);
+        *self = Self::Owned(grown);
+    }
+}
+
+/// `part` as a part of `text`, when that is where it lies in memory. Parsers give parts of their
+/// input with a shorter lifetime than the input's own; this finds the same part again, without
+/// trusting the address: what it returns is a part of `text` equal to `part`.
+pub(crate) fn within<'t>(text: &'t str, part: &str) -> Option<&'t str> {
+    let at = part.as_ptr().addr().checked_sub(text.as_ptr().addr())?;
+    text.get(at..at.checked_add(part.len())?)
+        .filter(|found| *found == part)
+}
+
+/// The first `max` bytes of `text`, or fewer so that no character is cut in two.
+pub(crate) fn cut(text: &str, max: usize) -> &str {
+    text.get(..text.floor_char_boundary(max)).unwrap_or(text)
+}
+
 /// Checks the size of one file against [`MAX_FILE_BYTES`] and that it is not empty.
 pub(crate) fn check_size(bytes: &[u8]) -> Result<(), ImportError> {
     if bytes.is_empty() {
@@ -88,7 +177,9 @@ pub(crate) fn check_files(files: &[InputFile<'_>]) -> Result<(), ImportError> {
 
 /// A host and an optional port as other programs write them together: `host`, `host:port`,
 /// `[2001:db8::1]:port`, `[2001:db8::1]`, or a bare IPv6 address (more than one colon, no
-/// brackets: all of it is the host).
+/// brackets: all of it is the host). Brackets followed by anything but a port are no address:
+/// all of it is then given as the host, which no host can be, so that `[2001:db8::1]3390` is
+/// refused and not read with the default port.
 pub(crate) fn split_host_port(text: &str) -> (&str, Option<&str>) {
     let text = text.trim();
     if let Some(inner) = text.strip_prefix('[')
@@ -96,7 +187,8 @@ pub(crate) fn split_host_port(text: &str) -> (&str, Option<&str>) {
     {
         return match after.strip_prefix(':') {
             Some(port) => (host, Some(port)),
-            None => (host, None),
+            None if after.trim().is_empty() => (host, None),
+            None => (text, None),
         };
     }
     match text.split_once(':') {
@@ -128,11 +220,37 @@ pub(crate) fn flag(text: &str) -> Option<bool> {
     int(text).map(|n| n != 0)
 }
 
+/// Free text made into a connection's or folder's notes once, for every item that uses it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CleanNotes {
+    /// What is kept of it.
+    pub(crate) notes: Option<Notes>,
+    /// Whether anything was replaced or cut.
+    pub(crate) changed: bool,
+    /// Whether what is kept looks as if it holds a secret.
+    pub(crate) may_hold_secret: bool,
+}
+
+impl CleanNotes {
+    /// From free text.
+    pub(crate) fn new(text: &str) -> Self {
+        let (notes, changed) = notes(text);
+        let may_hold_secret = notes
+            .as_ref()
+            .is_some_and(|n| looks_like_secret(n.as_str()));
+        Self {
+            notes,
+            changed,
+            may_hold_secret,
+        }
+    }
+}
+
 /// Free text made into notes: line ends made `\n`, each character a note refuses (control,
 /// direction-changing and invisible characters, but not tabs and new lines) replaced with
 /// U+FFFD, NFC, trimmed, cut at the notes' length. `None` when nothing is left; the flag says
 /// whether anything was replaced or cut.
-pub(crate) fn notes(text: &str) -> (Option<Notes>, bool) {
+fn notes(text: &str) -> (Option<Notes>, bool) {
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     let cleaned: String = unified
         .split('\n')
@@ -210,6 +328,52 @@ mod tests {
         assert_eq!(split_host_port("[2001:db8::1]"), ("2001:db8::1", None));
         assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", None));
         assert_eq!(split_host_port("192.0.2.1:"), ("192.0.2.1", Some("")));
+        for junk in [
+            "[2001:db8::1]3390",
+            "[2001:db8::1]x:3390",
+            "[192.0.2.1]@192.0.2.2",
+        ] {
+            let (host, port) = split_host_port(junk);
+            assert_eq!((host, port), (junk, None));
+            assert!(asya_connect_model::Host::parse(host).is_err(), "{junk}");
+        }
+    }
+
+    #[test]
+    fn a_piece_borrows_where_it_can() {
+        let text = String::from("one two");
+        let part = &text.as_str()[4..];
+        assert!(matches!(
+            Piece::from_cow(&text, std::borrow::Cow::Borrowed(part)),
+            Piece::Borrowed("two")
+        ));
+        // Equal text from elsewhere is copied, never taken for the file's.
+        let other = String::from("two");
+        assert!(matches!(
+            Piece::from_cow(&text, std::borrow::Cow::Borrowed(&other)),
+            Piece::Owned(_)
+        ));
+        let mut piece = Piece::default();
+        piece.append(Piece::Borrowed("one"));
+        assert!(matches!(piece, Piece::Borrowed("one")));
+        for _ in 0..100 {
+            piece.append(Piece::Borrowed("&"));
+        }
+        assert_eq!(&*piece, format!("one{}", "&".repeat(100)));
+        assert!(!format!("{:?}", Piece::copy("hunter2")).contains("hunter2"));
+    }
+
+    #[test]
+    fn text_is_cut_between_characters() {
+        assert_eq!(cut("a\u{e9}b", 2), "a");
+        assert_eq!(cut("a\u{e9}b", 3), "a\u{e9}");
+        assert_eq!(cut("abc", 10), "abc");
+    }
+
+    #[test]
+    fn notes_that_look_like_a_secret_are_marked() {
+        assert!(CleanNotes::new("login: password=hunter2").may_hold_secret);
+        assert!(!CleanNotes::new("the way in").may_hold_secret);
     }
 
     #[test]

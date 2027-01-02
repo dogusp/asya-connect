@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<ArrayOfConnection>
+  <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>never-gateway</Name><Url>192.0.2.1</Url><RDP><GatewayHostname>gw.example.com</GatewayHostname></RDP></Connection>
+  <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>ok-entity</Name><Url>192.0.2.2</Url><Password>hunter2&amp;11</Password></Connection>
+  <Connection><ConnectionType>RDPConfigured</ConnectionType><Name>never-port</Name><Url>192.0.2.3:0</Url></Connection>
+</ArrayOfConnection>

@@ -11,6 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Encrypts an mRemoteNG value for the fuzz targets in `fuzz/` (a workspace of its own), so that
+# they reach the reader behind the encryption. The product never enables it.
+fuzzing = []
+
 [dependencies]
 # The connection model the imports produce.
 asya-connect-model = { path = "../model" }
@@ -28,7 +33,10 @@ des = { workspace = true, features = ["zeroize"] }
 base64ct = { workspace = true, features = ["alloc"] }
 # mRemoteNG and Remote Desktop Manager XML: no DTD, no entity but XML's five.
 quick-xml.workspace = true
-# Remote Desktop Manager's JSON export.
+# Remote Desktop Manager's JSON export, read entry by entry by a bounded visitor of our own: the
+# whole file as `serde_json::Value`s would take many times its size. `serde` is what the visitor
+# is written against (no derive); `serde_json` brings it in anyway.
+serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 # Found credentials as secrets that wipe themselves and print `[redacted]`.
 secrecy.workspace = true
@@ -39,4 +47,6 @@ thiserror.workspace = true
 unicode-normalization = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+# Connections of every kind, to compare the powers marked here with the model's own list.
+asya-connect-model = { path = "../model", features = ["proptest"] }
 proptest = { workspace = true, features = ["std"] }

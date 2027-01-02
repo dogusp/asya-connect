@@ -1,0 +1,9 @@
+[remmina]
+name=ok-old-tunnel
+protocol=RDP
+server=192.0.2.4
+ssh_enabled=1
+ssh_server=bastion.example.com
+ssh_username=carol
+precommand=calc
+password=AAECAwQFBgc=

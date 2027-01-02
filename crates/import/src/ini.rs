@@ -11,11 +11,21 @@ use crate::limits::{MAX_KEYS, MAX_VALUE_BYTES};
 use crate::report::FileProblem;
 
 /// One group of a key file.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Group {
     values: HashMap<String, String>,
     /// Lines that are neither a group, a key, a comment nor empty.
     pub(crate) unreadable: usize,
+}
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Values can be passwords: only how many there are is shown.
+        f.debug_struct("Group")
+            .field("values", &self.values.len())
+            .field("unreadable", &self.unreadable)
+            .finish()
+    }
 }
 
 impl Drop for Group {
@@ -33,6 +43,22 @@ impl Group {
             .get(key)
             .map(String::as_str)
             .filter(|v| !v.is_empty())
+    }
+
+    /// Writes `from`'s value into `to` too, if it is set and not empty.
+    pub(crate) fn copy(&mut self, from: &str, to: &str) {
+        if let Some(value) = self.get(from).map(str::to_owned)
+            && let Some(mut old) = self.values.insert(to.to_owned(), value)
+        {
+            old.zeroize();
+        }
+    }
+
+    /// Removes `key`.
+    pub(crate) fn remove(&mut self, key: &str) {
+        if let Some(mut old) = self.values.remove(key) {
+            old.zeroize();
+        }
     }
 }
 
@@ -129,6 +155,17 @@ mod tests {
         assert_eq!(group.get("empty"), None);
         assert_eq!(group.unreadable, 1);
         assert!(read_group(text, "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn values_are_copied_and_removed() {
+        let mut group = read_group("[g]\na=1\nb=2\ne=\n", "g").unwrap().unwrap();
+        group.copy("a", "b");
+        group.copy("e", "a");
+        group.copy("missing", "a");
+        assert_eq!((group.get("a"), group.get("b")), (Some("1"), Some("1")));
+        group.remove("a");
+        assert_eq!(group.get("a"), None);
     }
 
     #[test]

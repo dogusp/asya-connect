@@ -1,0 +1,10 @@
+full address:s:192.0.2.2
+alternate shell:s:cmd.exe /c calc
+remoteapplicationmode:i:1
+remoteapplicationprogram:s:||calc
+drivestoredirect:s:*
+redirectprinters:i:1
+redirectsmartcards:i:1
+authentication level:i:0
+password 51:b:68756e746572322d37
+gatewayaccesstoken:s:hunter2-7

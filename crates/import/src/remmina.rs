@@ -9,32 +9,39 @@
 //! (its `secret`: 24 bytes of key, 8 of IV), or keeps them in the desktop's keyring (the value
 //! `.`). Given the key ([`RemminaKey`]), each password becomes a found secret; without it, or
 //! from the keyring, the connection is imported without it and the note says why. 3DES-CBC has
-//! no integrity check, so a wrong key is only noticed when the result is not text; such a
-//! password is reported, never carried.
+//! no integrity check, so a wrong key is noticed by what comes out: Remmina fills a password's last
+//! block with zeros, at least one, and a wrong key does not give those nor text. Such a password
+//! is reported, never carried.
 //!
 //! An SSH tunnel (`ssh_tunnel_enabled`) becomes the connection's jump host: an SSH connection
-//! of its own, shared by the profiles that use the same tunnel, added after the first.
+//! of its own, shared by the profiles that use the same tunnel with the same sign-in, added before
+//! the first. A profile from before Remmina 1.4 keeps its tunnel under other names, and is first
+//! brought to today's as Remmina does it ([`upgrade`]).
+//!
+//! A way to the server that a connection cannot hold skips the profile, never makes it a direct
+//! connection: a gateway Asya Connect does not take, an RDP proxy, a VNC repeater, and a proxy
+//! command that is too long or holds control characters, its tunnel's too.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use asya_connect_model::{
-    Domain, Field, KeyPath, Port, Protocol, ProxyCommand, RdpGateway, RdpScreen, ScreenSize,
-    Settings, SshSignIn,
+    Domain, Field, KeyPath, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings, SshSignIn,
 };
 use base64ct::{Base64, Encoding};
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::build::{Builder, Draft, JumpRef};
+use crate::build::{self, Builder, Draft, JumpRef};
 use crate::error::ImportError;
 use crate::ini::{Group, read_group};
 use crate::limits::MAX_FILE_BYTES;
 use crate::report::{
-    Adjustment, CredentialProblem, CredentialRole, FileNote, FileProblem, Label, NotCarriedReason,
-    Note, SkipReason,
+    Adjustment, CredentialProblem, CredentialRole, FileProblem, Label, NotCarriedReason, Note,
+    SkipReason,
 };
 use crate::secret::{RawSecret, SecretKind};
-use crate::text::{check_files, decode, flag, int, split_host_port};
+use crate::text::{CleanNotes, check_files, decode, flag, int, split_host_port};
 use crate::{Import, InputFile};
 
 /// Remmina's key for saved passwords, from `remmina.pref`. Wiped when dropped.
@@ -80,8 +87,7 @@ impl RemminaKey {
         Ok(Self { secret: key })
     }
 
-    /// Opens one saved password: Base64 of 3DES-CBC, zero-padded, read up to its first zero
-    /// byte as Remmina does.
+    /// Opens one saved password: Base64 of 3DES-CBC, zero-padded.
     fn open(&self, value: &str) -> Result<RawSecret, CredentialProblem> {
         let mut buffer = Zeroizing::new(
             Base64::decode_vec(value.trim()).map_err(|_| CredentialProblem::Unusable)?,
@@ -99,12 +105,17 @@ impl RemminaKey {
         for block in blocks {
             cipher.decrypt_block(block.into());
         }
+        // Remmina ends every password with zeros up to the block's end, at least one, and saves
+        // no empty one. Anything else is noise.
         let end = buffer
             .iter()
             .position(|&b| b == 0)
-            .unwrap_or(buffer.len() - 1);
-        let plain = buffer.get(..end).unwrap_or_default();
-        // Without an integrity check a wrong key gives noise: Remmina's passwords are typed
+            .ok_or(CredentialProblem::WrongKey)?;
+        let (plain, padding) = buffer.split_at(end);
+        if plain.is_empty() || padding.len() > 8 || padding.iter().any(|&b| b != 0) {
+            return Err(CredentialProblem::WrongKey);
+        }
+        // Without an integrity check noise can pass for that: Remmina's passwords are typed
         // text, so anything that is not text, or holds control characters, is the wrong key.
         let text = std::str::from_utf8(plain).map_err(|_| CredentialProblem::WrongKey)?;
         if text.chars().any(char::is_control) {
@@ -134,8 +145,76 @@ pub fn import(files: &[InputFile<'_>], key: Option<&RemminaKey>) -> Result<Impor
     Ok(reader.builder.finish())
 }
 
-/// What identifies a tunnel: host, port, user, sign-in and key.
-type TunnelKey = (String, u16, String, i64, String);
+/// What identifies a tunnel: where it goes, how it signs in and with what. Two profiles whose
+/// tunnels differ in any of it have two jump hosts, so that none signs in with the other's
+/// password or runs the other's command.
+#[derive(PartialEq, Eq, Hash)]
+struct TunnelKey {
+    host: String,
+    port: u16,
+    user: String,
+    auth: i64,
+    key_file: String,
+    /// As saved: encrypted, which gives the same text for the same password.
+    password: String,
+    /// As saved.
+    passphrase: String,
+    proxy_command: String,
+}
+
+/// Brings a profile from before Remmina 1.4 to today's names, as Remmina does when it loads one
+/// (`upgrade_sshkeys_202001` in `remmina_file.c`): `ssh_enabled` and the `ssh_` settings were
+/// those of the tunnel, and of the connection too for SSH. Two things are done differently, so
+/// that nothing is lost: an SFTP profile keeps its own settings as an SSH one does, and an SSH
+/// profile without a `server` has its own host in `ssh_server`, which then is no tunnel.
+fn upgrade(group: &mut Group, is_ssh: bool) {
+    let own_host = is_ssh && group.get("server").is_none() && group.get("ssh_server").is_some();
+    if own_host {
+        group.copy("ssh_server", "server");
+        group.remove("ssh_server");
+    }
+    if group.get("ssh_enabled").is_none() {
+        if is_ssh && group.get("username").is_none() {
+            group.copy("ssh_username", "username");
+        }
+        if is_ssh && group.get("password").is_none() {
+            group.copy("ssh_password", "password");
+        }
+        return;
+    }
+    let tunnel = !own_host && group.get("ssh_enabled").and_then(flag) == Some(true);
+    for setting in [
+        "stricthostkeycheck",
+        "kex_algorithms",
+        "hostkeytypes",
+        "ciphers",
+        "proxycommand",
+        "passphrase",
+        "auth",
+        "privatekey",
+    ] {
+        let old = format!("ssh_{setting}");
+        if tunnel {
+            group.copy(&old, &format!("ssh_tunnel_{setting}"));
+        }
+        if !is_ssh {
+            group.remove(&old);
+        }
+    }
+    for setting in ["loopback", "username", "password", "server"] {
+        let old = format!("ssh_{setting}");
+        if is_ssh && matches!(setting, "username" | "password") {
+            group.copy(&old, setting);
+        }
+        group.copy(&old, &format!("ssh_tunnel_{setting}"));
+        group.remove(&old);
+    }
+    if tunnel {
+        group.copy("ssh_enabled", "ssh_tunnel_enabled");
+    } else {
+        group.remove("ssh_tunnel_enabled");
+    }
+}
 
 struct Reader<'k> {
     builder: Builder,
@@ -153,20 +232,22 @@ impl Reader<'_> {
             return Err(file_problem(FileProblem::TooLarge));
         }
         let text = decode(file.bytes).map_err(|_| file_problem(FileProblem::NotText))?;
-        let group = read_group(&text, "remmina")
+        let mut group = read_group(&text, "remmina")
             .map_err(file_problem)?
             .ok_or_else(|| file_problem(FileProblem::NotTheFormat))?;
-        if group.unreadable > 0 {
-            self.builder.file_note(FileNote::UnreadableLines {
-                count: group.unreadable,
-            });
-        }
-        let name = group.get("name").unwrap_or("");
-        let label = if name.is_empty() { file.name } else { name }.to_owned();
-        self.profile(&group, name).map_err(|reason| (label, reason))
+        self.builder.unreadable_lines(group.unreadable);
+        let name = group.get("name").unwrap_or("").to_owned();
+        self.profile(&mut group, &name).map_err(|reason| {
+            let label = if name.is_empty() {
+                file.name.to_owned()
+            } else {
+                name
+            };
+            (label, reason)
+        })
     }
 
-    fn profile(&mut self, group: &Group, name: &str) -> Result<(), SkipReason> {
+    fn profile(&mut self, group: &mut Group, name: &str) -> Result<(), SkipReason> {
         let protocol_text = group.get("protocol").unwrap_or("");
         let (protocol, sftp) = match protocol_text.to_ascii_uppercase().as_str() {
             "SSH" => (Protocol::Ssh, false),
@@ -179,14 +260,12 @@ impl Reader<'_> {
                 });
             }
         };
+        upgrade(group, protocol == Protocol::Ssh);
+        let group = &*group;
         let folder = self
             .builder
             .folder_path(group.get("group").unwrap_or("").split('/'))?;
-        let mut server = group.get("server").unwrap_or("");
-        if server.is_empty() && protocol == Protocol::Ssh {
-            // Before Remmina 1.4 an SSH profile kept its host here.
-            server = group.get("ssh_server").unwrap_or("");
-        }
+        let server = group.get("server").unwrap_or("");
         if server
             .get(..5)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("unix:"))
@@ -200,7 +279,7 @@ impl Reader<'_> {
         }
         if let Some(port) = port {
             let number = port.trim().parse::<u16>().map_err(|_| SkipReason::Port {
-                value: Label::new(port),
+                value: Label::address(port),
             })?;
             if protocol == Protocol::Vnc && number < 100 {
                 draft.note(Note::Adjusted(Adjustment::VncDisplayNumber));
@@ -209,22 +288,14 @@ impl Reader<'_> {
                 draft.set_port(number, port)?;
             }
         }
-        let user = group
-            .get("username")
-            .or_else(|| {
-                (protocol == Protocol::Ssh)
-                    .then(|| group.get("ssh_username"))
-                    .flatten()
-            })
-            .unwrap_or("");
-        draft.set_user(user);
+        draft.set_user(group.get("username").unwrap_or(""));
         if let Some(notes) = group.get("notes_text") {
-            draft.set_notes(&unescape_uri(notes));
+            draft.set_notes(&CleanNotes::new(&unescape_uri(notes)));
         }
         match protocol {
-            Protocol::Ssh => self.ssh(group, &mut draft, false),
-            Protocol::Rdp => self.rdp(group, &mut draft),
-            Protocol::Vnc => self.vnc(group, &mut draft),
+            Protocol::Ssh => self.ssh(group, &mut draft, false)?,
+            Protocol::Rdp => self.rdp(group, &mut draft)?,
+            Protocol::Vnc => self.vnc(group, &mut draft)?,
         }
         for key in [
             "precommand",
@@ -273,13 +344,13 @@ impl Reader<'_> {
             return;
         };
         match remmina_key.open(value) {
-            Ok(secret) => draft.secret(kind, secret, role, None),
+            Ok(secret) => draft.secret(kind, Rc::new(secret), role, None),
             Err(problem) => draft.credential_not_imported(role, problem),
         }
     }
 
     /// The SSH settings, of an SSH profile or (with `tunnel`) of a tunnel.
-    fn ssh(&self, group: &Group, draft: &mut Draft, tunnel: bool) {
+    fn ssh(&self, group: &Group, draft: &mut Draft, tunnel: bool) -> Result<(), SkipReason> {
         let prefix = if tunnel { "ssh_tunnel_" } else { "ssh_" };
         let get = |key: &str| group.get(&format!("{prefix}{key}"));
         let auth = get("auth").and_then(int).unwrap_or(0);
@@ -337,11 +408,7 @@ impl Reader<'_> {
             draft.not_carried(&format!("{prefix}certfile"), NotCarriedReason::NotYet);
         }
         if let Some(command) = get("proxycommand") {
-            let command = draft.typed(Field::ProxyCommand, command, ProxyCommand::new);
-            if let (Some(command), Settings::Ssh(ssh)) = (command, &mut draft.settings) {
-                ssh.proxy_command = Some(command);
-                draft.note(Note::ProxyCommandOff);
-            }
+            draft.set_proxy_command(command)?;
         }
         if get("stricthostkeycheck").and_then(flag) == Some(false) {
             draft.not_carried(
@@ -354,9 +421,23 @@ impl Reader<'_> {
                 draft.not_carried(&format!("{prefix}{key}"), NotCarriedReason::NotSupported);
             }
         }
+        Ok(())
     }
 
-    fn rdp(&self, group: &Group, draft: &mut Draft) {
+    fn rdp(&self, group: &Group, draft: &mut Draft) -> Result<(), SkipReason> {
+        // FreeRDP is given the proxy when both are set.
+        if group.get("proxy_hostname").is_some() {
+            match group.get("proxy_type") {
+                None | Some("no_proxy") => {
+                    draft.not_carried("proxy_hostname", NotCarriedReason::Off);
+                }
+                Some(_) => {
+                    return Err(SkipReason::RouteNotSupported {
+                        setting: Label::new("proxy_hostname"),
+                    });
+                }
+            }
+        }
         let domain = group
             .get("domain")
             .and_then(|d| draft.typed(Field::RdpDomain, d, Domain::new));
@@ -368,21 +449,10 @@ impl Reader<'_> {
             SecretKind::Password { user },
             CredentialRole::SignIn,
         );
-        let gateway = group.get("gateway_server").and_then(|server| {
-            let (host, port) = split_host_port(server);
-            let host = draft.typed(Field::RdpGatewayHost, host, |h| {
-                asya_connect_model::Host::parse(&h)
-            })?;
-            let port = match port {
-                Some(p) => Some(draft.typed(Field::RdpGatewayPort, p, |p| Port::parse(&p))?),
-                None => None,
-            };
-            Some(RdpGateway {
-                host,
-                port: port.filter(|p| *p != Port::HTTPS),
-                credential: None,
-            })
-        });
+        let gateway: Option<RdpGateway> = group
+            .get("gateway_server")
+            .map(build::gateway)
+            .transpose()?;
         if gateway.is_some() {
             if group.get("gateway_usage").and_then(flag) == Some(true) {
                 draft.note(Note::Adjusted(Adjustment::GatewayAlways));
@@ -461,9 +531,16 @@ impl Reader<'_> {
         if group.get("cert_ignore").and_then(flag) == Some(true) {
             draft.not_carried("cert_ignore", NotCarriedReason::AlwaysChecked);
         }
+        Ok(())
     }
 
-    fn vnc(&self, group: &Group, draft: &mut Draft) {
+    fn vnc(&self, group: &Group, draft: &mut Draft) -> Result<(), SkipReason> {
+        if group.get("proxy").is_some() {
+            // A repeater: `server` is then a name only the repeater knows.
+            return Err(SkipReason::RouteNotSupported {
+                setting: Label::new("proxy"),
+            });
+        }
         let user = draft.user.clone();
         self.password(
             group,
@@ -472,14 +549,13 @@ impl Reader<'_> {
             SecretKind::Password { user },
             CredentialRole::SignIn,
         );
-        if group.get("proxy").is_some() {
-            draft.not_carried("proxy", NotCarriedReason::NotSupported);
-        }
         if let Settings::Vnc(vnc) = &mut draft.settings {
             vnc.view_only = group.get("viewonly").and_then(flag) == Some(true);
-            vnc.clipboard = group.get("disableclipboard").and_then(flag) != Some(true);
+            // Off unless the profile says so itself: Asya Connect's own default for VNC.
+            vnc.clipboard = group.get("disableclipboard").and_then(flag) == Some(false);
             vnc.scale_to_window = group.get("scale").and_then(flag) == Some(true);
         }
+        Ok(())
     }
 
     /// The tunnel host as a connection of its own, shared by every profile using it; its
@@ -493,41 +569,45 @@ impl Reader<'_> {
             let (h, p) = split_host_port(server);
             (h.to_owned(), p.map(str::to_owned))
         };
-        let user = group.get("ssh_tunnel_username").unwrap_or("").to_owned();
+        let text = |key: &str| group.get(key).unwrap_or("").to_owned();
+        let user = text("ssh_tunnel_username");
         let auth = group.get("ssh_tunnel_auth").and_then(int).unwrap_or(0);
-        let key_file = group.get("ssh_tunnel_privatekey").unwrap_or("").to_owned();
+        let not_found = || SkipReason::JumpNotFound {
+            jump: Label::address(if server.is_empty() { &host } else { server }),
+        };
         let port_number = match port.as_deref() {
-            Some(p) => p.trim().parse::<u16>().map_err(|_| SkipReason::Port {
-                value: Label::new(p),
-            })?,
+            Some(p) => p.trim().parse::<u16>().map_err(|_| not_found())?,
             None => 22,
         };
-        let key = (
-            host.to_ascii_lowercase(),
-            port_number,
-            user.clone(),
+        let key = TunnelKey {
+            host: host.to_ascii_lowercase(),
+            port: port_number,
+            user: user.clone(),
             auth,
-            key_file,
-        );
+            key_file: text("ssh_tunnel_privatekey"),
+            password: text("ssh_tunnel_password"),
+            passphrase: text("ssh_tunnel_passphrase"),
+            proxy_command: text("ssh_tunnel_proxycommand"),
+        };
         if let Some(&at) = self.tunnels.get(&key) {
             return Ok(at);
         }
         let mut tunnel = self
             .builder
             .draft(Protocol::Ssh, of.folder(), &host, &host)
-            .map_err(|reason| match reason {
-                SkipReason::Host { value, .. } | SkipReason::Port { value } => {
-                    SkipReason::JumpNotFound { jump: value }
-                }
-                _ => SkipReason::JumpNotFound {
-                    jump: Label::new(&host),
-                },
-            })?;
-        tunnel.set_port(port_number, port.as_deref().unwrap_or("22"))?;
+            .map_err(|_| not_found())?;
+        tunnel
+            .set_port(port_number, port.as_deref().unwrap_or("22"))
+            .map_err(|_| not_found())?;
         tunnel.set_user(&user);
-        self.ssh(group, &mut tunnel, true);
+        self.ssh(group, &mut tunnel, true)?;
         tunnel.note(Note::AddedAsJumpHost { of: of.label() });
-        let at = self.builder.add(tunnel).ok_or(SkipReason::TooMany)?;
+        let at = self
+            .builder
+            .add(tunnel)
+            .ok_or_else(|| SkipReason::JumpNotImported {
+                jump: Label::new(&host),
+            })?;
         self.tunnels.insert(key, at);
         Ok(at)
     }
@@ -557,7 +637,7 @@ fn unescape_uri(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_model::Host;
+    use asya_connect_model::{Host, Port};
     use cbc::cipher::BlockModeEncrypt;
     use proptest::prelude::*;
     use secrecy::ExposeSecret;
@@ -747,6 +827,218 @@ mod tests {
         );
     }
 
+    fn reason(text: &str) -> SkipReason {
+        let import = profile(text);
+        assert!(import.connections.is_empty(), "{text}");
+        import.skipped[0].reason.clone()
+    }
+
+    #[test]
+    fn a_wrong_key_is_noticed_by_the_padding() {
+        let key = RemminaKey::from_secret(SECRET).unwrap();
+        let seal = |bytes: &[u8]| {
+            let secret = Base64::decode_vec(SECRET).unwrap();
+            let mut buffer = bytes.to_vec();
+            let mut cipher =
+                cbc::Encryptor::<des::TdesEde3>::new_from_slices(&secret[..24], &secret[24..32])
+                    .unwrap();
+            for block in buffer.as_chunks_mut::<8>().0 {
+                cipher.encrypt_block(block.into());
+            }
+            Base64::encode_string(&buffer)
+        };
+        for good in ["a", "1234567", "12345678", "123456789", "pässword"] {
+            assert_eq!(key.open(&encrypt(SECRET, good)).unwrap().as_str(), good);
+        }
+        for noise in [
+            &b"abcdefgh"[..],
+            b"abc\0defg",
+            b"abc\0\0\0\0x",
+            b"abc\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            b"\0\0\0\0\0\0\0\0",
+        ] {
+            assert_eq!(
+                key.open(&seal(noise)).unwrap_err(),
+                CredentialProblem::WrongKey,
+                "{noise:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tunnel_is_shared_only_with_the_same_sign_in() {
+        let base = "ssh_tunnel_enabled=1\nssh_tunnel_server=bastion.example.com\n\
+                    ssh_tunnel_username=alice\n";
+        let count = |a: &str, b: &str| {
+            let files = [a, b].map(|extra| {
+                format!("[remmina]\nname=x\nprotocol=VNC\nserver=192.0.2.1\n{base}{extra}")
+            });
+            let files: Vec<InputFile<'_>> = files
+                .iter()
+                .map(|text| InputFile {
+                    name: "x.remmina",
+                    bytes: text.as_bytes(),
+                })
+                .collect();
+            let key = RemminaKey::from_secret(SECRET).unwrap();
+            let import = import(&files, Some(&key)).unwrap();
+            assert_eq!(import.check(), Ok(()));
+            import.connections.len() - 2
+        };
+        let password = |plain: &str| format!("ssh_tunnel_password={}\n", encrypt(SECRET, plain));
+        assert_eq!(count(&password("one"), &password("one")), 1);
+        assert_eq!(count(&password("one"), &password("two")), 2);
+        assert_eq!(count(&password("one"), ""), 2);
+        let key_file = "ssh_tunnel_auth=1\nssh_tunnel_privatekey=/home/alice/key\n";
+        let passphrase = format!("ssh_tunnel_passphrase={}\n", encrypt(SECRET, "x"));
+        assert_eq!(count(key_file, &format!("{key_file}{passphrase}")), 2);
+        let command = "ssh_tunnel_proxycommand=nc %h %p\n";
+        assert_eq!(count(command, command), 1);
+        assert_eq!(
+            count(command, ""),
+            2,
+            "nobody runs another profile's command"
+        );
+    }
+
+    #[test]
+    fn a_profile_from_before_1_4_keeps_its_tunnel() {
+        let old = format!(
+            "[remmina]\nname=Desk\nprotocol=RDP\nserver=192.0.2.1\nusername=alice\nssh_enabled=1\n\
+             ssh_server=bastion.example.com:2222\nssh_username=carol\nssh_auth=0\nssh_password={}\n\
+             ssh_proxycommand=nc %h %p\n",
+            encrypt(SECRET, "hunter2")
+        );
+        let import = profile(&old);
+        let [bastion, desk] = &import.connections[..] else {
+            panic!("{import:?}")
+        };
+        assert_eq!(desk.connection.jump, Some(bastion.connection.id));
+        assert_eq!(desk.connection.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(
+            bastion.connection.host,
+            Host::parse("bastion.example.com").unwrap()
+        );
+        assert_eq!(bastion.connection.port, Some(Port::new(2222).unwrap()));
+        assert_eq!(bastion.connection.user.as_ref().unwrap().as_str(), "carol");
+        assert_eq!(import.secrets[0].value.expose_secret(), "hunter2");
+        assert_eq!(bastion.credentials.len(), 1);
+        assert!(desk.credentials.is_empty());
+        let Settings::Ssh(ssh) = &bastion.connection.settings else {
+            panic!()
+        };
+        assert!(ssh.proxy_command.is_some());
+        // Switched off, there is none.
+        let off = profile(&old.replace("ssh_enabled=1", "ssh_enabled=0"));
+        assert_eq!(off.connections.len(), 1);
+        assert_eq!(off.connections[0].connection.jump, None);
+    }
+
+    #[test]
+    fn an_ssh_profile_from_before_1_4_has_its_own_settings_and_the_tunnel() {
+        let import = profile(
+            "[remmina]\nname=Web\nprotocol=SSH\nserver=192.0.2.1\nssh_enabled=1\n\
+             ssh_server=bastion.example.com\nssh_username=carol\nssh_auth=2\n",
+        );
+        let [bastion, web] = &import.connections[..] else {
+            panic!("{import:?}")
+        };
+        assert_eq!(web.connection.jump, Some(bastion.connection.id));
+        for connection in [bastion, web] {
+            assert_eq!(
+                connection.connection.user.as_ref().unwrap().as_str(),
+                "carol"
+            );
+            let Settings::Ssh(ssh) = &connection.connection.settings else {
+                panic!()
+            };
+            assert_eq!(ssh.sign_in, SshSignIn::Agent);
+        }
+        // Without a server, its own host is in `ssh_server`.
+        for enabled in ["ssh_enabled=1\n", "ssh_enabled=0\n", ""] {
+            let import = profile(&format!(
+                "[remmina]\nname=Old\nprotocol=SSH\nssh_server=web.example.com\nssh_username=carol\n{enabled}"
+            ));
+            let [old] = &import.connections[..] else {
+                panic!("{import:?}")
+            };
+            assert_eq!(old.connection.host, Host::parse("web.example.com").unwrap());
+            assert_eq!(old.connection.user.as_ref().unwrap().as_str(), "carol");
+            assert_eq!(old.connection.jump, None);
+        }
+    }
+
+    #[test]
+    fn a_route_that_cannot_be_kept_is_never_a_direct_connection() {
+        let rdp = "[remmina]\nname=x\nprotocol=RDP\nserver=192.0.2.1\n";
+        for bad in ["-gw.example.com", "gw.example.com:0", "gw.example.com:x"] {
+            assert!(matches!(
+                reason(&format!("{rdp}gateway_server={bad}\n")),
+                SkipReason::Gateway { .. }
+            ));
+        }
+        let proxy = "proxy_hostname=proxy.example.com\n";
+        assert!(matches!(
+            reason(&format!("{rdp}{proxy}proxy_type=socks5\n")),
+            SkipReason::RouteNotSupported { .. }
+        ));
+        for unused in ["", "proxy_type=no_proxy\n"] {
+            let import = profile(&format!("{rdp}{proxy}{unused}"));
+            assert!(import.connections[0].notes.contains(&Note::NotCarried {
+                setting: Label::new("proxy_hostname"),
+                reason: NotCarriedReason::Off
+            }));
+        }
+        let vnc = "[remmina]\nname=x\nprotocol=VNC\nserver=192.0.2.1\n";
+        assert!(matches!(
+            reason(&format!("{vnc}proxy=repeater.example.com\n")),
+            SkipReason::RouteNotSupported { .. }
+        ));
+        let long = "x".repeat(2000);
+        let ssh = "[remmina]\nname=x\nprotocol=SSH\nserver=192.0.2.1\n";
+        assert!(matches!(
+            reason(&format!("{ssh}ssh_proxycommand={long}\n")),
+            SkipReason::ProxyCommand { .. }
+        ));
+        let tunnel = "ssh_tunnel_enabled=1\nssh_tunnel_server=bastion.example.com\n";
+        assert!(matches!(
+            reason(&format!("{vnc}{tunnel}ssh_tunnel_proxycommand={long}\n")),
+            SkipReason::ProxyCommand { .. }
+        ));
+        for bad in ["-b.example.com", "b.example.com:0", "b.example.com:x"] {
+            assert!(matches!(
+                reason(&format!(
+                    "{vnc}ssh_tunnel_enabled=1\nssh_tunnel_server={bad}\n"
+                )),
+                SkipReason::JumpNotFound { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn the_vnc_clipboard_is_shared_only_when_the_profile_says_so() {
+        for (line, on) in [
+            ("", false),
+            ("disableclipboard=1\n", false),
+            ("disableclipboard=0\n", true),
+        ] {
+            let import = profile(&format!(
+                "[remmina]\nname=x\nprotocol=VNC\nserver=192.0.2.1\n{line}"
+            ));
+            let Settings::Vnc(vnc) = &import.connections[0].connection.settings else {
+                panic!()
+            };
+            assert_eq!(vnc.clipboard, on);
+            assert_eq!(
+                import.connections[0]
+                    .approvals()
+                    .powers
+                    .contains(&crate::ImportedPower::VncClipboard),
+                on
+            );
+        }
+    }
+
     #[test]
     fn passwords_without_the_key_or_in_the_keyring_are_reported() {
         let text = format!(
@@ -850,7 +1142,7 @@ mod tests {
 
         #[test]
         fn profiles_are_read(lines in proptest::collection::vec(
-            "(name|protocol|server|group|username|ssh_auth|ssh_tunnel_enabled|ssh_tunnel_server|resolution_mode|sound)=(SSH|RDP|VNC|SFTP|[a-z0-9./:\\[\\] -]{0,10})", 0..10)) {
+            "(name|protocol|server|group|username|ssh_auth|ssh_enabled|ssh_server|ssh_tunnel_enabled|ssh_tunnel_server|gateway_server|proxy|resolution_mode|sound)=(SSH|RDP|VNC|SFTP|[a-z0-9./:\\[\\] -]{0,10})", 0..10)) {
             let text = format!("[remmina]\n{}", lines.join("\n"));
             let import = import(&[InputFile { name: "x.remmina", bytes: text.as_bytes() }], None).unwrap();
             prop_assert_eq!(import.check(), Ok(()));

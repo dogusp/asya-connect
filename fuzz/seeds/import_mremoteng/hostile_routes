@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mrng:Connections xmlns:mrng="http://mremoteng.org" ConfVersion="2.7" KdfIterations="1000">
+  <Node Type="Container" Name="Office" RDGatewayUsageMethod="Always" SSHTunnelConnectionName="nowhere">
+    <Node Type="Connection" Name="never-gateway-inherited" Hostname="192.0.2.1" Protocol="RDP" InheritRDGatewayUsageMethod="True" />
+    <Node Type="Connection" Name="never-tunnel-inherited" Hostname="192.0.2.2" Protocol="SSH2" InheritSSHTunnelConnectionName="True" />
+    <Node Type="Connection" Name="ok-direct" Hostname="192.0.2.3" Protocol="SSH2" />
+  </Node>
+  <Node Type="Connection" Name="never-proxy" Hostname="192.0.2.4" Protocol="VNC" VNCProxyType="ProxySocks5" VNCProxyIP="192.0.2.99" />
+  <Node Type="Connection" Name="never-proxycmd" Hostname="192.0.2.5" Protocol="SSH2" SSHOptions="-proxycmd &quot;nc %host %port&quot;" />
+  <Node Type="Connection" Name="never-gateway-use" Hostname="192.0.2.6" Protocol="RDP" RDGatewayUsageMethod="Perhaps" RDGatewayHostname="gw.example.com" />
+  <Node Type="Connection" Name="never-telnet" Hostname="192.0.2.7" Protocol="Telnet" />
+  <Node Type="Connection" Name="ok-commands" Hostname="192.0.2.8" Protocol="RDP" PreExtApp="calc" PostExtApp="calc" OpeningCommand="calc" StartProgram="calc" Password="not Base64!" />
+</mrng:Connections>

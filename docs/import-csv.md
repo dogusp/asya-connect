@@ -15,7 +15,10 @@ of a script or of a tool Asya Connect has no reader for. This is the format `cra
 - **The first line names the columns**, in any order. Names are read without regard to case,
   and a space or `-` counts as `_` (`Key File`, `key-file` and `key_file` are one column). A
   column named twice refuses the file. Blank lines are passed over.
-- **Bounds**: 16 MiB, 100,000 rows, 256 columns, 64 KiB per field.
+- **Bounds**: 16 MiB, 100,000 rows, 256 columns, 64 KiB per field, 10,000 different passwords of at
+  most 16 KiB each. A password past the last two is reported, and its row is imported without it.
+- **Spaces** at the ends of a field do not count, except in `password`, which is taken exactly as it
+  is written.
 
 ## Columns
 
@@ -31,7 +34,7 @@ Only `host` is required. Every other column may be left out, and every field may
 | `folder` | Where the connection goes, a path whose parts are separated by `/`: `Production/Web` | the top of the place the import goes into |
 | `domain` | The Windows domain (RDP only; on other rows it is left out with a note) | none |
 | `key_file` | SSH only (on other rows it is left out with a note): the path of a private key, absolute (`/home/alice/.ssh/id_ed25519`) or in the home folder (`~/.ssh/id_ed25519`) | the sign-in is asked |
-| `credential` | The name of a credential in the user's vault, which the connection signs in with | none |
+| `credential` | The name of a credential in the user's vault, which the connection signs in with once the user has allowed it (see below) | none |
 | `notes` | Free text; it may span lines | none |
 | `jump` | The `name` of another row, an SSH connection to go through (any protocol may go through one) | a direct connection |
 | `password` | A password in clear text (see below) | none |
@@ -46,10 +49,18 @@ Any other column is passed over, and the import lists its name.
 - **A row that cannot be a connection** is skipped with its reason: no host, a host or port
   that is not valid, a protocol other than the three, a `jump` that names no row, names more
   than one, is not SSH, or makes a loop or a chain longer than eight hops. The rows that go
-  through a skipped row are skipped too; a jump host is never dropped silently.
+  through a skipped row are skipped too; a jump host is never dropped silently. When two rows
+  have the name a `jump` gives and one of them is skipped, the other is not taken for it: which
+  one was meant cannot be told.
 - **A field that is not valid** (a user name with shell characters, a key path that is not
   absolute or in the home folder) is left out with a note, and the connection is imported
   without it.
+- **`credential`** names an entry of the vault that the file's writer did not make: the import
+  lists the name, and Asya Connect asks before it is used for the row's server. A key file is asked
+  about in the same way (ARCHITECTURE section 10.3).
+- **One way to sign in**: a row with a `credential` uses that, whatever else it holds; one with a
+  `key_file` and no `credential` uses the key. A `password` beside either is not used, and the
+  import says so.
 - **`password`**: a file with passwords in clear text is read, and the import warns that it
   holds them. Each password is offered for the user's vault under a credential name (one per
   user and password, however many rows use it); the connection then refers to that name. A

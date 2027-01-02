@@ -1,26 +1,43 @@
 //! What every reader shares: turning a file's values into the model's checked types, the
-//! folder tree, the bounds on items and depth, unique names, the found secrets, the jump hosts
-//! resolved and checked once every connection is known, and the report. A reader describes each
-//! connection as a [`Draft`] and the [`Builder`] makes the [`Import`].
+//! folder tree, the bounds on items, depth and text, unique names, the found secrets, the jump
+//! hosts resolved and checked once every connection is known, and the report. A reader describes
+//! each connection as a [`Draft`] and the [`Builder`] makes the [`Import`].
+//!
+//! A route is never lost: a gateway, a proxy command or a jump host that a connection cannot
+//! hold skips the connection ([`gateway`], [`Draft::set_proxy_command`], [`JumpRef`]), since
+//! without it the user would sign in to whatever answers at that address from where they are.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use asya_connect_model::{
-    Connection, ConnectionId, CredentialName, Field, FieldProblem, Folder, Host, MAX_JUMP_HOPS,
-    Name, NameSet, Notes, Port, Protocol, Settings, UserName, name_key, sanitize_line, unique_name,
+    Connection, ConnectionId, CredentialName, Field, FieldProblem, Folder, Host, HostKeyFile,
+    HostKeySettings, MAX_JUMP_HOPS, Name, NameSet, Notes, Port, Protocol, ProxyCommand, RdpGateway,
+    Settings, SshSignIn, UserName, looks_like_secret, name_key, sanitize_line, unique_name,
 };
 use unicode_normalization::UnicodeNormalization;
 
-use crate::limits::{MAX_FOLDER_DEPTH, MAX_ITEMS, MAX_NOTES_PER_ITEM, MAX_SKIPPED_LISTED};
-use crate::report::{
-    CredentialProblem, CredentialRole, FileNote, Label, Note, RenameReason, SkipReason, Skipped,
+use crate::approval;
+use crate::limits::{
+    MAX_FILE_NOTES, MAX_FOLDER_DEPTH, MAX_ITEMS, MAX_KEPT_BYTES, MAX_RAW_NAME_BYTES,
+    MAX_RAW_NAME_CHARS, MAX_SKIPPED_LISTED,
 };
-use crate::secret::{FoundSecret, RawSecret, SecretKind, same_value};
-use crate::text::notes;
+use crate::note_list::NoteList;
+use crate::report::{
+    CredentialProblem, CredentialRole, FileNote, ImportedPower, Label, NotCarriedReason, Note,
+    RenameReason, SkipReason, Skipped, Weight,
+};
+use crate::secret::{FoundSecret, RawSecret, SecretKind, SecretPool};
+use crate::text::{CleanNotes, cut, split_host_port};
 use crate::{CredentialUse, Import, ImportedConnection, ImportedFolder};
 
 /// The name used when neither the file's name nor the host gives one.
 const LAST_RESORT_NAME: &str = "Imported";
+
+/// The longest text handed to a one-line field's check, in bytes: more than any field holds
+/// (2,048 characters of 4 bytes), so what is cut is refused as too long all the same. A value of
+/// 64 KiB that many connections inherit is not copied for each.
+const MAX_TYPED_BYTES: usize = 8 * 1024 + 4;
 
 /// Adds `skip` to a report's list, or counts it once the list is full.
 pub(crate) fn push_skipped(list: &mut Vec<Skipped>, unlisted: &mut usize, skip: Skipped) {
@@ -29,6 +46,43 @@ pub(crate) fn push_skipped(list: &mut Vec<Skipped>, unlisted: &mut usize, skip: 
     } else {
         *unlisted = unlisted.saturating_add(1);
     }
+}
+
+/// `raw` as a name is looked at: as it is, or cut when it is far longer than a name can be
+/// ([`MAX_RAW_NAME_BYTES`]); and whether all of it is there.
+fn raw_name(raw: &str) -> (String, bool) {
+    if raw.len() <= MAX_RAW_NAME_BYTES {
+        return (raw.to_owned(), true);
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_RAW_NAME_BYTES {
+        return (trimmed.to_owned(), true);
+    }
+    (trimmed.chars().take(MAX_RAW_NAME_CHARS).collect(), false)
+}
+
+/// A Remote Desktop Gateway from its address (`host`, `host:port`, `[v6]:port`), or why the
+/// connection through it is skipped.
+pub(crate) fn gateway(raw: &str) -> Result<RdpGateway, SkipReason> {
+    let refused = |problem| SkipReason::Gateway {
+        problem,
+        value: Label::address(raw),
+    };
+    let (host, port) = split_host_port(raw);
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(SkipReason::GatewayMissing);
+    }
+    let host = Host::parse(host).map_err(refused)?;
+    let port = match port {
+        Some(port) => Some(Port::parse(port.trim()).map_err(refused)?),
+        None => None,
+    };
+    Ok(RdpGateway {
+        host,
+        port: port.filter(|port| *port != Port::HTTPS),
+        credential: None,
+    })
 }
 
 /// `raw` made a name: characters a name refuses replaced with U+FFFD, NFC, trimmed and cut at
@@ -111,21 +165,39 @@ pub(crate) enum JumpRef {
     Draft(usize),
     /// A connection of the file by its name, resolved once all are known (by the name rule).
     Name(String),
+    /// A name no connection can be found by: it is longer than any name looked at.
+    NotFound(Label),
+    /// A jump host the reader could not make a connection of.
+    NotImported(Label),
+}
+
+impl JumpRef {
+    /// The connection of the file named `raw`.
+    pub(crate) fn named(raw: &str) -> Self {
+        if raw.len() <= MAX_RAW_NAME_BYTES {
+            Self::Name(raw.to_owned())
+        } else {
+            Self::NotFound(Label::jump(raw))
+        }
+    }
 }
 
 /// A found secret on its way into the import.
-pub(crate) struct DraftSecret {
+struct DraftSecret {
     kind: SecretKind,
-    value: RawSecret,
+    value: Rc<RawSecret>,
     role: CredentialRole,
     suggested: Option<String>,
 }
 
 /// One connection as a reader describes it. Every setter checks its value with the model's
-/// types; a value refused is left out with a note, never carried unchecked.
+/// types; a value refused is left out with a note, never carried unchecked, and one that says how
+/// the server is reached skips the connection.
 pub(crate) struct Draft {
     id: ConnectionId,
     label: String,
+    /// Whether the label is the whole name: only then is it found by it.
+    whole_label: bool,
     fallback_name: String,
     folder: Option<usize>,
     host: Host,
@@ -136,8 +208,10 @@ pub(crate) struct Draft {
     notes_text: Option<Notes>,
     /// The protocol's settings, which the reader fills.
     pub(crate) settings: Settings,
-    notes: Vec<Note>,
+    notes: NoteList,
     secrets: Vec<DraftSecret>,
+    /// Its secrets in the builder's pool, once it is added.
+    credentials: Vec<CredentialUse>,
     /// The jump host.
     pub(crate) jump: Option<JumpRef>,
 }
@@ -146,6 +220,16 @@ impl Draft {
     /// The label of the item in reports.
     pub(crate) fn label(&self) -> Label {
         Label::new(&self.label)
+    }
+
+    /// The name it has in the file.
+    pub(crate) fn raw_name(&self) -> &str {
+        &self.label
+    }
+
+    /// Gives it another name to start from.
+    pub(crate) fn set_raw_name(&mut self, name: &str) {
+        (self.label, self.whole_label) = raw_name(name);
     }
 
     /// The host.
@@ -170,17 +254,27 @@ impl Draft {
 
     /// Adds a note.
     pub(crate) fn note(&mut self, note: Note) {
-        if !self.notes.contains(&note) {
-            self.notes.push(note);
-        }
+        self.notes.push(note);
     }
 
     /// Notes a setting that is not carried.
-    pub(crate) fn not_carried(&mut self, setting: &str, reason: crate::NotCarriedReason) {
+    pub(crate) fn not_carried(&mut self, setting: &str, reason: NotCarriedReason) {
         self.note(Note::NotCarried {
             setting: Label::new(setting),
             reason,
         });
+    }
+
+    /// Adds the notes of a list that may be long: once no more are kept, the rest is counted
+    /// without being looked at. All of them have `weight`.
+    pub(crate) fn note_all<T>(&mut self, weight: Weight, items: &[T], make: impl Fn(&T) -> Note) {
+        for (at, item) in items.iter().enumerate() {
+            if !self.notes.has_room(weight) {
+                self.notes.leave_out(items.len() - at);
+                return;
+            }
+            self.note(make(item));
+        }
     }
 
     /// Notes a credential the file has that is not imported.
@@ -202,7 +296,7 @@ impl Draft {
         match raw.parse::<u32>().ok().and_then(|n| u16::try_from(n).ok()) {
             Some(n) => self.set_port(n, raw),
             None => Err(SkipReason::Port {
-                value: Label::new(raw),
+                value: Label::address(raw),
             }),
         }
     }
@@ -210,7 +304,7 @@ impl Draft {
     /// Sets the port from a number; the protocol's default is kept as no port.
     pub(crate) fn set_port(&mut self, port: u16, raw: &str) -> Result<(), SkipReason> {
         let port = Port::new(port).map_err(|_| SkipReason::Port {
-            value: Label::new(raw),
+            value: Label::address(raw),
         })?;
         self.port = (port != self.protocol().default_port()).then_some(port);
         Ok(())
@@ -226,17 +320,33 @@ impl Draft {
         self.user = self.typed(Field::User, raw, UserName::new);
     }
 
-    /// Sets the notes from free text.
-    pub(crate) fn set_notes(&mut self, raw: &str) {
-        let (kept, changed) = notes(raw);
-        if changed {
-            self.note(Note::Dropped {
-                field: Field::Notes,
-                problem: FieldProblem::ControlCharacter,
-                value: Label::new(""),
+    /// Sets the notes.
+    pub(crate) fn set_notes(&mut self, notes: &CleanNotes) {
+        for note in notes_notes(notes) {
+            self.note(note);
+        }
+        self.notes_text.clone_from(&notes.notes);
+    }
+
+    /// Sets the command it connects through, switched off until the user allows it. One that a
+    /// connection cannot hold skips it: without the command it would connect directly.
+    pub(crate) fn set_proxy_command(&mut self, raw: &str) -> Result<(), SkipReason> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let command = ProxyCommand::new(cut(raw, MAX_TYPED_BYTES))
+            .map_err(|problem| SkipReason::ProxyCommand { problem })?;
+        if looks_like_secret(command.as_str()) {
+            self.note(Note::MayHoldSecret {
+                field: Field::ProxyCommand,
             });
         }
-        self.notes_text = kept;
+        self.note(Note::ProxyCommandOff);
+        if let Settings::Ssh(ssh) = &mut self.settings {
+            ssh.proxy_command = Some(command);
+        }
+        Ok(())
     }
 
     /// A value checked by the model's `make`, or `None` with a note saying why it was left
@@ -251,7 +361,7 @@ impl Draft {
         if raw.is_empty() {
             return None;
         }
-        match make(raw.to_owned()) {
+        match make(cut(raw, MAX_TYPED_BYTES).to_owned()) {
             Ok(value) => Some(value),
             Err(problem) => {
                 self.note(Note::Dropped {
@@ -265,11 +375,12 @@ impl Draft {
     }
 
     /// Attaches a found secret. One that the vault cannot keep (empty or too long) is left out
-    /// with a note; an empty one is no secret at all.
+    /// with a note; an empty one is no secret at all. `suggested` is the name the file has for
+    /// it, when that is not the connection's.
     pub(crate) fn secret(
         &mut self,
         kind: SecretKind,
-        value: RawSecret,
+        value: Rc<RawSecret>,
         role: CredentialRole,
         suggested: Option<&str>,
     ) {
@@ -284,9 +395,76 @@ impl Draft {
             kind,
             value,
             role,
-            suggested: suggested.map(str::to_owned),
+            suggested: suggested.map(|name| raw_name(name).0),
         });
     }
+
+    /// How many bytes of text it holds, its secrets apart.
+    pub(crate) fn text_len(&self) -> usize {
+        let text = |value: Option<&str>| value.map_or(0, str::len);
+        let host = |host: &Host| match host {
+            Host::Name(name) => name.len(),
+            Host::Ipv4(_) | Host::Ipv6 { .. } => 0,
+        };
+        let settings = match &self.settings {
+            Settings::Ssh(ssh) => {
+                let sign_in = match &ssh.sign_in {
+                    SshSignIn::KeyFile(path) => path.as_str().len(),
+                    SshSignIn::Credential(name) => name.as_str().len(),
+                    SshSignIn::VaultCertificate { .. } | SshSignIn::Agent | SshSignIn::Ask => 0,
+                };
+                sign_in
+                    + text(ssh.proxy_command.as_ref().map(ProxyCommand::as_str))
+                    + host_keys_len(&ssh.host_keys)
+            }
+            Settings::Rdp(rdp) => {
+                text(rdp.domain.as_ref().map(|d| d.as_str()))
+                    + text(rdp.credential.as_ref().map(CredentialName::as_str))
+                    + rdp.gateway.as_ref().map_or(0, |g| host(&g.host))
+            }
+            Settings::Vnc(vnc) => text(vnc.credential.as_ref().map(CredentialName::as_str)),
+        };
+        let jump = match &self.jump {
+            Some(JumpRef::Name(name)) => name.len(),
+            Some(JumpRef::NotFound(label) | JumpRef::NotImported(label)) => label.len(),
+            Some(JumpRef::Draft(_)) | None => 0,
+        };
+        self.label.len()
+            + self.fallback_name.len()
+            + host(&self.host)
+            + text(self.user.as_ref().map(UserName::as_str))
+            + text(self.notes_text.as_ref().map(Notes::as_str))
+            + settings
+            + jump
+            + self.notes.text_len()
+    }
+}
+
+/// How many bytes of text host-key settings hold.
+fn host_keys_len(settings: &HostKeySettings) -> usize {
+    let files = |files: &[HostKeyFile]| -> usize { files.iter().map(|f| f.as_str().len()).sum() };
+    settings.alias.as_ref().map_or(0, |a| a.as_str().len())
+        + settings.user_known_hosts.as_deref().map_or(0, files)
+        + settings.global_known_hosts.as_deref().map_or(0, files)
+        + files(&settings.revoked)
+}
+
+/// What the report says about free text kept as notes.
+fn notes_notes(notes: &CleanNotes) -> Vec<Note> {
+    let mut said = Vec::new();
+    if notes.changed {
+        said.push(Note::Dropped {
+            field: Field::Notes,
+            problem: FieldProblem::ControlCharacter,
+            value: Label::new(""),
+        });
+    }
+    if notes.may_hold_secret {
+        said.push(Note::MayHoldSecret {
+            field: Field::Notes,
+        });
+    }
+    said
 }
 
 /// Builds an [`Import`] from what a reader finds.
@@ -297,9 +475,16 @@ pub(crate) struct Builder {
     taken: HashMap<Option<usize>, NameSet>,
     by_path: HashMap<(Option<usize>, String), usize>,
     drafts: Vec<Draft>,
+    secrets: SecretPool,
+    /// How many bytes of text the folders and drafts hold ([`MAX_KEPT_BYTES`]).
+    kept_bytes: usize,
     skipped: Vec<Skipped>,
     skipped_unlisted: usize,
+    /// The keys of the names of connections that were skipped: a jump host of that name is not
+    /// another connection of the same name.
+    skipped_names: HashSet<String>,
     file_notes: Vec<FileNote>,
+    unreadable_lines: usize,
 }
 
 impl Builder {
@@ -315,21 +500,52 @@ impl Builder {
 
     /// Notes something about the whole file, once.
     pub(crate) fn file_note(&mut self, note: FileNote) {
-        if !self.file_notes.contains(&note) {
+        // One is kept free for the unreadable lines, counted at the end.
+        if self.file_notes.len() + 1 < MAX_FILE_NOTES && !self.file_notes.contains(&note) {
             self.file_notes.push(note);
         }
     }
 
-    /// Lists an item as skipped.
+    /// Counts lines of a file that are not settings of its format.
+    pub(crate) fn unreadable_lines(&mut self, count: usize) {
+        self.unreadable_lines = self.unreadable_lines.saturating_add(count);
+    }
+
+    /// Lists an item that is not a connection as skipped (a file, a folder).
     pub(crate) fn skip(&mut self, item: &str, reason: SkipReason) {
+        self.list_skipped(Label::new(item), reason);
+    }
+
+    /// Lists a connection as skipped, by its name or, without one, by its host, and remembers
+    /// the name: who goes through it is not sent through another connection of that name.
+    pub(crate) fn skip_connection(&mut self, name: &str, host: &str, reason: SkipReason) {
+        let (item, key) = if name.trim().is_empty() {
+            (Label::address(host), host)
+        } else {
+            (Label::new(name), name)
+        };
+        if key.len() <= MAX_RAW_NAME_BYTES && !key.trim().is_empty() {
+            self.skipped_names.insert(name_key(key.trim()));
+        }
+        self.list_skipped(item, reason);
+    }
+
+    fn list_skipped(&mut self, item: Label, reason: SkipReason) {
         push_skipped(
             &mut self.skipped,
             &mut self.skipped_unlisted,
-            Skipped {
-                item: Label::new(item),
-                reason,
-            },
+            Skipped { item, reason },
         );
+    }
+
+    /// Takes `bytes` of text from what the import may hold.
+    fn keep(&mut self, bytes: usize) -> Result<(), SkipReason> {
+        let kept = self.kept_bytes.saturating_add(bytes);
+        if kept > MAX_KEPT_BYTES {
+            return Err(SkipReason::TooMuchText);
+        }
+        self.kept_bytes = kept;
+        Ok(())
     }
 
     /// A new folder in `parent`, named uniquely there (a tree format: two folders of one name
@@ -337,8 +553,8 @@ impl Builder {
     pub(crate) fn new_folder(
         &mut self,
         parent: Option<usize>,
-        raw_name: &str,
-        notes_text: Option<&str>,
+        name: &str,
+        notes: &CleanNotes,
     ) -> Result<usize, SkipReason> {
         let depth = match parent {
             Some(parent) => self.depth.get(parent).copied().unwrap_or(0) + 1,
@@ -350,34 +566,34 @@ impl Builder {
         if self.items() >= MAX_ITEMS {
             return Err(SkipReason::TooMany);
         }
-        let (name, mut item_notes) = clean_name(raw_name, "");
+        let (raw, _) = raw_name(name);
+        let (name, name_notes) = clean_name(&raw, "");
+        let text = notes.notes.as_ref().map_or(0, |n| n.as_str().len());
+        self.keep(name.as_str().len() + text)?;
         let taken = self.taken.entry(parent).or_default();
         let Some((name, renamed)) = unique_name(&name, taken) else {
             return Err(SkipReason::TooMany);
         };
+        let mut said = NoteList::default();
+        for note in name_notes {
+            said.push(note);
+        }
         if renamed {
-            item_notes.push(Note::Renamed {
-                from: Label::new(raw_name),
+            said.push(Note::Renamed {
+                from: Label::new(&raw),
                 reason: RenameReason::Taken,
             });
         }
-        let mut folder = Folder::new(name);
-        if let Some(text) = notes_text {
-            let (kept, changed) = notes(text);
-            folder.notes = kept;
-            if changed {
-                item_notes.push(Note::Dropped {
-                    field: Field::Notes,
-                    problem: FieldProblem::ControlCharacter,
-                    value: Label::new(""),
-                });
-            }
+        for note in notes_notes(notes) {
+            said.push(note);
         }
+        let mut folder = Folder::new(name);
+        folder.notes.clone_from(&notes.notes);
         let at = self.folders.len();
         self.folders.push(ImportedFolder {
             folder,
             parent,
-            notes: cap_notes(item_notes),
+            notes: said.into_notes(),
         });
         self.depth.push(depth);
         Ok(at)
@@ -395,12 +611,12 @@ impl Builder {
             if segment.is_empty() {
                 continue;
             }
-            let (name, _) = clean_name(segment, "");
+            let (name, _) = clean_name(&raw_name(segment).0, "");
             let key = (parent, name_key(name.as_str()));
             parent = Some(match self.by_path.get(&key) {
                 Some(&at) => at,
                 None => {
-                    let at = self.new_folder(parent, segment, None)?;
+                    let at = self.new_folder(parent, segment, &CleanNotes::default())?;
                     self.by_path.insert(key, at);
                     at
                 }
@@ -409,28 +625,34 @@ impl Builder {
         Ok(parent)
     }
 
-    /// Sets the notes of a folder already made, from free text.
-    pub(crate) fn set_folder_notes(&mut self, at: usize, text: &str) {
-        let (kept, changed) = notes(text);
+    /// Sets the notes of a folder already made; the first one that has any is kept, as a folder
+    /// named twice in a file is one folder.
+    pub(crate) fn set_folder_notes(&mut self, at: usize, notes: &CleanNotes) {
+        let text = notes.notes.as_ref().map_or(0, |n| n.as_str().len());
+        if text == 0
+            || self
+                .folders
+                .get(at)
+                .is_none_or(|folder| folder.folder.notes.is_some())
+            || self.keep(text).is_err()
+        {
+            return;
+        }
         if let Some(folder) = self.folders.get_mut(at) {
-            folder.folder.notes = kept;
-            if changed {
-                folder.notes.push(Note::Dropped {
-                    field: Field::Notes,
-                    problem: FieldProblem::ControlCharacter,
-                    value: Label::new(""),
-                });
+            folder.folder.notes.clone_from(&notes.notes);
+            for note in notes_notes(notes) {
+                crate::note_list::add_note(&mut folder.notes, note);
             }
         }
     }
 
-    /// Starts a connection: `raw_name` as the file names it, `raw_host` its host. A host Asya
+    /// Starts a connection: `name` as the file names it, `raw_host` its host. A host Asya
     /// Connect refuses skips it.
     pub(crate) fn draft(
         &self,
         protocol: Protocol,
         folder: Option<usize>,
-        raw_name: &str,
+        name: &str,
         raw_host: &str,
     ) -> Result<Draft, SkipReason> {
         let host_text = raw_host.trim();
@@ -439,15 +661,17 @@ impl Builder {
         }
         let host = Host::parse(host_text).map_err(|problem| SkipReason::Host {
             problem,
-            value: Label::new(host_text),
+            value: Label::address(host_text),
         })?;
+        let (label, whole_label) = if name.trim().is_empty() {
+            (host_text.to_owned(), true)
+        } else {
+            raw_name(name)
+        };
         Ok(Draft {
             id: ConnectionId::generate(),
-            label: if raw_name.trim().is_empty() {
-                host_text.to_owned()
-            } else {
-                raw_name.to_owned()
-            },
+            label,
+            whole_label,
             fallback_name: host_text.to_owned(),
             folder,
             host,
@@ -455,17 +679,48 @@ impl Builder {
             user: None,
             notes_text: None,
             settings: protocol.default_settings(),
-            notes: Vec::new(),
+            notes: NoteList::default(),
             secrets: Vec::new(),
+            credentials: Vec::new(),
             jump: None,
         })
     }
 
     /// Adds a connection; its index for [`JumpRef::Draft`], or `None` when the import is full
-    /// (it is then listed as skipped).
-    pub(crate) fn add(&mut self, draft: Draft) -> Option<usize> {
+    /// (it is then listed as skipped). Its secrets go into the pool, and the report says which
+    /// powers and credentials the file gave it.
+    pub(crate) fn add(&mut self, mut draft: Draft) -> Option<usize> {
         if self.items() >= MAX_ITEMS {
-            self.skip(&draft.label, SkipReason::TooMany);
+            self.skip_connection(&draft.label, "", SkipReason::TooMany);
+            return None;
+        }
+        for power in approval::settings_powers(&draft.settings) {
+            // These two have notes that say more.
+            if !matches!(
+                power,
+                ImportedPower::ProxyCommand | ImportedPower::ShareFolder
+            ) {
+                draft.note(Note::PowerOn(power));
+            }
+        }
+        for (role, name) in approval::credentials(&draft.settings) {
+            draft.note(Note::NamesCredential { role, name });
+        }
+        for secret in std::mem::take(&mut draft.secrets) {
+            let role = secret.role;
+            if draft.credentials.iter().any(|known| known.role == role) {
+                continue;
+            }
+            match self
+                .secrets
+                .add(secret.kind, &secret.value, secret.suggested.as_deref())
+            {
+                Ok(secret) => draft.credentials.push(CredentialUse { secret, role }),
+                Err(problem) => draft.credential_not_imported(role, problem),
+            }
+        }
+        if let Err(reason) = self.keep(draft.text_len()) {
+            self.skip_connection(&draft.label, "", reason);
             return None;
         }
         self.drafts.push(draft);
@@ -481,6 +736,11 @@ impl Builder {
     /// [`Import`].
     pub(crate) fn finish(mut self) -> Import {
         let dropped = self.check_jumps();
+        if self.unreadable_lines > 0 {
+            self.file_notes.push(FileNote::UnreadableLines {
+                count: self.unreadable_lines,
+            });
+        }
         let mut import = Import {
             folders: self.folders,
             connections: Vec::with_capacity(self.drafts.len()),
@@ -490,67 +750,59 @@ impl Builder {
             file_notes: self.file_notes,
         };
         let ids: Vec<ConnectionId> = self.drafts.iter().map(|d| d.id).collect();
-        let mut secret_names = NameSet::new();
-        for (at, mut draft) in self.drafts.into_iter().enumerate() {
-            if let Some(Some(reason)) = dropped.get(at) {
-                push_skipped(
-                    &mut import.skipped,
-                    &mut import.skipped_unlisted,
-                    Skipped {
-                        item: Label::new(&draft.label),
-                        reason: reason.clone(),
-                    },
-                );
-                continue;
-            }
+        let mut secrets = Secrets {
+            pool: self.secrets.into_secrets(),
+            placed: HashMap::new(),
+            names: NameSet::new(),
+        };
+        for (mut draft, dropped) in self.drafts.into_iter().zip(dropped) {
             let (name, name_notes) = clean_name(&draft.label, &draft.fallback_name);
             let taken = self.taken.entry(draft.folder).or_default();
-            let name = match unique_name(&name, taken) {
-                Some((unique, renamed)) => {
-                    if renamed {
-                        draft.notes.insert(
-                            0,
-                            Note::Renamed {
-                                from: Label::new(&draft.label),
-                                reason: RenameReason::Taken,
-                            },
-                        );
-                    }
-                    unique
-                }
-                None => {
+            let placed = match dropped {
+                Some(reason) => Err(reason),
+                None => unique_name(&name, taken).ok_or(SkipReason::TooMany),
+            };
+            let (name, renamed) = match placed {
+                Ok(placed) => placed,
+                Err(reason) => {
                     push_skipped(
                         &mut import.skipped,
                         &mut import.skipped_unlisted,
                         Skipped {
-                            item: Label::new(&draft.label),
-                            reason: SkipReason::TooMany,
+                            item: draft.label(),
+                            reason,
                         },
                     );
                     continue;
                 }
             };
-            for (n, note) in name_notes.into_iter().enumerate() {
-                draft.notes.insert(n, note);
+            for note in name_notes {
+                draft.note(note);
+            }
+            if renamed {
+                draft.note(Note::Renamed {
+                    from: draft.label(),
+                    reason: RenameReason::Taken,
+                });
             }
             let jump = match &draft.jump {
                 Some(JumpRef::Draft(target)) => ids.get(*target).copied(),
                 _ => None,
             };
-            let mut credentials = Vec::new();
-            for secret in std::mem::take(&mut draft.secrets) {
-                let role = secret.role;
-                let index = add_secret(&mut import.secrets, &mut secret_names, secret, &name);
-                let credential_use = CredentialUse {
-                    secret: index,
-                    role,
-                };
-                if !credentials.contains(&credential_use) {
-                    credentials.push(credential_use);
-                }
-            }
-            import.connections.push(ImportedConnection {
-                connection: Connection {
+            let credentials = draft
+                .credentials
+                .iter()
+                .filter_map(|found| {
+                    secrets
+                        .place(&mut import.secrets, found.secret, &name)
+                        .map(|secret| CredentialUse {
+                            secret,
+                            role: found.role,
+                        })
+                })
+                .collect();
+            import.connections.push(ImportedConnection::new(
+                Connection {
                     id: draft.id,
                     name,
                     host: draft.host,
@@ -560,44 +812,56 @@ impl Builder {
                     notes: draft.notes_text,
                     settings: draft.settings,
                 },
-                folder: draft.folder,
+                draft.folder,
                 credentials,
-                notes: cap_notes(draft.notes),
-            });
+                draft.notes.into_notes(),
+            ));
         }
         import
     }
 
     /// Resolves each draft's jump host and finds the drafts that cannot be imported because of
-    /// it, by index: a jump host missing or named twice, not SSH, not imported itself, or a
-    /// chain that loops or is too long.
+    /// it, by index: a jump host missing or named twice (also by a connection that was skipped),
+    /// not SSH, not imported itself, or a chain that loops or is too long.
     fn check_jumps(&mut self) -> Vec<Option<SkipReason>> {
         let count = self.drafts.len();
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (at, draft) in self.drafts.iter().enumerate() {
-            by_name
-                .entry(name_key(draft.label.trim()))
-                .or_default()
-                .push(at);
+            if draft.whole_label {
+                by_name
+                    .entry(name_key(draft.label.trim()))
+                    .or_default()
+                    .push(at);
+            }
         }
         let mut dropped: Vec<Option<SkipReason>> = vec![None; count];
         for (at, draft) in self.drafts.iter_mut().enumerate() {
-            let Some(JumpRef::Name(name)) = &draft.jump else {
-                continue;
-            };
-            let found = by_name.get(&name_key(name.trim())).map(Vec::as_slice);
-            draft.jump = match found {
-                Some([one]) if *one != at => Some(JumpRef::Draft(*one)),
-                Some([_, _, ..]) => {
-                    dropped[at] = Some(SkipReason::JumpAmbiguous {
-                        jump: Label::new(name),
-                    });
-                    None
+            let result = match &draft.jump {
+                None | Some(JumpRef::Draft(_)) => continue,
+                Some(JumpRef::NotFound(jump)) => {
+                    Err(SkipReason::JumpNotFound { jump: jump.clone() })
                 }
-                _ => {
-                    dropped[at] = Some(SkipReason::JumpNotFound {
-                        jump: Label::new(name),
-                    });
+                Some(JumpRef::NotImported(jump)) => {
+                    Err(SkipReason::JumpNotImported { jump: jump.clone() })
+                }
+                Some(JumpRef::Name(name)) => {
+                    let key = name_key(name.trim());
+                    let skipped = self.skipped_names.contains(&key);
+                    let found = by_name.get(&key).map_or(&[][..], Vec::as_slice);
+                    let jump = || Label::jump(name);
+                    match (found, skipped) {
+                        ([one], false) if *one != at => Ok(*one),
+                        ([], true) => Err(SkipReason::JumpNotImported { jump: jump() }),
+                        ([] | [_], false) => Err(SkipReason::JumpNotFound { jump: jump() }),
+                        // Another one of that name was skipped: which was meant cannot be told.
+                        _ => Err(SkipReason::JumpAmbiguous { jump: jump() }),
+                    }
+                }
+            };
+            draft.jump = match result {
+                Ok(one) => Some(JumpRef::Draft(one)),
+                Err(reason) => {
+                    dropped[at] = Some(reason);
                     None
                 }
             };
@@ -658,42 +922,140 @@ impl Builder {
     }
 }
 
-/// Adds a found secret, or finds the same one (same kind, same value) already found; its index.
-fn add_secret(
-    secrets: &mut Vec<FoundSecret>,
-    names: &mut NameSet,
-    secret: DraftSecret,
-    connection: &Name,
-) -> usize {
-    if let Some(at) = secrets
-        .iter()
-        .position(|s| s.kind == secret.kind && same_value(&s.value, &secret.value))
-    {
-        return at;
-    }
-    let base = secret.suggested.as_deref().unwrap_or(connection.as_str());
-    let (base, _) = clean_name(base, connection.as_str());
-    let suggested = unique_name(&base, names)
-        .map(|(name, _)| name)
-        .unwrap_or(base);
-    // A credential name has exactly a name's rule (one line, 1 to 128 characters, no
-    // surrounding spaces, the same characters refused), so every name is one.
-    let suggested_name = CredentialName::new(suggested.as_str())
-        .unwrap_or_else(|_| unreachable!("a name is a valid credential name (same rule)"));
-    secrets.push(FoundSecret {
-        kind: secret.kind,
-        value: secret.value.to_secret(),
-        suggested_name,
-    });
-    secrets.len() - 1
+/// The pool's secrets on their way into the import: each is placed when the first connection that
+/// is imported uses it, and the ones none uses are left behind and wiped.
+struct Secrets {
+    pool: Vec<Option<crate::secret::Pooled>>,
+    /// Where each was placed, by its index in the pool.
+    placed: HashMap<usize, usize>,
+    names: NameSet,
 }
 
-/// At most [`MAX_NOTES_PER_ITEM`] notes, the last one counting the rest.
-fn cap_notes(mut notes: Vec<Note>) -> Vec<Note> {
-    if notes.len() > MAX_NOTES_PER_ITEM {
-        let count = notes.len() - (MAX_NOTES_PER_ITEM - 1);
-        notes.truncate(MAX_NOTES_PER_ITEM - 1);
-        notes.push(Note::More { count });
+impl Secrets {
+    /// The index in `secrets` of the pool's secret `at`, which `connection` uses.
+    fn place(
+        &mut self,
+        secrets: &mut Vec<FoundSecret>,
+        at: usize,
+        connection: &Name,
+    ) -> Option<usize> {
+        if let Some(&placed) = self.placed.get(&at) {
+            return Some(placed);
+        }
+        let secret = self.pool.get_mut(at)?.take()?;
+        let base = secret.suggested.as_deref().unwrap_or(connection.as_str());
+        let (base, _) = clean_name(base, connection.as_str());
+        let suggested = unique_name(&base, &mut self.names)
+            .map(|(name, _)| name)
+            .unwrap_or(base);
+        // A credential name has exactly a name's rule (one line, 1 to 128 characters, no
+        // surrounding spaces, the same characters refused), so every name is one.
+        let suggested_name = CredentialName::new(suggested.as_str())
+            .unwrap_or_else(|_| unreachable!("a name is a valid credential name (same rule)"));
+        secrets.push(FoundSecret {
+            kind: secret.kind,
+            value: secret.value,
+            suggested_name,
+        });
+        self.placed.insert(at, secrets.len() - 1);
+        Some(secrets.len() - 1)
     }
-    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(builder: &Builder, name: &str) -> Draft {
+        builder
+            .draft(Protocol::Ssh, None, name, "192.0.2.1")
+            .unwrap()
+    }
+
+    #[test]
+    fn a_gateway_that_cannot_be_read_is_an_error() {
+        let read = gateway("gw.example.com:8443").unwrap();
+        assert_eq!(read.port, Some(Port::new(8443).unwrap()));
+        assert_eq!(gateway("gw.example.com:443").unwrap().port, None);
+        assert_eq!(
+            gateway("[2001:db8::1]:444").unwrap().host,
+            Host::parse("2001:db8::1").unwrap()
+        );
+        for empty in ["", "  ", ":443"] {
+            assert_eq!(gateway(empty), Err(SkipReason::GatewayMissing));
+        }
+        for bad in [
+            "gw_.example.com:x",
+            "gw.example.com:0",
+            "-gw.example.com",
+            "[2001:db8::1]444",
+        ] {
+            assert!(
+                matches!(gateway(bad), Err(SkipReason::Gateway { .. })),
+                "{bad}"
+            );
+        }
+        let Err(SkipReason::Gateway { value, .. }) = gateway("alice:hunter2@gw example") else {
+            panic!("refused");
+        };
+        assert_eq!(value.as_str(), "gw example");
+    }
+
+    #[test]
+    fn a_name_far_too_long_is_cut_and_finds_nothing() {
+        let long = "x".repeat(crate::limits::MAX_VALUE_BYTES);
+        let mut builder = Builder::new();
+        let jump = connection(&builder, &long);
+        assert_eq!(jump.raw_name().len(), MAX_RAW_NAME_CHARS);
+        builder.add(jump);
+        for name in [&long[..], &long[..MAX_RAW_NAME_CHARS]] {
+            let mut web = connection(&builder, "web");
+            web.jump = Some(JumpRef::named(name));
+            builder.add(web);
+        }
+        let import = builder.finish();
+        assert_eq!(import.connections.len(), 1);
+        assert_eq!(import.skipped.len(), 2);
+        for skipped in &import.skipped {
+            assert!(matches!(skipped.reason, SkipReason::JumpNotFound { .. }));
+        }
+    }
+
+    #[test]
+    fn the_text_of_an_import_is_bounded() {
+        let mut builder = Builder::new();
+        builder.kept_bytes = MAX_KEPT_BYTES - 100;
+        let mut big = connection(&builder, "big");
+        big.set_notes(&CleanNotes::new(&"x".repeat(200)));
+        assert_eq!(builder.add(big), None);
+        let small = connection(&builder, "small");
+        assert_eq!(builder.add(small), Some(0));
+        let import = builder.finish();
+        assert_eq!(import.skipped[0].reason, SkipReason::TooMuchText);
+        assert_eq!(import.connections.len(), 1);
+    }
+
+    #[test]
+    fn a_long_list_of_notes_is_counted_not_made() {
+        let builder = Builder::new();
+        let mut draft = connection(&builder, "x");
+        let made = std::cell::Cell::new(0);
+        let items: Vec<usize> = (0..100_000).collect();
+        draft.note_all(Weight::Rest, &items, |n| {
+            made.set(made.get() + 1);
+            Note::Repeated {
+                setting: Label::new(&n.to_string()),
+            }
+        });
+        assert_eq!(made.get(), crate::limits::MAX_NOTES_PER_ITEM);
+        let notes = draft.notes.into_notes();
+        let counted: usize = notes
+            .iter()
+            .map(|n| match n {
+                Note::More { count } => *count,
+                _ => 1,
+            })
+            .sum();
+        assert_eq!(counted, items.len());
+    }
 }

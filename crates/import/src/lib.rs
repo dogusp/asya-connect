@@ -9,7 +9,7 @@
 //! or leaves it out and says so; text the file holds is kept as data, never interpreted, and
 //! whatever a report quotes from it is a plain [`Label`]. The import helper runs these readers
 //! in a confined process (ARCHITECTURE 2.3); the main process takes their result only through
-//! the model's types again.
+//! the model's types again and after [`Import::check`].
 //!
 //! An import gives an [`Import`]: folders and connections with fresh ids, ready to be written to
 //! a source; a note for everything carried with a change or left out; and every item skipped
@@ -17,6 +17,12 @@
 //! connection: they come apart as [`FoundSecret`]s that wipe themselves, so the interface can
 //! offer to keep each in the user's vault under a credential name, which
 //! [`Import::assign_credential`] then writes into the connections that use it.
+//!
+//! A file's writer is not the user. What an imported connection would do on the user's computer
+//! (its powers) and the credentials its file names are marked ([`ImportedConnection::approvals`])
+//! so that the core asks before it uses any of them, also when the import goes into the user's own
+//! source (ARCHITECTURE 10.3). A route a file describes and a connection cannot hold (a gateway, a
+//! proxy, a jump host) skips the connection: it is never connected to directly instead.
 //!
 //! No reader logs anything.
 
@@ -28,29 +34,37 @@ pub mod rdp;
 pub mod remmina;
 pub mod ssh_config;
 
+mod approval;
 mod build;
 mod error;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod ini;
+mod note_list;
 mod report;
 mod secret;
+mod select;
 mod text;
 mod xml;
 
 use std::collections::{HashMap, HashSet};
 
 use asya_connect_model::{
-    Connection, ConnectionId, CredentialName, Folder, FolderId, Host, JumpError, JumpHop, Settings,
-    SshSignIn, jump_chain,
+    Connection, ConnectionId, ConnectionIndex, ConnectionRef, CredentialName, Folder, FolderId,
+    Host, JumpError, JumpHop, Protocol, Settings, SourceId, SshSignIn, jump_chain,
 };
+use secrecy::ExposeSecret;
 
 pub use asya_connect_model::{NameSet, names};
 
+pub use crate::approval::Approvals;
 pub use crate::error::{ImportError, XmlProblem};
 pub use crate::report::{
-    Adjustment, CredentialProblem, CredentialRole, FileNote, FileProblem, Label, NotCarriedReason,
-    Note, RenameReason, SkipReason, Skipped,
+    Adjustment, CredentialProblem, CredentialRole, FileNote, FileProblem, ImportedPower, Label,
+    NotCarriedReason, Note, RenameReason, SkipReason, Skipped,
 };
 pub use crate::secret::{FoundSecret, SecretKind};
+pub use crate::select::{NeededJumpHost, NotCarried, NotCarriedGroup, NotCarriedItem};
 
 /// One file handed to a reader: its name (for reports and for naming a connection after it, as
 /// `.rdp` files are) and its bytes.
@@ -94,8 +108,46 @@ pub struct ImportedConnection {
     pub folder: Option<usize>,
     /// The found credentials it uses, by index into [`Import::secrets`].
     pub credentials: Vec<CredentialUse>,
-    /// What the import says about it.
+    /// What the import says about it: at most [`limits::MAX_NOTES_PER_ITEM`], what matters most
+    /// first.
     pub notes: Vec<Note>,
+    /// The roles whose credential the user chose ([`Import::assign_credential`]). Never set from
+    /// outside: an import that crossed a process boundary starts with none, and every
+    /// credential it names is asked about.
+    named_by_user: Vec<CredentialRole>,
+}
+
+impl ImportedConnection {
+    /// An imported connection as a reader, or the import helper, describes it.
+    #[must_use]
+    pub fn new(
+        connection: Connection,
+        folder: Option<usize>,
+        credentials: Vec<CredentialUse>,
+        notes: Vec<Note>,
+    ) -> Self {
+        Self {
+            connection,
+            folder,
+            credentials,
+            notes,
+            named_by_user: Vec::new(),
+        }
+    }
+
+    /// What the user has to allow before the connection uses it: its powers, and the
+    /// credentials its file names. The core keeps this with the connection on this computer and
+    /// asks (ARCHITECTURE 10.3), whichever source the import goes into.
+    #[must_use]
+    pub fn approvals(&self) -> Approvals {
+        let mut credentials = approval::credentials(&self.connection.settings);
+        credentials.retain(|(role, _)| !self.named_by_user.contains(role));
+        Approvals {
+            powers: approval::powers(&self.connection),
+            credentials,
+            vault_role: approval::vault_role(&self.connection.settings),
+        }
+    }
 }
 
 /// A found credential a connection uses.
@@ -149,13 +201,18 @@ pub enum ImportCheckError {
     /// A connection's folder is not in the import.
     #[error("Connection {0} is in a folder that is not in the import.")]
     ConnectionFolder(usize),
-    /// A connection uses a found credential that is not in the import.
-    #[error("Connection {0} uses a credential that is not in the import.")]
+    /// A connection uses a found credential that is not in the import, or for something it is
+    /// not for: a passphrase to sign in, a gateway's password without a gateway, two for one
+    /// use.
+    #[error("Connection {0} uses a credential that is not in the import or not for that use.")]
     Secret(usize),
+    /// A found credential is empty, or longer than a vault holds.
+    #[error("Credential {0} is empty or too long.")]
+    SecretSize(usize),
     /// A connection's own fields do not hold together ([`Connection::check`]).
     #[error("Connection {0} is not valid.")]
     Connection(usize),
-    /// A connection's jump host in the import is not SSH, or the chain loops or is too long.
+    /// A connection's jump host is not there, is not SSH, or the chain loops or is too long.
     #[error("Connection {0} goes through jump hosts that cannot be used.")]
     Jump(usize),
     /// Two items of one folder have the same name (DESIGN "Names").
@@ -168,21 +225,40 @@ pub enum ImportCheckError {
     /// [`limits::MAX_FOLDER_DEPTH`].
     #[error("The import is larger or deeper than a source holds.")]
     TooLarge,
+    /// More credentials ([`limits::MAX_SECRETS`], [`limits::MAX_SECRETS_BYTES`]), notes
+    /// ([`limits::MAX_NOTES_PER_ITEM`], [`limits::MAX_FILE_NOTES`]) or skipped items
+    /// ([`limits::MAX_SKIPPED_LISTED`]) than a reader gives.
+    #[error("The import says more than an import can.")]
+    TooMuch,
 }
 
 impl Import {
     /// Checks that the import holds together: indices in range and pointing backwards for
-    /// folders, every connection valid by the model's checks, jump hosts inside the import SSH
-    /// connections without loops, names used once per folder, ids unique, and within the
-    /// bounds of a source. A jump host outside the import (one Asya Connect has, after
-    /// [`Import::skip_present`]) is checked when the connection is saved, as any edit is.
+    /// folders, every connection valid by the model's checks, every jump host there, an SSH
+    /// connection and without loops, each found credential usable and used for what it is for,
+    /// names used once per folder, ids unique, and everything within the bounds of
+    /// [`limits`].
     ///
     /// # Errors
     /// The first problem found.
     pub fn check(&self) -> Result<(), ImportCheckError> {
+        self.check_with(|_| false)
+    }
+
+    /// [`Import::check`] for an import that [`Import::skip_present`] has pointed at connections
+    /// Asya Connect has: `outside` says whether an id is one of those. Such a jump host is checked
+    /// further when the connection is saved, as any edit is.
+    ///
+    /// # Errors
+    /// The first problem found.
+    pub fn check_with(
+        &self,
+        outside: impl Fn(ConnectionId) -> bool,
+    ) -> Result<(), ImportCheckError> {
         if self.folders.len() + self.connections.len() > limits::MAX_ITEMS {
             return Err(ImportCheckError::TooLarge);
         }
+        self.check_report()?;
         let mut depth: Vec<usize> = Vec::with_capacity(self.folders.len());
         let mut names: HashMap<Option<usize>, NameSet> = HashMap::new();
         let mut folder_ids: HashSet<FolderId> = HashSet::new();
@@ -228,18 +304,15 @@ impl Import {
             if imported.folder.is_some_and(|f| f >= self.folders.len()) {
                 return Err(ImportCheckError::ConnectionFolder(at));
             }
-            if imported
-                .credentials
-                .iter()
-                .any(|u| u.secret >= self.secrets.len())
-            {
+            if !self.credentials_fit(imported) {
                 return Err(ImportCheckError::Secret(at));
             }
             if connection.check().is_err() {
                 return Err(ImportCheckError::Connection(at));
             }
             match jump_chain(connection.id, connection.jump, |id| hops.get(&id).copied()) {
-                Ok(_) | Err(JumpError::Missing(_)) => {}
+                Ok(_) => {}
+                Err(JumpError::Missing(id)) if outside(id) => {}
                 Err(_) => return Err(ImportCheckError::Jump(at)),
             }
             if !names
@@ -253,10 +326,68 @@ impl Import {
         Ok(())
     }
 
+    /// The bounds of what an import carries beside its items.
+    fn check_report(&self) -> Result<(), ImportCheckError> {
+        let notes = |notes: &[Note]| notes.len() <= limits::MAX_NOTES_PER_ITEM;
+        let mut bytes = 0usize;
+        for (at, secret) in self.secrets.iter().enumerate() {
+            let len = secret.value.expose_secret().len();
+            if !(1..=limits::MAX_SECRET_BYTES).contains(&len) {
+                return Err(ImportCheckError::SecretSize(at));
+            }
+            bytes = bytes.saturating_add(len);
+        }
+        let fits = self.secrets.len() <= limits::MAX_SECRETS
+            && bytes <= limits::MAX_SECRETS_BYTES
+            && self.skipped.len() <= limits::MAX_SKIPPED_LISTED
+            && self.file_notes.len() <= limits::MAX_FILE_NOTES
+            && self.folders.iter().all(|folder| notes(&folder.notes))
+            && self.connections.iter().all(|c| notes(&c.notes));
+        if fits {
+            Ok(())
+        } else {
+            Err(ImportCheckError::TooMuch)
+        }
+    }
+
+    /// Whether the found credentials `imported` uses are there, and are for what it uses them
+    /// for, each use once.
+    fn credentials_fit(&self, imported: &ImportedConnection) -> bool {
+        let uses = &imported.credentials;
+        uses.iter().enumerate().all(|(nth, credential_use)| {
+            let Some(secret) = self.secrets.get(credential_use.secret) else {
+                return false;
+            };
+            let fits = match (
+                &secret.kind,
+                credential_use.role,
+                &imported.connection.settings,
+            ) {
+                (SecretKind::Password { .. }, CredentialRole::SignIn, _) => true,
+                (SecretKind::Password { .. }, CredentialRole::Gateway, Settings::Rdp(rdp)) => {
+                    rdp.gateway.is_some()
+                }
+                (
+                    SecretKind::KeyPassphrase { key_file },
+                    CredentialRole::KeyPassphrase,
+                    Settings::Ssh(ssh),
+                ) => matches!(&ssh.sign_in, SshSignIn::KeyFile(path) if path == key_file),
+                _ => false,
+            };
+            fits && uses
+                .iter()
+                .take(nth)
+                .all(|earlier| earlier.role != credential_use.role)
+        })
+    }
+
     /// Writes `name` into every connection that uses found credential `secret`, once the user
     /// kept the secret in their vault under that name: as the SSH sign-in, the RDP or VNC
     /// credential, or the gateway's credential, as each use says. Returns how many
-    /// connections now name it.
+    /// connections now name it. Called again for the same secret, it changes the name.
+    ///
+    /// A connection whose file says another way to sign in (a credential by name, a key file)
+    /// keeps that.
     ///
     /// A key passphrase ([`SecretKind::KeyPassphrase`]) is kept with its key file and found by
     /// it when the key is used; its connections keep signing in with the key file, so it is
@@ -277,8 +408,14 @@ impl Import {
         for imported in &mut self.connections {
             let mut named = false;
             for credential_use in imported.credentials.iter().filter(|u| u.secret == secret) {
-                named |=
-                    set_credential(&mut imported.connection.settings, credential_use.role, name);
+                let role = credential_use.role;
+                let again = imported.named_by_user.contains(&role);
+                if set_credential(&mut imported.connection.settings, role, name, again) {
+                    named = true;
+                    if !again {
+                        imported.named_by_user.push(role);
+                    }
+                }
             }
             count += usize::from(named);
         }
@@ -326,59 +463,131 @@ impl Import {
             if is_folder {
                 if let Some(folder) = self.folders.get_mut(at) {
                     folder.folder.name = unique;
-                    folder.notes.push(note);
+                    note_list::add_note(&mut folder.notes, note);
                 }
             } else if let Some(connection) = self.connections.get_mut(at) {
                 connection.connection.name = unique;
-                connection.notes.push(note);
+                note_list::add_note(&mut connection.notes, note);
             }
         }
     }
 
-    /// Leaves out the connections Asya Connect already has: one of `existing` with the same
-    /// protocol, host (names compared without case), port and user. Each is listed in
-    /// [`Import::skipped`] as [`SkipReason::AlreadyPresent`]; a connection of the import that
-    /// went through one now goes through the existing connection, and a found credential no
-    /// connection uses any longer is dropped. Returns how many were left out.
+    /// Leaves out the connections Asya Connect already has. `existing` are the connections of all
+    /// open sources, each with its source; `target` is the source the import goes into.
+    ///
+    /// A connection is the same only when it reaches the same server the same way: protocol,
+    /// host (names compared without case), port and user, the gateway, the proxy command and
+    /// the name its host key is looked up under, and all of that again for every jump host of
+    /// its route. 192.0.2.5 behind one site's jump host is another machine than 192.0.2.5 behind
+    /// another's. A connection whose jump hosts cannot be found is the same as none.
+    ///
+    /// Each one left out is listed in [`Import::skipped`] as [`SkipReason::AlreadyPresent`]. A
+    /// connection of the import that went through one now goes through the existing connection;
+    /// where that would not be found from `target` without doubt
+    /// ([`ConnectionIndex::resolve`]), the imported jump host is kept instead. A found
+    /// credential no connection uses any longer is dropped. Returns how many were left out.
     pub fn skip_present<'a>(
         &mut self,
-        existing: impl IntoIterator<Item = &'a Connection>,
+        target: SourceId,
+        existing: impl IntoIterator<Item = (SourceId, &'a Connection)>,
     ) -> usize {
-        let mut present: HashMap<PresenceKey, ConnectionId> = HashMap::new();
-        for connection in existing {
-            present
-                .entry(PresenceKey::of(connection))
-                .or_insert(connection.id);
+        let existing: Vec<(SourceId, &Connection)> = existing.into_iter().collect();
+        let index = ConnectionIndex::new(existing.iter().copied());
+        let usable = |at: ConnectionRef| {
+            index
+                .resolve(target, at.id)
+                .is_ok_and(|found| found.at == at)
+        };
+        let mut routes = Routes::default();
+        let mut present: HashMap<usize, ConnectionRef> = HashMap::new();
+        for &(source, connection) in &existing {
+            let Ok(hops) = index.route(source, connection) else {
+                continue;
+            };
+            let route = routes.id(hops.iter().map(|hop| hop.connection).chain([connection]));
+            let at = ConnectionRef {
+                source,
+                id: connection.id,
+            };
+            let known = present.entry(route).or_insert(at);
+            // Of several that are the same, one that a jump host can name.
+            if !usable(*known) && usable(at) {
+                *known = at;
+            }
         }
-        let mut replaced: HashMap<ConnectionId, ConnectionId> = HashMap::new();
-        let mut kept = Vec::with_capacity(self.connections.len());
-        let mut skipped = Vec::new();
-        for imported in std::mem::take(&mut self.connections) {
-            match present.get(&PresenceKey::of(&imported.connection)) {
-                Some(&existing) => {
-                    replaced.insert(imported.connection.id, existing);
-                    skipped.push(Skipped {
+        let same = self.same_as(&mut routes, &present);
+        // A jump host that is left out must be found from the target source; otherwise the
+        // imported one stays, and so do the jump hosts it goes through in turn.
+        let mut left_out: HashMap<ConnectionId, ConnectionRef> = same.clone();
+        let jumps: HashMap<ConnectionId, Option<ConnectionId>> = self
+            .connections
+            .iter()
+            .map(|c| (c.connection.id, c.connection.jump))
+            .collect();
+        for imported in &self.connections {
+            if same.contains_key(&imported.connection.id) {
+                continue;
+            }
+            let mut next = imported.connection.jump;
+            while let Some(jump) = next
+                && left_out.get(&jump).is_some_and(|at| !usable(*at))
+            {
+                left_out.remove(&jump);
+                next = jumps.get(&jump).copied().flatten();
+            }
+        }
+        let mut count = 0;
+        for mut imported in std::mem::take(&mut self.connections) {
+            if let Some(&existing) = left_out.get(&imported.connection.id) {
+                count += 1;
+                build::push_skipped(
+                    &mut self.skipped,
+                    &mut self.skipped_unlisted,
+                    Skipped {
                         item: Label::new(imported.connection.name.as_str()),
                         reason: SkipReason::AlreadyPresent { existing },
-                    });
-                }
-                None => kept.push(imported),
+                    },
+                );
+                continue;
             }
-        }
-        for imported in &mut kept {
-            if let Some(jump) = imported.connection.jump
-                && let Some(&existing) = replaced.get(&jump)
-            {
-                imported.connection.jump = Some(existing);
+            if let Some(existing) = imported.connection.jump.and_then(|j| left_out.get(&j)) {
+                imported.connection.jump = Some(existing.id);
             }
-        }
-        self.connections = kept;
-        let count = skipped.len();
-        for skip in skipped {
-            build::push_skipped(&mut self.skipped, &mut self.skipped_unlisted, skip);
+            self.connections.push(imported);
         }
         self.drop_unused_secrets();
         count
+    }
+
+    /// The connections of the import that are the same as one of `present`, which are keyed by
+    /// their routes.
+    fn same_as(
+        &self,
+        routes: &mut Routes,
+        present: &HashMap<usize, ConnectionRef>,
+    ) -> HashMap<ConnectionId, ConnectionRef> {
+        let by_id: HashMap<ConnectionId, &Connection> = self
+            .connections
+            .iter()
+            .map(|c| (c.connection.id, &c.connection))
+            .collect();
+        let mut same = HashMap::new();
+        for imported in &self.connections {
+            let connection = &imported.connection;
+            let chain = jump_chain(connection.id, connection.jump, |id| {
+                by_id.get(&id).map(|c| JumpHop {
+                    protocol: c.protocol(),
+                    jump: c.jump,
+                })
+            });
+            let Ok(chain) = chain else { continue };
+            let hops = chain.iter().filter_map(|id| by_id.get(id).copied());
+            let route = routes.id(hops.chain([connection]));
+            if let Some(&existing) = present.get(&route) {
+                same.insert(connection.id, existing);
+            }
+        }
+        same
     }
 
     /// Drops the found credentials no connection uses, and renumbers the uses.
@@ -407,60 +616,107 @@ impl Import {
     }
 }
 
-/// Sets the credential `role` names in `settings`; whether it applied.
-fn set_credential(settings: &mut Settings, role: CredentialRole, name: &CredentialName) -> bool {
-    match (settings, role) {
+/// Sets the credential `role` names in `settings`, where there is none yet or (`again`) the one
+/// there was set the same way; whether it applied.
+fn set_credential(
+    settings: &mut Settings,
+    role: CredentialRole,
+    name: &CredentialName,
+    again: bool,
+) -> bool {
+    let slot = match (settings, role) {
         (Settings::Ssh(ssh), CredentialRole::SignIn) => {
-            ssh.sign_in = SshSignIn::Credential(name.clone());
-            true
-        }
-        (Settings::Rdp(rdp), CredentialRole::SignIn) => {
-            rdp.credential = Some(name.clone());
-            true
-        }
-        (Settings::Rdp(rdp), CredentialRole::Gateway) => match &mut rdp.gateway {
-            Some(gateway) => {
-                gateway.credential = Some(name.clone());
-                true
+            let free = again || ssh.sign_in == SshSignIn::Ask;
+            if free {
+                ssh.sign_in = SshSignIn::Credential(name.clone());
             }
-            None => false,
-        },
-        (Settings::Vnc(vnc), CredentialRole::SignIn) => {
-            vnc.credential = Some(name.clone());
-            true
+            return free;
         }
-        _ => false,
+        (Settings::Rdp(rdp), CredentialRole::SignIn) => &mut rdp.credential,
+        (Settings::Rdp(rdp), CredentialRole::Gateway) => match &mut rdp.gateway {
+            Some(gateway) => &mut gateway.credential,
+            None => return false,
+        },
+        (Settings::Vnc(vnc), CredentialRole::SignIn) => &mut vnc.credential,
+        _ => return false,
+    };
+    let free = again || slot.is_none();
+    if free {
+        *slot = Some(name.clone());
     }
+    free
 }
 
-/// What makes two connections the same for [`Import::skip_present`].
+/// What makes two connections the same for [`Import::skip_present`], their jump hosts apart.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PresenceKey {
-    protocol: asya_connect_model::Protocol,
+    protocol: Protocol,
     host: String,
     port: u16,
     user: Option<String>,
+    gateway: Option<(String, u16)>,
+    proxy_command: Option<String>,
+    host_key_alias: Option<String>,
 }
 
 impl PresenceKey {
     fn of(connection: &Connection) -> Self {
-        let host = match &connection.host {
+        let host = |host: &Host| match host {
             Host::Name(name) => name.trim_end_matches('.').to_ascii_lowercase(),
             other => other.to_string(),
         };
+        let (gateway, proxy_command, host_key_alias) = match &connection.settings {
+            Settings::Ssh(ssh) => (
+                None,
+                ssh.proxy_command.as_ref().map(|c| c.as_str().to_owned()),
+                ssh.host_keys
+                    .alias
+                    .as_ref()
+                    .map(|a| a.as_str().to_ascii_lowercase()),
+            ),
+            Settings::Rdp(rdp) => (
+                rdp.gateway.as_ref().map(|gateway| {
+                    let port = gateway.port.unwrap_or(asya_connect_model::Port::HTTPS);
+                    (host(&gateway.host), port.get())
+                }),
+                None,
+                None,
+            ),
+            Settings::Vnc(_) => (None, None, None),
+        };
         Self {
             protocol: connection.protocol(),
-            host,
+            host: host(&connection.host),
             port: connection.effective_port().get(),
             user: connection.user.as_ref().map(|u| u.as_str().to_owned()),
+            gateway,
+            proxy_command,
+            host_key_alias,
         }
+    }
+}
+
+/// Numbers for whole routes: two connections have the same number exactly when they and every
+/// jump host on their way have equal keys. Each step is held once, however many go over it.
+#[derive(Default)]
+struct Routes(HashMap<(Option<usize>, PresenceKey), usize>);
+
+impl Routes {
+    /// The number of the route over `hops`, the outermost first and the connection itself last.
+    fn id<'c>(&mut self, hops: impl IntoIterator<Item = &'c Connection>) -> usize {
+        let mut before = None;
+        for hop in hops {
+            let next = self.0.len();
+            before = Some(*self.0.entry((before, PresenceKey::of(hop))).or_insert(next));
+        }
+        // Every route ends with the connection itself, so there was at least one step.
+        before.unwrap_or(usize::MAX)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_model::{Name, Protocol, UserName};
-    use secrecy::ExposeSecret;
+    use asya_connect_model::{Name, UserName};
 
     use super::*;
 
@@ -521,22 +777,36 @@ mod tests {
         assert!(import.connections[1].notes.is_empty());
     }
 
-    #[test]
-    fn connections_already_present_are_left_out_and_jumps_follow_them() {
-        let mut import = csv_import(
-            "name,host,user,jump,password\n\
-             bastion,bastion.example.com,alice,,s3cret\n\
-             web,web.example.com,alice,bastion,\n",
-        );
+    fn existing(name: &str, host: &str, user: Option<&str>) -> Connection {
         let mut existing = Connection::new(
-            Name::new("Bastion").unwrap(),
-            Host::parse("BASTION.example.com").unwrap(),
+            Name::new(name).unwrap(),
+            Host::parse(host).unwrap(),
             Protocol::Ssh,
         );
-        existing.user = Some(UserName::new("alice").unwrap());
-        assert_eq!(import.skip_present([&existing]), 1);
+        existing.user = user.map(|u| UserName::new(u).unwrap());
+        existing
+    }
+
+    fn names(import: &Import) -> Vec<&str> {
+        import
+            .connections
+            .iter()
+            .map(|c| c.connection.name.as_str())
+            .collect()
+    }
+
+    const TWO: &str = "name,host,user,jump,password\n\
+                       bastion,bastion.example.com,alice,,s3cret\n\
+                       web,web.example.com,alice,bastion,\n";
+
+    #[test]
+    fn connections_already_present_are_left_out_and_jumps_follow_them() {
+        let mut import = csv_import(TWO);
+        let source = SourceId::generate();
+        let bastion = existing("Bastion", "BASTION.example.com", Some("alice"));
+        assert_eq!(import.skip_present(source, [(source, &bastion)]), 1);
         assert_eq!(import.connections.len(), 1);
-        assert_eq!(import.connections[0].connection.jump, Some(existing.id));
+        assert_eq!(import.connections[0].connection.jump, Some(bastion.id));
         assert!(
             import.secrets.is_empty(),
             "bastion's password has no user left"
@@ -546,24 +816,289 @@ mod tests {
             [Skipped {
                 item: Label::new("bastion"),
                 reason: SkipReason::AlreadyPresent {
-                    existing: existing.id
+                    existing: ConnectionRef {
+                        source,
+                        id: bastion.id
+                    }
                 }
             }]
         );
+        assert_eq!(import.check(), Err(ImportCheckError::Jump(0)));
+        assert_eq!(import.check_with(|id| id == bastion.id), Ok(()));
     }
 
     #[test]
     fn another_port_or_user_is_another_connection() {
         let mut import =
             csv_import("name,host,port,user\na,192.0.2.1,2222,alice\nb,192.0.2.1,22,bob\n");
-        let mut existing = Connection::new(
-            Name::new("x").unwrap(),
-            Host::parse("192.0.2.1").unwrap(),
-            Protocol::Ssh,
-        );
-        existing.user = Some(UserName::new("alice").unwrap());
-        assert_eq!(import.skip_present([&existing]), 0);
+        let source = SourceId::generate();
+        let known = existing("x", "192.0.2.1", Some("alice"));
+        assert_eq!(import.skip_present(source, [(source, &known)]), 0);
         assert_eq!(import.connections.len(), 2);
+    }
+
+    #[test]
+    fn the_same_address_behind_another_jump_host_is_another_machine() {
+        let source = SourceId::generate();
+        let site_a = existing("site a", "a.example.com", None);
+        let mut inner = existing("inner", "192.0.2.5", None);
+        inner.jump = Some(site_a.id);
+        let text = "name,host,jump\nsite b,b.example.com,\ninner,192.0.2.5,site b\n\
+                    deep,192.0.2.9,inner\n";
+        let mut import = csv_import(text);
+        let all = [(source, &site_a), (source, &inner)];
+        assert_eq!(import.skip_present(source, all), 0);
+        assert_eq!(names(&import), ["site b", "inner", "deep"]);
+        let jump = import.connections[1].connection.id;
+        assert_eq!(import.connections[2].connection.jump, Some(jump));
+        // Behind the same one, it is the same.
+        let mut import = csv_import(&text.replace("b.example.com", "a.example.com"));
+        assert_eq!(import.skip_present(source, all), 2);
+        assert_eq!(names(&import), ["deep"]);
+        assert_eq!(import.connections[0].connection.jump, Some(inner.id));
+        // Directly, it is not.
+        let mut import = csv_import("name,host\ninner,192.0.2.5\n");
+        assert_eq!(import.skip_present(source, all), 0);
+    }
+
+    #[test]
+    fn a_gateway_a_proxy_command_and_an_alias_are_part_of_the_way() {
+        let source = SourceId::generate();
+        let file = |gateway: &str| {
+            let text = format!("full address:s:192.0.2.7\n{gateway}");
+            rdp::import(&[InputFile {
+                name: "desk.rdp",
+                bytes: text.as_bytes(),
+            }])
+            .unwrap()
+        };
+        let through = |host: &str| format!("gatewayusagemethod:i:1\ngatewayhostname:s:{host}\n");
+        let known = file(&through("gw.example.com")).connections[0]
+            .connection
+            .clone();
+        for (gateway, left_out) in [
+            (through("GW.example.com:443"), 1),
+            (through("gw.example.com:444"), 0),
+            (through("gw2.example.com"), 0),
+            (String::new(), 0),
+        ] {
+            let mut import = file(&gateway);
+            assert_eq!(import.skip_present(source, [(source, &known)]), left_out);
+        }
+        let plain = existing("x", "192.0.2.8", None);
+        let change = |change: fn(&mut asya_connect_model::SshSettings)| {
+            let mut import = csv_import("host\n192.0.2.8\n");
+            if let Settings::Ssh(ssh) = &mut import.connections[0].connection.settings {
+                change(ssh);
+            }
+            import.skip_present(source, [(source, &plain)])
+        };
+        assert_eq!(change(|_| {}), 1);
+        assert_eq!(
+            change(|ssh| {
+                ssh.proxy_command =
+                    Some(asya_connect_model::ProxyCommand::new("nc %h %p").unwrap());
+            }),
+            0
+        );
+        assert_eq!(
+            change(|ssh| {
+                ssh.host_keys.alias = Some(asya_connect_model::HostKeyAlias::new("other").unwrap());
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn a_jump_host_is_replaced_only_by_one_that_is_found_without_doubt() {
+        let (mine, team, copy) = (
+            SourceId::generate(),
+            SourceId::generate(),
+            SourceId::generate(),
+        );
+        let bastion = existing("bastion", "bastion.example.com", Some("alice"));
+        // Two copies of a source hold it under one id: from `mine`, neither can be named.
+        let twice = [(team, &bastion), (copy, &bastion)];
+        let mut import = csv_import(TWO);
+        assert_eq!(import.skip_present(mine, twice), 0);
+        assert_eq!(import.check(), Ok(()), "the imported jump host stays");
+        // From one of the copies it can.
+        let mut import = csv_import(TWO);
+        assert_eq!(import.skip_present(copy, twice), 1);
+        assert_eq!(import.connections[0].connection.jump, Some(bastion.id));
+        // A third one, in the target itself, is taken before the two.
+        let own = existing("own", "bastion.example.com", Some("alice"));
+        let mut import = csv_import(TWO);
+        assert_eq!(
+            import.skip_present(mine, [twice[0], twice[1], (mine, &own)]),
+            1
+        );
+        assert_eq!(import.connections[0].connection.jump, Some(own.id));
+        // When nothing that stays goes through it, it is left out all the same.
+        let mut import = csv_import("name,host,user\nbastion,bastion.example.com,alice\n");
+        assert_eq!(import.skip_present(mine, twice), 1);
+    }
+
+    #[test]
+    fn an_existing_connection_without_a_usable_route_is_never_the_same() {
+        let source = SourceId::generate();
+        let mut lost = existing("web", "192.0.2.5", None);
+        lost.jump = Some(ConnectionId::generate());
+        let mut import = csv_import("host\n192.0.2.5\n");
+        assert_eq!(import.skip_present(source, [(source, &lost)]), 0);
+    }
+
+    #[test]
+    fn the_sign_in_a_file_names_is_not_replaced() {
+        let mut import = csv_import(
+            "name,host,credential,key_file,password\n\
+             named,192.0.2.1,office,,hunter2\nkey,192.0.2.2,,~/.ssh/id,hunter2\n\
+             plain,192.0.2.3,,,hunter2\n",
+        );
+        assert_eq!(import.secrets.len(), 1);
+        for at in [0, 1] {
+            assert!(
+                import.connections[at]
+                    .notes
+                    .contains(&Note::CredentialNotImported {
+                        role: CredentialRole::SignIn,
+                        problem: CredentialProblem::OtherSignIn
+                    })
+            );
+        }
+        let first = CredentialName::new("first").unwrap();
+        let second = CredentialName::new("second").unwrap();
+        assert_eq!(import.assign_credential(0, &first), Ok(1));
+        assert_eq!(import.assign_credential(0, &second), Ok(1), "renamed");
+        let sign_in = |at: usize| match &import.connections[at].connection.settings {
+            Settings::Ssh(ssh) => ssh.sign_in.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            sign_in(0),
+            SshSignIn::Credential(CredentialName::new("office").unwrap())
+        );
+        assert!(matches!(sign_in(1), SshSignIn::KeyFile(_)));
+        assert_eq!(sign_in(2), SshSignIn::Credential(second));
+        // And only the name the file gave is asked about.
+        let asked = |at: usize| import.connections[at].approvals();
+        assert_eq!(
+            asked(0).credentials,
+            [(
+                CredentialRole::SignIn,
+                CredentialName::new("office").unwrap()
+            )]
+        );
+        assert_eq!(asked(1).powers, [ImportedPower::KeyFile]);
+        assert!(asked(2).is_empty());
+    }
+
+    #[test]
+    fn a_credential_slipped_in_is_asked_about_even_where_a_secret_was_found() {
+        // The helper's answer: a connection with a found password that also names a
+        // credential of the user's. Assigning does not replace it, and it stays asked about.
+        let mut import = csv_import("host,protocol,password\n192.0.2.1,rdp,hunter2\n");
+        let theirs = CredentialName::new("office").unwrap();
+        if let Settings::Rdp(rdp) = &mut import.connections[0].connection.settings {
+            rdp.credential = Some(theirs.clone());
+        }
+        let mine = CredentialName::new("mine").unwrap();
+        assert_eq!(import.assign_credential(0, &mine), Ok(0));
+        assert_eq!(
+            import.connections[0].approvals().credentials,
+            [(CredentialRole::SignIn, theirs)]
+        );
+    }
+
+    #[test]
+    fn a_full_list_of_notes_stays_full_when_a_name_is_taken() {
+        let many: String = (0..100).map(|n| format!("made up {n}:i:1\n")).collect();
+        let text = format!("full address:s:192.0.2.1\n{many}");
+        let mut import = rdp::import(&[InputFile {
+            name: "x.rdp",
+            bytes: text.as_bytes(),
+        }])
+        .unwrap();
+        import.place_into(&NameSet::from_names(["x"]));
+        assert_eq!(import.check(), Ok(()));
+        assert!(matches!(
+            import.connections[0].notes[0],
+            Note::Renamed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_hostile_helper_cannot_say_more_than_a_reader() {
+        let broken = |change: &dyn Fn(&mut Import)| {
+            let mut import = csv_import("name,host,password\na,192.0.2.1,hunter2\n");
+            change(&mut import);
+            import.check()
+        };
+        assert_eq!(broken(&|_| {}), Ok(()));
+        let secret = |text: String| FoundSecret {
+            kind: SecretKind::Password { user: None },
+            value: text.into(),
+            suggested_name: CredentialName::new("x").unwrap(),
+        };
+        assert_eq!(
+            broken(&|i| i.secrets.push(secret(String::new()))),
+            Err(ImportCheckError::SecretSize(1))
+        );
+        assert_eq!(
+            broken(&|i| i
+                .secrets
+                .push(secret("x".repeat(limits::MAX_SECRET_BYTES + 1)))),
+            Err(ImportCheckError::SecretSize(1))
+        );
+        assert_eq!(
+            broken(&|i| i
+                .secrets
+                .extend((0..limits::MAX_SECRETS).map(|_| secret("x".to_owned())))),
+            Err(ImportCheckError::TooMuch)
+        );
+        assert_eq!(
+            broken(&|i| i.secrets.extend(
+                (0..=limits::MAX_SECRETS_BYTES / limits::MAX_SECRET_BYTES)
+                    .map(|_| secret("x".repeat(limits::MAX_SECRET_BYTES)))
+            )),
+            Err(ImportCheckError::TooMuch)
+        );
+        assert_eq!(
+            broken(&|i| i.connections[0].notes =
+                vec![Note::ProxyCommandOff; limits::MAX_NOTES_PER_ITEM + 1]),
+            Err(ImportCheckError::TooMuch)
+        );
+        assert_eq!(
+            broken(&|i| i.file_notes =
+                vec![FileNote::PasswordsInClearText; limits::MAX_FILE_NOTES + 1]),
+            Err(ImportCheckError::TooMuch)
+        );
+        assert_eq!(
+            broken(&|i| {
+                i.skipped = vec![
+                    Skipped {
+                        item: Label::new("x"),
+                        reason: SkipReason::NoHost
+                    };
+                    limits::MAX_SKIPPED_LISTED + 1
+                ];
+            }),
+            Err(ImportCheckError::TooMuch)
+        );
+        // A credential used for what it is not for, or twice for one thing.
+        for role in [CredentialRole::Gateway, CredentialRole::KeyPassphrase] {
+            assert_eq!(
+                broken(&|i| i.connections[0].credentials[0].role = role),
+                Err(ImportCheckError::Secret(0))
+            );
+        }
+        assert_eq!(
+            broken(&|i| {
+                let again = i.connections[0].credentials[0];
+                i.connections[0].credentials.push(again);
+            }),
+            Err(ImportCheckError::Secret(0))
+        );
     }
 
     #[test]
@@ -612,10 +1147,10 @@ mod tests {
             }),
             Err(ImportCheckError::Connection(0))
         );
-        // A jump host outside the import is one Asya Connect has: checked when it is saved.
         assert_eq!(
             broken(&|i| i.connections[0].connection.jump = Some(ConnectionId::generate())),
-            Ok(())
+            Err(ImportCheckError::Jump(0)),
+            "a jump host that is nowhere"
         );
     }
 

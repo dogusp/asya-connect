@@ -1,9 +1,12 @@
 //! Imported Remmina profiles and `remmina.pref` are written by whoever sent them (ARCHITECTURE
 //! 3.3): reading them must never panic, hang or grow without bound, and what they give must
-//! hold together ([`asya_connect_import::Import::check`]). The input is split at the byte 0x1E: the
-//! first part is read as `remmina.pref` (its key opens the passwords when it is usable; a
-//! fixed made-up key otherwise), the rest as up to eight profiles.
+//! hold together through all that is done with an import ([`import_common::settle`]). The input
+//! is split at the byte 0x1E: the first part is read as `remmina.pref` (its key opens the
+//! passwords when it is usable; a fixed made-up key otherwise), the rest as up to eight profiles.
 #![no_main]
+
+#[path = "import_common.rs"]
+mod import_common;
 
 use asya_connect_import::{InputFile, remmina};
 use libfuzzer_sys::fuzz_target;
@@ -24,7 +27,8 @@ fuzz_target!(|data: &[u8]| {
         })
         .collect();
     let key = key.ok();
-    if let Ok(import) = remmina::import(&files, key.as_ref()) {
-        assert_eq!(import.check(), Ok(()));
-    }
+    import_common::settle(
+        || remmina::import(&files, key.as_ref()).ok(),
+        import_common::choice(data),
+    );
 });

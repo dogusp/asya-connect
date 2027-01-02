@@ -1,0 +1,11 @@
+{"Connections":[
+ {"ConnectionType":"Credential","ID":"1","Name":"Shared","Credentials":{"UserName":"alice","Password":"hunter2-9"}},
+ {"ConnectionType":"RDPConfigured","Name":"ok-shared","Url":"192.0.2.1","CredentialConnectionID":"1"},
+ {"ConnectionType":"RDPConfigured","Name":"never-gateway","Url":"192.0.2.2","RDP":{"GatewayHostname":"gw.example.com","GatewayUsageMethod":"Always"}},
+ {"ConnectionType":"SSHShell","Name":"never-proxy","Terminal":{"Host":"192.0.2.3","ProxyHost":"proxy.example.com","ProxyType":"Socks5"}},
+ {"ConnectionType":"SSHShell","Name":"never-jump","Terminal":{"Host":"192.0.2.4","SshJumpHost":"192.0.2.99"}},
+ {"ConnectionType":"SSHShell","Name":"never-jump-beside-proxy","Terminal":{"Host":"192.0.2.4","SshJumpHost":"192.0.2.99","ProxyMode":"None"}},
+ {"ConnectionType":"SSHShell","Name":"ok-nested","Terminal":{"Host":"192.0.2.5","Password":"hunter2-10","AfterConnectMacro":"calc"}},
+ {"ConnectionType":"RDPConfigured","Name":"ok-off","Url":"192.0.2.6","GatewayHostname":"gw.example.com","GatewayUsageMethod":"NoneDirect"},
+ 7, null, [], "text"
+]}

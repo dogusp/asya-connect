@@ -1,0 +1,5 @@
+[remmina]
+name=never-repeater
+protocol=VNC
+server=ID:1
+proxy=repeater.example.com
