@@ -1,47 +1,47 @@
-//! One Asya Connect per user session.
+//! One Asya Connect per user session, on every system.
 //!
-//! The first Asya Connect to start owns the bus name [`APP_ID`] on the session bus (without
-//! queueing, so it is never handed over to a later start) and serves the standard
-//! `org.freedesktop.Application` interface at [`OBJECT_PATH`]: `Activate`, `Open` and
-//! `ActivateAction`, with the platform data of the Desktop Entry Specification's "D-Bus
-//! Activation" section. A later start finds the name taken, checks that its owner is Asya Connect,
-//! calls the same method on it with its own request and activation token, and exits. Because it is
-//! the standard interface, a desktop that starts Asya Connect by D-Bus activation later talks to it
-//! the same way.
+//! The first Asya Connect to start becomes the instance ([`Claim::Primary`]). A later start finds it,
+//! hands it its request ([`ActivationRequest`]: show the window, open these links) and exits
+//! ([`Claim::Forwarded`]).
+//!
+//! | | Linux | Windows | macOS |
+//! | --- | --- | --- | --- |
+//! | Who is the instance | the owner of the bus name [`APP_ID`](crate::APP_ID) | the maker of the first pipe of a name with the user and the session in it | the holder of the lock on a file in our own folder |
+//! | How a request gets there | `org.freedesktop.Application` | through that pipe | through a socket beside the lock |
+//! | Who is believed | the same executable, as far as the bus says | the same user and the same program file | the same user |
 //!
 //! Every request reaches the running Asya Connect as an [`InstanceEvent`] from
-//! [`Primary::next_event`]. Requests come from any program of the same user on the session bus:
+//! [`Primary::next_event`]. Requests come from any program of the same user:
 //!
-//! - their arguments are bounded while they are decoded (the `wire` module): zbus holds the
-//!   whole message (up to the 128 MiB D-Bus allows) while it is decoded, but decoding never
-//!   builds more than the limits below;
-//! - calls are handled one at a time and in order, without awaiting, and at most
-//!   [`REQUEST_QUEUE_LEN`] wait for the application; more are refused as busy;
+//! - their arguments are bounded while they are decoded;
+//! - at most [`REQUEST_QUEUE_LEN`] wait for the application; more are refused as busy;
 //! - links are [`UntrustedLink`]s: they open the connect dialog filled in, never a connection by
 //!   themselves;
 //! - actions are an allow-list ([`Action`]); Asya Connect has none yet, so every action is refused.
+//!
+//! On macOS the system itself starts a program once and hands links to the one that runs; what is
+//! here catches a start from a terminal.
+
+#[cfg(any(windows, target_os = "macos", test, feature = "fuzzing"))]
+// The fuzz target on Linux needs the decoding alone.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod direct;
+#[cfg_attr(target_os = "linux", path = "instance/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "instance/macos.rs")]
+#[cfg_attr(windows, path = "instance/windows.rs")]
+mod sys;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use tokio::sync::mpsc;
-use zbus::Variant;
-use zbus::fdo::{RequestNameFlags, RequestNameReply};
-use zbus::proxy::{CacheProperties, MethodFlags};
 
-use crate::bus::{DbusFailure, SessionBus};
-use crate::peer::{self, Owner};
+use crate::context::{Cause, PlatformContext};
 use crate::text;
-use crate::wire::{
-    ACTIVATION_TOKEN_KEY, STARTUP_ID_KEY, WireActionName, WireIgnoredParameter, WireLinks,
-    WirePlatformData,
-};
-use crate::{APP_ID, OBJECT_PATH};
 
-/// The D-Bus interface the running instance serves.
-pub const APPLICATION_INTERFACE: &str = "org.freedesktop.Application";
+#[cfg(target_os = "linux")]
+pub use sys::APPLICATION_INTERFACE;
 
 /// The most links one `Open` request may carry.
 pub const MAX_URIS: usize = 256;
@@ -54,13 +54,6 @@ pub const MAX_ACTION_NAME_LEN: usize = 255;
 pub const MAX_TOKEN_LEN: usize = 4 * 1024;
 /// How many requests may wait for the application before more are refused as busy.
 pub const REQUEST_QUEUE_LEN: usize = 32;
-
-/// How many times [`claim`] tries again when the running instance went away or was quitting.
-const CLAIM_ATTEMPTS: usize = 3;
-
-/// The error the running instance answers while it quits. Its prefix is [`APP_ID`]; a unit test
-/// checks that the two agree.
-const QUITTING_ERROR: &str = "io.github.dogusp.AsyaConnect.Error.Quitting";
 
 /// What a start of Asya Connect asks the running instance for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +82,7 @@ impl Action {
         None
     }
 
-    /// The action's name on D-Bus.
+    /// The action's name.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {}
@@ -125,7 +118,7 @@ impl UntrustedLink {
         }
     }
 
-    /// The link as it goes over D-Bus.
+    /// The link as it goes to the running instance.
     pub(crate) fn wire(&self) -> &str {
         &self.0
     }
@@ -170,9 +163,17 @@ pub struct ActivationRequest {
 pub enum InstanceEvent {
     /// A later start, or the desktop, asked for something.
     Request(ActivationRequest),
-    /// The running instance no longer owns its name (the session bus went away). Asya Connect goes
-    /// on running, but a later start will not find it; say so. Comes once, as the last event.
+    /// Later starts do not find the running instance any more (on Linux the session bus went away).
+    /// Asya Connect goes on running; say so. Comes once, as the last event.
     NameLost,
+}
+
+/// Reads what a start sent to the running instance, as the instance does on Windows and macOS. For the
+/// fuzz target; never panics, and an accepted request is written the same way again.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_request(bytes: &[u8]) -> Result<(), &'static str> {
+    direct::fuzz_request(bytes)
 }
 
 /// How [`claim`] behaves. Built with [`ClaimOptions::default`] and the `with_` methods.
@@ -243,46 +244,56 @@ pub enum InstanceError {
     /// The running Asya Connect found the request invalid.
     #[error("Asya Connect is already running and refused the request as invalid")]
     Rejected,
-    /// Another program owns Asya Connect's bus name and is not Asya Connect: it does not offer Asya
-    /// Connect's interface.
+    /// Another program has the name of the running Asya Connect and does not behave like it.
     #[error(
-        "another program holds Asya Connect's bus name {APP_ID} and is not Asya Connect; close it \
+        "another program holds the name of a running Asya Connect and is not Asya Connect; close it \
          and start Asya Connect again"
     )]
     NameHeldByOther,
-    /// Another program, by its executable, owns Asya Connect's bus name; nothing was sent to it.
+    /// Another program, by its executable or its user, has the name of the running Asya Connect;
+    /// nothing was sent to it.
     #[error(
-        "the program with process ID {pid} holds Asya Connect's bus name {APP_ID} but is not Asya \
+        "the program with process ID {pid} holds the name of a running Asya Connect but is not Asya \
          Connect; nothing was sent to it; close it and start Asya Connect again"
     )]
     NameHeldByAnotherProgram {
-        /// Its process ID, as the bus reported it.
+        /// Its process ID, as the system reported it.
         pid: u32,
     },
     /// The request breaks one of the limits of this module, so it is not sent.
     #[error("the request cannot be passed to Asya Connect: {0}")]
     InvalidRequest(&'static str),
-    /// This connection already is the running instance: claim once per process.
+    /// This process already is the running instance: claim once per process.
     #[error("this Asya Connect already is the running Asya Connect")]
     AlreadyClaimed,
     /// The instance kept changing hands while this start tried to reach it.
     #[error("Asya Connect was starting and stopping at the same time; start it again")]
     Unsettled,
-    /// D-Bus failed in a way that leaves it unknown whether Asya Connect runs.
-    #[error(
-        "the session bus failed while Asya Connect looked for a running Asya Connect: {source}"
-    )]
-    Bus {
-        /// What D-Bus said, escaped and cut.
-        source: DbusFailure,
+    /// The system failed in a way that leaves it unknown whether Asya Connect runs.
+    #[error("this computer failed while Asya Connect looked for a running Asya Connect: {source}")]
+    System {
+        /// What it said; text of another program in it is escaped and cut.
+        source: Cause,
     },
 }
 
 impl InstanceError {
-    fn bus(error: zbus::Error) -> Self {
-        Self::Bus {
-            source: DbusFailure::zbus(error),
+    fn system(source: impl Into<Cause>) -> Self {
+        Self::System {
+            source: source.into(),
         }
+    }
+
+    /// Whether Asya Connect starts all the same, with a warning and without being the only one: on
+    /// Windows and macOS when the way to tell is blocked or broken. There any program of the user can
+    /// take the name of the pipe, which must not keep Asya Connect from starting.
+    #[must_use]
+    pub fn may_run_alone(&self) -> bool {
+        sys::MAY_RUN_ALONE
+            && matches!(
+                self,
+                Self::NameHeldByOther | Self::NameHeldByAnotherProgram { .. } | Self::System { .. }
+            )
     }
 }
 
@@ -298,20 +309,42 @@ fn stop_accepting(accepting: &Accepting) {
         .take();
 }
 
-/// The running instance: owns the name and receives requests.
+/// How the running instance took a request, when it did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// It is quitting: whoever asked waits and becomes the instance.
+    Quitting,
+    /// Too many requests are waiting.
+    Busy,
+    /// The request breaks a limit.
+    Invalid(&'static str),
+}
+
+/// Puts a checked request in the queue, without waiting.
+fn queue(accepting: &Accepting, request: ActivationRequest) -> Result<(), Refusal> {
+    validate_request(&request.request).map_err(Refusal::Invalid)?;
+    let accepting = accepting.lock().unwrap_or_else(PoisonError::into_inner);
+    let sender = accepting.as_ref().ok_or(Refusal::Quitting)?;
+    sender
+        .try_send(InstanceEvent::Request(request))
+        .map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => Refusal::Busy,
+            mpsc::error::TrySendError::Closed(_) => Refusal::Quitting,
+        })
+}
+
+/// The running instance: has the name and receives requests.
 ///
 /// When Asya Connect quits it calls [`Primary::release`]. Dropping it without that stops accepting
 /// requests at once (later starts are told it is quitting and wait for it) and, when dropped
-/// inside a Tokio runtime, gives the name up in a task; outside one the name goes when the
-/// connection closes.
+/// inside a Tokio runtime, gives the name up in a task; outside one the name goes with the process.
 #[derive(Debug)]
 #[must_use = "the instance stops accepting requests when this is dropped"]
 pub struct Primary {
-    bus: SessionBus,
     accepting: Accepting,
     events: mpsc::Receiver<InstanceEvent>,
-    watcher: tokio::task::JoinHandle<()>,
-    released: bool,
+    /// What this system does for it; taken by [`Primary::release`].
+    server: Option<sys::Server>,
 }
 
 /// Stops a [`Primary`] from taking requests, at once and from any thread: what the window calls
@@ -350,11 +383,9 @@ impl Primary {
     ///
     /// # Errors
     ///
-    /// [`InstanceError::Bus`] when the session bus fails; the name goes anyway when the
-    /// connection closes.
+    /// [`InstanceError::System`] when the system fails; the name goes anyway when the process ends.
     pub async fn release(mut self) -> Result<Vec<ActivationRequest>, InstanceError> {
         stop_accepting(&self.accepting);
-        self.watcher.abort();
         self.events.close();
         let mut pending = Vec::new();
         while let Ok(event) = self.events.try_recv() {
@@ -362,40 +393,42 @@ impl Primary {
                 pending.push(request);
             }
         }
-        self.released = true;
-        let connection = self.bus.connection();
-        connection
-            .release_name(APP_ID)
-            .await
-            .map_err(InstanceError::bus)?;
-        match connection
-            .object_server()
-            .remove::<ApplicationInterface, _>(OBJECT_PATH)
-            .await
-        {
-            // Gone already: the name was lost and the watcher took the interface away.
-            Ok(_) | Err(zbus::Error::InterfaceNotFound) => Ok(pending),
-            Err(error) => Err(InstanceError::bus(error)),
+        if let Some(server) = self.server.take() {
+            server.release().await?;
         }
+        Ok(pending)
     }
 }
 
 impl Drop for Primary {
     fn drop(&mut self) {
-        self.watcher.abort();
-        if self.released {
-            return;
-        }
         stop_accepting(&self.accepting);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let connection = self.bus.connection().clone();
-            runtime.spawn(async move {
-                // Best effort while quitting: if it fails, the name goes with the connection.
-                let _released = connection.release_name(APP_ID).await;
-                remove_interface(&connection).await;
-            });
-        }
+        // Dropping what is left of the server gives the name up, as far as a drop can.
+        drop(self.server.take());
     }
+}
+
+/// Settles whether this process is the instance.
+///
+/// If no Asya Connect runs, this process takes the name and gets a [`Primary`]; it handles its own
+/// `request` itself. Otherwise whoever has the name is checked to be Asya Connect, `request` is
+/// handed to it and this returns [`Claim::Forwarded`]: the process exits. If the running Asya
+/// Connect is quitting, this waits (at most [`ClaimOptions::forward_timeout`]) for it to give the
+/// name up and tries again.
+///
+/// # Errors
+///
+/// [`InstanceError`]: the running Asya Connect hangs, is busy or refused, the name is held by
+/// another program, the request breaks a limit, or the system failed. When
+/// [`InstanceError::may_run_alone`], the application goes on and shows the text as a warning;
+/// otherwise it tells the user the text and exits with a failure.
+pub async fn claim(
+    context: &PlatformContext,
+    request: &ActivationRequest,
+    options: &ClaimOptions,
+) -> Result<Claim, InstanceError> {
+    request.validate()?;
+    sys::claim(&context.0, request, options).await
 }
 
 impl ActivationRequest {
@@ -421,7 +454,8 @@ impl ActivationRequest {
 impl PlatformData {
     /// The tokens a launcher gives a process it starts, from the environment:
     /// `XDG_ACTIVATION_TOKEN` (Wayland) and `DESKTOP_STARTUP_ID` (X11). Values that are not
-    /// valid tokens are left out.
+    /// valid tokens are left out. Windows and macOS have no such tokens; there a running Asya Connect
+    /// is allowed to come to the front in another way, and tokens are not passed on.
     ///
     /// The application reads them once, early in `main`, and then removes both variables
     /// before any thread starts (removing a variable is only sound while the process has one
@@ -445,17 +479,6 @@ impl PlatformData {
             startup_id: read("DESKTOP_STARTUP_ID"),
         }
     }
-
-    fn to_dbus(&self) -> std::collections::HashMap<&'static str, Variant<'_>> {
-        let mut data = std::collections::HashMap::new();
-        if let Some(token) = &self.activation_token {
-            data.insert(ACTIVATION_TOKEN_KEY, Variant::from(token.as_str()));
-        }
-        if let Some(id) = &self.startup_id {
-            data.insert(STARTUP_ID_KEY, Variant::from(id.as_str()));
-        }
-        data
-    }
 }
 
 /// A token is opaque, but real ones (KWin's, GNOME Shell's, X11 startup IDs) are printable
@@ -474,377 +497,11 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
     }
 }
 
-/// The errors the running instance answers with.
-#[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "io.github.dogusp.AsyaConnect.Error")]
-enum ServiceError {
-    /// A standard D-Bus error (invalid arguments, limits exceeded).
-    #[zbus(error)]
-    ZBus(zbus::Error),
-    /// The instance is quitting: the caller waits for the name to change hands.
-    Quitting(String),
-}
-
-impl ServiceError {
-    fn invalid_args(reason: String) -> Self {
-        Self::ZBus(zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
-            reason,
-        ))))
-    }
-
-    fn quitting() -> Self {
-        Self::Quitting("Asya Connect is quitting".to_owned())
-    }
-}
-
-/// `org.freedesktop.Application`, served by the running instance.
-struct ApplicationInterface {
-    accepting: Accepting,
-}
-
-impl ApplicationInterface {
-    fn queue(&self, request: Request, platform_data: PlatformData) -> Result<(), ServiceError> {
-        validate_request(&request)
-            .map_err(|reason| ServiceError::invalid_args(reason.to_owned()))?;
-        let accepting = self
-            .accepting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(sender) = accepting.as_ref() else {
-            return Err(ServiceError::quitting());
-        };
-        let event = InstanceEvent::Request(ActivationRequest {
-            request,
-            platform_data,
-        });
-        sender.try_send(event).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => ServiceError::ZBus(zbus::Error::FDO(Box::new(
-                zbus::fdo::Error::LimitsExceeded(
-                    "Asya Connect has too many requests waiting; try again".to_owned(),
-                ),
-            ))),
-            mpsc::error::TrySendError::Closed(_) => ServiceError::quitting(),
-        })
-    }
-}
-
-// `spawn = false`: calls are handled one at a time, in order, on the connection's own task; the
-// handlers never await, so a caller cannot pile up tasks.
-#[zbus::interface(name = "org.freedesktop.Application", spawn = false)]
-impl ApplicationInterface {
-    /// Shows the window.
-    fn activate(&self, platform_data: WirePlatformData) -> Result<(), ServiceError> {
-        self.queue(Request::Activate, platform_data.0)
-    }
-
-    /// Opens links.
-    fn open(&self, uris: WireLinks, platform_data: WirePlatformData) -> Result<(), ServiceError> {
-        self.queue(Request::Open(uris.0), platform_data.0)
-    }
-
-    /// Runs an action: only those of the allow-list, which is empty today.
-    fn activate_action(
-        &self,
-        action_name: WireActionName,
-        _parameter: WireIgnoredParameter,
-        platform_data: WirePlatformData,
-    ) -> Result<(), ServiceError> {
-        match Action::from_name(&action_name.0) {
-            Some(action) => self.queue(Request::Action(action), platform_data.0),
-            None => Err(ServiceError::invalid_args(format!(
-                "Asya Connect has no action named {}",
-                text::escape(&action_name.0, MAX_ACTION_NAME_LEN)
-            ))),
-        }
-    }
-}
-
-/// Settles whether this process is the instance.
-///
-/// If no Asya Connect runs, this process takes the name and gets a [`Primary`]; it handles its own
-/// `request` itself. Otherwise the owner of the name is checked to be Asya Connect, `request` is
-/// handed to it and this returns [`Claim::Forwarded`]: the process exits. If the running Asya
-/// Connect is quitting, this waits (at most [`ClaimOptions::forward_timeout`]) for it to give the
-/// name up and tries again.
-///
-/// # Errors
-///
-/// [`InstanceError`]: the running Asya Connect hangs, is busy or refused, the name is held by
-/// another program, the request breaks a limit, or the bus failed. The application tells the user
-/// the error's text and exits with a failure.
-pub async fn claim(
-    bus: &SessionBus,
-    request: &ActivationRequest,
-    options: &ClaimOptions,
-) -> Result<Claim, InstanceError> {
-    request.validate()?;
-    for _ in 0..CLAIM_ATTEMPTS {
-        if let Some(primary) = try_own(bus).await? {
-            return Ok(Claim::Primary(primary));
-        }
-        let dbus = zbus::fdo::DBusProxy::new(bus.connection())
-            .await
-            .map_err(InstanceError::bus)?;
-        // Which connection owns the name now, to tell later whether it changed hands.
-        let owner = match dbus
-            .get_name_owner(APP_ID.try_into().map_err(InstanceError::bus)?)
-            .await
-        {
-            Ok(owner) => owner,
-            Err(zbus::fdo::Error::NameHasNoOwner(_)) => continue,
-            Err(error) => return Err(InstanceError::bus(zbus::Error::FDO(Box::new(error)))),
-        };
-        match peer::owner_of_app_id(bus.connection())
-            .await
-            .map_err(InstanceError::bus)?
-        {
-            Owner::Gone => continue,
-            Owner::Other { pid } => return Err(InstanceError::NameHeldByAnotherProgram { pid }),
-            Owner::Same => {}
-        }
-        match forward(bus, request, options.forward_timeout).await {
-            Ok(()) => return Ok(Claim::Forwarded),
-            // The running instance quit between the two steps: try to become it.
-            Err(Forward::OwnerGone) => {}
-            Err(Forward::Quitting) => {
-                wait_for_new_owner(&dbus, &owner, options.forward_timeout).await?;
-            }
-            Err(Forward::Failed(error)) => return Err(error),
-        }
-    }
-    Err(InstanceError::Unsettled)
-}
-
-/// Waits until `owner`, which answered "quitting", no longer owns the name.
-///
-/// The signal stream is made only now and read until it ends here: a stream that is made but
-/// not read would let forged signals fill its queue and hold up the connection. That the owner
-/// may have let go between its answer and the subscription is covered by asking the bus once
-/// the stream exists.
-async fn wait_for_new_owner(
-    dbus: &zbus::fdo::DBusProxy<'_>,
-    owner: &zbus::names::OwnedUniqueName,
-    timeout: Duration,
-) -> Result<(), InstanceError> {
-    let wait = async {
-        let mut changes = dbus
-            .receive_name_owner_changed_with_args(&[(0, APP_ID)])
-            .await
-            .map_err(InstanceError::bus)?;
-        let name = APP_ID.try_into().map_err(InstanceError::bus)?;
-        match dbus.get_name_owner(name).await {
-            Ok(now) if now == *owner => {}
-            // Gone, or another owner already.
-            Ok(_) | Err(zbus::fdo::Error::NameHasNoOwner(_)) => return Ok(()),
-            Err(error) => return Err(InstanceError::bus(zbus::Error::FDO(Box::new(error)))),
-        }
-        match changes.next().await {
-            Some(_change) => Ok(()),
-            None => Err(InstanceError::Unsettled),
-        }
-    };
-    match tokio::time::timeout(timeout, wait).await {
-        Ok(result) => result,
-        Err(_elapsed) => Err(InstanceError::StillQuitting { waited: timeout }),
-    }
-}
-
-/// Serves the interface and asks for the name; `None` when another process owns it.
-async fn try_own(bus: &SessionBus) -> Result<Option<Primary>, InstanceError> {
-    let connection = bus.connection();
-    let (sender, events) = mpsc::channel(REQUEST_QUEUE_LEN);
-    let watcher_sender = sender.clone();
-    let accepting: Accepting = Arc::new(Mutex::new(Some(sender)));
-    // The interface is served before the name is taken, so no call to the new owner is lost.
-    let refused = connection
-        .object_server()
-        .at(
-            OBJECT_PATH,
-            ApplicationInterface {
-                accepting: Arc::clone(&accepting),
-            },
-        )
-        .await
-        .map_err(InstanceError::bus)?;
-    if refused.is_some() {
-        // A Primary of this connection already serves the path: a second claim on the same
-        // connection is a mistake of the caller, reported rather than silently sharing it.
-        return Err(InstanceError::AlreadyClaimed);
-    }
-    // Watched from before the request, so a loss right after it is not missed.
-    let lost = match zbus::fdo::DBusProxy::new(connection).await {
-        Ok(proxy) => proxy.receive_name_lost().await,
-        Err(error) => Err(error),
-    };
-    let lost = match lost {
-        Ok(lost) => lost,
-        Err(error) => {
-            remove_interface(connection).await;
-            return Err(InstanceError::bus(error));
-        }
-    };
-    let reply = connection
-        .request_name_with_flags(APP_ID, RequestNameFlags::DO_NOT_QUEUE)
-        .await;
-    match reply {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
-        Ok(RequestNameReply::InQueue | RequestNameReply::Exists) | Err(zbus::Error::NameTaken) => {
-            remove_interface(connection).await;
-            return Ok(None);
-        }
-        Err(error) => {
-            remove_interface(connection).await;
-            return Err(InstanceError::bus(error));
-        }
-    }
-    let watcher = tokio::spawn(watch_name(
-        connection.clone(),
-        lost,
-        Arc::clone(&accepting),
-        watcher_sender,
-    ));
-    Ok(Some(Primary {
-        bus: bus.clone(),
-        accepting,
-        events,
-        watcher,
-        released: false,
-    }))
-}
-
-async fn remove_interface(connection: &zbus::Connection) {
-    // Best effort on a path that is being abandoned: if the bus failed, the caller reports that
-    // failure, and the object goes with the connection.
-    let _removed = connection
-        .object_server()
-        .remove::<ApplicationInterface, _>(OBJECT_PATH)
-        .await;
-}
-
-/// Reports `NameLost` once, when the instance stops owning its name.
-///
-/// The name is requested with `DO_NOT_QUEUE` and without `ALLOW_REPLACEMENT`, so no other peer
-/// can take it. The bus's `NameLost` signal then comes only when something on this connection
-/// releases the name through the bus directly (`ReleaseName`, which zbus's own
-/// `Connection::release_name` is not); a closed connection (the bus went away, the session
-/// ended) is caught by `closed()`.
-async fn watch_name(
-    connection: zbus::Connection,
-    mut lost: zbus::fdo::NameLostStream,
-    accepting: Accepting,
-    sender: mpsc::Sender<InstanceEvent>,
-) {
-    let name_lost = async {
-        // Read until it comes: a stream that is not read would hold up the whole connection.
-        while let Some(signal) = lost.next().await {
-            if signal.args().is_ok_and(|args| args.name.as_str() == APP_ID) {
-                return;
-            }
-        }
-    };
-    tokio::select! {
-        () = name_lost => {}
-        () = connection.closed() => {}
-    }
-    // Not read any more: drop it at once, so its queue cannot fill.
-    drop(lost);
-    stop_accepting(&accepting);
-    // The interface no longer belongs to the instance.
-    remove_interface(&connection).await;
-    // The application reads events as it can; wait for room rather than lose the event. It
-    // fails only when the application dropped its `Primary`, and then nobody is listening.
-    // With this sender gone, `NameLost` is the last event and the channel closes after it.
-    let _sent = sender.send(InstanceEvent::NameLost).await;
-}
-
-/// How a forward ended, when not with success.
-enum Forward {
-    OwnerGone,
-    Quitting,
-    Failed(InstanceError),
-}
-
-async fn forward(
-    bus: &SessionBus,
-    request: &ActivationRequest,
-    timeout: Duration,
-) -> Result<(), Forward> {
-    let call = async {
-        let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(bus.connection())
-            .destination(APP_ID)
-            .path(OBJECT_PATH)
-            .interface(APPLICATION_INTERFACE)
-            .cache_properties(CacheProperties::No)
-            .build()
-            .await?;
-        let platform_data = request.platform_data.to_dbus();
-        // Never let the bus start an Asya Connect for this call: if the running one quit, this
-        // process becomes the instance itself.
-        let flags = MethodFlags::NO_AUTO_START;
-        match &request.request {
-            Request::Activate => {
-                proxy
-                    .call_with_flags::<_, _, ()>("Activate", flags, &(platform_data,))
-                    .await?;
-            }
-            Request::Open(links) => {
-                let links: Vec<&str> = links.iter().map(UntrustedLink::wire).collect();
-                proxy
-                    .call_with_flags::<_, _, ()>("Open", flags, &(links, platform_data))
-                    .await?;
-            }
-            Request::Action(action) => match *action {},
-        }
-        Ok::<(), zbus::Error>(())
-    };
-    match tokio::time::timeout(timeout, call).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(classify_forward_error(error, timeout)),
-        Err(_elapsed) => Err(Forward::Failed(InstanceError::NotResponding {
-            waited: timeout,
-        })),
-    }
-}
-
-/// Sorts the owner's answer by the error's name only; its message, written by the owner, is
-/// dropped.
-fn classify_forward_error(error: zbus::Error, timeout: Duration) -> Forward {
-    use zbus::fdo::Error as Fdo;
-    match error {
-        zbus::Error::FDO(fdo) => match *fdo {
-            Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_) => Forward::OwnerGone,
-            // The bus gave up waiting before this start did.
-            Fdo::NoReply(_) | Fdo::Timeout(_) | Fdo::TimedOut(_) => {
-                Forward::Failed(InstanceError::NotResponding { waited: timeout })
-            }
-            Fdo::LimitsExceeded(_) => Forward::Failed(InstanceError::Busy),
-            Fdo::InvalidArgs(_) => Forward::Failed(InstanceError::Rejected),
-            Fdo::UnknownMethod(_)
-            | Fdo::UnknownInterface(_)
-            | Fdo::UnknownObject(_)
-            | Fdo::AccessDenied(_) => Forward::Failed(InstanceError::NameHeldByOther),
-            _ => Forward::Failed(InstanceError::Rejected),
-        },
-        zbus::Error::MethodError(name, _, _) if name.as_str() == QUITTING_ERROR => {
-            Forward::Quitting
-        }
-        // Any other error name is the owner's own: a refusal, in our words.
-        zbus::Error::MethodError(..) => Forward::Failed(InstanceError::Rejected),
-        other => Forward::Failed(InstanceError::bus(other)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use zbus::DBusError as _;
 
     use super::*;
-
-    #[test]
-    fn the_quitting_error_is_named_after_the_app_id() {
-        assert_eq!(QUITTING_ERROR, format!("{APP_ID}.Error.Quitting"));
-        assert_eq!(ServiceError::quitting().name().as_str(), QUITTING_ERROR);
-    }
 
     #[test]
     fn tokens_are_printable_ascii_and_bounded() {
@@ -876,17 +533,6 @@ mod tests {
             _ => Some(String::new()),
         });
         assert_eq!(invalid, PlatformData::default());
-    }
-
-    #[test]
-    fn platform_data_goes_out_only_with_the_tokens_it_has() {
-        assert!(PlatformData::default().to_dbus().is_empty());
-        let both = PlatformData {
-            activation_token: Some("a".to_owned()),
-            startup_id: Some("b".to_owned()),
-        };
-        let keys: Vec<_> = both.to_dbus().into_keys().collect();
-        assert_eq!(keys.len(), 2);
     }
 
     #[test]
@@ -930,52 +576,5 @@ mod tests {
         for name in ["quick-connect", "connect", "unlock", "app.quit", ""] {
             assert_eq!(Action::from_name(name), None);
         }
-    }
-
-    #[test]
-    fn errors_are_sorted_by_name_only() {
-        let timeout = Duration::from_secs(1);
-        let fdo = |error| zbus::Error::FDO(Box::new(error));
-        let hostile = "\u{1b}[2J\u{202e}".repeat(1000);
-        assert!(matches!(
-            classify_forward_error(
-                fdo(zbus::fdo::Error::ServiceUnknown(hostile.clone())),
-                timeout
-            ),
-            Forward::OwnerGone
-        ));
-        assert!(matches!(
-            classify_forward_error(
-                fdo(zbus::fdo::Error::NameHasNoOwner(hostile.clone())),
-                timeout
-            ),
-            Forward::OwnerGone
-        ));
-        assert!(matches!(
-            classify_forward_error(
-                fdo(zbus::fdo::Error::LimitsExceeded(hostile.clone())),
-                timeout
-            ),
-            Forward::Failed(InstanceError::Busy)
-        ));
-        assert!(matches!(
-            classify_forward_error(fdo(zbus::fdo::Error::InvalidArgs(hostile.clone())), timeout),
-            Forward::Failed(InstanceError::Rejected)
-        ));
-        for other in [
-            zbus::fdo::Error::UnknownMethod(hostile.clone()),
-            zbus::fdo::Error::UnknownInterface(hostile.clone()),
-            zbus::fdo::Error::UnknownObject(hostile.clone()),
-            zbus::fdo::Error::AccessDenied(hostile.clone()),
-        ] {
-            assert!(matches!(
-                classify_forward_error(fdo(other), timeout),
-                Forward::Failed(InstanceError::NameHeldByOther)
-            ));
-        }
-        assert!(matches!(
-            classify_forward_error(fdo(zbus::fdo::Error::NoReply(hostile)), timeout),
-            Forward::Failed(InstanceError::NotResponding { waited }) if waited == timeout
-        ));
     }
 }

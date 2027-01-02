@@ -1,6 +1,8 @@
 //! The Settings portal against a fake `org.freedesktop.portal.Desktop` on a private bus:
 //! reading, both read methods, change signals, missing keys, a missing or hung portal.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::collections::HashMap;

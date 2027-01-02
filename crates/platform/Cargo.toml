@@ -1,6 +1,6 @@
 [package]
 name = "asya-connect-platform"
-description = "Asya Connect's life on the Linux desktop: single instance over D-Bus and the Settings portal"
+description = "Asya Connect's life on the desktop of Linux, Windows and macOS: single instance, credential store, file chooser, notifications, appearance"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,34 +12,41 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Exposes the main process's decoding of the portal helper's messages to the cargo-fuzz target
-# in `fuzz/` (`portal::fuzz_helper_answer`, hidden from the documentation); never enabled by the
-# application.
+# Exposes the decoding of what other processes send to the cargo-fuzz targets in `fuzz/` (the `fuzz_`
+# functions, hidden from the documentation); never enabled by the application.
 fuzzing = []
 
 [dependencies]
-# The Settings portal (light or dark, contrast); later the notification and file chooser portals.
+# The helpers' channels (handshake, bounded packets, no handles), the framing of what a later start
+# tells the running one, and the confinement report the portal helper shares with the workers.
+asya-connect-ipc = { path = "../ipc" }
+# The one rule for plain text (`is_plain_line`), for every text that is shown by the desktop.
+asya-connect-model = { path = "../model" }
+# The portal helper confines itself as the workers do; the dialogs helper's program is checked and
+# started under the same lock as theirs.
+asya-connect-sandbox = { path = "../sandbox" }
+# Bounded decoding of what other programs send.
+serde = { workspace = true, features = ["std", "derive"] }
+thiserror.workspace = true
+# Channels, timeouts, sockets and pipes, and threads for what blocks.
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net", "io-util"] }
+# Secrets read from or written to a credential store, wiped when dropped.
+zeroize = { workspace = true, features = ["alloc"] }
+# The names and the check of a secret in Credential Manager (`secrets::parts`, tested everywhere).
+blake2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The user's number: for the default bus address, and for who is at the other end of a socket. On Linux
+# the portal helper's own resource limits too.
+rustix = { workspace = true, features = ["std", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Settings portal (light or dark, contrast).
 ashpd = { workspace = true, features = ["tokio", "settings"] }
 # Signal streams of zbus are `futures` streams.
 futures-util = { workspace = true, features = ["std"] }
-# The portal helper's channel: a typed helper endpoint (handshake, bounded packets, no
-# descriptors), and the confinement report it shares with the session workers.
-asya-connect-ipc = { path = "../ipc" }
-# The portal helper confines itself as the workers do.
-asya-connect-sandbox = { path = "../sandbox" }
-# The one rule for plain text (`is_plain_line`), for every text the portal helper passes on:
-# titles, labels, notification text and chosen paths.
-asya-connect-model = { path = "../model" }
-# Bounded decoding of what other programs send over D-Bus (the `wire` module), and the portal
-# helper's messages (`portal::protocol`).
-serde = { workspace = true, features = ["std", "derive"] }
-# The portal helper's own resource limits, and the user ID for the default bus address.
-rustix = { workspace = true, features = ["std", "process"] }
-thiserror.workspace = true
-# Bounded request channel and timeouts; the D-Bus connection runs on the application's runtime.
-# `net` for the portal helper's own runtime, which drives its channel and bus socket.
-tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net"] }
-# The session bus: the single-instance name and the `org.freedesktop.Application` interface.
+# The session bus: the single-instance name, the `org.freedesktop.Application` interface, the Secret
+# Service, logind.
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 # The Secret Service's encrypted session (`dh-ietf1024-sha256-aes128-cbc-pkcs7`, section 6): the
 # key agreement's arithmetic in constant time, HKDF-SHA256, AES-128-CBC, and the kernel's random
@@ -50,10 +57,77 @@ crypto-bigint = { workspace = true, features = ["zeroize"] }
 getrandom.workspace = true
 hkdf.workspace = true
 sha2.workspace = true
-# Secrets read from or written to the Secret Service, wiped when dropped.
-zeroize = { workspace = true, features = ["alloc"] }
+
+[target.'cfg(windows)'.dependencies]
+# The name of Pageant's pipe.
+sha2.workspace = true
+# Toasts. Everything that is a plain function is called through `windows-sys`.
+windows = { workspace = true, features = ["std", "Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The folder, the lock and the socket of a single instance.
+asya-connect-fs = { path = "../fs" }
+block2.workspace = true
+core-foundation = { workspace = true, features = ["link"] }
+dispatch2 = { workspace = true, features = ["std", "block2", "libc", "objc2"] }
+objc2 = { workspace = true, features = ["std"] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "block2",
+    "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSSavePanel",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSBundle",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSRange",
+    "NSString",
+    "NSURL",
+] }
+objc2-user-notifications = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+# The keychain, through its safe interface.
+security-framework.workspace = true
 
 [dev-dependencies]
+postcard = { workspace = true, features = ["alloc"] }
 proptest = { workspace = true, features = ["std"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread"] }

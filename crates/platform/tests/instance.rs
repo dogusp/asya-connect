@@ -1,6 +1,8 @@
 //! Single instance against a private session bus: forwarding, tokens, hung, quitting, vanished
 //! and foreign owners, hostile answers, limits, and no bus at all.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::time::Duration;
@@ -9,13 +11,19 @@ use asya_connect_platform::instance::{
     self, ActivationRequest, Claim, ClaimOptions, InstanceError, InstanceEvent, PlatformData,
     Primary, REQUEST_QUEUE_LEN, Request, UntrustedLink,
 };
-use asya_connect_platform::{APP_ID, BusAddress, BusError, OBJECT_PATH, SessionBus};
+use asya_connect_platform::{
+    APP_ID, BusAddress, BusError, OBJECT_PATH, PlatformContext, SessionBus,
+};
 use common::{PrivateBus, TestResult, foreign_name_owner, hung_name_owner};
 
 /// How long a test waits for something that should come at once.
 const PROMPTLY: Duration = Duration::from_secs(10);
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn context(bus: &SessionBus) -> PlatformContext {
+    bus.clone().into()
+}
 
 async fn connect(bus: &PrivateBus) -> Result<SessionBus, BusError> {
     SessionBus::connect(&BusAddress::Address(bus.address().to_owned())).await
@@ -28,7 +36,7 @@ async fn raw_connection(bus: &PrivateBus) -> zbus::Result<zbus::Connection> {
 }
 
 async fn become_primary(bus: &SessionBus) -> AnyResult<Primary> {
-    match instance::claim(bus, &activate(None), &ClaimOptions::default()).await? {
+    match instance::claim(&context(bus), &activate(None), &ClaimOptions::default()).await? {
         Claim::Primary(primary) => Ok(primary),
         Claim::Forwarded => Err("the start did not become the instance".into()),
     }
@@ -79,7 +87,7 @@ async fn a_second_start_hands_its_requests_and_tokens_to_the_first() -> TestResu
     ];
     for request in &requests {
         let second = connect(&bus).await?;
-        let claim = instance::claim(&second, request, &ClaimOptions::default()).await?;
+        let claim = instance::claim(&context(&second), request, &ClaimOptions::default()).await?;
         assert!(matches!(claim, Claim::Forwarded), "{claim:?}");
         assert_eq!(
             next(&mut primary).await?,
@@ -99,9 +107,12 @@ async fn starts_at_the_same_moment_settle_on_one_instance() -> TestResult {
         tasks.push(tokio::spawn(async move {
             let session = SessionBus::connect(&BusAddress::Address(address)).await?;
             let token = format!("token-{index}");
-            let claim =
-                instance::claim(&session, &activate(Some(&token)), &ClaimOptions::default())
-                    .await?;
+            let claim = instance::claim(
+                &context(&session),
+                &activate(Some(&token)),
+                &ClaimOptions::default(),
+            )
+            .await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((claim, token))
         }));
     }
@@ -140,7 +151,7 @@ async fn a_hung_instance_times_out_cleanly() -> TestResult {
     let second = connect(&bus).await?;
     let options = ClaimOptions::default().with_forward_timeout(Duration::from_millis(500));
     let started = std::time::Instant::now();
-    let result = instance::claim(&second, &activate(None), &options).await;
+    let result = instance::claim(&context(&second), &activate(None), &options).await;
     let elapsed = started.elapsed();
     match result {
         Err(InstanceError::NotResponding { waited }) => assert_eq!(waited, options.forward_timeout),
@@ -225,11 +236,12 @@ async fn after_release_the_next_start_becomes_the_instance() -> TestResult {
     let _primary = become_primary(&second).await?;
     // Claiming twice on the connection that is the instance is refused, not shared.
     assert!(matches!(
-        instance::claim(&second, &activate(None), &ClaimOptions::default()).await,
+        instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await,
         Err(InstanceError::AlreadyClaimed)
     ));
     // The first connection still lives, and still is not the instance.
-    let claim = instance::claim(&first, &activate(None), &ClaimOptions::default()).await?;
+    let claim =
+        instance::claim(&context(&first), &activate(None), &ClaimOptions::default()).await?;
     assert!(matches!(claim, Claim::Forwarded), "{claim:?}");
     Ok(())
 }
@@ -241,7 +253,7 @@ async fn release_hands_back_requests_that_were_accepted_but_not_read() -> TestRe
     let primary = become_primary(&first).await?;
     let second = connect(&bus).await?;
     let request = activate(Some("accepted-token"));
-    let claim = instance::claim(&second, &request, &ClaimOptions::default()).await?;
+    let claim = instance::claim(&context(&second), &request, &ClaimOptions::default()).await?;
     assert!(matches!(claim, Claim::Forwarded));
     // Accepted, never read: not lost, handed back.
     assert_eq!(primary.release().await?, vec![request]);
@@ -256,7 +268,7 @@ async fn a_dropped_instance_hands_over_to_the_next_start() -> TestResult {
     // Dropped without release, while its connection lives on.
     drop(primary);
     let second = connect(&bus).await?;
-    match instance::claim(&second, &activate(None), &ClaimOptions::default()).await {
+    match instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await {
         // A dropped instance answers only "quitting", so the next start must become the
         // instance; `Forwarded` would mean the request went to the dropped one and was lost.
         Ok(Claim::Primary(_)) => {}
@@ -276,11 +288,12 @@ async fn a_full_queue_refuses_more_requests_as_busy() -> TestResult {
     let second = connect(&bus).await?;
     // Nobody reads the requests: the queue fills, then the next one is refused, not lost.
     for _ in 0..REQUEST_QUEUE_LEN {
-        let claim = instance::claim(&second, &activate(None), &ClaimOptions::default()).await?;
+        let claim =
+            instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await?;
         assert!(matches!(claim, Claim::Forwarded));
     }
     assert!(matches!(
-        instance::claim(&second, &activate(None), &ClaimOptions::default()).await,
+        instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await,
         Err(InstanceError::Busy)
     ));
     for _ in 0..REQUEST_QUEUE_LEN {
@@ -307,7 +320,7 @@ async fn invalid_requests_are_refused_on_both_sides() -> TestResult {
         platform_data: PlatformData::default(),
     };
     assert!(matches!(
-        instance::claim(&second, &bad, &ClaimOptions::default()).await,
+        instance::claim(&context(&second), &bad, &ClaimOptions::default()).await,
         Err(InstanceError::InvalidRequest(_))
     ));
 
@@ -448,7 +461,8 @@ async fn an_owner_that_vanishes_mid_call_is_replaced_by_the_next_start() -> Test
     let bus = PrivateBus::start()?;
     let _owner = fake_owner(&bus, FakeAnswer::Vanish).await?;
     let second = connect(&bus).await?;
-    let claim = instance::claim(&second, &activate(None), &ClaimOptions::default()).await?;
+    let claim =
+        instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await?;
     assert!(matches!(claim, Claim::Primary(_)), "{claim:?}");
     Ok(())
 }
@@ -458,7 +472,8 @@ async fn a_quitting_owner_is_waited_for_and_replaced() -> TestResult {
     let bus = PrivateBus::start()?;
     let _owner = fake_owner(&bus, FakeAnswer::Quit).await?;
     let second = connect(&bus).await?;
-    let claim = instance::claim(&second, &activate(None), &ClaimOptions::default()).await?;
+    let claim =
+        instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await?;
     assert!(matches!(claim, Claim::Primary(_)), "{claim:?}");
     Ok(())
 }
@@ -468,7 +483,7 @@ async fn a_hostile_owners_words_never_reach_the_error() -> TestResult {
     let bus = PrivateBus::start()?;
     let _owner = fake_owner(&bus, FakeAnswer::Hostile).await?;
     let second = connect(&bus).await?;
-    match instance::claim(&second, &activate(None), &ClaimOptions::default()).await {
+    match instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await {
         Err(error @ InstanceError::Rejected) => {
             let text = error.to_string();
             assert!(has_no_raw_controls(&text));
@@ -496,7 +511,7 @@ async fn an_owner_without_asya_connects_interface_is_reported() -> TestResult {
         .build()
         .await?;
     let second = connect(&bus).await?;
-    match instance::claim(&second, &activate(None), &ClaimOptions::default()).await {
+    match instance::claim(&context(&second), &activate(None), &ClaimOptions::default()).await {
         Err(error @ InstanceError::NameHeldByOther) => {
             assert!(error.to_string().contains("is not Asya Connect"));
         }
@@ -512,7 +527,7 @@ async fn another_program_holding_the_name_is_sent_nothing() -> TestResult {
     let second = connect(&bus).await?;
     let started = std::time::Instant::now();
     match instance::claim(
-        &second,
+        &context(&second),
         &activate(Some("secret-ish-token")),
         &ClaimOptions::default(),
     )

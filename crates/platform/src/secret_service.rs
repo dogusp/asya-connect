@@ -46,6 +46,7 @@ use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 use zeroize::Zeroizing;
 
 use crate::bus::{DbusFailure, SessionBus};
+pub use crate::secrets::{Prompting, SecretKey, VAULT_TOKEN_SCHEMA};
 
 mod transfer;
 
@@ -74,59 +75,14 @@ const MAX_ITEMS: usize = 256;
 /// ([`Exchange::finish`] refuses one in 256).
 const MAX_EXCHANGES: usize = 4;
 
-/// The `xdg:schema` of a Vault or OpenBao token.
-pub const VAULT_TOKEN_SCHEMA: &str = "io.github.dogusp.AsyaConnect.VaultToken";
-
-/// Whether the keyring may ask the user something, such as its password.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prompting {
-    /// The user is waiting for this: a prompt is shown and waited for.
-    Allowed,
-    /// Work in the background: no prompt is shown, and what would need one is
-    /// [`SecretServiceError::Locked`].
-    Never,
-}
-
-/// Which stored secret: its schema and attributes.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SecretKey {
-    schema: &'static str,
-    attributes: Vec<(&'static str, String)>,
-}
-
-impl SecretKey {
-    /// The token of a Vault or OpenBao server, for one namespace. Attributes (stored
-    /// unencrypted, as every attribute is): `xdg:schema` [`VAULT_TOKEN_SCHEMA`], `server` the
-    /// server's address as `VAULT_ADDR` writes it, `namespace` the namespace or empty.
-    #[must_use]
-    pub fn vault_token(server: &str, namespace: Option<&str>) -> Self {
-        Self {
-            schema: VAULT_TOKEN_SCHEMA,
-            attributes: vec![
-                ("server", server.to_owned()),
-                ("namespace", namespace.unwrap_or_default().to_owned()),
-            ],
-        }
+/// The attributes of `key` as the service gets them, the schema first.
+fn attributes(key: &SecretKey) -> HashMap<&str, &str> {
+    let mut map = HashMap::with_capacity(key.attributes().len() + 1);
+    map.insert("xdg:schema", key.schema());
+    for (name, value) in key.attributes() {
+        map.insert(*name, value.as_str());
     }
-
-    /// The attributes as the service gets them, the schema first.
-    fn to_map(&self) -> HashMap<&str, &str> {
-        let mut map = HashMap::with_capacity(self.attributes.len() + 1);
-        map.insert("xdg:schema", self.schema);
-        for (name, value) in &self.attributes {
-            map.insert(*name, value.as_str());
-        }
-        map
-    }
-}
-
-impl fmt::Debug for SecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The schema only: attribute values name servers, which logs do not need.
-        f.debug_struct("SecretKey")
-            .field("schema", &self.schema)
-            .finish_non_exhaustive()
-    }
+    map
 }
 
 /// Every secret found under one key ([`SecretService::load_all`]).
@@ -384,7 +340,7 @@ impl SecretService {
         properties.insert("org.freedesktop.Secret.Item.Label", Variant::from(label));
         properties.insert(
             "org.freedesktop.Secret.Item.Attributes",
-            Variant::from(key.to_map()),
+            Variant::from(attributes(key)),
         );
         let sealed = self.key.as_ref().map(|key| key.seal(secret)).transpose()?;
         let (parameters, value): (&[u8], &[u8]) = match &sealed {
@@ -647,7 +603,7 @@ impl SecretService {
         key: &SecretKey,
     ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretServiceError> {
         let service = proxy(&self.connection, SERVICE_PATH, SERVICE).await?;
-        let reply = timed(service.call_method("SearchItems", &(key.to_map(),))).await?;
+        let reply = timed(service.call_method("SearchItems", &(attributes(key),))).await?;
         let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = body(&reply)?;
         if unlocked.len().saturating_add(locked.len()) > MAX_ITEMS {
             return Err(SecretServiceError::InvalidAnswer);
@@ -787,12 +743,12 @@ mod tests {
     #[test]
     fn a_vault_token_key_names_its_schema_and_server() {
         let key = SecretKey::vault_token("https://vault.example:8200", Some("team"));
-        let map = key.to_map();
+        let map = attributes(&key);
         assert_eq!(map.get("xdg:schema"), Some(&VAULT_TOKEN_SCHEMA));
         assert_eq!(map.get("server"), Some(&"https://vault.example:8200"));
         assert_eq!(map.get("namespace"), Some(&"team"));
         let root = SecretKey::vault_token("https://vault.example:8200", None);
-        assert_eq!(root.to_map().get("namespace"), Some(&""));
+        assert_eq!(attributes(&root).get("namespace"), Some(&""));
         assert_ne!(key, root);
         // The server's address stays out of logs.
         assert!(!format!("{key:?}").contains("vault.example"));

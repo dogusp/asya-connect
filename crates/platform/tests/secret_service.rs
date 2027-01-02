@@ -4,6 +4,8 @@
 //! collection; no keyring at all; answers the specification does not allow; and what a program
 //! that watches the bus sees of a token, in an encrypted session and in a `plain` one.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::collections::HashMap;

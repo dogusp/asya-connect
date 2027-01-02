@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -49,8 +49,8 @@ const MAX_OPEN_FILES: u64 = 32;
 
 type Endpoint = AsyncHelperEndpoint<ToHelper, FromHelper>;
 
-/// Runs the portal helper on `channel` (its end of a `SOCK_SEQPACKET` pair from the main
-/// process) and returns its exit status ([`exit_code`]).
+/// Runs the portal helper on `channel` (its end of the main process's channel, as
+/// [`Channel::take`] gives it) and returns its exit status ([`exit_code`]).
 ///
 /// Call it as soon as the executable knows it is the portal helper, from its only thread,
 /// before anything else is read; the process must have been started with an empty environment
@@ -82,11 +82,7 @@ type Endpoint = AsyncHelperEndpoint<ToHelper, FromHelper>;
 /// reach or trace it is already an unconfined program of the same user (Flatpak applications
 /// without full session-bus access, behind `xdg-dbus-proxy`, cannot), which is why
 /// `asya_connect_core` accepts reduced isolation for it.
-pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
-    let channel = match Channel::from_fd(channel) {
-        Ok(channel) => channel,
-        Err(_) => return ExitCode::from(exit_code::USAGE),
-    };
+pub fn run_portal_helper(channel: Channel) -> ExitCode {
     let endpoint =
         match HelperEndpoint::<ToHelper, FromHelper>::handshake(channel, PROTOCOL_VERSION) {
             Ok(endpoint) => endpoint,
@@ -129,7 +125,7 @@ pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
             .without_namespaces()
             .stay_dumpable()
             .allow_reduced_isolation()
-            .keep_fd(endpoint.as_fd())
+            .keep_fd(endpoint.raw_handle())
             .keep_fd(stream.as_fd())
             .max_open_files(MAX_OPEN_FILES);
         match asya_connect_sandbox::confine(&policy) {
@@ -160,7 +156,7 @@ pub fn run_portal_helper(channel: OwnedFd) -> ExitCode {
 /// The confinement facts, as a worker reports them: no namespaces (the policy does without),
 /// Landlock at the ABI enforced, seccomp always (confinement fails without it).
 fn sandbox_report(report: &asya_connect_sandbox::SandboxReport) -> SandboxReport {
-    SandboxReport {
+    SandboxReport::Linux {
         landlock: match report.landlock.as_ref().map(|l| l.enforced_abi) {
             Some(abi) => LandlockStatus::Enforced {
                 abi: u8::try_from(abi).unwrap_or(u8::MAX),
@@ -414,13 +410,13 @@ async fn fatal_async(endpoint: &Endpoint, kind: FatalKind, detail: &str) -> Exit
         kind,
         detail: BoundedString::<MAX_FATAL_DETAIL_BYTES>::truncating(detail),
     };
-    let _ = endpoint.send(&FromHelper::Fatal { report }).await;
+    let _ = endpoint.send_last(&FromHelper::Fatal { report }).await;
     ExitCode::from(exit_code::FATAL)
 }
 
 async fn unavailable_async(endpoint: &Endpoint, failure: PortalError) -> ExitCode {
     let _ = endpoint
-        .send(&FromHelper::Unavailable {
+        .send_last(&FromHelper::Unavailable {
             failure: WireFailure::from(&failure),
         })
         .await;

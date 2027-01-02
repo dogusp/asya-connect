@@ -142,6 +142,27 @@ doc = false
 bench = false
 
 [[bin]]
+name = "instance_request"
+path = "fuzz_targets/instance_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dialogs_answer"
+path = "fuzz_targets/dialogs_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "credential_parts"
+path = "fuzz_targets/credential_parts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "hashivault_answers"
 path = "fuzz_targets/hashivault_answers.rs"
 test = false

@@ -1,7 +1,10 @@
-//! The values that cross between the main process and the portal helper, checked.
+//! What Asya Connect asks the desktop for and what it answers (file choosers, notifications, links),
+//! checked; the same on every system.
 //!
-//! Each type here can only be made through a constructor that checks it, and both sides build
-//! them through these constructors: the main process when it asks, the helper when it reads the
+//! On Linux these values cross between the main process and the portal helper ([`PortalFailure`] and
+//! what is named after the portal are that helper's), on Windows between the main process and the
+//! dialogs helper. Each type here can only be made through a constructor that checks it, and both
+//! sides build them through these constructors: the main process when it asks, the helper when it reads the
 //! request; the helper when it answers, the main process when it reads the answer. So a request
 //! the main process could not have made is refused by the helper, and an answer a correct helper
 //! could not have given is refused by the main process, whatever arrives on the channel.
@@ -14,13 +17,18 @@
 //!   empty where a title is needed, and never longer than its limit.
 //! - **Paths** are absolute, UTF-8, plain (a path is shown to the user, and a path that cannot be
 //!   shown as it is could hide what it names), at most [`MAX_PATH_LEN`] bytes, and normal: no
-//!   empty, `.` or `..` components and no `/` at the end, except for `/` itself. The main
+//!   empty, `.` or `..` components and no separator at the end, except for the root itself. What
+//!   that means is the system's (`path_rule`): on Windows a path starts at a drive or at a share,
+//!   and names neither a device nor a data stream. The main
 //!   process opens a chosen path itself, with `O_NOFOLLOW`, and checks what it finds.
 //! - **Links** to open in the browser are `http` or `https` only, printable ASCII, with a host
 //!   and without a user name or password in them (`https://bank.example@evil.example/` reads as
 //!   one site and goes to another).
 
+mod path_rule;
+
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -81,12 +89,16 @@ pub enum ValueProblem {
     /// It holds a control, direction or invisible character, or a line break where none may be.
     #[error("is not plain text")]
     NotPlain,
-    /// A path that does not start at `/`.
+    /// A path that does not start at a root: `/`, or on Windows a drive or a share.
     #[error("is not an absolute path")]
     NotAbsolute,
-    /// A path with an empty, `.` or `..` component or a `/` at its end.
+    /// A path with an empty, `.` or `..` component or a separator at its end, or one whose name
+    /// Windows would read as something else than it says.
     #[error("is not a normal path")]
     NotNormal,
+    /// A Windows path that names a device or a data stream rather than a file.
+    #[error("names a device, not a file")]
+    NotAFile,
     /// A path or name that is not UTF-8.
     #[error("is not UTF-8")]
     NotUtf8,
@@ -106,8 +118,9 @@ pub enum ValueProblem {
     /// A value that must be printable ASCII without spaces and is not.
     #[error("is not printable ASCII")]
     NotAscii,
-    /// A parent window identifier that is neither `x11:<hex>` nor `wayland:<handle>`.
-    #[error("is not an x11 or wayland window identifier")]
+    /// A parent window identifier that is neither `x11:<hex>` nor `wayland:<handle>`, or a window
+    /// handle of Windows that is none.
+    #[error("is not a window")]
     BadWindow,
     /// A notification key with other characters than ASCII letters, digits, `-`, `_` and `.`.
     #[error("has characters a notification key does not take")]
@@ -178,21 +191,7 @@ fn check_path(what: &'static str, path: &Path) -> Result<(), ValueError> {
     if !asya_connect_model::is_plain_line(text) {
         return Err(ValueError::new(what, ValueProblem::NotPlain));
     }
-    if !text.starts_with('/') {
-        return Err(ValueError::new(what, ValueProblem::NotAbsolute));
-    }
-    if text == "/" {
-        return Ok(());
-    }
-    // `Path::components` hides empty and `.` components, so the text is split by hand.
-    let normal = text.strip_prefix('/').is_some_and(|rest| {
-        rest.split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
-    });
-    if !normal {
-        return Err(ValueError::new(what, ValueProblem::NotNormal));
-    }
-    Ok(())
+    path_rule::check(text).map_err(|problem| ValueError::new(what, problem))
 }
 
 /// A path chosen in a file chooser, or a folder a file chooser starts in: absolute, normal,
@@ -204,7 +203,8 @@ fn check_path(what: &'static str, path: &Path) -> Result<(), ValueError> {
 ///
 /// - **off the interface's runtime thread** (`spawn_blocking` or a thread of its own): the path
 ///   may be on a network share (NFS, SMB) or a FUSE file system that hangs;
-/// - open it with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (and `O_RDONLY` to read): no symbolic
+/// - through `asya_connect_fs`, which does the following on every system. On Linux and macOS: open
+///   it with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (and `O_RDONLY` to read): no symbolic
 ///   link is followed at the last component, a FIFO or device does not block the open, and the
 ///   descriptor never reaches a child;
 /// - `fstat` the descriptor (never the path) and refuse anything but the expected type
@@ -365,17 +365,25 @@ impl FileFilter {
     }
 }
 
-/// The window a portal dialog belongs to, as the portals name it: `x11:<XID in hex>` or
-/// `wayland:<handle exported with xdg-foreign>`. With it the desktop keeps the dialog above
-/// Asya Connect's window and modal to it.
+/// The window a dialog belongs to, as its system names windows. With it the desktop keeps the
+/// dialog above Asya Connect's window and modal to it. A window of another system than this one is
+/// no error; the dialog then has no parent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ParentWindow(String);
+pub struct ParentWindow(Parent);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Parent {
+    /// `x11:<XID in hex>` or `wayland:<handle exported with xdg-foreign>`.
+    Portal(String),
+    Windows(NonZeroU32),
+    MacosMain,
+}
 
 impl ParentWindow {
     /// An X11 window.
     #[must_use]
     pub fn x11(window: u32) -> Self {
-        Self(format!("x11:{window:x}"))
+        Self(Parent::Portal(format!("x11:{window:x}")))
     }
 
     /// A Wayland toplevel exported with `xdg-foreign` (`zxdg_exporter_v2`): its handle,
@@ -386,6 +394,24 @@ impl ParentWindow {
     /// [`ValueError`] when the handle is empty, too long or not printable ASCII.
     pub fn wayland(handle: &str) -> Result<Self, ValueError> {
         Self::parse(&format!("wayland:{handle}"))
+    }
+
+    /// A window of Windows, by its handle (`HWND`, the window's `winId()` in Qt). Only the lower 32
+    /// bits of a window handle mean anything, also in a 64-bit program, and only they are kept.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`] when the handle is none.
+    pub fn windows(handle: isize) -> Result<Self, ValueError> {
+        NonZeroU32::new(handle as u32)
+            .map(|bits| Self(Parent::Windows(bits)))
+            .ok_or(ValueError::new("parent window", ValueProblem::BadWindow))
+    }
+
+    /// Asya Connect's main window on macOS, which the system itself finds.
+    #[must_use]
+    pub fn macos_main() -> Self {
+        Self(Parent::MacosMain)
     }
 
     /// An identifier in the portals' form.
@@ -414,16 +440,34 @@ impl ParentWindow {
             _ => false,
         };
         if valid {
-            Ok(Self(identifier.to_owned()))
+            Ok(Self(Parent::Portal(identifier.to_owned())))
         } else {
             Err(ValueError::new(WHAT, ValueProblem::BadWindow))
         }
     }
 
-    /// The identifier in the portals' form.
+    /// The identifier in the portals' form, of an X11 or Wayland window.
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn portal_id(&self) -> Option<&str> {
+        match &self.0 {
+            Parent::Portal(identifier) => Some(identifier),
+            Parent::Windows(_) | Parent::MacosMain => None,
+        }
+    }
+
+    /// The 32 bits of the handle, of a window of Windows.
+    #[must_use]
+    pub fn windows_handle(&self) -> Option<NonZeroU32> {
+        match &self.0 {
+            Parent::Windows(bits) => Some(*bits),
+            Parent::Portal(_) | Parent::MacosMain => None,
+        }
+    }
+
+    /// Whether it is the main window on macOS.
+    #[must_use]
+    pub fn is_macos_main(&self) -> bool {
+        self.0 == Parent::MacosMain
     }
 }
 
@@ -497,7 +541,8 @@ impl FileChooserRequest {
     }
 
     /// The file name a save dialog suggests: a plain line of 1 to [`MAX_FILE_NAME_LEN`] bytes
-    /// without `/`, and not `.` or `..`. Only for [`ChooserKind::SaveFile`].
+    /// that the system takes as one: without `/`, and not `.` or `..`; on Windows nothing it
+    /// keeps for itself either. Only for [`ChooserKind::SaveFile`].
     ///
     /// # Errors
     ///
@@ -509,7 +554,7 @@ impl FileChooserRequest {
             return Err(ValueError::new(WHAT, ValueProblem::NotAFileName));
         }
         check_line(WHAT, &name, MAX_FILE_NAME_LEN, false)?;
-        if name.contains('/') || name == "." || name == ".." {
+        if !path_rule::is_file_name(&name) {
             return Err(ValueError::new(WHAT, ValueProblem::NotAFileName));
         }
         self.suggested_name = Some(name);
@@ -630,6 +675,7 @@ pub enum NotificationPriority {
     Urgent,
 }
 
+#[cfg(target_os = "linux")]
 impl NotificationPriority {
     /// The portal's name for it.
     pub(crate) fn as_portal_str(self) -> &'static str {
@@ -1038,57 +1084,39 @@ impl From<PortalFailure> for PortalError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn paths_must_be_absolute_normal_plain_and_bounded() {
-        for good in ["/", "/home/user/import.rdp", "/a b/ü/c.d", "/x"] {
-            assert!(PortalPath::new(good).is_ok(), "{good:?}");
-        }
-        let cases = [
-            ("", ValueProblem::Empty),
-            ("relative/path", ValueProblem::NotAbsolute),
-            ("./x", ValueProblem::NotAbsolute),
-            ("/a//b", ValueProblem::NotNormal),
-            ("/a/./b", ValueProblem::NotNormal),
-            ("/a/../etc/shadow", ValueProblem::NotNormal),
-            ("/a/", ValueProblem::NotNormal),
-            ("//", ValueProblem::NotNormal),
-            ("/a\0b", ValueProblem::NotPlain),
-            ("/a\nb", ValueProblem::NotPlain),
-            ("/a\u{1b}[31mb", ValueProblem::NotPlain),
-            ("/\u{202e}fdp.exe", ValueProblem::NotPlain),
-            ("/a\u{200b}", ValueProblem::NotPlain),
-            ("/a\u{85}", ValueProblem::NotPlain),
-        ];
-        for (bad, problem) in cases {
-            assert_eq!(
-                PortalPath::new(bad).map_err(|e| e.problem),
-                Err(problem),
-                "{bad:?}"
-            );
-        }
-        let long = format!("/{}", "a".repeat(MAX_PATH_LEN));
-        assert_eq!(
-            PortalPath::new(long).map_err(|e| e.problem),
-            Err(ValueProblem::TooLong { max: MAX_PATH_LEN })
-        );
-        let longest = format!("/{}", "a".repeat(MAX_PATH_LEN - 1));
-        assert!(PortalPath::new(longest).is_ok());
-    }
+    /// Where a path starts on this system.
+    const ROOT: &str = if cfg!(windows) { r"C:\" } else { "/" };
 
     #[test]
-    fn a_path_that_is_not_utf8_is_refused() {
-        use std::os::unix::ffi::OsStrExt;
-        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+    fn paths_must_be_absolute_plain_and_bounded() {
+        assert!(PortalPath::new(format!("{ROOT}home")).is_ok());
+        let root = ROOT;
+        let cases = [
+            (String::new(), ValueProblem::Empty),
+            ("relative".to_owned(), ValueProblem::NotAbsolute),
+            (format!("{root}a\0b"), ValueProblem::NotPlain),
+            (format!("{root}a\nb"), ValueProblem::NotPlain),
+            (format!("{root}a\u{1b}[31mb"), ValueProblem::NotPlain),
+            (format!("{root}\u{202e}fdp.exe"), ValueProblem::NotPlain),
+            (format!("{root}a\u{200b}"), ValueProblem::NotPlain),
+            (format!("{root}a\u{85}"), ValueProblem::NotPlain),
+        ];
+        for (bad, problem) in cases {
+            let refused = PortalPath::new(&bad).map_err(|e| e.problem);
+            assert_eq!(refused, Err(problem), "{bad:?}");
+        }
+        let longest = format!("{root}{}", "a".repeat(MAX_PATH_LEN - root.len()));
+        assert!(PortalPath::new(&longest).is_ok());
         assert_eq!(
-            PortalPath::new(path).map_err(|e| e.problem),
-            Err(ValueProblem::NotUtf8)
+            PortalPath::new(longest + "a").map_err(|e| e.problem),
+            Err(ValueProblem::TooLong { max: MAX_PATH_LEN })
         );
     }
 
     #[test]
     fn chosen_files_follow_the_chooser_kind_and_bounds() -> Result<(), ValueError> {
-        let one = PortalPath::new("/a")?;
-        let two = PortalPath::new("/b")?;
+        let one = PortalPath::new(format!("{ROOT}a"))?;
+        let two = PortalPath::new(format!("{ROOT}b"))?;
         assert!(ChosenFiles::new(ChooserKind::OpenFile, vec![one.clone()]).is_ok());
         assert_eq!(
             ChosenFiles::new(ChooserKind::OpenFile, vec![one.clone(), two.clone()])
@@ -1107,7 +1135,7 @@ mod tests {
                 max: MAX_CHOSEN_FILES
             })
         );
-        let big = PortalPath::new(format!("/{}", "a".repeat(MAX_PATH_LEN - 1)))?;
+        let big = PortalPath::new(format!("{ROOT}{}", "a".repeat(MAX_PATH_LEN - ROOT.len())))?;
         let heavy = vec![big; MAX_CHOSEN_BYTES / MAX_PATH_LEN + 1];
         assert_eq!(
             ChosenFiles::new(ChooserKind::OpenFiles, heavy).map_err(|e| e.problem),
@@ -1310,7 +1338,10 @@ mod tests {
 
     #[test]
     fn parent_windows_take_the_portal_forms_only() {
-        assert_eq!(ParentWindow::x11(0x3a0_0007).as_str(), "x11:3a00007");
+        assert_eq!(
+            ParentWindow::x11(0x3a0_0007).portal_id(),
+            Some("x11:3a00007")
+        );
         assert!(ParentWindow::wayland("abc-123_XYZ").is_ok());
         for good in ["x11:1", "x11:ffffffffffffffff", "wayland:h"] {
             assert!(ParentWindow::parse(good).is_ok(), "{good:?}");
@@ -1328,6 +1359,22 @@ mod tests {
         ] {
             assert!(ParentWindow::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn windows_of_the_other_systems_have_no_portal_form() -> Result<(), ValueError> {
+        // What a 64-bit program sees of a handle with the highest of its 32 bits set.
+        let window = ParentWindow::windows(0x8000_0010_u32.cast_signed() as isize)?;
+        assert_eq!(
+            window.windows_handle().map(NonZeroU32::get),
+            Some(0x8000_0010)
+        );
+        assert_eq!(window.portal_id(), None);
+        assert!(ParentWindow::windows(0).is_err());
+        assert!(ParentWindow::macos_main().is_macos_main());
+        assert_eq!(ParentWindow::macos_main().portal_id(), None);
+        assert_eq!(ParentWindow::x11(1).windows_handle(), None);
+        Ok(())
     }
 
     #[test]

@@ -18,6 +18,17 @@ publish = false
 # Desktop integration (crates/platform): D-Bus and the portals, ARCHITECTURE section 6.
 ashpd = { version = "0.14.3", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
+# Desktop integration on Windows (toasts, the file dialog) and macOS (panels, notifications, the
+# keychain), through the systems' own frameworks; ARCHITECTURE section 6.
+block2 = { version = "0.6.2", default-features = false }
+core-foundation = { version = "0.10.1", default-features = false }
+dispatch2 = { version = "0.3.1", default-features = false }
+objc2 = { version = "0.6.5", default-features = false }
+objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.2", default-features = false }
+objc2-user-notifications = { version = "0.3.2", default-features = false }
+security-framework = { version = "3.7.0", default-features = false }
+windows = { version = "0.101.0", default-features = false }
 # The interface (app): Qt Quick through cxx-qt, ARCHITECTURE section 5. One cxx-qt version for
 # all three; its API changes between minor versions (the cxx-qt-bridge skill).
 cc = "1.15.0"

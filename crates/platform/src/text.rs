@@ -14,7 +14,8 @@ pub(crate) fn is_printable_ascii(text: &str, max: usize) -> bool {
 
 /// Whether a character must not reach a log or the screen as it is: the Unicode general
 /// categories Cc (controls), Cf (format: bidi controls, zero-width characters, tags…), Zl and Zp
-/// (line and paragraph separators). The Cf list is that of Unicode 16.0.
+/// (line and paragraph separators). The Cf list is that of Unicode 18.0.0, the
+/// version of the tables in `asya_connect_model`.
 fn must_escape(c: char) -> bool {
     if c.is_control() {
         return true;

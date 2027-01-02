@@ -1,50 +1,51 @@
-//! Asya Connect's life on the Linux desktop, through freedesktop standards and portals only
-//! (ARCHITECTURE section 6): nothing here depends on KDE, GNOME or any other desktop.
+//! Asya Connect's life on the desktop of Linux, Windows and macOS (ARCHITECTURE section 6). Everything
+//! a system does in its own way is behind one interface here, with one file per system.
 //!
-//! - [`SessionBus`]: the connection to the user's D-Bus session bus, shared by everything below.
-//!   Without a session bus Asya Connect still runs: it has no single instance and follows its
-//!   default look, and the reason is reported in plain words ([`BusError`]).
-//! - [`instance`]: one Asya Connect per user session. The first start owns the bus name [`APP_ID`]
-//!   and serves the standard `org.freedesktop.Application` interface; a later start checks that the
-//!   owner is Asya Connect, hands it its request (activate, open these links) with the launcher's
-//!   activation token so the window can be raised on Wayland, and exits.
-//! - [`appearance`]: the light or dark and high contrast preferences of the desktop, from the
-//!   Settings portal, read once and then followed as they change.
-//! - [`portal`]: the portal helper, the separate process that makes the portal calls (the
-//!   portal refuses the main process, which is not dumpable): its side
-//!   ([`portal::run_portal_helper`]) and the main process's ([`portal::PortalClient`]): file
-//!   choosers, notifications, opening links and the appearance.
+//! On Linux only freedesktop standards and portals are used: nothing depends on KDE, GNOME or any other
+//! desktop. On Windows and macOS it is the system's own documented services.
 //!
-//! - [`secret_service`]: the freedesktop Secret Service (GNOME Keyring, KWallet, KeePassXC),
-//!   where a Vault or OpenBao token is kept between runs.
+//! - [`PlatformContext`]: who the user is and what the parts below share. Made once, early.
+//! - [`instance`]: one Asya Connect per user session. A later start hands its request to the one that
+//!   runs, and exits.
+//! - [`secrets`]: the system's credential store, for what must outlive the process.
+//! - [`desktop`]: file chooser, notifications, links. What goes in and what comes back is checked
+//!   ([`values`]).
+//! - [`appearance`]: light or dark, and contrast, followed as they change.
+//! - [`session_lock`]: when the user's session is locked.
+//! - [`agent`]: the connection to the user's ssh-agent.
 //!
-//! Text from other programs (links, tokens, error messages) is bounded while it is decoded and
-//! reaches the application only checked or escaped.
+//! On Linux there are besides: `SessionBus`, the connection to the session bus; `portal`, the helper
+//! process that makes the portal calls (the portal refuses the main process, which is not dumpable),
+//! and its client; `secret_service`, the Secret Service behind [`secrets`]. On Windows: `dialogs`, the
+//! conversation with the program that shows file dialogs.
 //!
-//! Everything is `async` and runs on a Tokio runtime (`zbus` is built with its `tokio` feature):
-//! the calls must be made from inside one.
+//! Text from other programs (links, tokens, paths, error messages) is bounded while it is decoded and
+//! reaches the application only checked or escaped. A missing part is an error in plain words, and
+//! never a reason to write a secret to a file.
+//!
+//! Everything is `async` and runs on a Tokio runtime with time and I/O: the calls must be made from
+//! inside one.
 //!
 //! # Example
 //!
 //! How the `asya-connect` executable starts:
 //!
 //! ```no_run
-//! use std::time::Duration;
+//! use std::path::Path;
 //!
-//! use asya_connect_platform::appearance::{AppearanceWatch, Theme};
+//! use asya_connect_platform::PlatformContext;
 //! use asya_connect_platform::instance::{self, ActivationRequest, Claim, ClaimOptions, InstanceEvent};
-//! use asya_connect_platform::{BusAddress, SessionBus};
 //!
-//! # async fn start() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn start(state_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
 //! // What this start asks for: here, just "show the window". Read early in `main`; the
 //! // application then removes XDG_ACTIVATION_TOKEN and DESKTOP_STARTUP_ID from its environment
 //! // before any thread starts (see `PlatformData::from_environment`).
 //! let request = ActivationRequest::activate_from_environment();
 //!
-//! let bus = match SessionBus::connect(&BusAddress::Session).await {
-//!     Ok(bus) => Some(bus),
+//! let context = match PlatformContext::of_user(state_folder).await {
+//!     Ok(context) => Some(context),
 //!     Err(error) => {
-//!         // Run alone: no single instance, default look. Say why in the log and in
+//!         // Run alone: no single instance, no desktop services. Say why in the log and in
 //!         // Settings -> About.
 //!         eprintln!("{error}");
 //!         None
@@ -52,20 +53,14 @@
 //! };
 //!
 //! let mut primary = None;
-//! if let Some(bus) = &bus {
-//!     match instance::claim(bus, &request, &ClaimOptions::default()).await? {
+//! if let Some(context) = &context {
+//!     match instance::claim(context, &request, &ClaimOptions::default()).await {
 //!         // The running Asya Connect has the request: this process is done.
-//!         Claim::Forwarded => return Ok(()),
-//!         Claim::Primary(p) => primary = Some(p),
-//!     }
-//! }
-//!
-//! // Light or dark before the first frame; the fallback when the portal is missing.
-//! let mut theme = Theme::DEFAULT;
-//! if let Some(bus) = &bus {
-//!     match AppearanceWatch::start(bus, Duration::from_secs(3)).await {
-//!         Ok(watch) => theme = watch.current().theme(),
-//!         Err(error) => eprintln!("{error}"),
+//!         Ok(Claim::Forwarded) => return Ok(()),
+//!         Ok(Claim::Primary(p)) => primary = Some(p),
+//!         // A warning in the window; Asya Connect starts all the same.
+//!         Err(error) if error.may_run_alone() => eprintln!("{error}"),
+//!         Err(error) => return Err(error.into()),
 //!     }
 //! }
 //!
@@ -83,29 +78,54 @@
 //! if let Some(primary) = primary {
 //!     let _pending = primary.release().await?;
 //! }
-//! # let _ = theme;
 //! # Ok(())
 //! # }
 //! ```
 
+pub mod agent;
 pub mod appearance;
+#[cfg(target_os = "linux")]
 mod bus;
+mod context;
+pub mod desktop;
+#[cfg(any(windows, test, feature = "fuzzing"))]
+// The fuzz target elsewhere needs the decoding alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod dialogs;
 pub mod instance;
+#[cfg(target_os = "linux")]
 mod peer;
+#[cfg(target_os = "linux")]
 pub mod portal;
+#[cfg(target_os = "macos")]
+#[path = "raw/macos.rs"]
+mod raw;
+#[cfg(windows)]
+#[path = "raw/windows.rs"]
+mod raw;
+#[cfg(target_os = "linux")]
 pub mod secret_service;
+pub mod secrets;
+pub mod session_lock;
 mod text;
+pub mod values;
+#[cfg(target_os = "linux")]
 mod wire;
+#[cfg(any(target_os = "linux", windows, test, feature = "fuzzing"))]
+mod wire_values;
 
+#[cfg(target_os = "linux")]
 pub use bus::{
     BusAddress, BusError, DEFAULT_CONNECT_TIMEOUT, DbusFailure, MAX_FAILURE_TEXT, SessionBus,
 };
+pub use context::{ContextError, PlatformContext};
 
 /// The application ID of Asya Connect.
 ///
 /// It is the D-Bus name the running instance owns, the name of the desktop entry
 /// (`data/io.github.dogusp.AsyaConnect.desktop`), the Wayland `app_id` and X11 `WM_CLASS` class of
-/// the window, and later the Flatpak ID. Reverse DNS of the public repository's GitHub Pages
+/// the window, and later the Flatpak ID; on Windows the AppUserModelID of the process and of its
+/// shortcut in the Start menu, on macOS the bundle's identifier. Reverse DNS of the public repository's GitHub Pages
 /// domain, as the owner's other applications are named. Every use in code and tests goes
 /// through this constant; the files in `data/` carry it in their names and a test checks they
 /// match.
@@ -124,6 +144,7 @@ mod tests {
         assert_eq!(OBJECT_PATH, format!("/{}", APP_ID.replace('.', "/")));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn app_id_is_a_valid_well_known_bus_name() {
         assert!(zbus::names::WellKnownName::try_from(APP_ID).is_ok());

@@ -2,6 +2,8 @@
 //! protocol and sends what a compromised helper could. Every such message ends the helper's use
 //! and fails the waiting calls; nothing it sent reaches the caller.
 
+#![cfg(target_os = "linux")]
+
 use std::time::Duration;
 
 use asya_connect_ipc::{
@@ -20,7 +22,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const PROMPTLY: Duration = Duration::from_secs(10);
 
-const SANDBOX: SandboxReport = SandboxReport {
+const SANDBOX: SandboxReport = SandboxReport::Linux {
     landlock: LandlockStatus::Enforced { abi: 6 },
     seccomp: true,
     namespaces: NamespaceStatus::NotUsed,
@@ -44,6 +46,7 @@ fn fake_helper(
     script: impl FnOnce(FakeEnd) -> Result<(), String> + Send + 'static,
 ) -> Result<(Channel, FakeThread), Box<dyn std::error::Error>> {
     let (main, helper) = Channel::pair()?;
+    let helper = helper.into_channel()?;
     let thread = std::thread::spawn(move || {
         let endpoint = FakeEnd::handshake(helper, PROTOCOL_VERSION).map_err(|e| e.to_string())?;
         match endpoint.recv().map_err(|e| e.to_string())? {
@@ -269,6 +272,7 @@ async fn a_helper_that_never_gets_ready_times_out() -> TestResult {
 #[tokio::test]
 async fn another_version_is_refused() -> TestResult {
     let (main, helper) = Channel::pair()?;
+    let helper = helper.into_channel()?;
     let thread = std::thread::spawn(move || FakeEnd::handshake(helper, PROTOCOL_VERSION + 1));
     let started = PortalClient::start(main, "unix:path=/run/user/1000/bus", timeouts()).await;
     assert!(matches!(

@@ -1495,8 +1495,26 @@ repository, as Flatpak and the Desktop Entry Specification ask. The same string 
 name, the Wayland `app_id` and X11 `WM_CLASS`, the `.desktop` file name and, later, the Flatpak
 ID; the D-Bus object path is `/io/github/dogusp/AsyaConnect`.
 
-Through freedesktop standards and portals only, so it works the same in KDE, GNOME and the rest,
-and inside Flatpak.
+On Linux through freedesktop standards and portals only, so it works the same in KDE, GNOME and the
+rest, and inside Flatpak.
+
+On Windows and macOS each need has the system's own service behind the same interface
+(`crates/platform`, one file per system; 2027-01-02).
+
+| Need | Windows | macOS |
+| --- | --- | --- |
+| Credential store | Credential Manager, this computer only; at most 5,083 bytes, in two entries joined by a hash | the default keychain (file-based) |
+| File chooser, links | `asya-connect-dialogs`, a program of its own, as both load shell extensions | `NSOpenPanel`, `NSSavePanel`, `NSWorkspace` |
+| Notifications | toasts, text set through the DOM and never as XML | Notification Center |
+| Light or dark, contrast | the toolkit's hints | the toolkit's hints |
+| One instance | the first pipe of a name made of user and session; a later start checks the server's user and program before it sends anything | a locked file and a socket in our own folder |
+| Session lock | `WM_WTSSESSION_CHANGE` | switching users, and the undocumented notice of the screen lock |
+| ssh-agent | `IdentityAgent`, or else `SSH_AUTH_SOCK`, OpenSSH's pipe, Pageant; the pipe's owner must be the user, SYSTEM or Administrators | `SSH_AUTH_SOCK` |
+
+The dialogs helper is started for one request and ends after it. It is not confined, holds no secret,
+and its answer is checked like a server's. Work in the background never shows a prompt, and a deletion
+removes only what the caller chose after reading it. Locking the vault with the session is a
+convenience: the vault's own time limit holds where no notice comes.
 
 **Portal calls are made by a portal helper, not by the main process** (2026-12-22).
 xdg-desktop-portal tells host, Flatpak and Snap programs apart by opening `/proc/<pid>/root` of
@@ -1833,6 +1851,18 @@ nothing in `crates/` depends on the interface toolkit).
   used up (8 MiB since Linux 5.16), and all memory at hibernation is written out. Windows: locked
   while mapped, as far as the limit allows; otherwise it can reach the page file. macOS encrypts its
   swap. An encrypted disk or swap is the cure.
+- **Windows' Credential Manager keeps nothing from the user's other programs**: each can read every
+  generic credential without a question. It protects from other users and from whoever has only the
+  disk.
+- **The keychain asks after every update of Asya Connect**, as an ad-hoc signature is of one build. Who
+  answers "Always Allow" trusts the program that asks at that moment.
+- On Windows and macOS a stored secret is read and then deleted; another program can replace it in
+  between.
+- Any program of the user can take the name of Asya Connect's pipe on Windows. Nothing is sent to it,
+  and Asya Connect starts with a warning. A program that puts its code into ours is not recognised.
+- The dialogs helper runs other makers' shell extensions as the user, as every file dialog does. They
+  see the chosen paths and the opened link.
+- On macOS any program can send the notice of a locked screen, and a later macOS may stop sending it.
 - With `kernel.yama.ptrace_scope` 0 (Yama off or set to classic ptrace), any program of the user
   can attach to an Asya Connect process between `execve` and its own `PR_SET_DUMPABLE` 0, the main
   process included; a worker that is already traced refuses to confine itself, but a

@@ -30,7 +30,7 @@ use crate::APP_ID;
 use crate::portal::file_uri::{MAX_FILE_URI_LEN, path_from_file_uri};
 use crate::portal::values::{
     ChooserKind, ChosenFiles, DbusErrorName, FileChooserRequest, FilterPattern, MAX_CHOSEN_FILES,
-    Notification, NotificationKey, OpenLinkRequest, PortalError, PortalFailure,
+    Notification, NotificationKey, OpenLinkRequest, ParentWindow, PortalError, PortalFailure,
 };
 
 /// The bus name of `xdg-desktop-portal`.
@@ -116,8 +116,11 @@ impl Portals {
         let current_folder = request
             .current_folder()
             .map(|folder| nul_terminated(folder.as_str()));
-        let parent = request.parent().map_or("", |p| p.as_str());
-        let modal = request.parent().is_some().then_some(true);
+        let parent = request
+            .parent()
+            .and_then(ParentWindow::portal_id)
+            .unwrap_or_default();
+        let modal = (!parent.is_empty()).then_some(true);
         let accept_label = request.accept_label().map(str::to_owned);
         let (method, body) = match request.kind() {
             ChooserKind::SaveFile => (
@@ -217,7 +220,10 @@ impl Portals {
             ask: Some(false),
             activation_token: request.activation_token().map(|t| t.as_str().to_owned()),
         };
-        let parent = request.parent().map_or("", |p| p.as_str());
+        let parent = request
+            .parent()
+            .and_then(ParentWindow::portal_id)
+            .unwrap_or_default();
         let response = self
             .request(
                 &portal,

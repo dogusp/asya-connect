@@ -46,7 +46,8 @@ mod client;
 mod file_uri;
 mod helper;
 mod protocol;
-pub mod values;
+
+pub use crate::values;
 
 pub use calls::Registration;
 pub use client::{
@@ -74,7 +75,8 @@ pub const MAX_CALLS: usize = 16;
 pub mod exit_code {
     /// The main process asked it to stop, or closed the channel.
     pub const SUCCESS: u8 = 0;
-    /// Its descriptor was not a `SOCK_SEQPACKET` channel (`EX_USAGE` of `sysexits.h`).
+    /// It was not started with a channel (`EX_USAGE` of `sysexits.h`); the executable that takes
+    /// the channel says it.
     pub const USAGE: u8 = 64;
     /// It cannot reach the session bus, or lost it (`EX_UNAVAILABLE`). Starting it again will
     /// not help until the session changes.
