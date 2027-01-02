@@ -46,7 +46,7 @@ port; each part's own section gains its Windows and macOS side when that part is
 | File chooser, notifications, light and dark, links | portals, through the portal helper | the system's own | the system's own |
 | One Asya Connect | the name on the session bus | to be designed | to be designed |
 | Folders and private files | XDG, modes | `%LOCALAPPDATA%`, access lists | `~/Library`, modes |
-| Changes in a source | inotify, polling where it doesn't work | to be designed | to be designed |
+| Changes in a source | inotify, polling where it doesn't work | `ReadDirectoryChangesW`, polling where it doesn't work | File System Events, polling where it doesn't work |
 
 **The macOS lock (measured 2027-01-02, `research/p1/macos-lock/`):** `sandbox_init` with a profile of our
 own that denies everything by default, taken by the worker itself before it reads anything. Apple calls the
@@ -456,7 +456,7 @@ All paths follow the XDG base directories.
 | Known hosts | `$XDG_DATA_HOME/asya-connect/known_hosts` | OpenSSH format; the user's `.ssh/known_hosts` and the system's files read, never written |
 | Pinned certificates | `$XDG_DATA_HOME/asya-connect/pins.toml` | per (source local id, connection id), as 10.3 keys local trust: SHA-256 of the certificate |
 | Settings | `$XDG_CONFIG_HOME/asya-connect/settings.toml` | TOML, versioned |
-| Local state | `$XDG_STATE_HOME/asya-connect/state.sqlite` (folder 0700, file 0600) | SQLite (3.4): recent connections, window and tree state, per-user overrides and switches, approvals of powers, credentials allowed for a service, host and port; never a secret |
+| Local state | `$XDG_STATE_HOME/asya-connect/state.sqlite` (folder 0700, file 0600) | SQLite (3.4): recent connections, window and tree state, per-user overrides and switches, approvals of powers, credentials and certificate roles of HashiCorp Vault the user allowed for a service, host and port; never a secret |
 | Logs | `$XDG_STATE_HOME/asya-connect/logs/` | rotating, redacted (section 7) |
 
 ### 3.1 Sources
@@ -476,10 +476,17 @@ per-user overrides in local state, so one person's choices never change a team's
 
 - **Writes are atomic**: a temporary file in the same directory, `fsync`, `rename`, `fsync` of the
   directory. File names are derived from the connection name, restricted to a safe character set.
-- **Changes by others** are noticed with inotify where the file system delivers events and by
-  polling (every 10 s, and when the window gains focus) where it does not (NFS, SMB). Each file's
+- **Changes by others** are noticed by the system on a local disk (inotify,
+  `ReadDirectoryChangesW`, File System Events) and by polling (every 10 s, and when the window gains
+  focus) everywhere else (NFS, SMB, FUSE, a disk of a kind we don't know). Each file's
   content hash is remembered; a file that changed while the user edits the same connection opens
   the conflict screen (DESIGN, `conflict.png`); nothing is overwritten silently.
+- **One source, three systems** (2027-01-02): a source made on one system opens on the others. File
+  names we make differ from their neighbours in more than case or Unicode form, and none is reserved
+  on Windows. What another program put there and one system cannot open is reported there, and
+  reported as a warning on the systems that can. Paths over 260 characters work on Windows too.
+- **A change whose answer never came** (a share that went away during a save) is an outcome of its
+  own: the source is read again, and the user is told that it is not known whether it was made.
 - **Unreachable sources** keep their last read connections, marked offline and read-only, until
   they come back. A move or copy between sources is never held for an offline one (2026-12-22):
   it writes one source and deletes from the other, and half done it would leave the connection
@@ -732,10 +739,13 @@ event loop starts), never on the interface thread.
   per-user overrides of a connection's appearance and habits (3.1, DESIGN "The M2 screens"), each
   "as in Settings" until set; switches that hold for every connection (the line-break paste
   question, 4.4: a connection's own override, else the switch, else ask); approvals of powers
-  (10.3) with their time and Withdraw; credentials the user allowed for a service, host and port
-  (10.3). Everything
+  (10.3) with their time and Withdraw; credentials and certificate
+  roles of HashiCorp Vault the user allowed for a service, host and port (10.3). Everything
   about a connection is keyed by (the source's local id, the connection id), never by the id
-  alone; a source's local id is `asya_connect_model::SourceId`.
+  alone; a source's local id is `asya_connect_model::SourceId`. A certificate role is kept with
+  who signs: the Vault server's address, its namespace and the mount of its SSH engine, so the same
+  role name on another server is asked about again. The schema is at version 2 (2027-01-02: the table
+  `certificate_targets`).
 - **What it does not hold**, by this document: the list of sources with their local ids,
   folders and names is in the settings (3.1); pinned certificates stay in `pins.toml` beside the
   known hosts, because losing local state only asks again, while losing a pin would turn a
@@ -947,6 +957,19 @@ local state keyed by the source, the connection and a digest of the command, and
 again (10.3). `HostKeyAlias`, the known-hosts and revocation file options (fields of the
 connection since 2027-01-02) and every expansion are powers too: an alias makes another host's saved key vouch for this server, so the host-key
 screens show the alias next to the real host.
+
+**On Windows** (2027-01-02, from the source of OpenSSH for Windows): the system's file is
+`%ProgramData%\ssh\ssh_config`. In an `Include` both `/` and `\` divide and nothing can be quoted;
+drive letters, `~\` and `__PROGRAMDATA__` are known, network paths are refused, and a pattern tells
+capital and small letters apart, as there. The user's name is in small letters, `domain\user` for an
+account of a domain. `%i` is 1, as `getuid` always answers in that `ssh`: a number of our own would
+name another file than `ssh` does. Instead of owner and mode, the access list decides who could have
+written a file, and that of its folder too, which is stricter than `ssh`. An imported file is read by
+one set of rules on every system. `IdentityAgent` and `SSH_AUTH_SOCK` are checked on every system: a
+pipe only as `\\.\pipe\` and parts that are neither empty nor `.` or `..`, any other path neither on
+the network nor a device; what is refused is dropped and reported. Otherwise Windows would sign in to
+somebody's server with the user's account. OpenSSH's own reading turns two backslashes into one, so a
+pipe is written `//./pipe/x` or with every backslash doubled.
 
 russh had 40 GitHub advisories, 36 of them in 2026, found by audits: exact version pins,
 `cargo-deny` in CI and prompt updates are part of using it, and the worker's confinement is what
@@ -1747,7 +1770,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `cc` | 1 | MIT/Apache-2.0 | app (tests only) | builds the Qt Quick Test entry point |
   | `futures-util` | 0.3 | MIT/Apache-2.0 | platform, broker | stream combinators on D-Bus signal streams |
   | `tempfile` | 3 | MIT/Apache-2.0 | tests only | private folders for test buses |
-  | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox, fs | the syscall layer: safe wrappers, no libc needed |
+  | `rustix` | 1.1 | Apache-2.0 WITH LLVM-exception / Apache-2.0 / MIT | ipc, sandbox, fs, sources, ssh-config | the syscall layer: safe wrappers, no libc needed |
   | `postcard` | 1.2 | MIT/Apache-2.0 | ipc | compact serde encoding, no allocation when decoding from a slice |
   | `serde` | 1 | MIT/Apache-2.0 | ipc, hashivault, import | message types; Vault's answers; the bounded visitor of the JSON import (no derive there) |
   | `proptest` | 1.12 | MIT/Apache-2.0 | tests only | property tests |
@@ -1755,7 +1778,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `landlock` | 0.4.8 | MIT/Apache-2.0 | sandbox | Landlock rulesets, by the Landlock maintainers |
   | `seccompiler` | 0.5 | Apache-2.0/BSD-3-Clause | sandbox | Firecracker's seccomp-bpf compiler; only libc underneath |
   | `libc` | 0.2 | MIT/Apache-2.0 | sandbox, broker, worker, ssh-config, ipc, fs, vault (macOS) | the calls `rustix` lacks (`clone3`, `close_range`, signal masks, `execve`, `getaddrinfo`, `getpwuid_r`, `_exit` in the worker's panic hook), each justified in a comment |
-  | `windows-sys` | 0.61 | MIT/Apache-2.0 | fs, ipc, sandbox, vault (Windows) | Microsoft's own declarations, no code; 0.61 because `mio` and `socket2` have it |
+  | `windows-sys` | 0.61 | MIT/Apache-2.0 | fs, ipc, sandbox, vault, sources, ssh-config (Windows) | Microsoft's own declarations, no code; 0.61 because `mio` and `socket2` have it |
   | `toml_edit` | 0.25 | MIT/Apache-2.0 | sources | connection files: keeps unknown keys, comments and formatting on rewrite; nesting limited (no `unbounded` feature) |
   | `uuid` | 1.29 | MIT/Apache-2.0 | model, sources | ids (UUIDv7 for new items, temporary and deleted file names) |
   | `blake2` | 0.11 | MIT/Apache-2.0 | model, sources, vault | BLAKE2b-256: revisions of connection files for conflict checks (a hash a writer cannot forge), the digest of a connection's powers, the vault's checksum |
@@ -1779,6 +1802,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `rustls-pki-types` | 1.16 | MIT/Apache-2.0 | hashivault; worker (tests only) | certificates, server names, and PEM decoding of the system's CA bundle and of a chosen CA file (`rustls-native-certs` was not taken: it lets `SSL_CERT_FILE` choose the trusted CAs, 4.5) |
   | `schannel` | 0.1 | MIT | core, Windows only | the certificate stores: whom the system trusts |
   | `security-framework-sys` | 2.17 | MIT/Apache-2.0 | core, macOS only | counts a certificate's trust settings, which the safe crate does not tell |
+  | `objc2-core-foundation`, `objc2-core-services` | 0.3 | MIT/Apache-2.0/Zlib | sources, macOS only | declarations of Apple's headers for File System Events, from the project of `objc2` |
   | `rcgen` | 0.14 | MIT/Apache-2.0 | hashivault, worker (tests only) | test CAs and certificates (unknown, impostor, wrong name, expired) |
   | `quick-xml` | 0.43 | MIT | import | mRemoteNG and Remote Desktop Manager XML (3.3): a pull reader by the `tafia/quick-xml` project (since 2016, released 2026), no default features (no serde, no encoding detection: the import decodes UTF-8 and UTF-16 itself); a document type declaration is refused and only XML's five entities are read. Its RustSec advisories (RUSTSEC-2026-0194, quadratic duplicate-attribute check; RUSTSEC-2026-0195, `NsReader` namespace allocation) are fixed from 0.41; the import also caps attributes per element and does not use `NsReader` |
   | `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | import | NFC and NFD of the name rule (DESIGN "Names"), at Unicode 18.0, by the `unicode-rs` project; no RustSec advisories. Its `tinyvec` (Zlib/Apache-2.0/MIT) comes with it. The case folding is our own table from `CaseFolding.txt` at the same version (checked by a test) |
@@ -1839,7 +1863,7 @@ nothing in `crates/` depends on the interface toolkit).
 | A shared source or import carries a command | nothing in a source or import runs by itself; a command such as `ProxyCommand` runs only after the user approved that exact command on this computer |
 | An imported file gives its connections powers or names one of the user's credentials (2027-01-02, from the review of the imports) | the two rows below hold for every imported connection, also one in the user's own source: the user chose the file, not each setting in it. The import marks both on each connection (`ImportedConnection::approvals`, 3.3), and the core must (1) record no approval when it writes an import: that alone says it was not typed by the user, so a crash at any moment never leaves it trusted; (2) use none of its powers before the user allowed them for that digest; (3) give none of the credentials its file names, sign-in or gateway, nor a HashiCorp Vault role, to its service, host and port before the user allowed it; (4) take "import" itself as neither answer, though the import screen may ask both at once, listing each. A credential the user kept from the file for that connection (`assign_credential`) is the user's own choice and is recorded as allowed for it |
 | A connection file turns on settings that act on the user's computer, in any source (2026-12-22, from the review of `crates/sources`; every source since 2027-01-02) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP folder, printer, smart card and microphone sharing, the VNC clipboard and certificate authority file, and commands are **powers**: a connection uses them only after the user approved them locally, whatever source it is in, since a route crosses sources and a file in the user's own source may come from an import or another program. What the user typed in Asya Connect's own editor is approved by saving it there; whatever arrives in another way has no approval and is asked about. Approvals are keyed by (source, connection id, digest of exactly those settings, as they come out with the folder's defaults) and asked again whenever the digest changes; until then the connection's tunnels start by hand. Opening a connection needs the approval of every jump host on its way too: `Effective::approvals` (`crates/model/src/powers.rs`) gives all of them and is the only way the core asks. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
-| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a connection, in any source, uses a credential name that the user did not choose for it in the editor with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
+| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a connection, in any source, uses a credential name that the user did not choose for it in the editor with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run. A certificate role of HashiCorp Vault is asked about in the same way (2027-01-02), keyed by (server, namespace, mount, role, service, host, port); server, namespace and mount come from the user's settings, never from a file |
 | A connection file names a key, a list of host keys or a certificate authority on a server of its writer's (`\\server\share\id`), and Windows signs in to that server with the user's account to open it (2027-01-02) | such paths, and those of devices (`\\?\`, `\\.\`), are refused when a source or an import is read, on every system, as the same file goes to Windows next (`crates/model/src/path.rs`). Whoever opens a path gets it only from `to_open(home)`, which refuses `C:\…` on Linux and macOS, `/…` on Windows, and on Windows a part that names a device or ends in a dot or a space, in words that say so. A `..` part is refused on every system when the file is read. What is left is a drive letter the user has given to a network folder: that is the user's own choice of server |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |

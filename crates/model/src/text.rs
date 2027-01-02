@@ -348,6 +348,27 @@ text_type!(
 );
 
 text_type!(
+    /// The address of the HashiCorp Vault / OpenBao server this computer is set up with
+    /// (`https://vault.example.org:8200`), to name it in what the user allows. It is not read here:
+    /// what to connect to is the setting itself.
+    VaultAddress,
+    Rule::line(1024)
+);
+
+text_type!(
+    /// The namespace on that server (`team/prod`), to name it in what the user allows.
+    VaultNamespace,
+    Rule::line(1024)
+);
+
+text_type!(
+    /// Where the secrets engine that signs is mounted there (`ssh`), to name it in what the user
+    /// allows.
+    VaultMount,
+    Rule::line(1024)
+);
+
+text_type!(
     /// The path of an SSH private key file the connection signs in with, as `IdentityFile` names
     /// it: absolute, or starting with `~/`, without a `..` part, 1 to 1,024 characters on one line.
     /// The path to open comes from [`KeyPath::to_open`] alone. Asya Connect keeps only the path;
@@ -408,6 +429,21 @@ text_type!(
     HostKeyFile,
     Rule::line(1024),
     extra = crate::path::check
+);
+
+text_type!(
+    /// Where an ssh-agent listens, as `IdentityAgent` and `SSH_AUTH_SOCK` name it: a socket of Linux
+    /// or macOS, or a named pipe of Windows, 1 to 1,024 characters on one line.
+    ///
+    /// A socket's path follows the rule of every other path ([`KeyPath`]). A pipe is written
+    /// `\\.\pipe\name`, or with `/` as OpenSSH's own files often do, and no part of its name may be
+    /// empty or made of dots: Windows goes up with `..` there too, `\\.\pipe\..\UNC\server\pipe\x` is a
+    /// pipe of another computer, and opening it signs in there with the user's account. Refused on
+    /// every system, as the same file goes to a Windows computer next. What to open comes from
+    /// [`AgentPath::to_open`] alone.
+    AgentPath,
+    Rule::line(1024),
+    extra = crate::path::check_agent
 );
 
 text_type!(

@@ -5,11 +5,16 @@
 //! control or direction-changing characters, no `/`, not `.` or `..`. Names starting with a dot
 //! are hidden: Asya Connect never loads them, and keeps its own temporary files and deleted items
 //! under such names (`docs/source-format.md`, "Names").
+//!
+//! A source is opened on Linux, Windows and macOS alike, so a name Asya Connect makes is one that all
+//! three take ([`is_portable`]) and that none of them takes for another one of the folder
+//! ([`same_file_name`]). Names made by others are read as they are, wherever the system can.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use asya_connect_model::ConnectionId;
+use asya_connect_fs::{FileName, NameProblem};
+use asya_connect_model::{ConnectionId, same_name};
 
 /// The file that describes a folder.
 pub const FOLDER_FILE: &str = "folder.toml";
@@ -25,10 +30,11 @@ const RESTORE_PREFIX: &str = ".asya-connect-restore.";
 const TEMP_PREFIX: &str = ".asya-connect-tmp.";
 /// The longest file name derived from a name, in bytes, before a `-<n>` suffix and `.toml`.
 const MAX_STEM_BYTES: usize = 64;
-/// The longest name of an entry in a folder (Linux `NAME_MAX`).
+/// The longest name of an entry in a folder, in bytes (Linux `NAME_MAX`; Windows and macOS take more,
+/// and Linux could then not open it).
 const NAME_MAX: usize = 255;
-/// The longest item path, in bytes (Linux `PATH_MAX`, 4,096): deeper names are not read, so a
-/// source cannot make Asya Connect keep or show paths of unbounded length.
+/// The longest item path, in bytes (Linux `PATH_MAX`, 4,096), the same on every system: deeper names
+/// are not read, so a source cannot make Asya Connect keep or show paths of unbounded length.
 pub const MAX_PATH_BYTES: usize = 4096;
 
 /// Whether a name read from a folder may be used: at most 255 bytes, no `/`, not `.` or `..`,
@@ -42,6 +48,34 @@ pub(crate) fn is_valid_component(name: &str) -> bool {
         && name != ".."
         && !name.contains('/')
         && asya_connect_model::is_plain_line(name)
+}
+
+/// Why another system could not open a file or folder of this name, if it could not.
+pub(crate) fn portable(name: &str) -> Result<(), NameProblem> {
+    FileName::new(name)?.portable()
+}
+
+/// Whether Linux, Windows and macOS all take the name for a new file or folder.
+pub(crate) fn is_portable(name: &str) -> bool {
+    portable(name).is_ok()
+}
+
+/// Whether Windows or macOS takes the two for one file: they differ only in case or in how their
+/// accents are written. Each system has a table of its own for that, and they are not quite the same;
+/// this is the model's rule for names, which takes no fewer for equal where a name is written in the
+/// usual way.
+pub(crate) fn same_file_name(a: &str, b: &str) -> bool {
+    same_name(a, b)
+}
+
+/// Whether the name is a connection file's: it ends in `.toml`, in any case, as an editor on Windows
+/// may write it, and is not the folder's own file.
+pub(crate) fn is_connection_file(name: &str) -> bool {
+    let suffix = CONNECTION_SUFFIX.as_bytes();
+    let name_bytes = name.as_bytes();
+    name_bytes.len() > suffix.len()
+        && name_bytes[name_bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        && !same_file_name(name, FOLDER_FILE)
 }
 
 /// Whether a name is hidden (starts with a dot): never loaded.
@@ -176,19 +210,24 @@ pub fn stem_for(name: &str, fallback: &str) -> String {
 }
 
 /// The candidates for a connection's file name, in order: `web-01.toml`, `web-01-2.toml`, … The
-/// stem `folder` is skipped, so a connection never takes the name of a folder's own file.
+/// stem `folder` is skipped, so a connection never takes the name of a folder's own file, and so is
+/// a name Windows keeps for a device (`con.toml`).
 pub(crate) fn connection_file_names(name: &str) -> impl Iterator<Item = String> {
     let stem = stem_for(name, "connection");
     let first = (stem != "folder").then(|| format!("{stem}{CONNECTION_SUFFIX}"));
     first
         .into_iter()
         .chain((2..).map(move |n| format!("{stem}-{n}{CONNECTION_SUFFIX}")))
+        .filter(|name| is_portable(name))
 }
 
-/// The candidates for a folder's directory name, in order: `production`, `production-2`, …
+/// The candidates for a folder's directory name, in order: `production`, `production-2`, … without
+/// those Windows keeps for devices.
 pub(crate) fn folder_dir_names(name: &str) -> impl Iterator<Item = String> {
     let stem = stem_for(name, "folder");
-    std::iter::once(stem.clone()).chain((2..).map(move |n| format!("{stem}-{n}")))
+    std::iter::once(stem.clone())
+        .chain((2..).map(move |n| format!("{stem}-{n}")))
+        .filter(|name| is_portable(name))
 }
 
 /// The hidden name of a temporary file or folder that becomes `final_name`.
@@ -242,6 +281,8 @@ fn truncate_to_name_max(name: &mut String) {
             end -= 1;
         }
         name.truncate(end);
+        // Cut there, it may end as no name on Windows does.
+        name.truncate(name.trim_end_matches(['.', ' ']).len());
     }
 }
 
@@ -331,6 +372,57 @@ mod tests {
         assert_eq!(names, ["web-01.toml", "web-01-2.toml", "web-01-3.toml"]);
         let names: Vec<_> = folder_dir_names("Production").take(2).collect();
         assert_eq!(names, ["production", "production-2"]);
+    }
+
+    #[test]
+    fn no_new_name_is_one_windows_keeps_for_a_device() {
+        for (name, connection, folder) in [
+            ("CON", "con-2.toml", "con-2"),
+            ("nul", "nul-2.toml", "nul-2"),
+            ("Com1", "com1-2.toml", "com1-2"),
+            ("COM10", "com10.toml", "com10"),
+            ("Console", "console.toml", "console"),
+            ("aux.", "aux-2.toml", "aux-2"),
+        ] {
+            assert_eq!(
+                connection_file_names(name).next().as_deref(),
+                Some(connection)
+            );
+            assert_eq!(folder_dir_names(name).next().as_deref(), Some(folder));
+        }
+    }
+
+    #[test]
+    fn names_that_one_system_takes_for_one_file_are_known() {
+        assert!(same_file_name("Web.toml", "web.TOML"));
+        assert!(same_file_name("caf\u{e9}", "CAFE\u{301}"));
+        assert!(!same_file_name("web-1", "web-2"));
+        for (name, problem) in [
+            ("con.toml", NameProblem::Reserved),
+            ("lab.", NameProblem::End),
+            ("lab ", NameProblem::End),
+        ] {
+            assert_eq!(portable(name), Err(problem), "{name}");
+        }
+        assert!(is_portable("Home lab") && is_portable("\u{fc}nl\u{fc}.toml"));
+    }
+
+    #[test]
+    fn connection_files_end_in_toml_in_any_case() {
+        for good in ["web.toml", "Web.TOML", "a.b.Toml", "folder-2.toml"] {
+            assert!(is_connection_file(good), "{good}");
+        }
+        for other in [
+            "folder.toml",
+            "Folder.TOML",
+            ".toml",
+            "toml",
+            "web.toml~",
+            "web.tom",
+            "\u{fc}",
+        ] {
+            assert!(!is_connection_file(other), "{other}");
+        }
     }
 
     #[test]

@@ -27,7 +27,9 @@ use crate::effective::{Effective, FolderAbove, Found, Origin, SignIn};
 use crate::folder::Folder;
 use crate::id::SourceId;
 use crate::jump::ConnectionIndex;
-use crate::powers::{CredentialSend, CredentialService, Powers, PowersDigest, SentCredential};
+use crate::powers::{
+    CredentialSend, CredentialService, Powers, PowersDigest, SentCredential, VaultSigner,
+};
 
 /// A connection saved in the editor, with what its file and its folders said at that moment (the
 /// module's documentation).
@@ -58,7 +60,7 @@ pub struct AllowedBySaving {
     /// the one of no powers, after the user removed the last. `None`: the approval it has, if any,
     /// stays as it is.
     pub powers: Option<PowersDigest>,
-    /// The credentials the user chose for these services, hosts and ports.
+    /// The credentials and the Vault roles the user chose for these services, hosts and ports.
     pub credentials: Vec<SentCredential>,
 }
 
@@ -91,7 +93,11 @@ impl TypedChange {
 
     /// What saving this connection of `source` allowed. `index` holds the connections of every open
     /// source, `stored` is the digest of the approval the connection has on this computer, whatever
-    /// it was given for, and `allowed` says whether a credential is allowed already.
+    /// it was given for, `signer` is the Vault the user has set up for SSH certificates, if any, and
+    /// `allowed` says whether a credential is allowed already.
+    ///
+    /// A role typed while no Vault is set up is not allowed by it, as nobody can say whose role it
+    /// is: it is asked about at the first connect.
     ///
     /// # Errors
     /// What `allowed` could not find out: then nothing was allowed by saving.
@@ -100,6 +106,7 @@ impl TypedChange {
         source: SourceId,
         index: &ConnectionIndex<'_>,
         stored: Option<&PowersDigest>,
+        signer: Option<&VaultSigner>,
         allowed: impl Fn(&SentCredential) -> Result<bool, E>,
     ) -> Result<AllowedBySaving, E> {
         let above: Vec<FolderAbove<'_>> = self
@@ -126,8 +133,12 @@ impl TypedChange {
             }
         };
         let mut credentials = Vec::new();
-        for send in after.credentials(source) {
-            if is_chosen(before.as_ref(), &after, &send, source, &allowed)? {
+        let sent_before = match &before {
+            Some(before) => before.credentials(source, signer).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for send in after.credentials(source, signer).unwrap_or_default() {
+            if is_chosen(before.as_ref(), &sent_before, &after, &send, &allowed)? {
                 credentials.push(send.sent);
             }
         }
@@ -174,11 +185,12 @@ fn inherits_only_approved(before: &Effective<'_>, had: &Powers, after: &Effectiv
 }
 
 /// Whether the user chose the credential of `send`, one that `after` sends, for where it goes.
+/// `sent_before` is what `before` sent.
 fn is_chosen<E>(
     before: Option<&Effective<'_>>,
+    sent_before: &[CredentialSend<'_>],
     after: &Effective<'_>,
     send: &CredentialSend<'_>,
-    source: SourceId,
     allowed: impl Fn(&SentCredential) -> Result<bool, E>,
 ) -> Result<bool, E> {
     if send.from != Origin::Connection {
@@ -187,7 +199,7 @@ fn is_chosen<E>(
     let Some(before) = before else {
         return Ok(true);
     };
-    let same = before.credentials(source).into_iter().find(|had| {
+    let same = sent_before.iter().find(|had| {
         had.from == Origin::Connection
             && had.sent.service == send.sent.service
             && had.sent.credential == send.sent.credential
@@ -221,7 +233,10 @@ mod tests {
     use crate::effective::{FolderDefaults, OrFolder};
     use crate::host::Host;
     use crate::id::ConnectionId;
-    use crate::text::{CredentialName, KeyPath, Name, ProxyCommand, UserName};
+    use crate::powers::UsedCredential;
+    use crate::text::{
+        CredentialName, KeyPath, Name, ProxyCommand, UserName, VaultAddress, VaultMount, VaultRole,
+    };
 
     fn source() -> SourceId {
         SourceId::parse("0193b2c4-0000-7000-8000-000000000001").unwrap()
@@ -286,7 +301,13 @@ mod tests {
     fn powers(change: &TypedChange, stored: Option<PowersDigest>) -> Option<PowersDigest> {
         let none = |_: &SentCredential| Ok::<_, Infallible>(false);
         change
-            .allowed(source(), &ConnectionIndex::default(), stored.as_ref(), none)
+            .allowed(
+                source(),
+                &ConnectionIndex::default(),
+                stored.as_ref(),
+                None,
+                none,
+            )
             .unwrap()
             .powers
     }
@@ -428,7 +449,7 @@ mod tests {
         ssh_mut(&mut after).sign_in = OrFolder::Own(SshSignIn::Credential(credential("team")));
         let change = TypedChange::edited(None, after, Vec::new());
         let allowed = change
-            .allowed(source(), &ConnectionIndex::default(), None, |_| {
+            .allowed(source(), &ConnectionIndex::default(), None, None, |_| {
                 Ok::<_, Infallible>(true)
             })
             .unwrap();
@@ -436,19 +457,91 @@ mod tests {
     }
 
     /// The names and services of the credentials saving allowed; `already` are allowed before.
+    fn chosen_with(
+        change: &TypedChange,
+        already: &[SentCredential],
+        signer: Option<&VaultSigner>,
+    ) -> Vec<(String, CredentialService)> {
+        change
+            .allowed(
+                source(),
+                &ConnectionIndex::default(),
+                None,
+                signer,
+                |sent| Ok::<_, Infallible>(already.contains(sent)),
+            )
+            .unwrap()
+            .credentials
+            .into_iter()
+            .map(|sent| match sent.credential {
+                UsedCredential::Named(name) => (name.as_str().to_owned(), sent.service),
+                UsedCredential::Certificate(certificate) => {
+                    (format!("role {}", certificate.role.as_str()), sent.service)
+                }
+            })
+            .collect()
+    }
+
     fn chosen(
         change: &TypedChange,
         already: &[SentCredential],
     ) -> Vec<(String, CredentialService)> {
-        change
-            .allowed(source(), &ConnectionIndex::default(), None, |sent| {
-                Ok::<_, Infallible>(already.contains(sent))
+        chosen_with(change, already, None)
+    }
+
+    fn first_sent(c: &Connection, signer: Option<&VaultSigner>) -> SentCredential {
+        let mut sends = c.effective(&[]).credentials(source(), signer).unwrap();
+        sends.remove(0).sent
+    }
+
+    #[test]
+    fn a_role_chosen_in_the_editor_is_allowed_and_one_that_was_there_is_not() {
+        let signer = VaultSigner {
+            server: VaultAddress::new("https://vault.example.org:8200").unwrap(),
+            namespace: None,
+            mount: VaultMount::new("ssh").unwrap(),
+        };
+        let vault = Some(&signer);
+        let role = |role: &str| {
+            OrFolder::Own(SshSignIn::VaultCertificate {
+                role: VaultRole::new(role).unwrap(),
             })
-            .unwrap()
-            .credentials
-            .into_iter()
-            .map(|sent| (sent.credential.as_str().to_owned(), sent.service))
-            .collect()
+        };
+        let of = |role: &str| vec![(format!("role {role}"), CredentialService::Ssh)];
+        let asks = connection(Protocol::Ssh);
+        let mut ops = asks.clone();
+        ssh_mut(&mut ops).sign_in = role("ops");
+        let made = TypedChange::made(ops.clone(), Vec::new());
+        assert_eq!(chosen_with(&made, &[], vault), of("ops"));
+        assert_eq!(
+            chosen_with(&edited(&asks, &ops, &[]), &[], vault),
+            of("ops")
+        );
+        // Nobody is set up to sign: whose role it would be is not known.
+        assert!(chosen_with(&made, &[], None).is_empty());
+        // The file had it, and the user typed something else.
+        let change = edited(&ops, &with_agent(&ops), &[]);
+        assert!(chosen_with(&change, &[], vault).is_empty());
+        assert_eq!(
+            chosen_with(&change, &[first_sent(&ops, vault)], vault),
+            of("ops")
+        );
+        // Another role in place of it is typed.
+        let mut admin = ops.clone();
+        ssh_mut(&mut admin).sign_in = role("admin");
+        let change = edited(&ops, &admin, &[]);
+        assert_eq!(chosen_with(&change, &[], vault), of("admin"));
+        // So is a credential in place of a role nobody can sign.
+        let mut team = ops.clone();
+        ssh_mut(&mut team).sign_in = OrFolder::Own(SshSignIn::Credential(credential("team")));
+        let named = vec![("team".to_owned(), CredentialService::Ssh)];
+        assert_eq!(chosen(&edited(&ops, &team, &[]), &[]), named);
+        // The folder's is not chosen by making a connection in it.
+        let folders = vec![folder(FolderDefaults {
+            sign_in: role("ops"),
+            ..FolderDefaults::default()
+        })];
+        assert!(chosen_with(&TypedChange::made(asks, folders), &[], vault).is_empty());
     }
 
     #[test]
@@ -466,7 +559,7 @@ mod tests {
         elsewhere.host = Host::parse("other.example.org").unwrap();
         let change = edited(&team, &elsewhere, &[]);
         assert!(chosen(&change, &[]).is_empty());
-        let sent = team.effective(&[]).credentials(source()).remove(0).sent;
+        let sent = first_sent(&team, None);
         assert_eq!(chosen(&change, &[sent]), ssh("team"));
         // The folder's is not chosen by making a connection in it.
         let folders = vec![folder(FolderDefaults {
@@ -513,6 +606,7 @@ mod tests {
         let result = edited(&before, &after, &[]).allowed(
             source(),
             &ConnectionIndex::default(),
+            None,
             None,
             |_| Err("the disk failed"),
         );

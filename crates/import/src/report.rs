@@ -330,6 +330,9 @@ pub enum NotCarriedReason {
     KeptElsewhere,
     /// The file also names a credential to sign in with, and that is what the connection does.
     OtherSignIn,
+    /// The path of an ssh-agent that is not on this computer, or is no full path. On Windows the
+    /// user's account would be used to sign in to the computer it names.
+    NotHere,
     /// The file has it switched off (a gateway's address without the setting that uses it).
     Off,
 }
@@ -338,7 +341,9 @@ impl NotCarriedReason {
     fn weight(self) -> Weight {
         match self {
             Self::KeptElsewhere => Weight::Decide,
-            Self::Command | Self::AlwaysChecked | Self::OtherSignIn => Weight::Changed,
+            Self::Command | Self::AlwaysChecked | Self::OtherSignIn | Self::NotHere => {
+                Weight::Changed
+            }
             Self::NotYet => Weight::Explained,
             Self::NotSupported | Self::Unknown | Self::Appearance | Self::Off => Weight::Rest,
         }

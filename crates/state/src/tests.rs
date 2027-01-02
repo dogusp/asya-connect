@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_model::{
-    ConnectionId, CredentialName, Host, Port, PowersDigest, Protocol, SourceId,
+    ConnectionId, CredentialName, CredentialService, Host, Port, PowersDigest, SentCredential,
+    SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultNamespace,
+    VaultRole, VaultSigner,
 };
 use asya_connect_sources::ItemPath;
 
@@ -40,6 +42,19 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
             ("connection", "BLOB"),
             ("digest", "BLOB"),
             ("approved_ms", "INTEGER"),
+        ],
+    ),
+    (
+        "certificate_targets",
+        &[
+            ("server", "TEXT"),
+            ("namespace", "TEXT"),
+            ("mount", "TEXT"),
+            ("role", "TEXT"),
+            ("service", "TEXT"),
+            ("host", "TEXT"),
+            ("port", "INTEGER"),
+            ("allowed_ms", "INTEGER"),
         ],
     ),
     (
@@ -420,105 +435,135 @@ fn an_approval_answers_only_for_its_digest_and_can_be_withdrawn() {
     assert_eq!(store.approval(key).unwrap(), None);
 }
 
-fn target(service: CredentialService, host: &str, port: u16) -> CredentialTarget {
-    CredentialTarget::new(
+/// `credential` sent to a service of a host.
+fn sent(
+    credential: &UsedCredential,
+    service: CredentialService,
+    host: &str,
+    port: u16,
+) -> SentCredential {
+    SentCredential {
+        credential: credential.clone(),
         service,
-        Host::parse(host).unwrap(),
-        Port::new(port).unwrap(),
-    )
+        host: Host::parse(host).unwrap(),
+        port: Port::new(port).unwrap(),
+    }
+}
+
+fn named(name: &str) -> UsedCredential {
+    UsedCredential::Named(CredentialName::new(name).unwrap())
+}
+
+fn certificate(server: &str, namespace: Option<&str>, mount: &str, role: &str) -> UsedCredential {
+    UsedCredential::Certificate(VaultCertificate {
+        signer: VaultSigner {
+            server: VaultAddress::new(server).unwrap(),
+            namespace: namespace.map(|text| VaultNamespace::new(text).unwrap()),
+            mount: VaultMount::new(mount).unwrap(),
+        },
+        role: VaultRole::new(role).unwrap(),
+    })
 }
 
 #[test]
 fn credentials_are_allowed_per_service_host_and_port() {
-    let store = store();
-    let name = CredentialName::new("team-deploy").unwrap();
-    let other = CredentialName::new("team-admin").unwrap();
     let ssh = CredentialService::Ssh;
-    let allowed = target(ssh, "DB.example.org", 22);
-    assert!(!store.is_credential_allowed(&name, &allowed).unwrap());
-    store.allow_credential(&name, &allowed, at(1)).unwrap();
-    // The same target, its name in another case.
-    assert!(
-        store
-            .is_credential_allowed(&name, &target(ssh, "db.example.org", 22))
-            .unwrap()
-    );
-    // Anything else asks again: another port of the same host (a server someone else runs
-    // there), another service, another name (`db.` is not `db` under search domains), another
-    // credential.
-    for (credential, other_target) in [
-        (&name, target(ssh, "db.example.org", 2222)),
-        (&name, target(CredentialService::Rdp, "db.example.org", 22)),
+    let vault = "https://vault.example.org:8200";
+    // A credential, and a role of a Vault: each with others that are not the same.
+    for (used, others) in [
         (
-            &name,
-            target(CredentialService::RdpGateway, "db.example.org", 22),
+            named("team-deploy"),
+            vec![
+                named("team-admin"),
+                certificate(vault, None, "ssh", "team-deploy"),
+            ],
         ),
-        (&name, target(ssh, "db.example.org.", 22)),
-        (&other, target(ssh, "db.example.org", 22)),
+        (
+            certificate(vault, None, "ssh", "ops"),
+            vec![
+                named("ops"),
+                certificate(vault, None, "ssh", "admin"),
+                certificate(vault, None, "ssh-prod", "ops"),
+                certificate(vault, Some("team"), "ssh", "ops"),
+                certificate("https://vault.example.net:8200", None, "ssh", "ops"),
+            ],
+        ),
+        (
+            certificate(vault, Some("team"), "ssh", "ops"),
+            vec![
+                certificate(vault, None, "ssh", "ops"),
+                certificate(vault, Some("other"), "ssh", "ops"),
+            ],
+        ),
     ] {
-        assert!(
-            !store
-                .is_credential_allowed(credential, &other_target)
-                .unwrap(),
-            "{credential:?} {other_target:?}"
+        let store = store();
+        let allowed = sent(&used, ssh, "DB.example.org", 22);
+        assert!(!store.is_credential_allowed(&allowed).unwrap());
+        store.allow_credential(&allowed, at(1)).unwrap();
+        // The same target, its name in another case.
+        let lower = sent(&used, ssh, "db.example.org", 22);
+        assert!(store.is_credential_allowed(&lower).unwrap());
+        // Anything else asks again: another port of the same host (a server someone else runs
+        // there), another service, another name (`db.` is not `db` under search domains), another
+        // credential.
+        let mut asked = vec![
+            sent(&used, ssh, "db.example.org", 2222),
+            sent(&used, CredentialService::Rdp, "db.example.org", 22),
+            sent(&used, CredentialService::RdpGateway, "db.example.org", 22),
+            sent(&used, ssh, "db.example.org.", 22),
+        ];
+        asked.extend(others.iter().map(|o| sent(o, ssh, "db.example.org", 22)));
+        for other in &asked {
+            assert!(!store.is_credential_allowed(other).unwrap(), "{other:?}");
+        }
+        let address = sent(&used, CredentialService::Vnc, "2001:DB8::1", 5901);
+        store.allow_credential(&address, at(2)).unwrap();
+        let other_port = sent(&used, ssh, "db.example.org", 2200);
+        store.allow_credential(&other_port, at(3)).unwrap();
+        // Another credential's use is not in the list.
+        let elsewhere = sent(&others[0], ssh, "db.example.org", 22);
+        store.allow_credential(&elsewhere, at(4)).unwrap();
+        let of = |sent: SentCredential, second| CredentialUse {
+            sent,
+            allowed: at(second),
+        };
+        assert_eq!(
+            store.credential_uses(&used).unwrap(),
+            [
+                of(sent(&used, CredentialService::Vnc, "2001:db8::1", 5901), 2),
+                of(lower.clone(), 1),
+                of(other_port.clone(), 3),
+            ]
         );
+        // Allowed again: one row, with the later time.
+        store.allow_credential(&other_port, at(5)).unwrap();
+        let uses = store.credential_uses(&used).unwrap();
+        assert_eq!(uses.len(), 3);
+        assert_eq!(uses[2], of(other_port.clone(), 5));
+
+        assert!(store.withdraw_credential(&lower).unwrap());
+        assert!(!store.is_credential_allowed(&allowed).unwrap());
+        assert!(!store.withdraw_credential(&lower).unwrap());
+        // The other port is still allowed, and so is the other credential: withdrawing is as narrow
+        // as allowing.
+        assert!(store.is_credential_allowed(&other_port).unwrap());
+        assert!(store.is_credential_allowed(&elsewhere).unwrap());
     }
-    let address = target(CredentialService::Vnc, "2001:DB8::1", 5901);
-    store.allow_credential(&name, &address, at(2)).unwrap();
-    store
-        .allow_credential(&name, &target(ssh, "db.example.org", 2200), at(3))
-        .unwrap();
-    assert_eq!(
-        store.credential_uses(&name).unwrap(),
-        vec![
-            CredentialUse {
-                credential: name.clone(),
-                target: target(CredentialService::Vnc, "2001:db8::1", 5901),
-                allowed: at(2)
-            },
-            CredentialUse {
-                credential: name.clone(),
-                target: target(ssh, "db.example.org", 22),
-                allowed: at(1)
-            },
-            CredentialUse {
-                credential: name.clone(),
-                target: target(ssh, "db.example.org", 2200),
-                allowed: at(3)
-            },
-        ]
-    );
-    let lower = target(ssh, "db.example.org", 22);
-    assert!(store.withdraw_credential(&name, &lower).unwrap());
-    assert!(!store.is_credential_allowed(&name, &allowed).unwrap());
-    assert!(!store.withdraw_credential(&name, &lower).unwrap());
-    // The other port is still allowed: withdrawing is as narrow as allowing.
-    assert!(
-        store
-            .is_credential_allowed(&name, &target(ssh, "db.example.org", 2200))
-            .unwrap()
-    );
 }
 
 #[test]
-fn a_protocol_names_its_credential_service() {
-    assert_eq!(
-        CredentialService::from(Protocol::Ssh),
-        CredentialService::Ssh
+fn what_a_credential_is_called_is_never_sql() {
+    let store = store();
+    let used = certificate(
+        "https://vault.example.org/'; DROP TABLE certificate_targets; --",
+        Some("a' OR '1'='1"),
+        "ssh?1",
+        "ops",
     );
-    assert_eq!(
-        CredentialService::from(Protocol::Rdp),
-        CredentialService::Rdp
-    );
-    assert_eq!(
-        CredentialService::from(Protocol::Vnc),
-        CredentialService::Vnc
-    );
-    let words: Vec<&str> = CredentialService::ALL
-        .iter()
-        .map(|service| service.as_str())
-        .collect();
-    assert_eq!(words, ["ssh", "rdp", "vnc", "rdp-gateway"]);
+    let allowed = sent(&used, CredentialService::Ssh, "db.example.org", 22);
+    store.allow_credential(&allowed, at(1)).unwrap();
+    assert!(store.is_credential_allowed(&allowed).unwrap());
+    assert_eq!(count(&store, "certificate_targets"), 1);
 }
 
 fn count(store: &Store, table: &str) -> i64 {
@@ -659,8 +704,8 @@ fn writes_that_make_a_check_stricter_wait_for_the_disk() {
     use crate::store::Durability::{Committed, OnDisk};
     let store = store();
     let key = key();
-    let name = CredentialName::new("team-deploy").unwrap();
-    let allowed = target(CredentialService::Ssh, "db.example.org", 22);
+    let used = named("team-deploy");
+    let allowed = sent(&used, CredentialService::Ssh, "db.example.org", 22);
     store.approve(key, &digest(1), at(1)).unwrap();
     // Replacing an approval withdraws the one before.
     store.approve(key, &digest(2), at(2)).unwrap();
@@ -694,8 +739,8 @@ fn writes_that_make_a_check_stricter_wait_for_the_disk() {
     store.save_overrides(key, &Overrides::default()).unwrap();
     assert_eq!(durabilities(&store), [Committed, OnDisk, OnDisk, OnDisk]);
 
-    store.allow_credential(&name, &allowed, at(3)).unwrap();
-    store.withdraw_credential(&name, &allowed).unwrap();
+    store.allow_credential(&allowed, at(3)).unwrap();
+    store.withdraw_credential(&allowed).unwrap();
     store.record_opened(key, at(4)).unwrap();
     store.forget_connection(key).unwrap();
     store.forget_source(key.source).unwrap();

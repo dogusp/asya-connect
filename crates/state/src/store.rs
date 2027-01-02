@@ -7,12 +7,17 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asya_connect_fs::FileId;
-use asya_connect_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
+use asya_connect_model::{
+    ConnectionId, CredentialService, Host, Port, PowersDigest, SentCredential, SourceId,
+    UsedCredential, canonical_host,
+};
 use asya_connect_sources::ItemPath;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
+use rusqlite::types::Value;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use uuid::Uuid;
 
@@ -21,10 +26,9 @@ use crate::file::{Checked, Lock, Place, default_path};
 use crate::path_bytes;
 use crate::schema::{self, MIGRATIONS, MigrateError, SCHEMA_VERSION};
 use crate::values::{
-    Approval, Bell, ConnectionKey, CredentialService, CredentialTarget, CredentialUse, CursorShape,
-    DownloadFolder, DownloadPath, FontSize, MAX_EXPANDED, MAX_RECENT, NameClash, Overrides,
-    RecentConnection, SchemeName, Scrollback, Switch, TreeRow, TreeState, WindowState,
-    canonical_host,
+    Approval, Bell, ConnectionKey, CredentialUse, CursorShape, DownloadFolder, DownloadPath,
+    FontSize, MAX_EXPANDED, MAX_RECENT, NameClash, Overrides, RecentConnection, SchemeName,
+    Scrollback, Switch, TreeRow, TreeState, WindowState,
 };
 
 /// How long a handle waits for another one that holds the database locked before it gives up
@@ -1036,65 +1040,62 @@ impl Store {
 
     // Credentials allowed for a service, host and port.
 
-    /// Records that the user allowed the credential named `credential` to be sent to `target`.
+    /// Records that the user allowed `sent`: a credential or a certificate, for a service, host and
+    /// port.
     pub fn allow_credential(
         &self,
-        credential: &CredentialName,
-        target: &CredentialTarget,
+        sent: &SentCredential,
         at: SystemTime,
     ) -> Result<(), StateError> {
+        let kept = Kept::of(&sent.credential);
+        let columns = kept.columns.join(", ");
+        let places = vec!["?"; kept.columns.len()].join(", ");
+        let sql = format!(
+            "INSERT OR REPLACE INTO {} ({columns}, service, host, port, allowed_ms)
+             VALUES ({places}, ?, ?, ?, ?)",
+            kept.table
+        );
+        let mut values = kept.values_with(sent);
+        values.push(millis(at).into());
         self.write(|tx| {
-            tx.execute(
-                "INSERT OR REPLACE INTO credential_targets
-                 (credential_name, service, host, port, allowed_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    credential.as_str(),
-                    target.service.as_str(),
-                    canonical_host(&target.host),
-                    target.port.get(),
-                    millis(at)
-                ],
-            )?;
+            tx.execute(&sql, params_from_iter(values.iter()))?;
             Ok(())
         })
     }
 
-    /// Whether the user allowed the credential named `credential` to be sent to `target`: the
-    /// same service, host and port. Host names are compared without regard to ASCII case.
-    pub fn is_credential_allowed(
-        &self,
-        credential: &CredentialName,
-        target: &CredentialTarget,
-    ) -> Result<bool, StateError> {
+    /// Whether the user allowed `sent`: the same credential (or the same role of the same Vault,
+    /// namespace and mount), service, host and port. Host names are compared without regard to ASCII
+    /// case.
+    pub fn is_credential_allowed(&self, sent: &SentCredential) -> Result<bool, StateError> {
+        let kept = Kept::of(&sent.credential);
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
+            kept.table,
+            kept.condition()
+        );
+        let values = kept.values_with(sent);
         self.read(|tx| {
             let found = tx
-                .query_row(
-                    "SELECT 1 FROM credential_targets
-                     WHERE credential_name = ?1 AND service = ?2 AND host = ?3 AND port = ?4",
-                    params![
-                        credential.as_str(),
-                        target.service.as_str(),
-                        canonical_host(&target.host),
-                        target.port.get()
-                    ],
-                    |_| Ok(()),
-                )
+                .query_row(&sql, params_from_iter(values.iter()), |_| Ok(()))
                 .optional()?;
             Ok(found.is_some())
         })
     }
 
-    /// Where the credential named `credential` was allowed, by host, then service, then port.
+    /// Where `credential` was allowed, by host, then service, then port.
     pub fn credential_uses(
         &self,
-        credential: &CredentialName,
+        credential: &UsedCredential,
     ) -> Result<Vec<CredentialUse>, StateError> {
+        let kept = Kept::of(credential);
+        let sql = format!(
+            "SELECT service, host, port, allowed_ms FROM {} WHERE {} ORDER BY host, service, port",
+            kept.table,
+            kept.condition()
+        );
         self.read(|tx| {
-            let mut statement = tx.prepare(
-                "SELECT service, host, port, allowed_ms FROM credential_targets
-                 WHERE credential_name = ?1 ORDER BY host, service, port",
-            )?;
-            let rows = statement.query_map([credential.as_str()], |row| {
+            let mut statement = tx.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(kept.values.iter()), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1105,17 +1106,17 @@ impl Store {
             let mut uses = Vec::new();
             for row in rows {
                 let (service, host, port, allowed) = row?;
-                let target = (|| {
-                    Some(CredentialTarget {
-                        service: CredentialService::from_word(&service)?,
+                let sent = (|| {
+                    Some(SentCredential {
+                        credential: credential.clone(),
+                        service: CredentialService::from_name(&service)?,
                         host: Host::parse(&host).ok()?,
                         port: Port::new(u16::try_from(port).ok()?).ok()?,
                     })
                 })();
-                if let Some(target) = target {
+                if let Some(sent) = sent {
                     uses.push(CredentialUse {
-                        credential: credential.clone(),
-                        target,
+                        sent,
                         allowed: time(allowed),
                     });
                 }
@@ -1124,25 +1125,16 @@ impl Store {
         })
     }
 
-    /// Withdraws the use of a credential with a target. Returns whether it was allowed.
-    pub fn withdraw_credential(
-        &self,
-        credential: &CredentialName,
-        target: &CredentialTarget,
-    ) -> Result<bool, StateError> {
-        self.write_on_disk(|tx| {
-            let removed = tx.execute(
-                "DELETE FROM credential_targets
-                 WHERE credential_name = ?1 AND service = ?2 AND host = ?3 AND port = ?4",
-                params![
-                    credential.as_str(),
-                    target.service.as_str(),
-                    canonical_host(&target.host),
-                    target.port.get()
-                ],
-            )?;
-            Ok(removed > 0)
-        })
+    /// Withdraws what was allowed with [`Store::allow_credential`]. Returns whether it was.
+    pub fn withdraw_credential(&self, sent: &SentCredential) -> Result<bool, StateError> {
+        let kept = Kept::of(&sent.credential);
+        let sql = format!(
+            "DELETE FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
+            kept.table,
+            kept.condition()
+        );
+        let values = kept.values_with(sent);
+        self.write_on_disk(|tx| Ok(tx.execute(&sql, params_from_iter(values.iter()))? > 0))
     }
 
     // Forgetting.
@@ -1308,5 +1300,57 @@ fn download_from(to: Option<&str>, folder: Option<Vec<u8>>) -> Option<DownloadFo
             DownloadPath::new(path).ok().map(DownloadFolder::Folder)
         }
         _ => None,
+    }
+}
+
+/// Where something the user is signed in with is kept, and what names it there. Table and columns
+/// are ours; what comes from elsewhere is only ever a bound value.
+struct Kept {
+    table: &'static str,
+    columns: &'static [&'static str],
+    values: Vec<Value>,
+}
+
+impl Kept {
+    fn of(credential: &UsedCredential) -> Self {
+        let text = |text: &str| Value::Text(text.to_owned());
+        match credential {
+            UsedCredential::Named(name) => Self {
+                table: "credential_targets",
+                columns: &["credential_name"],
+                values: vec![text(name.as_str())],
+            },
+            UsedCredential::Certificate(certificate) => {
+                let signer = &certificate.signer;
+                let namespace = signer.namespace.as_ref();
+                Self {
+                    table: "certificate_targets",
+                    columns: &["server", "namespace", "mount", "role"],
+                    values: vec![
+                        text(signer.server.as_str()),
+                        text(namespace.map_or("", |namespace| namespace.as_str())),
+                        text(signer.mount.as_str()),
+                        text(certificate.role.as_str()),
+                    ],
+                }
+            }
+        }
+    }
+
+    /// The columns compared with as many values.
+    fn condition(&self) -> String {
+        let equal: Vec<String> = self.columns.iter().map(|c| format!("{c} = ?")).collect();
+        equal.join(" AND ")
+    }
+
+    /// Its values, then the service, host and port of `sent`.
+    fn values_with(&self, sent: &SentCredential) -> Vec<Value> {
+        let mut values = self.values.clone();
+        values.extend([
+            Value::Text(sent.service.as_str().to_owned()),
+            Value::Text(canonical_host(&sent.host)),
+            Value::Integer(sent.port.get().into()),
+        ]);
+        values
     }
 }

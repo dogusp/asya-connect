@@ -22,6 +22,13 @@ fuzzing = []
 # `canonical_host_name`: host names normalised exactly as `ssh` does before using them, the
 # same function the known-hosts check uses, so both agree on the name.
 asya-connect-hostkeys = { path = "../hostkeys" }
+# Where an ssh-agent may be (`AgentPath`): the one rule about paths that lead to another computer.
+asya-connect-model = { path = "../model" }
+# `%C`: the SHA-1 of `%l%h%p%r%j`, in hex, as OpenSSH computes it.
+sha1.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 # `getpwuid_r`: the local user name and home folder from the password database, where `ssh`
 # takes them (`ssh.c`); `rustix` has no password database API, and `libc` is already in the
 # workspace for the sandbox, broker and worker.
@@ -30,9 +37,18 @@ libc.workspace = true
 # configuration files without blocking and check them on the descriptor, and their owner and
 # mode as OpenSSH does for the user's configuration.
 rustix = { workspace = true, features = ["std", "process", "system", "fs"] }
-# `%C`: the SHA-1 of `%l%h%p%r%j`, in hex, as OpenSSH computes it.
-sha1.workspace = true
-thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Who could have written a file, by its access list and its folder's; `%ProgramData%` and the
+# profile folder.
+asya-connect-fs = { path = "../fs" }
+# What the account and the computer are called (`GetUserNameExW`, `GetComputerNameExW`), and where
+# `drivers\etc\services` is.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_SystemInformation",
+] }
 
 [dev-dependencies]
 # This crate itself with `fuzzing`, for the integration tests that serve the user's own files

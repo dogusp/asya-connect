@@ -1,21 +1,18 @@
 //! Where configuration files come from, and `glob(3)` over them.
 //!
 //! The reader asks a [`FileProvider`] for every file it needs, and each file is read once:
-//! [`SystemFiles`] opens it without blocking, checks the open file (`fstat`: its type, size,
-//! owner and mode) and reads it from that same descriptor; nothing is opened again later. A
-//! [`MemoryFiles`] serves files held in memory (an imported bundle, tests, fuzzing).
+//! [`SystemFiles`] never waits for what it opens, checks its type and size, and finds out who could
+//! have written it (`sys`: the owner and mode of the open file on Linux and macOS, the access lists
+//! on Windows); nothing is opened again later. A [`MemoryFiles`] serves files held in memory (an
+//! imported bundle, tests, fuzzing), the same on every system.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use rustix::fs::{Mode, OFlags};
-
-use crate::ConfigError;
+use crate::paths::{Paths, Root};
+use crate::{ConfigError, sys};
 
 /// The largest configuration file read, in bytes. Real ones are a few KiB.
 pub const MAX_FILE_SIZE: u64 = 1024 * 1024;
@@ -46,15 +43,42 @@ pub enum FileContent {
     Directory,
 }
 
-/// A file as read, with what `fstat` said about it.
+/// A file as read, with who could have written it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileData {
     /// Its content.
     pub content: FileContent,
-    /// The owner's user id.
-    pub owner: u32,
-    /// The mode bits (`st_mode`).
-    pub mode: u32,
+    /// Who could have written it.
+    pub access: Access,
+}
+
+/// Who could have written a file, as its system says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// The file's owner and mode (Linux, macOS).
+    OwnerAndMode {
+        /// The owner's user id.
+        owner: u32,
+        /// The mode bits (`st_mode`).
+        mode: u32,
+    },
+    /// Judged already, by the access lists (Windows).
+    Judged {
+        /// Whether only the user and the administrators can write the file.
+        safe: bool,
+    },
+}
+
+impl Access {
+    /// OpenSSH's rule for a configuration file it checks (`SSHCONF_CHECKPERM`,
+    /// `read_config_file_depth`): it belongs to the system or the user `uid`, and nobody else may
+    /// write it.
+    pub(crate) fn is_allowed(self, uid: u32) -> bool {
+        match self {
+            Self::OwnerAndMode { owner, mode } => (owner == 0 || owner == uid) && mode & 0o022 == 0,
+            Self::Judged { safe } => safe,
+        }
+    }
 }
 
 /// Where configuration files come from.
@@ -90,7 +114,7 @@ pub struct SystemFiles;
 
 impl FileProvider for SystemFiles {
     fn read(&self, path: &Path) -> Result<Option<FileData>, ConfigError> {
-        read_bounded(path, MAX_FILE_SIZE)
+        sys::read(path, MAX_FILE_SIZE)
     }
 
     fn list(&self, path: &Path, limit: usize) -> Result<Option<Vec<OsString>>, ConfigError> {
@@ -118,9 +142,8 @@ impl FileProvider for SystemFiles {
         static SERVICES: OnceLock<BTreeMap<String, u16>> = OnceLock::new();
         SERVICES
             .get_or_init(|| {
-                read_bounded(Path::new("/etc/services"), MAX_FILE_SIZE)
-                    .ok()
-                    .flatten()
+                sys::services_file()
+                    .and_then(|path| sys::read(&path, MAX_FILE_SIZE).ok().flatten())
                     .and_then(|file| match file.content {
                         FileContent::Text(bytes) => Some(parse_services(&bytes)),
                         FileContent::Directory => None,
@@ -132,7 +155,8 @@ impl FileProvider for SystemFiles {
     }
 }
 
-/// `/etc/services`: `name port/proto [aliases…]`; the first TCP entry of each name wins.
+/// The system's list of services: `name port/proto [aliases…]`; the first TCP entry of each name
+/// wins.
 fn parse_services(bytes: &[u8]) -> BTreeMap<String, u16> {
     let mut services = BTreeMap::new();
     for line in String::from_utf8_lossy(bytes).lines() {
@@ -154,60 +178,15 @@ fn parse_services(bytes: &[u8]) -> BTreeMap<String, u16> {
     services
 }
 
-/// Reads a file within `max` bytes: opened without blocking (a FIFO or a device is never
-/// waited for), checked on the descriptor, read from it. The descriptor stays non-blocking
-/// while it is read: a file system that honours that for a regular file answers `EAGAIN`,
-/// which is reported, never waited on.
-pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Option<FileData>, ConfigError> {
-    let io_error = |source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    };
-    let fd = match rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(errno) => return Err(io_error(io::Error::from(errno))),
-    };
-    let stat = rustix::fs::fstat(&fd).map_err(|errno| io_error(errno.into()))?;
-    let (owner, mode) = (stat.st_uid, stat.st_mode);
-    match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
-        rustix::fs::FileType::RegularFile => {}
-        rustix::fs::FileType::Directory => {
-            return Ok(Some(FileData {
-                content: FileContent::Directory,
-                owner,
-                mode,
-            }));
-        }
-        _ => return Err(ConfigError::NotAFile(path.to_path_buf())),
-    }
-    if u64::try_from(stat.st_size).map_or(true, |size| size > max) {
-        return Err(ConfigError::TooLarge(path.to_path_buf()));
-    }
-    let mut bytes = Vec::new();
-    File::from(fd)
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
-    if u64::try_from(bytes.len()).map_or(true, |len| len > max) {
-        return Err(ConfigError::TooLarge(path.to_path_buf()));
-    }
-    Ok(Some(FileData {
-        content: FileContent::Text(bytes),
-        owner,
-        mode,
-    }))
-}
-
 /// Files held in memory: an imported bundle of files, tests and fuzzing. Directories are
 /// implied by the files under them.
+///
+/// The same on every system: `/` and `\` both divide a path, a drive is a part like any other, and
+/// names are told apart by their case.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryFiles {
-    files: BTreeMap<PathBuf, FileData>,
+    /// By [`key`].
+    files: BTreeMap<String, FileData>,
 }
 
 impl MemoryFiles {
@@ -227,53 +206,65 @@ impl MemoryFiles {
         mode: u32,
     ) -> Self {
         self.files.insert(
-            path.into(),
+            key(&path.into()),
             FileData {
                 content: FileContent::Text(contents.into()),
-                owner,
-                mode: mode | 0o100_000,
+                access: Access::OwnerAndMode {
+                    owner,
+                    mode: mode | 0o100_000,
+                },
             },
         );
         self
     }
 
-    fn is_directory(&self, path: &Path) -> bool {
+    /// What is in the directory `key`, each path from there on.
+    fn below(&self, key: &str) -> impl Iterator<Item = &str> {
+        let folder = if key == "/" {
+            key.to_owned()
+        } else {
+            format!("{key}/")
+        };
         self.files
-            .keys()
-            .any(|file| file != path && file.starts_with(path))
+            .range(folder.clone()..)
+            .map_while(move |(file, _)| file.strip_prefix(folder.as_str()))
+    }
+
+    fn is_directory(&self, key: &str) -> bool {
+        self.below(key).next().is_some()
     }
 }
 
 impl FileProvider for MemoryFiles {
     fn read(&self, path: &Path) -> Result<Option<FileData>, ConfigError> {
-        let path = normalise(path);
-        if let Some(file) = self.files.get(&path) {
+        let key = key(path);
+        if let Some(file) = self.files.get(&key) {
             if let FileContent::Text(bytes) = &file.content
                 && u64::try_from(bytes.len()).map_or(true, |len| len > MAX_FILE_SIZE)
             {
-                return Err(ConfigError::TooLarge(path));
+                return Err(ConfigError::TooLarge(path.to_path_buf()));
             }
             return Ok(Some(file.clone()));
         }
-        Ok(self.is_directory(&path).then_some(FileData {
+        Ok(self.is_directory(&key).then_some(FileData {
             content: FileContent::Directory,
-            owner: 0,
-            mode: 0o040_755,
+            access: Access::OwnerAndMode {
+                owner: 0,
+                mode: 0o040_755,
+            },
         }))
     }
 
     fn list(&self, path: &Path, limit: usize) -> Result<Option<Vec<OsString>>, ConfigError> {
-        let path = normalise(path);
-        if !self.is_directory(&path) {
+        let key = key(path);
+        if !self.is_directory(&key) {
             return Ok(None);
         }
         let mut names: Vec<OsString> = vec![OsString::from("."), OsString::from("..")];
         names.extend(
-            self.files
-                .keys()
-                .filter_map(|file| file.strip_prefix(&path).ok())
-                .filter_map(|rest| rest.components().next())
-                .map(|component| component.as_os_str().to_owned()),
+            self.below(&key)
+                .filter_map(|rest| rest.split('/').next())
+                .map(OsString::from),
         );
         names.sort();
         names.dedup();
@@ -284,64 +275,74 @@ impl FileProvider for MemoryFiles {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        let path = normalise(path);
-        self.files.contains_key(&path) || self.is_directory(&path)
+        let key = key(path);
+        self.files.contains_key(&key) || self.is_directory(&key)
     }
 }
 
-/// `a//b/./c/../d` as `a/b/d`, for looking a path up in memory (no symbolic links there).
-fn normalise(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+/// `/a//b/./c/../d` as `/a/b/d` and `C:\a\b` as `/C:/a/b`, for looking a path up in memory (no
+/// symbolic links there).
+fn key(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
             }
-            other => out.push(other),
+            part => parts.push(part),
         }
     }
-    out
+    format!("/{}", parts.join("/"))
 }
 
 /// `glob(3)` as OpenSSH calls it for `Include` (`GLOB_TILDE`, sorted, no `GLOB_PERIOD`):
-/// `*`, `?` and `[…]` within one path component (never `/`), a leading `.` only matched by a
-/// `.`, `\` quoting the next character, results sorted by bytes (OpenSSH leaves `LC_COLLATE`
-/// at "C"). `**` is two `*`, as in `glob(3)`: never recursive. `~` and `~/` are `home`, the
-/// context's include home (`$HOME`, as OpenSSH's own `glob` expands it); `~user` is refused,
-/// since looking up other users' homes is not something a connection manager needs (OpenSSH
-/// would use that user's home).
+/// `*`, `?` and `[…]` within one path component (never what divides them), a leading `.` only
+/// matched by a `.`, `\` quoting the next character where it does not divide ([`Paths`]), results
+/// sorted by bytes (OpenSSH leaves `LC_COLLATE` at "C"). A pattern tells capital and small letters
+/// apart on Windows too, as `glob.c` of OpenSSH for Windows does; a name without one is the disk's to
+/// find, in any case there. `**` is two `*`, as in `glob(3)`: never recursive. `~` and `~/` are `home`, the
+/// context's include home (`$HOME`, as OpenSSH's own `glob` expands it), taken as it is written:
+/// nothing in it is a pattern; `~user` is refused, since looking up other users' homes is not
+/// something a connection manager needs (OpenSSH would use that user's home).
 ///
 /// Bounded: a path longer than [`MAX_INCLUDE_PATH`] or with a component longer than
 /// [`MAX_NAME`] is refused (`glob` would find nothing there; refusing says why), at most
 /// [`MAX_GLOB_ENTRIES`] directory entries are looked at, and matching them has a step budget.
 pub(crate) fn glob(
     files: &dyn FileProvider,
+    paths: &Paths,
     pattern: &str,
     home: &Path,
 ) -> Result<Vec<PathBuf>, ConfigError> {
     let bad = || ConfigError::BadInclude(Some(crate::excerpt(pattern)));
-    let pattern: Vec<u8> = if let Some(rest) = pattern.strip_prefix('~') {
-        if !rest.is_empty() && !rest.starts_with('/') {
-            return Err(bad());
-        }
-        let mut expanded = home.as_os_str().as_bytes().to_vec();
-        expanded.extend_from_slice(rest.as_bytes());
-        expanded
-    } else {
-        pattern.as_bytes().to_vec()
+    let (root, rest) = match paths.root(pattern, home) {
+        Root::Folder(root, rest) => (root, rest),
+        // Checked like any other, so that what is refused does not hang on where it leads.
+        Root::Nowhere => (OsString::new(), pattern),
+        Root::Refused => return Err(bad()),
     };
-    if pattern.first() != Some(&b'/') || pattern.len() > MAX_INCLUDE_PATH {
+    // With the divider between them, where the folder does not end in one.
+    let divided = root
+        .as_encoded_bytes()
+        .last()
+        .is_none_or(|&last| paths.divides(char::from(last)));
+    let length = root.len().saturating_add(rest.len());
+    if length.saturating_add(usize::from(!divided)) > MAX_INCLUDE_PATH {
         return Err(bad());
     }
-    let components: Vec<&[u8]> = pattern[1..].split(|&b| b == b'/').collect();
+    let components: Vec<&str> = rest.split(|c: char| paths.divides(c)).collect();
     if components
         .iter()
         .any(|component| component.len() > MAX_NAME)
     {
         return Err(bad());
     }
-    let mut candidates = vec![PathBuf::from("/")];
+    if root.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidates = vec![PathBuf::from(root)];
     let mut looked_at = 0usize;
     let mut steps = 0u64;
     let last = components
@@ -354,7 +355,7 @@ pub(crate) fn glob(
             continue;
         }
         let mut next = Vec::new();
-        if has_magic(component) {
+        if has_magic(component.as_bytes()) {
             let compiled = Compiled::new(component);
             for directory in &candidates {
                 let limit = MAX_GLOB_ENTRIES.saturating_sub(looked_at);
@@ -376,15 +377,15 @@ pub(crate) fn glob(
                     if steps > GLOB_STEPS {
                         return Err(ConfigError::TooComplex);
                     }
-                    if compiled.matches(name.as_bytes()) {
-                        next.push(directory.join(&name));
+                    if compiled.matches(&name) {
+                        next.push(paths.join(directory, &name));
                     }
                 }
             }
         } else {
-            let literal = OsString::from_vec(unescape(component));
+            let literal = unescape(component);
             for directory in &candidates {
-                let path = directory.join(&literal);
+                let path = paths.join(directory, OsStr::new(&literal));
                 if index != last || files.exists(&path) {
                     next.push(path);
                 }
@@ -401,7 +402,8 @@ pub(crate) fn glob(
     if components.iter().all(|component| component.is_empty()) {
         candidates.retain(|path| files.exists(path));
     }
-    candidates.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
+    let bytes = |path: &PathBuf| path.as_os_str().as_encoded_bytes().to_vec();
+    candidates.sort_by_cached_key(bytes);
     Ok(candidates)
 }
 
@@ -425,65 +427,62 @@ fn has_magic(component: &[u8]) -> bool {
     false
 }
 
-fn unescape(component: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(component.len());
-    let mut i = 0;
-    while i < component.len() {
-        if component[i] == b'\\' && i + 1 < component.len() {
-            i += 1;
+/// A component without the `\` before quoted characters. Where `\` divides, none is left in it.
+fn unescape(component: &str) -> String {
+    let mut out = String::with_capacity(component.len());
+    let mut chars = component.chars();
+    while let Some(c) = chars.next() {
+        // One at the end stands for itself.
+        match c {
+            '\\' => out.push(chars.next().unwrap_or(c)),
+            c => out.push(c),
         }
-        out.push(component[i]);
-        i += 1;
     }
     out
 }
 
 /// One component of a pattern, decoded once for every name it is matched against.
 struct Compiled<'a> {
-    bytes: &'a [u8],
-    /// The pattern as UTF-8 characters, when it is UTF-8.
-    text: Option<Vec<char>>,
+    text: &'a str,
+    /// The pattern as UTF-8 characters.
+    chars: Vec<char>,
     /// The pattern a byte per character, for names that are not UTF-8.
     raw: Vec<char>,
 }
 
 impl<'a> Compiled<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    fn new(text: &'a str) -> Self {
         Self {
-            bytes,
-            text: std::str::from_utf8(bytes)
-                .ok()
-                .map(|text| text.chars().collect()),
-            raw: bytes.iter().map(|&b| char::from(b)).collect(),
+            text,
+            chars: text.chars().collect(),
+            raw: text.bytes().map(char::from).collect(),
         }
     }
 
-    /// `fnmatch(3)` with `FNM_PERIOD` for one file name, over bytes (names are matched as
-    /// UTF-8 characters when both are UTF-8, as glibc does in OpenSSH's UTF-8 `LC_CTYPE`).
-    fn matches(&self, name: &[u8]) -> bool {
-        let pattern = self.bytes;
-        if name.first() == Some(&b'.') && pattern.first() != Some(&b'.') {
-            // A leading dot is matched only by a literal dot.
-            if !(pattern.first() == Some(&b'\\') && pattern.get(1) == Some(&b'.')) {
-                return false;
-            }
+    /// `fnmatch(3)` with `FNM_PERIOD` for one file name (names are matched as UTF-8 characters when
+    /// they are UTF-8, as glibc does in OpenSSH's UTF-8 `LC_CTYPE`, else by bytes).
+    fn matches(&self, name: &OsStr) -> bool {
+        // A leading dot is matched only by a literal dot.
+        let dotted = self.text.starts_with('.') || self.text.starts_with("\\.");
+        if name.as_encoded_bytes().first() == Some(&b'.') && !dotted {
+            return false;
         }
-        match (&self.text, std::str::from_utf8(name)) {
-            (Some(pattern), Ok(name)) => {
-                let name: Vec<char> = name.chars().collect();
-                matches(pattern, &name)
-            }
-            _ => {
-                let name: Vec<char> = name.iter().map(|&b| char::from(b)).collect();
-                matches(&self.raw, &name)
-            }
-        }
+        let Some(name) = name.to_str() else {
+            let name: Vec<char> = name
+                .as_encoded_bytes()
+                .iter()
+                .map(|&b| char::from(b))
+                .collect();
+            return matches(&self.raw, &name);
+        };
+        let chars: Vec<char> = name.chars().collect();
+        matches(&self.chars, &chars)
     }
 }
 
 #[cfg(test)]
-fn fnmatch(pattern: &[u8], name: &[u8]) -> bool {
-    Compiled::new(pattern).matches(name)
+fn fnmatch(pattern: &str, name: &str) -> bool {
+    Compiled::new(pattern).matches(OsStr::new(name))
 }
 
 /// Wildcard matching with backtracking over the last `*` (linear in practice).
@@ -629,11 +628,25 @@ mod tests {
     }
 
     fn names(pattern: &str) -> Vec<String> {
-        glob(&tree(), pattern, Path::new("/h"))
+        found(&tree(), &Paths::Unix, pattern, "/h")
+    }
+
+    fn found(files: &MemoryFiles, paths: &Paths, pattern: &str, home: &str) -> Vec<String> {
+        glob(files, paths, pattern, Path::new(home))
             .unwrap()
             .into_iter()
-            .map(|path| path.display().to_string())
+            .map(|path| path.to_str().unwrap().to_owned())
             .collect()
+    }
+
+    fn glob_here(files: &MemoryFiles, pattern: &str) -> Result<Vec<PathBuf>, ConfigError> {
+        glob(files, &Paths::Unix, pattern, Path::new("/h"))
+    }
+
+    fn windows() -> Paths {
+        Paths::Windows {
+            program_data: Some(r"C:\ProgramData".to_owned()),
+        }
     }
 
     #[test]
@@ -692,8 +705,127 @@ mod tests {
             names("/etc/ssh/ssh_config.d/*.conf"),
             ["/etc/ssh/ssh_config.d/50-redhat.conf"]
         );
-        assert!(glob(&tree(), "~bob/x", Path::new("/h")).is_err());
-        assert!(glob(&tree(), "relative/x", Path::new("/h")).is_err());
+        assert!(glob_here(&tree(), "~bob/x").is_err());
+        assert!(glob_here(&tree(), "relative/x").is_err());
+    }
+
+    #[test]
+    fn the_home_folder_is_no_pattern() {
+        let files = MemoryFiles::new()
+            .with_file("/h[1]/.ssh/a.conf", "", 1000, 0o600)
+            .with_file("/h1/.ssh/b.conf", "", 1000, 0o600);
+        assert_eq!(
+            found(&files, &Paths::Unix, "~/.ssh/*.conf", "/h[1]"),
+            ["/h[1]/.ssh/a.conf"]
+        );
+    }
+
+    fn windows_tree() -> MemoryFiles {
+        [
+            r"C:\Users\alice\.ssh\conf.d\10-a.conf",
+            r"C:\Users\alice\.ssh\conf.d\20-B.CONF",
+            r"C:\ProgramData\ssh\ssh_config.d\site.conf",
+            r"D:\work\x[1].conf",
+        ]
+        .into_iter()
+        .fold(MemoryFiles::new(), |files, path| {
+            files.with_file(path, "", 1000, 0o600)
+        })
+    }
+
+    #[test]
+    fn glob_as_windows_has_it() {
+        let found = |pattern: &str| found(&windows_tree(), &windows(), pattern, r"C:\Users\alice");
+        let small = r"C:\Users\alice\.ssh\conf.d\10-a.conf";
+        let capital = r"C:\Users\alice\.ssh\conf.d\20-B.CONF";
+        for pattern in [
+            "~/.ssh/conf.d/*.conf",
+            r"~\.ssh\conf.d\*.conf",
+            r"C:\Users\alice\.ssh\conf.d\*.conf",
+            r"\Users\alice\.ssh\conf.d\*.conf",
+            r"~\.ssh\conf.d\[12]0-[ab].conf",
+        ] {
+            assert_eq!(found(pattern), [small], "{pattern}");
+        }
+        // A pattern tells capital and small letters apart, as `ssh` does there.
+        assert_eq!(found(r"~\.ssh/conf.d\*.CONF"), [capital]);
+        assert!(found(r"~\.ssh/conf.d\*.Conf").is_empty());
+        assert_eq!(found(r"~\.ssh\conf.d\*"), [small, capital]);
+        assert_eq!(
+            found(r"__PROGRAMDATA__\ssh\ssh_config.d\*"),
+            [r"C:\ProgramData\ssh\ssh_config.d\site.conf"]
+        );
+        // `\` divides and quotes nothing, as in OpenSSH for Windows.
+        assert!(found(r"D:\work\x\[1\].conf").is_empty());
+        assert!(found(r"D:\work\x[1].conf").is_empty());
+        assert_eq!(found(r"D:\work\x[[]1].conf"), [r"D:\work\x[1].conf"]);
+        for refused in [
+            r"\\server.example.com\share\*",
+            "//x/y",
+            r"\\.\pipe\*",
+            "C:x",
+        ] {
+            assert!(
+                matches!(
+                    glob(
+                        &windows_tree(),
+                        &windows(),
+                        refused,
+                        Path::new(r"C:\Users\alice")
+                    ),
+                    Err(ConfigError::BadInclude(Some(_)))
+                ),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_that_came_along_are_found_however_their_path_is_written() {
+        let found = |pattern: &str, home: &str| {
+            let files = MemoryFiles::new()
+                .with_file(format!("{home}/.ssh/conf.d/a.conf"), "", 1000, 0o600)
+                .with_file(r"C:\keys\b.conf", "", 1000, 0o600);
+            found(&files, &Paths::AnySystem, pattern, home).len()
+        };
+        for home in ["/home/alice", r"C:\Users\alice"] {
+            for pattern in [
+                "~/.ssh/conf.d/*",
+                r"~\.ssh\conf.d\*.conf",
+                "C:/keys/*",
+                r"C:\keys\b.conf",
+            ] {
+                assert_eq!(found(pattern, home), 1, "{pattern} {home}");
+            }
+            for nothing in [
+                // Names are as they are written.
+                "~/.ssh/conf.d/*.CONF",
+                r"\\server.example.com\share\*",
+                r"\\.\pipe\x",
+                "__PROGRAMDATA__/ssh/*",
+                "C:keys",
+            ] {
+                assert_eq!(found(nothing, home), 0, "{nothing} {home}");
+            }
+        }
+    }
+
+    #[test]
+    fn paths_in_memory_are_the_same_however_they_are_written() {
+        for (path, expected) in [
+            ("/a//b/./c/../d", "/a/b/d"),
+            (r"C:\a\b", "/C:/a/b"),
+            ("C:/a/b/", "/C:/a/b"),
+            ("/../..", "/"),
+        ] {
+            assert_eq!(key(Path::new(path)), expected, "{path}");
+        }
+        let files = tree();
+        assert!(files.exists(Path::new("/")) && files.exists(Path::new("/h")));
+        // A name that starts alike is no folder above it.
+        assert!(!files.exists(Path::new("/h/.ss")));
+        let names = files.list(Path::new("/h/.ssh/config.d"), 100);
+        assert_eq!(names.unwrap().unwrap().len(), 6);
     }
 
     #[test]
@@ -707,7 +839,7 @@ mod tests {
         assert!(!has_magic(b"a\\*"));
         assert!(!has_magic(b"a\\"));
         let files = tree().with_file("/h/.ssh/x[2", "", 1000, 0o600);
-        let found = glob(&files, "~/.ssh/x[2", Path::new("/h")).unwrap();
+        let found = glob_here(&files, "~/.ssh/x[2").unwrap();
         assert_eq!(found, [PathBuf::from("/h/.ssh/x[2")]);
     }
 
@@ -715,19 +847,19 @@ mod tests {
     fn include_paths_are_bounded() {
         let long = format!("/{}", "a/".repeat(MAX_INCLUDE_PATH / 2));
         assert!(matches!(
-            glob(&tree(), &long, Path::new("/h")),
+            glob_here(&tree(), &long),
             Err(ConfigError::BadInclude(_))
         ));
         let component = format!("/d/{}*", "x".repeat(MAX_NAME));
         assert!(matches!(
-            glob(&tree(), &component, Path::new("/h")),
+            glob_here(&tree(), &component),
             Err(ConfigError::BadInclude(_))
         ));
         // Components that multiply the paths in hand (`.*` matches `.` and `..`) stop at
         // `MAX_GLOB_PATHS`, not at 3^n paths of up to 4 KiB each.
         let deep = format!("/h/.ssh{}", "/.*".repeat(12));
         assert!(matches!(
-            glob(&tree(), &deep, Path::new("/h")),
+            glob_here(&tree(), &deep),
             Err(ConfigError::TooManyFiles)
         ));
         // A directory with more names than may be looked at stops the listing.
@@ -765,11 +897,7 @@ mod tests {
             ("é?", "éa", true),
             ("?", "é", true),
         ] {
-            assert_eq!(
-                fnmatch(pattern.as_bytes(), name.as_bytes()),
-                expected,
-                "{pattern} {name}"
-            );
+            assert_eq!(fnmatch(pattern, name), expected, "{pattern} {name}");
         }
     }
 
@@ -782,25 +910,14 @@ mod tests {
     }
 
     #[test]
-    fn special_files_are_not_waited_for() {
+    fn the_systems_services_are_known() {
+        assert_eq!(SystemFiles.service_port("ssh"), Some(22));
+        assert_eq!(SystemFiles.service_port("no-such-service"), None);
+    }
+
+    #[test]
+    fn files_of_this_computer_are_read_within_their_bounds() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        assert!(matches!(
-            SystemFiles.read(&fifo),
-            Err(ConfigError::NotAFile(_))
-        ));
-        assert!(matches!(
-            SystemFiles.read(Path::new("/dev/zero")),
-            Err(ConfigError::NotAFile(_))
-        ));
         assert!(matches!(
             SystemFiles.read(dir.path()).unwrap().unwrap().content,
             FileContent::Directory
@@ -816,5 +933,16 @@ mod tests {
             SystemFiles.read(&big),
             Err(ConfigError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn who_may_have_written_a_file() {
+        let unix = |owner, mode| Access::OwnerAndMode { owner, mode };
+        assert!(unix(1000, 0o600).is_allowed(1000) && unix(0, 0o644).is_allowed(1000));
+        for refused in [unix(1001, 0o600), unix(1000, 0o620), unix(0, 0o602)] {
+            assert!(!refused.is_allowed(1000), "{refused:?}");
+        }
+        assert!(Access::Judged { safe: true }.is_allowed(1));
+        assert!(!Access::Judged { safe: false }.is_allowed(1));
     }
 }

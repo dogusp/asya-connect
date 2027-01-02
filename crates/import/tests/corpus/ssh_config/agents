@@ -1,0 +1,27 @@
+Host ok-by-name
+    HostName 192.0.2.1
+    IdentityAgent "\\\\server.example.com\\pipe\\x"
+Host ok-by-slashes
+    HostName 192.0.2.2
+    IdentityAgent //server.example.com/pipe/x
+Host ok-by-going-up
+    HostName 192.0.2.3
+    IdentityAgent "\\\\.\\pipe\\..\\UNC\\server.example.com\\pipe\\x"
+Host ok-by-going-up-with-slashes
+    HostName 192.0.2.4
+    IdentityAgent //./pipe/a/../../UNC/server.example.com/pipe/x
+Host ok-by-device
+    HostName 192.0.2.5
+    IdentityAgent "\\\\?\\UNC\\server.example.com\\pipe\\x"
+Host ok-by-dots-and-spaces
+    HostName 192.0.2.6
+    IdentityAgent "//./pipe/.. /UNC/server.example.com/pipe/x"
+Host ok-by-the-hosts-name
+    HostName server.example.com
+    IdentityAgent //%h/pipe/x
+Host ok-by-a-variable
+    HostName 192.0.2.7
+    IdentityAgent //server.example.com/pipe/${USER}
+Host ok-forwarded
+    HostName 192.0.2.8
+    ForwardAgent //server.example.com/pipe/x

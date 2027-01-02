@@ -1,5 +1,5 @@
-//! Noticing changes by others: inotify on a local folder, the timer on a polled one, and a source
-//! refresh that finds what the notice was about.
+//! Noticing changes by others: the system's notices on a local folder, the timer on a polled one,
+//! and a source refresh that finds what the notice was about.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,12 +12,18 @@ use std::time::Duration;
 
 use asya_connect_model::{Connection, Host, Name, Protocol};
 use asya_connect_sources::{
-    Change, FsKind, ItemPath, Notice, POLL_INTERVAL, Source, WatchError, WatchMethod, Watcher,
+    Change, ItemPath, Notice, POLL_INTERVAL, Source, VolumeKind, WatchError, WatchMethod, Watcher,
     render_connection,
 };
 
 /// Long enough for a loaded machine; a notice normally comes within 200 ms.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long nothing has to come before nothing is taken to come.
+const QUIET: Duration = Duration::from_millis(if cfg!(target_os = "macos") {
+    2_000
+} else {
+    500
+});
 
 fn write_connection(dir: &Path, file: &str, name: &str) {
     let connection = Connection::new(
@@ -28,14 +34,24 @@ fn write_connection(dir: &Path, file: &str, name: &str) {
     fs::write(dir.join(file), render_connection(&connection, None)).unwrap();
 }
 
+/// A watcher of `source` that has nothing to say any more: macOS also tells what happened shortly
+/// before it was asked to watch.
+async fn watch(dir: &Path, source: &Source) -> Watcher {
+    let mut watcher = Watcher::new(dir, WatchMethod::System).unwrap();
+    assert!(watcher.watch(source.directories()).unwrap());
+    while let Ok(notice) = tokio::time::timeout(QUIET, watcher.changed()).await {
+        notice.unwrap();
+    }
+    watcher
+}
+
 #[tokio::test]
-async fn inotify_notices_a_new_file_and_a_new_folder() {
+async fn the_system_notices_a_new_file_and_a_new_folder() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = Source::open(dir.path());
-    assert_eq!(source.filesystem(), FsKind::Local);
-    assert_eq!(source.filesystem().watch_method(), WatchMethod::Inotify);
-    let mut watcher = Watcher::new(dir.path(), WatchMethod::Inotify).unwrap();
-    assert!(watcher.watch(source.directories()).unwrap());
+    assert_eq!(source.volume(), VolumeKind::Local);
+    assert_eq!(WatchMethod::of(source.volume()), WatchMethod::System);
+    let mut watcher = watch(dir.path(), &source).await;
 
     write_connection(dir.path(), "web.toml", "web");
     let notice = tokio::time::timeout(PATIENCE, watcher.changed())
@@ -55,8 +71,10 @@ async fn inotify_notices_a_new_file_and_a_new_folder() {
         .unwrap()
         .unwrap();
     source.refresh();
-    assert!(
+    // Linux watches each folder by itself; elsewhere the source's own one is enough.
+    assert_eq!(
         watcher.watch(source.directories()).unwrap(),
+        cfg!(target_os = "linux"),
         "the new folder is watched"
     );
     write_connection(&dir.path().join("production"), "db.toml", "db");
@@ -86,11 +104,10 @@ async fn inotify_notices_a_new_file_and_a_new_folder() {
 async fn hidden_names_alone_give_no_notice() {
     let dir = tempfile::tempdir().unwrap();
     let source = Source::open(dir.path());
-    let mut watcher = Watcher::new(dir.path(), WatchMethod::Inotify).unwrap();
-    watcher.watch(source.directories()).unwrap();
+    let mut watcher = watch(dir.path(), &source).await;
     // Asya Connect's own temporary files are hidden; only the rename that ends a write counts.
     fs::write(dir.path().join(".asya-connect-tmp.x"), "partial").unwrap();
-    let quiet = tokio::time::timeout(Duration::from_millis(500), watcher.changed()).await;
+    let quiet = tokio::time::timeout(QUIET, watcher.changed()).await;
     assert!(quiet.is_err(), "a hidden file gave a notice: {quiet:?}");
     fs::rename(
         dir.path().join(".asya-connect-tmp.x"),
@@ -107,8 +124,7 @@ async fn hidden_names_alone_give_no_notice() {
 async fn a_burst_of_changes_is_one_notice() {
     let dir = tempfile::tempdir().unwrap();
     let source = Source::open(dir.path());
-    let mut watcher = Watcher::new(dir.path(), WatchMethod::Inotify).unwrap();
-    watcher.watch(source.directories()).unwrap();
+    let mut watcher = watch(dir.path(), &source).await;
     for n in 0..50 {
         write_connection(dir.path(), &format!("c{n}.toml"), &format!("c{n}"));
     }
@@ -116,7 +132,7 @@ async fn a_burst_of_changes_is_one_notice() {
         .await
         .unwrap()
         .unwrap();
-    let again = tokio::time::timeout(Duration::from_millis(500), watcher.changed()).await;
+    let again = tokio::time::timeout(QUIET, watcher.changed()).await;
     assert!(again.is_err(), "the burst gave a second notice: {again:?}");
 }
 
@@ -126,8 +142,7 @@ async fn a_burst_of_changes_is_one_notice() {
 async fn a_wait_given_up_during_a_burst_keeps_its_notice() {
     let dir = tempfile::tempdir().unwrap();
     let source = Source::open(dir.path());
-    let mut watcher = Watcher::new(dir.path(), WatchMethod::Inotify).unwrap();
-    watcher.watch(source.directories()).unwrap();
+    let mut watcher = watch(dir.path(), &source).await;
     write_connection(dir.path(), "web.toml", "web");
     // Long enough to read the events, too short for the 200 ms quiet time to pass.
     let given_up = tokio::time::timeout(Duration::from_millis(60), watcher.changed()).await;
@@ -174,7 +189,7 @@ async fn polling_finds_changes_on_its_timer() {
 #[test]
 fn a_watcher_needs_a_runtime_and_a_period() {
     let dir = tempfile::tempdir().unwrap();
-    for method in [WatchMethod::Inotify, WatchMethod::Poll(POLL_INTERVAL)] {
+    for method in [WatchMethod::System, WatchMethod::Poll(POLL_INTERVAL)] {
         assert!(matches!(
             Watcher::new(dir.path(), method),
             Err(WatchError::NoRuntime)
@@ -192,6 +207,9 @@ fn a_watcher_needs_a_runtime_and_a_period() {
     });
 }
 
+/// Linux watches every folder by itself, so it must not be led to one outside. Windows and macOS are
+/// asked for what is below the source's folder, and follow no link there.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_folder_swapped_for_a_link_is_not_watched() {
     let dir = tempfile::tempdir().unwrap();
@@ -204,12 +222,12 @@ async fn a_folder_swapped_for_a_link_is_not_watched() {
     // Someone swaps `a` for a link to a folder outside the source before the watch is set up.
     fs::remove_dir_all(dir.path().join("a")).unwrap();
     std::os::unix::fs::symlink(outside.path(), dir.path().join("a")).unwrap();
-    let mut watcher = Watcher::new(dir.path(), WatchMethod::Inotify).unwrap();
+    let mut watcher = Watcher::new(dir.path(), WatchMethod::System).unwrap();
     // Only the source's own folder is watched.
     assert!(watcher.watch(&dirs).unwrap());
     fs::write(outside.path().join("b/activity"), b"x").unwrap();
     fs::write(outside.path().join("activity"), b"x").unwrap();
-    let quiet = tokio::time::timeout(Duration::from_millis(500), watcher.changed()).await;
+    let quiet = tokio::time::timeout(QUIET, watcher.changed()).await;
     assert!(
         quiet.is_err(),
         "a folder outside the source gave a notice: {quiet:?}"

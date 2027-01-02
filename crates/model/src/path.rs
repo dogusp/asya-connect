@@ -19,6 +19,9 @@
 //!   Linux and macOS go up from where a link leads to, Windows from where the link is. Nobody needs
 //!   one, since the same file has a path without it.
 //!
+//! An ssh-agent's place ([`AgentPath`]) is such a path too, or a named pipe of Windows: the one thing
+//! that may start with two separators, and only as `\\.\pipe\` with a name that stays there.
+//!
 //! What only Windows reads as something else than a file's name is refused there, in any part of
 //! the path: the names it keeps for devices (`CON`, `NUL.txt`), which would be read or waited for
 //! instead of a file, and a dot or a space at the end of a part, which it drops, so that another
@@ -27,7 +30,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::FieldProblem;
-use crate::text::{CertificateFile, HostKeyFile, KeyPath};
+use crate::text::{AgentPath, CertificateFile, HostKeyFile, KeyPath};
 
 /// The two ways systems write the paths of their files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +95,57 @@ pub(crate) fn check(text: &str) -> Result<(), FieldProblem> {
         Ok(())
     } else {
         Err(FieldProblem::NotAbsolutePath)
+    }
+}
+
+/// What follows `\\.\pipe\`, with either separator and in any case, as Windows reads it.
+fn after_pipes(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(separator)?.strip_prefix(separator)?;
+    let rest = rest.strip_prefix('.')?.strip_prefix(separator)?;
+    let (folder, rest) = rest.split_at_checked(4)?;
+    if folder.eq_ignore_ascii_case("pipe") {
+        rest.strip_prefix(separator)
+    } else {
+        None
+    }
+}
+
+/// The check of an [`AgentPath`]: a pipe of this computer, or a path like any other.
+pub(crate) fn check_agent(text: &str) -> Result<(), FieldProblem> {
+    let Some(name) = after_pipes(text) else {
+        return check(text);
+    };
+    // Windows drops dots and spaces at the end of a part, so `.. ` may be `..` to it.
+    let leads_away = |part: &str| part.trim_end_matches(['.', ' ']).is_empty();
+    if name.split(separator).any(leads_away) {
+        Err(FieldProblem::PipeName)
+    } else {
+        Ok(())
+    }
+}
+
+/// What to open on `system` for an agent's place that passed [`check_agent`].
+fn agent_to_open(text: &str, home: &Path, system: PathSystem) -> Result<PathBuf, FieldProblem> {
+    match (after_pipes(text), system) {
+        (None, _) => to_open(text, home, system),
+        (Some(_), PathSystem::Unix) => Err(FieldProblem::WindowsPath),
+        // In one way, whatever way it was written in.
+        (Some(name), PathSystem::Windows) => {
+            let name = name.replace('/', r"\");
+            Ok(PathBuf::from(format!(r"\\.\pipe\{name}")))
+        }
+    }
+}
+
+impl AgentPath {
+    /// The socket or pipe to open on this computer, whose user's home folder is `home`: the only way
+    /// to get one. A pipe is given as `\\.\pipe\…`, whichever way it was written.
+    ///
+    /// # Errors
+    /// In words for the user, when it means nothing here: a pipe on Linux or macOS, and what
+    /// [`KeyPath::to_open`] refuses.
+    pub fn to_open(&self, home: &Path) -> Result<PathBuf, FieldProblem> {
+        agent_to_open(self.as_str(), home, PathSystem::HERE)
     }
 }
 
@@ -417,6 +471,105 @@ mod tests {
             to_open("~/NUL", home(), PathSystem::Unix),
             Ok(home().join("NUL"))
         );
+    }
+
+    #[test]
+    fn an_agent_is_at_a_path_or_at_a_pipe_of_this_computer() {
+        for (text, unix, windows) in [
+            (
+                r"\\.\pipe\openssh-ssh-agent",
+                Err(FieldProblem::WindowsPath),
+                Ok(PathBuf::from(r"\\.\pipe\openssh-ssh-agent")),
+            ),
+            (
+                "//./PIPE/pageant.alice.0a1b",
+                Err(FieldProblem::WindowsPath),
+                Ok(PathBuf::from(r"\\.\pipe\pageant.alice.0a1b")),
+            ),
+            (
+                r"\\.\pipe\team/agent",
+                Err(FieldProblem::WindowsPath),
+                Ok(PathBuf::from(r"\\.\pipe\team\agent")),
+            ),
+            (
+                "/run/user/1000/agent",
+                Ok(PathBuf::from("/run/user/1000/agent")),
+                Err(FieldProblem::UnixPath),
+            ),
+            (
+                "~/.ssh/agent",
+                Ok(home().join(".ssh").join("agent")),
+                Ok(home().join(".ssh").join("agent")),
+            ),
+        ] {
+            let agent = AgentPath::new(text).unwrap();
+            assert_eq!(agent.as_str(), text);
+            let on = |system| agent_to_open(text, home(), system);
+            assert_eq!(on(PathSystem::Unix), unix, "{text}");
+            assert_eq!(on(PathSystem::Windows), windows, "{text}");
+            let here = if cfg!(windows) { windows } else { unix };
+            assert_eq!(agent.to_open(home()), here, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_agent_of_another_computer_is_refused_everywhere() {
+        for (text, problem) in [
+            (r"\\server.example.com\pipe\x", FieldProblem::NetworkPath),
+            ("//server.example.com/pipe/x", FieldProblem::NetworkPath),
+            (r"\\?\pipe\x", FieldProblem::NetworkPath),
+            (
+                r"\\.\UNC\server.example.com\pipe\x",
+                FieldProblem::NetworkPath,
+            ),
+            (r"\\.\C:\x", FieldProblem::NetworkPath),
+            (r"\\.\pipe", FieldProblem::NetworkPath),
+            (r"\\.\pipes\x", FieldProblem::NetworkPath),
+            (r"\\..\pipe\x", FieldProblem::NetworkPath),
+            (r"\\.\\pipe\x", FieldProblem::NetworkPath),
+            (r"~/\\.\pipe\x", FieldProblem::NetworkPath),
+            (
+                r"\\.\pipe\..\UNC\server.example.com\pipe\x",
+                FieldProblem::PipeName,
+            ),
+            (
+                "//./pipe/../UNC/server.example.com/pipe/x",
+                FieldProblem::PipeName,
+            ),
+            (r"\\.\pipe\a/..\..\UNC\x", FieldProblem::PipeName),
+            (r"\\.\pipe\.. \UNC\x", FieldProblem::PipeName),
+            (r"\\.\pipe\...\x", FieldProblem::PipeName),
+            (r"\\.\pipe\.\x", FieldProblem::PipeName),
+            (r"\\.\pipe\", FieldProblem::PipeName),
+            (r"\\.\pipe\\x", FieldProblem::PipeName),
+            (r"\\.\pipe\x\", FieldProblem::PipeName),
+            ("/run/../x", FieldProblem::ParentFolder),
+            ("agent", FieldProblem::NotAbsolutePath),
+            (r"\.\pipe\x", FieldProblem::NotAbsolutePath),
+        ] {
+            assert_eq!(AgentPath::new(text), Err(problem), "{text}");
+        }
+    }
+
+    proptest! {
+        /// Whatever agent is accepted, what Windows is given to open is a pipe of this computer with
+        /// a name, or a path that does not start as one of another computer does.
+        #[test]
+        fn no_accepted_agent_is_of_another_computer(
+            text in "([/\\\\]{2}\\.[/\\\\](pipe|PIPE)[/\\\\])?[/\\\\?. :a-c]{0,8}"
+        ) {
+            if let Ok(agent) = AgentPath::new(text)
+                && let Ok(opened) = agent_to_open(agent.as_str(), home(), PathSystem::Windows)
+            {
+                let opened = opened.to_str().unwrap().replace('/', r"\");
+                match opened.strip_prefix(r"\\.\pipe\") {
+                    Some(name) => prop_assert!(
+                        name.split('\\').all(|part| !part.trim_end_matches(['.', ' ']).is_empty())
+                    ),
+                    None => prop_assert!(!opened.starts_with(r"\\")),
+                }
+            }
+        }
     }
 
     proptest! {

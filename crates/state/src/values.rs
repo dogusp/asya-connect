@@ -7,9 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use asya_connect_model::{
-    ConnectionId, CredentialName, Host, Port, PowersDigest, Protocol, SourceId,
-};
+use asya_connect_model::{ConnectionId, PowersDigest, SentCredential, SourceId};
 use asya_connect_sources::ItemPath;
 
 use crate::error::InvalidValue;
@@ -374,98 +372,18 @@ pub struct RecentConnection {
     pub opened: SystemTime,
 }
 
-/// The service a credential is sent to: a connection's protocol, or the Remote Desktop Gateway
-/// an RDP connection goes through (which signs in with a credential of its own).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum CredentialService {
-    /// An SSH server (a connection or a jump host).
-    Ssh,
-    /// An RDP server.
-    Rdp,
-    /// A VNC server.
-    Vnc,
-    /// A Remote Desktop Gateway.
-    RdpGateway,
-}
-
-impl CredentialService {
-    /// Every service.
-    pub const ALL: [Self; 4] = [Self::Ssh, Self::Rdp, Self::Vnc, Self::RdpGateway];
-
-    /// The name stored: `ssh`, `rdp`, `vnc`, `rdp-gateway`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ssh => "ssh",
-            Self::Rdp => "rdp",
-            Self::Vnc => "vnc",
-            Self::RdpGateway => "rdp-gateway",
-        }
-    }
-
-    /// The service a stored name stands for.
-    pub(crate) fn from_word(word: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|service| service.as_str() == word)
-    }
-}
-
-impl From<Protocol> for CredentialService {
-    fn from(protocol: Protocol) -> Self {
-        match protocol {
-            Protocol::Ssh => Self::Ssh,
-            Protocol::Rdp => Self::Rdp,
-            Protocol::Vnc => Self::Vnc,
-        }
-    }
-}
-
-/// Where a credential is sent: the service, the host and the port (ARCHITECTURE section 10.3).
-/// The port is part of it because another user of the same computer, or anyone who can open a
-/// port on it, may run a server of their own beside the one the credential was allowed for: a
-/// password allowed for `host:22` is not sent to whatever answers on `host:2222`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CredentialTarget {
-    /// The service.
-    pub service: CredentialService,
-    /// The host; compared as [`canonical_host`] writes it.
-    pub host: Host,
-    /// The port.
-    pub port: Port,
-}
-
-impl CredentialTarget {
-    /// A target.
-    pub fn new(service: impl Into<CredentialService>, host: Host, port: Port) -> Self {
-        Self {
-            service: service.into(),
-            host,
-            port,
-        }
-    }
-}
-
-/// A credential the user allowed to be sent to a target (ARCHITECTURE section 10.3: the first
-/// time a shared connection uses a credential name with a service, host and port it has not been
-/// used with, Asya Connect asks).
+/// A credential, or a certificate of HashiCorp Vault, that the user allowed to be sent somewhere
+/// (ARCHITECTURE section 10.3: the first time a connection uses one with a service, host and port it
+/// has not been used with, Asya Connect asks). The port is part of it because another user of the
+/// same computer, or anyone who can open a port on it, may run a server of their own beside the one
+/// it was allowed for: a password allowed for `host:22` is not sent to whatever answers on
+/// `host:2222`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialUse {
-    /// The credential's name (never the credential).
-    pub credential: CredentialName,
-    /// Where it may be sent; its host as [`canonical_host`] writes it.
-    pub target: CredentialTarget,
+    /// What may be sent where; its host as [`asya_connect_model::canonical_host`] writes it.
+    pub sent: SentCredential,
     /// When it was allowed.
     pub allowed: SystemTime,
-}
-
-/// A host as it is compared and stored: a name in lower case (its final dot kept, since `db` and
-/// `db.` are different names under a resolver's search domains), an address as written by
-/// Rust's standard library, an IPv6 zone after `%`; the same form as the powers digest.
-pub fn canonical_host(host: &Host) -> String {
-    match host {
-        Host::Name(name) => name.to_ascii_lowercase(),
-        _ => host.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -554,14 +472,5 @@ mod tests {
         assert_eq!(state.set_expanded(row(0), false), Ok(()));
         assert_eq!(state.set_expanded(row(MAX_EXPANDED), true), Ok(()));
         assert!(state.is_expanded(&row(MAX_EXPANDED)));
-    }
-
-    #[test]
-    fn hosts_are_compared_in_one_form() {
-        let host = |text: &str| Host::parse(text).unwrap_or_else(|_| Host::Name(String::new()));
-        assert_eq!(canonical_host(&host("DB.Example.ORG")), "db.example.org");
-        assert_eq!(canonical_host(&host("db.")), "db.");
-        assert_eq!(canonical_host(&host("2001:DB8::1")), "2001:db8::1");
-        assert_eq!(canonical_host(&host("fe80::1%eth0")), "fe80::1%eth0");
     }
 }

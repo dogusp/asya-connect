@@ -2,6 +2,10 @@
 //! ([`Problem`]), why a write did not happen ([`WriteError`]) and why a watch could not start
 //! ([`WatchError`]).
 //!
+//! A write can also end without anybody knowing how ([`WriteError::NotKnown`],
+//! [`WriteError::TwoNames`]): a server that stopped answering may have done what it was asked. That is
+//! neither a success nor "nothing was changed", and has variants of its own.
+//!
 //! Every message is a sentence the interface can show. Text taken from a file (a key path, a
 //! name) is never put into a message except as a known key name of the format; values from the
 //! file are not quoted, so a message cannot carry what a hostile file wrote.
@@ -9,6 +13,7 @@
 use std::fmt;
 use std::io;
 
+use asya_connect_fs::{FsError, NameProblem};
 use asya_connect_model::{Connection, FieldError, FieldProblem};
 
 use crate::Revision;
@@ -124,6 +129,13 @@ pub enum FileError {
         /// The key it needs.
         needs: &'static str,
     },
+    /// A folder's own file under another spelling of its name (`Folder.toml`): Windows and macOS
+    /// read it as `folder.toml`, Linux does not.
+    #[error(
+        "A folder's own file is called folder.toml, in small letters. Under this name some \
+         computers read it and others do not; rename it."
+    )]
+    FolderFileName,
     /// The connection's fields are each valid but do not fit together.
     #[error("{}", join_errors(.0))]
     Check(Vec<FieldError>),
@@ -191,9 +203,32 @@ pub enum ProblemKind {
     /// A symbolic link: never followed, so a source cannot point outside its folder.
     #[error("Symbolic links are not followed; this one is ignored.")]
     SymbolicLink,
-    /// A name that is not UTF-8 or holds control or direction-changing characters.
-    #[error("The name is not allowed (it is not UTF-8 or has control characters); it is ignored.")]
+    /// A name that is not Unicode, is longer than 255 bytes, or holds control or direction-changing
+    /// characters.
+    #[error(
+        "The name is not allowed (it is not Unicode, is too long or has control characters); it is \
+         ignored."
+    )]
     BadName,
+    /// A name that another system made and this one cannot open (`a:b` on Windows).
+    #[error(
+        "This computer cannot open a file or folder of this name ({0}), so it is not read here. \
+         Rename it on the computer that made it."
+    )]
+    NotOnThisSystem(NameProblem),
+    /// A name that Linux and macOS take and Windows does not. The item is loaded here.
+    #[error("It cannot be opened on Windows: {0}. Rename it if this source is used there.")]
+    NotOnWindows(NameProblem),
+    /// A name that differs from another one of its folder only in case, or in how its accents are
+    /// written. Both items are loaded here.
+    #[error(
+        "Windows and macOS take its name and {other} for one file, so only one of the two is read \
+         there. Rename one of them."
+    )]
+    SameFileName {
+        /// The other file or folder.
+        other: ItemPath,
+    },
     /// A folder deeper than the limit.
     #[error("Folders nest deeper than {max} levels here; this one is not read.")]
     TooDeep {
@@ -279,8 +314,8 @@ pub enum Conflict {
     Deleted,
 }
 
-/// Why a write did not happen. Nothing was changed on disk when one of these is returned, except
-/// where a variant says otherwise.
+/// Why a write did not happen, or is not known to have happened. Nothing was changed on disk when one
+/// of these is returned, except with [`WriteError::NotKnown`] and [`WriteError::TwoNames`].
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     /// The source cannot be reached.
@@ -344,18 +379,77 @@ pub enum WriteError {
     /// rewritten.
     #[error("The file on disk cannot be rewritten: {0}")]
     Unreadable(FileError),
+    /// Another program has the file open and lets nobody else at it (Windows).
+    #[error("Another program is using the file, so nothing was changed. Close it and try again.")]
+    InUse(#[source] io::Error),
+    /// The disk, or the server behind it, stopped answering while it was being changed: **the change
+    /// may have been made**, now or when the server is back. The source was read again, or is offline
+    /// until it can be; what it then shows is what there is.
+    #[error(
+        "The folder stopped answering while it was being changed, so it is not known whether the \
+         change was made. Look again when it answers."
+    )]
+    NotKnown(#[source] io::Error),
+    /// A rename stopped half-way, on a disk that has no better way than giving a file its new name
+    /// and then taking the old one away: **the file may be there under both names**, complete under
+    /// each. The source was read again, or is offline until it can be.
+    #[error(
+        "The folder stopped answering while the file was being renamed, so it may be there twice. \
+         Look at both before you delete one."
+    )]
+    TwoNames(#[source] io::Error),
     /// The system refused or failed.
     #[error("The file could not be written: {0}")]
-    Io(#[from] io::Error),
+    Io(#[source] io::Error),
+}
+
+impl WriteError {
+    /// What an error of a step that **changes** something means: when the disk stopped answering it
+    /// is not known whether it did. For a step that only looks, [`From`] says it.
+    pub(crate) fn of_change(error: FsError) -> Self {
+        match error {
+            FsError::Unreachable(source) => Self::NotKnown(source),
+            FsError::TwoNames(source) => Self::TwoNames(source),
+            error => error.into(),
+        }
+    }
+
+    /// Whether the change may have been made all the same.
+    pub fn may_have_happened(&self) -> bool {
+        matches!(self, Self::NotKnown(_) | Self::TwoNames(_))
+    }
+}
+
+impl From<FsError> for WriteError {
+    /// For the steps before anything is changed.
+    fn from(error: FsError) -> Self {
+        match error {
+            FsError::ReadOnly(_) => Self::ReadOnly,
+            FsError::InUse(source) => Self::InUse(source),
+            FsError::Unreachable(_) => Self::Offline((&error).into()),
+            error => Self::Io(error.into()),
+        }
+    }
+}
+
+impl From<&FsError> for OfflineReason {
+    fn from(error: &FsError) -> Self {
+        match error {
+            FsError::NotFound => Self::Missing,
+            FsError::NotAFolder => Self::NotAFolder,
+            FsError::Denied(_) => Self::PermissionDenied,
+            error => Self::Unreachable(error.to_string()),
+        }
+    }
 }
 
 /// Why a watch on a source could not start or stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum WatchError {
-    /// inotify could not be set up (no instances or watches left, or not supported): the caller
-    /// polls instead.
+    /// The system does not report the changes of this folder (not offered for its disk, or nothing
+    /// left to watch with: Linux counts inotify watches): the caller polls instead.
     #[error("Changes cannot be watched here ({0}); the folder is checked on a timer instead.")]
-    Inotify(io::Error),
+    NotOffered(io::Error),
     /// The watcher was made outside a Tokio runtime.
     #[error("Watching for changes needs the async runtime, and none is running.")]
     NoRuntime,
@@ -365,4 +459,68 @@ pub enum WatchError {
     /// Reading events failed.
     #[error("Watching for changes failed: {0}")]
     Io(#[from] io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io_error() -> io::Error {
+        io::ErrorKind::TimedOut.into()
+    }
+
+    /// A server that stopped answering: before a change nothing happened, during one nobody knows.
+    #[test]
+    fn what_may_have_happened_is_never_called_undone() {
+        let looked = WriteError::from(FsError::Unreachable(io_error()));
+        assert!(matches!(
+            looked,
+            WriteError::Offline(OfflineReason::Unreachable(_))
+        ));
+        let changed = WriteError::of_change(FsError::Unreachable(io_error()));
+        assert!(matches!(changed, WriteError::NotKnown(_)));
+        let renamed = WriteError::of_change(FsError::TwoNames(io_error()));
+        assert!(matches!(renamed, WriteError::TwoNames(_)));
+        for (error, may) in [(looked, false), (changed, true), (renamed, true)] {
+            assert_eq!(error.may_have_happened(), may, "{error:?}");
+            assert!(!error.to_string().contains("nothing was changed"));
+        }
+    }
+
+    #[test]
+    fn the_other_errors_mean_the_same_for_every_step() {
+        for of in [
+            WriteError::from as fn(FsError) -> WriteError,
+            WriteError::of_change,
+        ] {
+            assert!(matches!(
+                of(FsError::ReadOnly(io_error())),
+                WriteError::ReadOnly
+            ));
+            assert!(matches!(
+                of(FsError::InUse(io_error())),
+                WriteError::InUse(_)
+            ));
+            assert!(matches!(of(FsError::Denied(io_error())), WriteError::Io(_)));
+            let exists = of(FsError::AlreadyExists);
+            assert!(
+                matches!(&exists, WriteError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists)
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_is_offline_for_a_reason() {
+        let reason = |error: FsError| OfflineReason::from(&error);
+        assert_eq!(reason(FsError::NotFound), OfflineReason::Missing);
+        assert_eq!(reason(FsError::NotAFolder), OfflineReason::NotAFolder);
+        assert_eq!(
+            reason(FsError::Denied(io_error())),
+            OfflineReason::PermissionDenied
+        );
+        assert!(matches!(
+            reason(FsError::Unreachable(io_error())),
+            OfflineReason::Unreachable(_)
+        ));
+    }
 }

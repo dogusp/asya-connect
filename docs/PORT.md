@@ -702,6 +702,7 @@ Interface: today's `claim(...) -> Claim`, without the bus in its signature; `Pla
   leave out our own hidden ones. `GetVolumeInformationByHandleW` and `GetDriveTypeW`: a network drive is polled.
 - **macOS:** FSEvents (`FSEventStreamCreate`, `kFSEventStreamCreateFlagFileEvents | NoDefer | WatchRoot`, a dispatch queue, latency 0.2 s). `MustScanSubDirs` and the dropped flags: `Overflow`; `RootChanged`: the
   source is gone. `kqueue` was rejected, as it needs an open descriptor for each file. Network volumes (`statfs`, `MNT_LOCAL` missing) are polled.
+- Only a disk known to be local is watched; one of an unknown kind is polled (2027-01-02).
 - The quiet time of 200 ms and the one second at most stay in the shared part. Both report only that something changed; the source reads again, as today.
 
 ### 6.5 Folders
@@ -767,15 +768,14 @@ The crates keep what is theirs: the vault its save steps and hooks, state its da
     `pageant` does not show the pipe, so its owner could not be checked. The old way (a window message with shared memory) is left out: it lets any program with a window named "Pageant" answer. **[measure: W6]**
 - **Known hosts.** User: `%USERPROFILE%\.ssh\known_hosts` (profile folder from `SHGetKnownFolderPath(FOLDERID_Profile)`). System: `%ProgramData%\ssh\ssh_known_hosts` and `ssh_known_hosts2`, read only from a folder nobody else can change, as `ProgramData` lets every user make one. macOS: as Linux.
 - **Configuration.** User: `.ssh\config` in the profile. System: `%ProgramData%\ssh\ssh_config` [w32-conf]. `__PROGRAMDATA__` at the start of a path is replaced, `/` and `\` both divide. The user's file must belong to the user,
-  Administrators or SYSTEM and be writable by nobody else, as OpenSSH for Windows demands. Local user name: `GetUserNameW`, in small letters. No `/etc/services`: `%SystemRoot%\System32\drivers\etc\services`. macOS: as Linux, and Apple's own `UseKeychain` is
+  Administrators or SYSTEM and be writable by nobody else, as OpenSSH for Windows demands. Local user name: `GetUserNameExW(NameSamCompatible)`, in small letters, with the domain unless the account is this computer's or SYSTEM, as OpenSSH for Windows does. `%i` is 1. No `/etc/services`: `%SystemRoot%\System32\drivers\etc\services`. macOS: as Linux, and Apple's own `UseKeychain` is
   known and has no effect, with a note in the import's report.
 
 ```rust
 // ssh-config/src/sys/{unix,windows}.rs
-pub(crate) fn system_config() -> PathBuf;  pub(crate) fn system_known_hosts() -> [PathBuf; 2];
-pub(crate) fn services_file() -> PathBuf;  pub(crate) fn expand_prefix(path: &str) -> Cow<'_, str>;
-pub(crate) fn local_user() -> Result<LocalUser, ContextError>;   pub(crate) fn host_name() -> Option<String>;
-pub(crate) fn is_safe(file: &File) -> io::Result<bool>;
+pub(crate) fn services_file() -> Option<PathBuf>;
+pub(crate) fn computer() -> Result<Computer, ConfigError>;   // user, uid, home, host name, how paths are written
+pub(crate) fn read(path: &Path, max: u64) -> Result<Option<FileData>, ConfigError>;   // with who could have written it
 ```
 
 ### 6.8 The system's certificates
@@ -843,9 +843,9 @@ pub enum ParentWindow { None, Wayland(String), X11(u32), Windows(isize), MacosMa
 | `worker` | `hygiene`, `folder/{unix,windows}`, `panic_exit/{unix,windows}`; roles `resolver`, `portal`: Linux only | roles, launch contract, loop |
 | `core` | `process`, `vault/roots`, `locate/{unix,windows}` | session, exit, isolation, vault, portal → `desktop` |
 | `platform` | `secrets`, `instance`, `desktop`, `agent/{unix,windows}`, `session_lock`; `bus`, `peer`, `portal`: Linux only | request types, limits, texts |
-| `sources` | `watch` | all else, on `fs` |
+| `sources` | `watch`, `raw` | all else, on `fs` |
 | `state`, `vault`, `hostkeys` | `vault/src/memory` (`available_memory`: `GlobalMemoryStatusEx`; `host_statistics64`) | all else, on `fs` |
-| `ssh-config` | `sys/{unix,windows}` | parser, tokens, matching |
+| `ssh-config` | `sys/{unix,windows}`, `raw/{unix,windows}` | parser, tokens, matching |
 | `hashivault`, `import`, `model`, `terminal`, `terminal-wire` | – | all; `hashivault/tls.rs` reads the system's bundles on Linux only |
 | `app` | `process`, `desktop`, `cpp/activation_{linux,windows,macos}` | bridge, view, QML |
 

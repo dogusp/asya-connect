@@ -31,6 +31,26 @@
 //! [`Source::same_names`]; it is never refused, renamed or left out. Bringing a deleted item back
 //! is never refused for its name either: an Undo loses nothing, and the two are then marked.
 //!
+//! **File names.** A source may be opened on Linux, Windows and macOS. A file or folder Asya Connect
+//! makes gets a name all three take and keep apart from the others of its folder; names others made are
+//! read wherever the system can, and a name that another system cannot open, or takes for another
+//! file's, is told ([`ProblemKind::NotOnWindows`], [`ProblemKind::SameFileName`],
+//! [`ProblemKind::NotOnThisSystem`]).
+//!
+//! **What became of a write.** An error says that nothing was changed, unless
+//! [`WriteError::may_have_happened`]: a server that stopped answering may have done what it was asked.
+//! Then the source is read again at once, or is offline until it can be, and what it shows is what
+//! there is. A write that was made says with [`Synced`] whether it would survive a power cut, as far
+//! as the system tells.
+//!
+//! **Two computers at once.** There is no lock: none holds between Linux, Windows and macOS on every
+//! server, and a computer that goes to sleep would keep it. A save is made over the version it started
+//! from, which is read and compared right before the new file takes its place in one step; whoever is
+//! second gets the conflict. What is left is the moment between that look and the rename: two saves of
+//! one item within it, the later one stays. New files, renames and moves never take the place of
+//! another file, except where neither the disk nor its server has such a step
+//! ([`asya_connect_fs::Folder::rename_new`]).
+//!
 //! **Blocking.** Every method does file-system calls and may block, on a network file system for
 //! as long as the server takes (a hard NFS mount that is down blocks until it is back). Call them
 //! from a blocking thread (`tokio::task::spawn_blocking`), never on an async runtime's own
@@ -38,17 +58,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use asya_connect_fs::{
+    EntryKind, FileId, Folder as Dir, FsError, NameProblem, Replace, Signature, Synced, VolumeKind,
+};
 use asya_connect_model::{
     Connection, ConnectionId, Effective, Folder, FolderAbove, FolderId, Name, NameSet, NotLoaded,
-    SourceConnections, TypedChange, same_name, to_nfc,
+    SourceConnections, TypedChange, name_key, same_name, to_nfc,
 };
 use blake2::{Blake2b256, Digest};
-use rustix::fs::{Access, FileType, StatVfsMountFlags};
-use rustix::io::Errno;
 
 use crate::Revision;
 use crate::error::{
@@ -58,22 +79,21 @@ use crate::format::{
     check_rewritable, connection_id_in, parse_connection, parse_folder, render_connection,
     render_folder,
 };
-use crate::fsops::{
-    self, ReadError, Replace, Signature, file_type, open_dir, open_path, open_root, read_bounded,
-    stat_entry,
-};
+use crate::fsops::{self, Place, is_gone, look, open_dir, open_path, open_root, weaker};
 use crate::index::{Entries, parent_str};
 use crate::names::{
     CONNECTION_SUFFIX, FOLDER_FILE, ItemPath, MAX_PATH_BYTES, connection_file_names,
-    deleted_original, folder_dir_names, is_hidden, is_stale_leftover, is_valid_component,
-    restore_name, restore_original, temp_name, trash_name,
+    deleted_original, folder_dir_names, is_connection_file, is_hidden, is_portable,
+    is_stale_leftover, is_valid_component, portable, restore_name, restore_original,
+    same_file_name, temp_name, trash_name,
 };
-use crate::watch::FsKind;
 
 /// A file whose modification time is closer to the read than this is read again at the next
 /// refresh even if nothing else changed: a file system with coarse times (NFS, FAT, some FUSE)
 /// can change a file twice within one tick of its clock.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
+/// How many leftovers of one folder a sweep removes; more wait for the next one.
+const SWEEP_BATCH: usize = 1000;
 /// How many names are tried for a new file before giving up.
 const MAX_NAME_TRIES: usize = 1000;
 /// The most problems kept from one refresh; the rest are only counted.
@@ -221,7 +241,7 @@ pub enum Change {
     Changed(ItemPath),
     /// An item that is gone.
     Removed(ItemPath),
-    /// The source's folder is not the one read before (another device or inode at its path: a
+    /// The source's folder is not the one read before (another disk or number at its path: a
     /// share was unmounted and its empty mount point is read, or the folder was replaced). The
     /// other changes of the same refresh say what that did to the items; the caller should say
     /// so before the user acts on them.
@@ -235,9 +255,19 @@ pub struct Saved {
     pub path: ItemPath,
     /// Its new version.
     pub revision: Revision,
-    /// Whether the folder was synced to disk after the write. `false`: the change is saved and
-    /// everyone sees it, but a crash of the computer in the next seconds could undo it.
-    pub synced: bool,
+    /// Whether the change is on the disk. If not ([`Synced::NotOffered`], always so on Windows, or
+    /// [`Synced::Failed`]) it is made and everyone sees it, but a power cut in the next seconds
+    /// could undo it; the file is then the old one, whole.
+    pub synced: Synced,
+}
+
+/// An item that was made, moved or brought back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Where it is now.
+    pub path: ItemPath,
+    /// As [`Saved::synced`].
+    pub synced: Synced,
 }
 
 /// What [`Source::restore_kept`] did.
@@ -345,9 +375,15 @@ pub struct Deleted {
     original: String,
     hidden: String,
     is_folder: bool,
+    synced: Synced,
 }
 
 impl Deleted {
+    /// As [`Saved::synced`]: what a power cut could bring back is the item in its place.
+    pub fn synced(&self) -> Synced {
+        self.synced
+    }
+
     /// Where the item was.
     pub fn path(&self) -> ItemPath {
         self.parent.join(&self.original)
@@ -386,7 +422,7 @@ pub struct Source {
     root: PathBuf,
     limits: Limits,
     state: SourceState,
-    filesystem: FsKind,
+    volume: VolumeKind,
     entries: Entries,
     failed: HashMap<ItemPath, Failed>,
     dirs: Vec<ItemPath>,
@@ -398,8 +434,11 @@ pub struct Source {
     unread: bool,
     /// What [`Source::not_loaded`] says: made from `failed`, `dropped` and `unread`.
     not_loaded: NotLoaded,
-    /// The device and inode of the source's folder at the last refresh that reached it.
-    identity: Option<(u64, u64)>,
+    /// The names read that are not their own key ([`name_key`]), by that key: `Web.toml` is at
+    /// `web.toml`. A new file called `web.toml` would be the same one on Windows and macOS.
+    other_spellings: HashSet<ItemPath>,
+    /// Which folder the source's own was at the last refresh that reached it.
+    identity: Option<FileId>,
 }
 
 /// The result of reading the whole folder, or a part of it.
@@ -414,6 +453,8 @@ struct Scan {
     dropped: HashMap<ItemPath, Dropped>,
     /// Something that may hold connections could not be read, and their ids are not known.
     unread: bool,
+    /// As [`Source::other_spellings`].
+    other_spellings: HashSet<ItemPath>,
     /// Entries the tree does not show, collected when a folder is read before it is deleted.
     unshown: Option<UnshownList>,
     /// Hidden entries that are the caller's own deleted items, still held for Undo: they go
@@ -443,7 +484,7 @@ impl Source {
                 since: SystemTime::now(),
                 reason: OfflineReason::Missing,
             },
-            filesystem: FsKind::Local,
+            volume: VolumeKind::Unknown,
             entries: Entries::default(),
             failed: HashMap::new(),
             dirs: Vec::new(),
@@ -452,6 +493,7 @@ impl Source {
             dropped: HashMap::new(),
             unread: false,
             not_loaded: NotLoaded::default(),
+            other_spellings: HashSet::new(),
             identity: None,
         };
         source.refresh();
@@ -473,9 +515,10 @@ impl Source {
         &self.state
     }
 
-    /// The kind of file system it is on, as found at the last refresh that reached it.
-    pub fn filesystem(&self) -> FsKind {
-        self.filesystem
+    /// Where its disk is, as found at the last refresh that reached it: what decides how it is
+    /// watched ([`crate::WatchMethod::of`]).
+    pub fn volume(&self) -> VolumeKind {
+        self.volume
     }
 
     /// Every item, folders and connections, in path order.
@@ -655,32 +698,30 @@ impl Source {
     /// Reads the folder again and says what changed. When it cannot be reached, the source goes
     /// offline and keeps its items (no change is reported).
     pub fn refresh(&mut self) -> Vec<Change> {
-        let root = match open_root(&self.root) {
-            Ok(root) => root,
+        let (root, identity) = match open_root(&self.root).and_then(|root| {
+            let identity = root.id()?;
+            Ok((root, identity))
+        }) {
+            Ok(found) => found,
             Err(error) => {
-                self.go_offline(offline_reason(&error));
+                self.go_offline((&error).into());
                 return Vec::new();
             }
         };
-        let identity = match rustix::fs::fstat(&root) {
-            Ok(stat) => (stat.st_dev, stat.st_ino),
-            Err(errno) => {
-                self.go_offline(offline_reason(&errno.into()));
-                return Vec::new();
-            }
-        };
-        if let Ok(statfs) = rustix::fs::fstatfs(&root) {
-            self.filesystem = FsKind::from_magic(statfs.f_type as u64);
+        let volume = root.volume().ok();
+        if let Some(volume) = volume {
+            self.volume = volume.kind;
         }
-        let scan = match self.scan(root.as_fd()) {
+        let scan = match self.scan(&root) {
             Ok(scan) => scan,
             Err(error) => {
-                self.go_offline(offline_reason(&error));
+                self.go_offline((&error).into());
                 return Vec::new();
             }
         };
+        let read_only = volume.is_some_and(|volume| volume.read_only);
         self.state = SourceState::Online {
-            writable: is_writable(&self.root, root.as_fd()),
+            writable: !read_only && root.is_writable().unwrap_or(false),
         };
         let mut changes = Vec::new();
         if self.identity.is_some_and(|old| old != identity) {
@@ -702,6 +743,7 @@ impl Source {
         self.problems_not_listed = scan.problems_not_listed;
         self.dropped = scan.dropped;
         self.unread = scan.unread;
+        self.other_spellings = scan.other_spellings;
         self.note_not_loaded();
         changes
     }
@@ -718,10 +760,9 @@ impl Source {
         };
     }
 
-    fn scan(&self, root: BorrowedFd<'_>) -> io::Result<Scan> {
+    fn scan(&self, root: &Dir) -> Result<Scan, FsError> {
         let mut scan = Scan::new();
-        let dir = open_dir(root, ".")?;
-        self.scan_dir(dir.as_fd(), &ItemPath::root(), &mut scan)?;
+        self.scan_dir(root, &ItemPath::root(), &mut scan)?;
         scan.dirs.sort();
         remove_duplicate_ids(&mut scan, self.entries.by_path());
         Ok(scan)
@@ -735,12 +776,12 @@ impl Source {
     /// Reads the folder `dir` at `path`, and every folder in it, depth first. Only the folders on
     /// the way down are open (one per level, at most [`HARD_MAX_DEPTH`] + 1), however many a
     /// folder holds. An error means the source as a whole cannot be reached.
-    fn scan_dir(&self, dir: BorrowedFd<'_>, path: &ItemPath, scan: &mut Scan) -> io::Result<()> {
+    fn scan_dir(&self, dir: &Dir, path: &ItemPath, scan: &mut Scan) -> Result<(), FsError> {
         scan.dirs.push(path.clone());
         let budget = self.limits.max_entries.saturating_sub(scan.seen);
         let (names, more) = match fsops::list(dir, budget) {
             Ok(listing) => listing,
-            Err(error) if fsops::is_unreachable(&error) => return Err(error),
+            Err(error) if error.is_unreachable() => return Err(error),
             Err(error) => {
                 scan.problem(path.as_str(), ProblemKind::Unreadable(error.to_string()));
                 scan.unshown(path.as_str());
@@ -750,17 +791,20 @@ impl Source {
         };
         scan.seen += names.len();
         let mut too_long = false;
-        for raw in names {
+        // The files and folders that may be items, by what Windows and macOS compare.
+        let mut spelled: HashMap<String, ItemPath> = HashMap::new();
+        for listed in &names {
             if scan.stopped {
                 return Ok(());
             }
-            let Ok(name) = std::str::from_utf8(&raw) else {
-                let shown = path.join(&shown_name(&String::from_utf8_lossy(&raw)));
+            let name = listed.name.as_str();
+            if listed.problem == Some(NameProblem::NotText) {
+                let shown = path.join(&shown_name(name));
                 scan.problem(shown.as_str(), ProblemKind::BadName);
                 scan.unshown(shown.as_str());
                 scan.unread = true;
                 continue;
-            };
+            }
             if is_hidden(name) {
                 let hidden = path.join(name);
                 if !scan.own.contains(&hidden) {
@@ -784,11 +828,21 @@ impl Source {
                 scan.unread = true;
                 continue;
             };
-            let stat = match stat_entry(dir, name) {
-                Ok(Some(stat)) => stat,
+            if let Some(problem) = listed.problem {
+                scan.problem(child.as_str(), ProblemKind::NotOnThisSystem(problem));
+                scan.unshown(child.as_str());
+                scan.unread = true;
+                continue;
+            }
+            let key = name_key(name);
+            if key != name {
+                scan.other_spellings.insert(path.join(&key));
+            }
+            let found = match look(dir, name) {
+                Ok(Some(found)) => found,
                 // Removed while we looked.
                 Ok(None) => continue,
-                Err(error) if fsops::is_unreachable(&error) => return Err(error),
+                Err(error) if error.is_unreachable() => return Err(error),
                 Err(error) => {
                     scan.problem(child.as_str(), ProblemKind::Unreadable(error.to_string()));
                     scan.unshown(child.as_str());
@@ -796,39 +850,46 @@ impl Source {
                     continue;
                 }
             };
-            let kind = file_type(&stat);
-            let is_connection = kind == FileType::RegularFile
-                && name.ends_with(CONNECTION_SUFFIX)
-                && name != FOLDER_FILE;
+            let kind = found.kind;
+            if name != FOLDER_FILE && same_file_name(name, FOLDER_FILE) {
+                self.other_folder_file(dir, path, &child, found.signature.id(), scan)?;
+                continue;
+            }
             match kind {
                 // In place of a folder's own file: told when the folder was loaded.
-                FileType::Symlink if name == FOLDER_FILE && !path.is_root() => {
+                EntryKind::Link if name == FOLDER_FILE && !path.is_root() => {
                     scan.unshown(child.as_str());
                     continue;
                 }
-                FileType::Symlink => {
+                EntryKind::Link => {
                     scan.problem(child.as_str(), ProblemKind::SymbolicLink);
                     scan.unshown(child.as_str());
                     // What it points to may be a connection, or a folder of them.
                     scan.unread |= name != FOLDER_FILE;
                     continue;
                 }
-                FileType::Directory if child.depth() > self.max_depth() => {
+                EntryKind::Folder if child.depth() > self.max_depth() => {
                     let max = self.max_depth();
                     scan.problem(child.as_str(), ProblemKind::TooDeep { max });
                     scan.unshown(child.as_str());
                     scan.unread = true;
                     continue;
                 }
-                FileType::Directory => {}
-                _ if is_connection => {}
+                EntryKind::Folder => {}
+                EntryKind::File if is_connection_file(name) => {}
                 // A folder's own file belongs to the folder item.
-                FileType::RegularFile if name == FOLDER_FILE => continue,
+                EntryKind::File if name == FOLDER_FILE => continue,
                 // Other files (a README, an editor's backup) and special files are not ours.
                 _ => {
                     scan.unshown(child.as_str());
                     continue;
                 }
+            }
+            if let Err(problem) = portable(name) {
+                scan.problem(child.as_str(), ProblemKind::NotOnWindows(problem));
+            }
+            if let Some(other) = spelled.insert(key, child.clone()) {
+                scan.problem(child.as_str(), ProblemKind::SameFileName { other });
             }
             scan.items += 1;
             if scan.items > self.limits.max_items {
@@ -838,10 +899,10 @@ impl Source {
                 scan.unread = true;
                 return Ok(());
             }
-            if kind == FileType::Directory {
+            if kind == EntryKind::Folder {
                 let child_dir = match open_dir(dir, name) {
-                    Ok(fd) => fd,
-                    Err(error) if fsops::is_unreachable(&error) => return Err(error),
+                    Ok(child_dir) => child_dir,
+                    Err(error) if error.is_unreachable() => return Err(error),
                     Err(error) => {
                         scan.problem(child.as_str(), ProblemKind::Unreadable(error.to_string()));
                         scan.unshown(child.as_str());
@@ -849,9 +910,9 @@ impl Source {
                         continue;
                     }
                 };
-                self.load_folder(child_dir.as_fd(), &child, scan)?;
+                self.load_folder(&child_dir, &child, scan)?;
                 // `child_dir` stays open only while its own folders are read.
-                self.scan_dir(child_dir.as_fd(), &child, scan)?;
+                self.scan_dir(&child_dir, &child, scan)?;
             } else {
                 self.load_connection(dir, &child, scan)?;
             }
@@ -865,27 +926,68 @@ impl Source {
         Ok(())
     }
 
+    /// Notes `child`, a `folder.toml` of the folder `path` spelled otherwise (`Folder.toml`). Windows
+    /// and macOS read it as the folder's own file, Linux does not; so it is told everywhere, and
+    /// where it was not read the folder is one whose file could not be used: what it says for its
+    /// connections is not known here, and none of them may connect as if it said nothing.
+    fn other_folder_file(
+        &self,
+        dir: &Dir,
+        path: &ItemPath,
+        child: &ItemPath,
+        id: FileId,
+        scan: &mut Scan,
+    ) -> Result<(), FsError> {
+        if path.is_root() {
+            // Reserved and ignored, as `folder.toml` is there.
+            return Ok(());
+        }
+        scan.problem(child.as_str(), FileError::FolderFileName.into());
+        let was_read = match look(dir, FOLDER_FILE) {
+            Ok(found) => found.is_some_and(|found| found.signature.id() == id),
+            Err(error) if error.is_unreachable() => return Err(error),
+            Err(_) => false,
+        };
+        if !was_read {
+            scan.unshown(child.as_str());
+            if let Some(Entry {
+                item: Item::Folder(folder),
+                ..
+            }) = scan.entries.get_mut(path)
+                && folder.folder.is_none()
+            {
+                folder.unreadable = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads a file unless its cached state says it did not change. `Ok(None)` when there is none
     /// (any more).
     fn read_file(
         &self,
-        dir: BorrowedFd<'_>,
+        dir: &Dir,
         name: &str,
         key: &ItemPath,
         cached: Option<Signature>,
         scan: &mut Scan,
-    ) -> io::Result<Option<FileRead>> {
-        let current = match stat_entry(dir, name)? {
-            Some(stat) if file_type(&stat) == FileType::RegularFile => Signature::of(&stat),
-            Some(stat) => {
-                let kind = match file_type(&stat) {
-                    FileType::Symlink => ProblemKind::SymbolicLink,
+    ) -> Result<Option<FileRead>, FsError> {
+        let current = match look(dir, name) {
+            Ok(Some(found)) if found.kind == EntryKind::File => found.signature,
+            Ok(Some(found)) => {
+                let kind = match found.kind {
+                    EntryKind::Link => ProblemKind::SymbolicLink,
                     _ => FileError::NotAFile.into(),
                 };
                 scan.problem(key.as_str(), kind);
                 return Ok(Some(FileRead::Failed));
             }
-            None => return Ok(None),
+            Ok(None) => return Ok(None),
+            Err(error) if error.is_unreachable() => return Err(error),
+            Err(error) => {
+                scan.problem(key.as_str(), ProblemKind::Unreadable(error.to_string()));
+                return Ok(Some(FileRead::Failed));
+            }
         };
         if cached == Some(current) {
             return Ok(Some(FileRead::Unchanged(current)));
@@ -898,34 +1000,29 @@ impl Source {
             scan.problem(key.as_str(), failed.error.clone().into());
             return Ok(Some(FileRead::Failed));
         }
-        match read_bounded(dir, name, self.limits.max_file_bytes) {
-            Ok((bytes, signature)) => Ok(Some(FileRead::Read(bytes, signature))),
-            Err(ReadError::NotFound) => Ok(None),
-            Err(ReadError::NotRegular) => {
+        match fsops::read(dir, name, self.limits.max_file_bytes) {
+            Ok(Some((bytes, signature))) => Ok(Some(FileRead::Read(bytes, signature))),
+            Ok(None) => Ok(None),
+            Err(FsError::Link | FsError::NotAFile) => {
                 scan.problem(key.as_str(), FileError::NotAFile.into());
                 Ok(Some(FileRead::Failed))
             }
-            Err(ReadError::TooLarge) => {
+            Err(FsError::TooLarge { .. }) => {
                 let error = FileError::TooLarge {
                     max: self.limits.max_file_bytes,
                 };
                 scan.fail(key, current, error, None);
                 Ok(Some(FileRead::Failed))
             }
-            Err(ReadError::Io(error)) if fsops::is_unreachable(&error) => Err(error),
-            Err(ReadError::Io(error)) => {
+            Err(error) if error.is_unreachable() => Err(error),
+            Err(error) => {
                 scan.problem(key.as_str(), ProblemKind::Unreadable(error.to_string()));
                 Ok(Some(FileRead::Failed))
             }
         }
     }
 
-    fn load_connection(
-        &self,
-        dir: BorrowedFd<'_>,
-        path: &ItemPath,
-        scan: &mut Scan,
-    ) -> io::Result<()> {
+    fn load_connection(&self, dir: &Dir, path: &ItemPath, scan: &mut Scan) -> Result<(), FsError> {
         let now = scan.now;
         let previous = self.entries.get(path).filter(|e| e.trusted);
         let cached = previous.and_then(|e| e.signature);
@@ -958,7 +1055,7 @@ impl Source {
         Ok(())
     }
 
-    fn load_folder(&self, dir: BorrowedFd<'_>, path: &ItemPath, scan: &mut Scan) -> io::Result<()> {
+    fn load_folder(&self, dir: &Dir, path: &ItemPath, scan: &mut Scan) -> Result<(), FsError> {
         let now = scan.now;
         let file_key = path.join(FOLDER_FILE);
         // A file that could not be used is not "unchanged": its problem has to be told again, and
@@ -1039,22 +1136,142 @@ impl Source {
 
     // Writing.
 
-    fn root_for_write(&mut self) -> Result<OwnedFd, WriteError> {
+    fn root_for_write(&mut self) -> Result<Dir, WriteError> {
         match &self.state {
             SourceState::Offline { reason, .. } => return Err(WriteError::Offline(reason.clone())),
             SourceState::Online { writable: false } => return Err(WriteError::ReadOnly),
             SourceState::Online { writable: true } => {}
         }
         let root = open_root(&self.root).map_err(|error| {
-            let reason = offline_reason(&error);
+            let reason = OfflineReason::from(&error);
             self.go_offline(reason.clone());
             WriteError::Offline(reason)
         })?;
-        let stat = rustix::fs::fstat(&root).map_err(|errno| WriteError::Io(errno.into()))?;
-        if self.identity != Some((stat.st_dev, stat.st_ino)) {
+        if self.identity != Some(root.id()?) {
             return Err(WriteError::SourceReplaced);
         }
         Ok(root)
+    }
+
+    /// What a step that changes something failed with. When it may have been done all the same, the
+    /// source is read again first, so that what it shows is what there is; a source that still does
+    /// not answer goes offline by that.
+    fn change_failed(&mut self, error: FsError) -> WriteError {
+        self.settle(WriteError::of_change(error))
+    }
+
+    /// As [`Source::change_failed`], for an error that was told already.
+    fn settle(&mut self, error: WriteError) -> WriteError {
+        if error.may_have_happened() {
+            tracing::info!("a source stopped answering while it was being changed");
+            self.refresh();
+        }
+        error
+    }
+
+    /// Whether a file or folder called `name` can be made in `dir`, the folder `parent`, on this
+    /// system and beside what is there on the others: nothing has the name, nor another spelling of
+    /// it that Windows and macOS take for the same. Those are known from the last refresh and from a
+    /// look at the usual one, so a folder is not listed for every new file.
+    fn is_free(&self, dir: &Dir, parent: &ItemPath, name: &str) -> Result<bool, FsError> {
+        let key = name_key(name);
+        if self.other_spellings.contains(&parent.join(&key)) {
+            return Ok(false);
+        }
+        match look(dir, name) {
+            Ok(None) => {}
+            // This system has no such name: an item deleted on another one is brought back.
+            Ok(Some(_)) | Err(FsError::BadName(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if key == name {
+            return Ok(true);
+        }
+        match look(dir, &key) {
+            Ok(found) => Ok(found.is_none()),
+            // Longer than a name can be: nothing is called so.
+            Err(FsError::BadName(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The file or folder at `path` has gone from there.
+    fn forget_spelling(&mut self, path: &ItemPath) {
+        let key = name_key(path.file_name());
+        if key != path.file_name() {
+            self.other_spellings.remove(&path.parent().join(&key));
+        }
+    }
+
+    /// The file or folder at `path` is there now.
+    fn note_spelling(&mut self, path: &ItemPath) {
+        let key = name_key(path.file_name());
+        if key != path.file_name() {
+            self.other_spellings.insert(path.parent().join(&key));
+        }
+    }
+
+    /// The first of `names` that is free in `into` (the folder `parent`) for `old` of `dir`, which is
+    /// renamed to it. `None`: none was.
+    fn rename_to_free(
+        &self,
+        dir: &Dir,
+        old: &str,
+        into: &Dir,
+        parent: &ItemPath,
+        names: &[String],
+    ) -> Result<Option<Placed>, FsError> {
+        for name in names {
+            if !self.is_free(into, parent, name)? {
+                continue;
+            }
+            match fsops::rename(dir, old, into, name) {
+                Ok(synced) => {
+                    let path = parent.join(name);
+                    return Ok(Some(Placed { path, synced }));
+                }
+                Err(FsError::AlreadyExists) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Gives the file or folder at `path` (in `dir`) the first of `names` that is free there, or
+    /// leaves it its own when that comes first. Nothing fails for this: the name of a file is only a
+    /// convenience, and what it holds is saved.
+    ///
+    /// When the disk stopped answering meanwhile, where the file is now is not known: the source is
+    /// then offline, and the next refresh says.
+    fn rename_here(&mut self, dir: &Dir, path: &ItemPath, names: &[String]) -> Placed {
+        let old = path.file_name();
+        let parent = path.parent();
+        let names = match names.iter().position(|name| same_file_name(name, old)) {
+            Some(own) => &names[..own],
+            None => names,
+        };
+        let synced = match self.rename_to_free(dir, old, dir, &parent, names) {
+            Ok(Some(placed)) => {
+                self.forget_spelling(path);
+                return placed;
+            }
+            Ok(None) => Synced::Done,
+            Err(error) => {
+                tracing::debug!("a saved item kept its old file name: {error}");
+                if WriteError::of_change(error).may_have_happened() {
+                    self.go_offline(OfflineReason::Unreachable(
+                        "it stopped answering while a file was being renamed".to_owned(),
+                    ));
+                    Synced::Failed
+                } else {
+                    Synced::Done
+                }
+            }
+        };
+        Placed {
+            path: path.clone(),
+            synced,
+        }
     }
 
     fn check_new_connection_id(
@@ -1094,11 +1311,12 @@ impl Source {
     }
 
     /// Records a connection just written, as if it had been read.
-    fn remember_connection(&mut self, dir: BorrowedFd<'_>, path: ItemPath, text: &str) {
-        let signature = stat_entry(dir, path.file_name())
+    fn remember_connection(&mut self, dir: &Dir, path: ItemPath, text: &str) {
+        self.note_spelling(&path);
+        let signature = look(dir, path.file_name())
             .ok()
             .flatten()
-            .map(|stat| Signature::of(&stat));
+            .map(|found| found.signature);
         if let Ok(parsed) = parse_connection(text.as_bytes(), self.limits.max_file_bytes) {
             let item = Item::Connection(Box::new(ConnectionItem {
                 path: path.clone(),
@@ -1139,25 +1357,25 @@ impl Source {
             return Err(WriteError::PathTooLong);
         }
         let root = self.root_for_write()?;
-        let dir = open_path(root.as_fd(), folder).map_err(not_found)?;
+        let dir = open_path(&root, folder).map_err(not_found)?;
         let text = render_connection(connection, None);
         self.check_size(&text)?;
         for name in names {
-            if stat_entry(dir.as_fd(), &name)?.is_some() {
+            if !self.is_free(&dir, folder, &name)? {
                 continue;
             }
-            match fsops::write_atomic(dir.as_fd(), &name, text.as_bytes(), Replace::New) {
+            match fsops::write(&dir, &name, text.as_bytes(), Replace::New) {
                 Ok(written) => {
                     let path = folder.join(&name);
-                    self.remember_connection(dir.as_fd(), path.clone(), &text);
+                    self.remember_connection(&dir, path.clone(), &text);
                     return Ok(Saved {
                         path,
                         revision: Revision::of(text.as_bytes()),
-                        synced: written.synced,
+                        synced: written.folder,
                     });
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(write_error(error)),
+                Err(FsError::AlreadyExists) => continue,
+                Err(error) => return Err(self.change_failed(error)),
             }
         }
         Err(WriteError::Io(io::Error::other(
@@ -1229,10 +1447,10 @@ impl Source {
             // A copy's file can be read, and still says nothing (`remove_duplicate_ids`).
             let left_out = matches!(self.item(&at), Some(Item::Folder(f)) if f.unreadable);
             let dir = match &root {
-                Some(root) if !left_out => open_path(root.as_fd(), &at).ok(),
+                Some(root) if !left_out => open_path(root, &at).ok(),
                 _ => None,
             };
-            match dir.map(|dir| self.read_folder_file(dir.as_fd())) {
+            match dir.map(|dir| self.read_folder_file(&dir)) {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(bytes))) => {
                     let parsed = parse_folder(&bytes, max, at.file_name());
@@ -1259,25 +1477,19 @@ impl Source {
         self.check_new_connection_id(connection.id, Some(path))?;
         let root = self.root_for_write()?;
         let parent = path.parent();
-        let dir = match open_path(root.as_fd(), &parent) {
-            Ok(dir) => dir,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(WriteError::Conflict(Conflict::Deleted));
-            }
-            Err(error) => return Err(WriteError::Io(error)),
-        };
+        let dir = open_path(&root, &parent).map_err(gone_or_failed)?;
         let name = path.file_name();
-        let (bytes, signature) = match read_bounded(dir.as_fd(), name, self.limits.max_file_bytes) {
-            Ok(read) => read,
-            Err(ReadError::NotFound | ReadError::NotRegular) => {
+        let (bytes, signature) = match fsops::read(&dir, name, self.limits.max_file_bytes) {
+            Ok(Some(read)) => read,
+            Ok(None) | Err(FsError::Link | FsError::NotAFile) => {
                 return Err(WriteError::Conflict(Conflict::Deleted));
             }
-            Err(ReadError::TooLarge) => {
+            Err(FsError::TooLarge { .. }) => {
                 return Err(WriteError::Unreadable(FileError::TooLarge {
                     max: self.limits.max_file_bytes,
                 }));
             }
-            Err(ReadError::Io(error)) => return Err(WriteError::Io(error)),
+            Err(error) => return Err(error.into()),
         };
         let current = Revision::of(&bytes);
         let theirs = parse_connection(&bytes, self.limits.max_file_bytes);
@@ -1304,7 +1516,7 @@ impl Source {
             let saved = Saved {
                 path: path.clone(),
                 revision: current,
-                synced: true,
+                synced: Synced::Done,
             };
             return Ok((saved, Some(theirs.value.clone())));
         }
@@ -1318,45 +1530,28 @@ impl Source {
         let connection = &with_nfc_name(connection);
         let text = render_connection(connection, Some(&previous_text));
         self.check_size(&text)?;
-        let written = fsops::write_atomic(dir.as_fd(), name, text.as_bytes(), Replace::Existing)
-            .map_err(write_error)?;
-        let mut synced = written.synced;
+        let written = fsops::write(&dir, name, text.as_bytes(), Replace::Existing)
+            .map_err(|error| self.change_failed(error))?;
 
         // The content is saved; from here on nothing fails the save.
-        let mut final_path = path.clone();
-        if old_name.as_ref() != Some(&connection.name) {
-            for candidate in connection_file_names(connection.name.as_str()).take(MAX_NAME_TRIES) {
-                if candidate == name {
-                    break;
-                }
-                let Some(candidate_path) = parent.child(&candidate) else {
-                    break;
-                };
-                match stat_entry(dir.as_fd(), &candidate) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => continue,
-                    Err(_) => break,
-                }
-                match fsops::rename(dir.as_fd(), name, dir.as_fd(), &candidate) {
-                    Ok(rename_synced) => {
-                        final_path = candidate_path;
-                        synced &= rename_synced;
-                        break;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(_) => {
-                        tracing::debug!("a saved connection kept its old file name");
-                        break;
-                    }
-                }
+        let placed = if old_name.as_ref() == Some(&connection.name) {
+            Placed {
+                path: path.clone(),
+                synced: Synced::Done,
             }
-        }
+        } else {
+            let names: Vec<String> = connection_file_names(connection.name.as_str())
+                .take(MAX_NAME_TRIES)
+                .take_while(|name| parent.child(name).is_some())
+                .collect();
+            self.rename_here(&dir, path, &names)
+        };
         self.entries.remove(path);
-        self.remember_connection(dir.as_fd(), final_path.clone(), &text);
+        self.remember_connection(&dir, placed.path.clone(), &text);
         let saved = Saved {
-            path: final_path,
+            path: placed.path,
             revision: Revision::of(text.as_bytes()),
-            synced,
+            synced: weaker(written.folder, placed.synced),
         };
         Ok((saved, theirs.ok().map(|theirs| theirs.value)))
     }
@@ -1368,7 +1563,7 @@ impl Source {
         &mut self,
         parent: &ItemPath,
         folder: &Folder,
-    ) -> Result<ItemPath, WriteError> {
+    ) -> Result<Placed, WriteError> {
         let max = self.max_depth();
         if parent.depth() + 1 > max {
             return Err(WriteError::TooDeep { max });
@@ -1391,39 +1586,38 @@ impl Source {
             return Err(WriteError::PathTooLong);
         }
         let root = self.root_for_write()?;
-        let parent_dir = open_path(root.as_fd(), parent).map_err(not_found)?;
+        let parent_dir = open_path(&root, parent).map_err(not_found)?;
         let text = render_folder(folder, None);
         let hidden = temp_name(names.first().map_or("folder", String::as_str));
-        fsops::make_dir(parent_dir.as_fd(), &hidden).map_err(write_error)?;
+        fsops::make_dir(&parent_dir, &hidden).map_err(|error| self.change_failed(error))?;
         let built = (|| {
-            let dir = open_dir(parent_dir.as_fd(), &hidden)?;
-            fsops::write_atomic(dir.as_fd(), FOLDER_FILE, text.as_bytes(), Replace::New)?;
-            for name in names {
-                if stat_entry(parent_dir.as_fd(), &name)?.is_some() {
-                    continue;
-                }
-                match fsops::rename(parent_dir.as_fd(), &hidden, parent_dir.as_fd(), &name) {
-                    Ok(_) => return Ok(name),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(io::Error::other(
-                "no free folder name: a thousand folders already have names like it",
-            ))
+            let dir = open_dir(&parent_dir, &hidden)?;
+            let written = fsops::write(&dir, FOLDER_FILE, text.as_bytes(), Replace::New)?;
+            // Windows renames no folder that is open.
+            drop(dir);
+            let placed = self.rename_to_free(&parent_dir, &hidden, &parent_dir, parent, &names)?;
+            Ok::<_, FsError>(placed.map(|placed| Placed {
+                synced: weaker(written.folder, placed.synced),
+                ..placed
+            }))
         })();
-        let name = match built {
-            Ok(name) => name,
-            Err(error) => {
-                // The hidden folder is ours; if removing it fails it is a leftover that
-                // `sweep_leftovers` removes later.
-                let _ = fsops::remove(parent_dir.as_fd(), &hidden);
-                return Err(write_error(error));
+        let error = match built {
+            Ok(Some(placed)) => {
+                self.remember_folder(&parent_dir, &placed.path, &text);
+                return Ok(placed);
             }
+            Ok(None) => WriteError::Io(io::Error::other(
+                "no free folder name: a thousand folders already have names like it",
+            )),
+            Err(error) => WriteError::of_change(error),
         };
-        let path = parent.join(&name);
-        self.remember_folder(parent_dir.as_fd(), &path, &text);
-        Ok(path)
+        if !error.may_have_happened() {
+            // The hidden folder is ours; if removing it fails it is a leftover that
+            // `sweep_leftovers` removes later. When the disk stopped answering it may be the new folder
+            // already, and is left alone.
+            let _ = fsops::remove(&parent_dir, &hidden);
+        }
+        Err(self.settle(error))
     }
 
     /// Takes out everything that was read at `path` and under it.
@@ -1434,11 +1628,13 @@ impl Source {
         self.failed.retain(|p, _| !p.starts_with(path));
         self.dropped.retain(|p, _| !p.starts_with(path));
         self.dirs.retain(|p| !p.starts_with(path));
+        self.other_spellings.retain(|p| !p.starts_with(path));
+        self.forget_spelling(path);
         self.note_not_loaded();
     }
 
     /// Records a folder just made, as if it had been read.
-    fn remember_folder(&mut self, parent: BorrowedFd<'_>, path: &ItemPath, text: &str) {
+    fn remember_folder(&mut self, parent: &Dir, path: &ItemPath, text: &str) {
         let Ok(parsed) = parse_folder(
             text.as_bytes(),
             self.limits.max_file_bytes,
@@ -1447,10 +1643,10 @@ impl Source {
             return;
         };
         let signature = open_dir(parent, path.file_name())
-            .and_then(|dir| stat_entry(dir.as_fd(), FOLDER_FILE))
+            .and_then(|dir| look(&dir, FOLDER_FILE))
             .ok()
             .flatten()
-            .map(|stat| Signature::of(&stat));
+            .map(|found| found.signature);
         let item = Item::Folder(FolderItem {
             path: path.clone(),
             folder: Some(parsed.value),
@@ -1461,6 +1657,7 @@ impl Source {
         });
         // What was last read at this path is not in the folder just made.
         self.forget(path);
+        self.note_spelling(path);
         // As for a connection: the next refresh reads it once more.
         let entry = Entry {
             item,
@@ -1488,7 +1685,7 @@ impl Source {
         path: &ItemPath,
         base: Option<&Revision>,
         folder: &Folder,
-    ) -> Result<ItemPath, WriteError> {
+    ) -> Result<Placed, WriteError> {
         self.write_folder(path, base, folder, false)
     }
 
@@ -1504,7 +1701,7 @@ impl Source {
         path: &ItemPath,
         base: Option<&Revision>,
         folder: &Folder,
-    ) -> Result<ItemPath, WriteError> {
+    ) -> Result<Placed, WriteError> {
         let loaded = self.entries.folder(folder.id);
         let id_taken = loaded.is_some_and(|holder| holder != path)
             || self
@@ -1523,23 +1720,24 @@ impl Source {
         base: Option<&Revision>,
         folder: &Folder,
         replace_unreadable: bool,
-    ) -> Result<ItemPath, WriteError> {
+    ) -> Result<Placed, WriteError> {
         let Some(Item::Folder(item)) = self.item(path) else {
             return Err(WriteError::NotFound);
         };
         let unreadable = item.unreadable;
         let old_name = item.name().to_owned();
         let root = self.root_for_write()?;
-        let dir = open_path(root.as_fd(), path).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => WriteError::Conflict(Conflict::Deleted),
-            _ => WriteError::Io(error),
-        })?;
-        let current = self.read_folder_file(dir.as_fd())?;
+        let dir = open_path(&root, path).map_err(gone_or_failed)?;
+        let current = self.read_folder_file(&dir)?;
         let current_revision = current.as_deref().map(Revision::of);
         if current_revision.as_ref() != base {
             return Err(WriteError::Conflict(Conflict::FolderChanged {
                 revision: current_revision,
             }));
+        }
+        if current.is_none() && unreadable && !replace_unreadable {
+            // Its file has another spelling of the name, which Windows and macOS read.
+            return Err(WriteError::Unreadable(FileError::FolderFileName));
         }
         if let Some(bytes) = &current {
             let max = self.limits.max_file_bytes;
@@ -1564,77 +1762,61 @@ impl Source {
         } else {
             Replace::New
         };
-        match fsops::write_atomic(dir.as_fd(), FOLDER_FILE, text.as_bytes(), replace) {
-            Ok(_) => {}
+        let written = match fsops::write(&dir, FOLDER_FILE, text.as_bytes(), replace) {
+            Ok(written) => written,
             // Someone made the file since it was read as missing.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let revision = self
-                    .read_folder_file(dir.as_fd())?
-                    .as_deref()
-                    .map(Revision::of);
+            Err(FsError::AlreadyExists) => {
+                let revision = self.read_folder_file(&dir)?.as_deref().map(Revision::of);
                 return Err(WriteError::Conflict(Conflict::FolderChanged { revision }));
             }
-            Err(error) => return Err(write_error(error)),
-        }
+            Err(error) => return Err(self.change_failed(error)),
+        };
+        // Windows renames no folder that is open.
+        drop(dir);
 
         // The file is saved; from here on nothing fails the save.
-        let mut new_path = path.clone();
+        let mut placed = Placed {
+            path: path.clone(),
+            synced: Synced::Done,
+        };
         if to_nfc(&old_name) != folder.name.as_str()
-            && let Ok(parent_dir) = open_path(root.as_fd(), &path.parent())
+            && let Ok(parent_dir) = open_path(&root, &path.parent())
         {
-            new_path = self.rename_folder(parent_dir.as_fd(), path, folder);
-            self.rekey(path, &new_path);
+            let names = self.folder_names_that_fit(path, folder.name.as_str());
+            placed = self.rename_here(&parent_dir, path, &names);
+            self.rekey(path, &placed.path);
         }
+        placed.synced = weaker(written.folder, placed.synced);
         self.refresh();
-        Ok(new_path)
+        Ok(placed)
     }
 
     /// Reads a folder's `folder.toml`: `None` when it has none.
-    fn read_folder_file(&self, dir: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, WriteError> {
-        match read_bounded(dir, FOLDER_FILE, self.limits.max_file_bytes) {
-            Ok((bytes, _)) => Ok(Some(bytes)),
-            Err(ReadError::NotFound) => Ok(None),
-            Err(ReadError::NotRegular) => Err(WriteError::Unreadable(FileError::NotAFile)),
-            Err(ReadError::TooLarge) => Err(WriteError::Unreadable(FileError::TooLarge {
+    fn read_folder_file(&self, dir: &Dir) -> Result<Option<Vec<u8>>, WriteError> {
+        match fsops::read(dir, FOLDER_FILE, self.limits.max_file_bytes) {
+            Ok(found) => Ok(found.map(|(bytes, _)| bytes)),
+            Err(FsError::Link | FsError::NotAFile) => {
+                Err(WriteError::Unreadable(FileError::NotAFile))
+            }
+            Err(FsError::TooLarge { .. }) => Err(WriteError::Unreadable(FileError::TooLarge {
                 max: self.limits.max_file_bytes,
             })),
-            Err(ReadError::Io(error)) => Err(WriteError::Io(error)),
+            Err(error) => Err(error.into()),
         }
     }
 
-    /// Renames the folder at `path` to a directory name made from its new name, if one is free;
-    /// returns where it is. A failure keeps the old name.
-    fn rename_folder(
-        &self,
-        parent_dir: BorrowedFd<'_>,
-        path: &ItemPath,
-        folder: &Folder,
-    ) -> ItemPath {
+    /// The directory names the folder at `path` may get for its new name, where everything in it
+    /// still fits.
+    fn folder_names_that_fit(&self, path: &ItemPath, name: &str) -> Vec<String> {
         let parent = path.parent();
         let longest = self.longest_path_under(path);
-        for candidate in folder_dir_names(folder.name.as_str()).take(MAX_NAME_TRIES) {
-            if candidate == path.file_name() {
-                break;
-            }
-            let Some(candidate_path) = parent.child(&candidate) else {
-                break;
-            };
-            let grows = candidate.len().saturating_sub(path.file_name().len());
-            if longest + grows > MAX_PATH_BYTES {
-                break;
-            }
-            match stat_entry(parent_dir, &candidate) {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(_) => break,
-            }
-            match fsops::rename(parent_dir, path.file_name(), parent_dir, &candidate) {
-                Ok(_) => return candidate_path,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
-            }
-        }
-        path.clone()
+        folder_dir_names(name)
+            .take(MAX_NAME_TRIES)
+            .take_while(|candidate| {
+                let grows = candidate.len().saturating_sub(path.file_name().len());
+                parent.child(candidate).is_some() && longest + grows <= MAX_PATH_BYTES
+            })
+            .collect()
     }
 
     /// Moves what was read at `from` and inside it to `to`, after Asya Connect itself moved it
@@ -1689,7 +1871,7 @@ impl Source {
         &mut self,
         path: &ItemPath,
         new_parent: &ItemPath,
-    ) -> Result<ItemPath, WriteError> {
+    ) -> Result<Placed, WriteError> {
         let Some(item) = self.item(path) else {
             return Err(WriteError::NotFound);
         };
@@ -1697,23 +1879,50 @@ impl Source {
             return Err(WriteError::IntoItself);
         }
         if parent_str(path) == new_parent.as_str() {
-            return Ok(path.clone());
+            return Ok(Placed {
+                path: path.clone(),
+                synced: Synced::Done,
+            });
         }
         self.check_name(new_parent, item.name(), None)?;
         let derived = derived_names(item, item.name());
-        let names = std::iter::once(path.file_name().to_owned())
+        // A name by hand is kept, unless Windows could not open it.
+        let own = path.file_name().to_owned();
+        let names = std::iter::once(own)
+            .filter(|own| is_portable(own))
             .chain(derived)
             .take(MAX_NAME_TRIES)
             .collect();
         let names = self.names_that_fit(path, new_parent, names)?;
         let root = self.root_for_write()?;
-        let old_dir = open_path(root.as_fd(), &path.parent()).map_err(not_found)?;
-        let new_dir = open_path(root.as_fd(), new_parent).map_err(not_found)?;
-        let (new_path, _) =
-            move_to_free_name(old_dir.as_fd(), path, new_dir.as_fd(), new_parent, &names)?;
-        self.rekey(path, &new_path);
+        let old_dir = open_path(&root, &path.parent()).map_err(not_found)?;
+        let new_dir = open_path(&root, new_parent).map_err(not_found)?;
+        let placed = self
+            .move_to_free_name(&old_dir, path, &new_dir, new_parent, &names)
+            .map_err(|error| self.settle(error))?;
+        self.rekey(path, &placed.path);
         self.refresh();
-        Ok(new_path)
+        Ok(placed)
+    }
+
+    /// Renames the item at `path` (in `old_dir`) to the first of `names` that is free in `new_dir`,
+    /// the folder `new_parent`.
+    fn move_to_free_name(
+        &self,
+        old_dir: &Dir,
+        path: &ItemPath,
+        new_dir: &Dir,
+        new_parent: &ItemPath,
+        names: &[String],
+    ) -> Result<Placed, WriteError> {
+        match self.rename_to_free(old_dir, path.file_name(), new_dir, new_parent, names) {
+            Ok(Some(placed)) => Ok(placed),
+            Ok(None) => Err(WriteError::Io(io::Error::other(
+                "no free name in the target folder",
+            ))),
+            Err(FsError::NotFound) => Err(WriteError::Conflict(Conflict::Deleted)),
+            Err(error) => Err(WriteError::of_change(error)),
+        }
     }
 
     /// Moves a connection or a folder into `new_parent` in the same source under a new name, over
@@ -1726,7 +1935,8 @@ impl Source {
     /// it was under its new name, never twice and never half. If the move itself fails, the file
     /// is put back as it was, but only when it still is the one just written: when somebody
     /// deleted, moved or changed it in between, nothing more is written and the conflict is
-    /// returned.
+    /// returned. Nor is it put back when it is not known whether it was moved
+    /// ([`WriteError::may_have_happened`]): it may be in its new place, and is whole wherever it is.
     pub fn move_item_as(
         &mut self,
         path: &ItemPath,
@@ -1740,47 +1950,50 @@ impl Source {
         if new_parent.starts_with(path) {
             return Err(WriteError::IntoItself);
         }
-        let is_folder = matches!(item, Item::Folder(_));
+        let (is_folder, unreadable) = match item {
+            Item::Folder(folder) => (true, folder.unreadable),
+            Item::Connection(_) => (false, false),
+        };
         let name = name.to_nfc();
         let here = parent_str(path) == new_parent.as_str();
         self.check_name(new_parent, name.as_str(), here.then_some(path))?;
         let names = derived_names(item, name.as_str());
         let names = self.names_that_fit(path, new_parent, names)?;
         let root = self.root_for_write()?;
-        let old_dir = open_path(root.as_fd(), &path.parent()).map_err(not_found)?;
-        let new_dir = open_path(root.as_fd(), new_parent).map_err(not_found)?;
+        let old_dir = open_path(&root, &path.parent()).map_err(not_found)?;
+        let new_dir = open_path(&root, new_parent).map_err(not_found)?;
 
         // The item's own file: the connection's, or the folder's `folder.toml`.
-        let inner = if is_folder {
-            Some(open_dir(old_dir.as_fd(), path.file_name()).map_err(gone_or_io)?)
+        let file_dir = open_file_dir(&old_dir, path, is_folder).map_err(gone_or_failed)?;
+        let file = if is_folder {
+            FOLDER_FILE
         } else {
-            None
+            path.file_name()
         };
-        let (file_dir, file) = match &inner {
-            Some(dir) => (dir.as_fd(), FOLDER_FILE),
-            None => (old_dir.as_fd(), path.file_name()),
-        };
-        let current = match read_bounded(file_dir, file, self.limits.max_file_bytes) {
-            Ok(read) => Some(read),
-            Err(ReadError::NotFound) if is_folder => None,
-            Err(ReadError::NotRegular) if is_folder => {
+        let current = match fsops::read(&file_dir, file, self.limits.max_file_bytes) {
+            Ok(Some(read)) => Some(read),
+            Ok(None) if is_folder => None,
+            Err(FsError::Link | FsError::NotAFile) if is_folder => {
                 return Err(WriteError::Unreadable(FileError::NotAFile));
             }
-            Err(ReadError::NotFound | ReadError::NotRegular) => {
+            Ok(None) | Err(FsError::Link | FsError::NotAFile) => {
                 return Err(WriteError::Conflict(Conflict::Deleted));
             }
-            Err(ReadError::TooLarge) => {
+            Err(FsError::TooLarge { .. }) => {
                 return Err(WriteError::Unreadable(FileError::TooLarge {
                     max: self.limits.max_file_bytes,
                 }));
             }
-            Err(ReadError::Io(error)) => return Err(WriteError::Io(error)),
+            Err(error) => return Err(error.into()),
         };
         let revision = current.as_ref().map(|(bytes, _)| Revision::of(bytes));
         let text = match &current {
             _ if is_folder => {
                 if revision.as_ref() != base {
                     return Err(WriteError::Conflict(Conflict::FolderChanged { revision }));
+                }
+                if current.is_none() && unreadable {
+                    return Err(WriteError::Unreadable(FileError::FolderFileName));
                 }
                 let max = self.limits.max_file_bytes;
                 match &current {
@@ -1824,31 +2037,41 @@ impl Source {
             Some(_) => Replace::Existing,
             None => Replace::New,
         };
-        let written = match fsops::write_atomic(file_dir, file, text.as_bytes(), replace) {
+        let written = match fsops::write(&file_dir, file, text.as_bytes(), replace) {
             Ok(written) => written,
             // Someone made the folder's file since it was found missing.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(FsError::AlreadyExists) => {
                 let revision = self
-                    .read_folder_file(file_dir)?
+                    .read_folder_file(&file_dir)?
                     .as_deref()
                     .map(Revision::of);
                 return Err(WriteError::Conflict(Conflict::FolderChanged { revision }));
             }
-            Err(error) => return Err(write_error(error)),
+            Err(error) => return Err(self.change_failed(error)),
         };
+        // Windows renames no folder that is open.
+        drop(file_dir);
         #[cfg(test)]
         tests::between_the_steps();
         let moved = if here {
-            Ok(rename_here(old_dir.as_fd(), path, &names))
+            Ok(self.rename_here(&old_dir, path, &names))
         } else {
-            move_to_free_name(old_dir.as_fd(), path, new_dir.as_fd(), new_parent, &names)
+            self.move_to_free_name(&old_dir, path, &new_dir, new_parent, &names)
         };
-        let (new_path, move_synced) = match moved {
-            Ok(moved) => moved,
+        let placed = match moved {
+            Ok(placed) => placed,
+            Err(error) if error.may_have_happened() => return Err(self.settle(error)),
             Err(error) => {
                 let old = current.as_ref().map(|(bytes, _)| bytes.as_slice());
                 let max = self.limits.max_file_bytes;
-                let conflict = put_back(file_dir, file, max, text.as_bytes(), old, is_folder);
+                let conflict = match open_file_dir(&old_dir, path, is_folder) {
+                    Ok(dir) => put_back(&dir, file, max, text.as_bytes(), old, is_folder),
+                    Err(error) if is_gone(&error) => Err(gone(is_folder)),
+                    Err(_) => {
+                        tracing::info!("an item that could not be moved kept its new name");
+                        Ok(())
+                    }
+                };
                 self.refresh();
                 return Err(match (error, conflict) {
                     // The whole folder is gone, which says more than that its file is.
@@ -1861,12 +2084,12 @@ impl Source {
                 });
             }
         };
-        self.rekey(path, &new_path);
+        self.rekey(path, &placed.path);
         self.refresh();
         Ok(Saved {
-            path: new_path,
+            path: placed.path,
             revision: Revision::of(text.as_bytes()),
-            synced: written.synced && move_synced,
+            synced: weaker(written.folder, placed.synced),
         })
     }
 
@@ -1921,10 +2144,10 @@ impl Source {
             return Err(WriteError::NotFound);
         }
         let root = self.root_for_write()?;
-        let dir = open_path(root.as_fd(), &path.parent()).map_err(not_found)?;
+        let dir = open_path(&root, &path.parent()).map_err(not_found)?;
         let name = path.file_name();
-        match read_bounded(dir.as_fd(), name, self.limits.max_file_bytes) {
-            Ok((bytes, signature)) => {
+        match fsops::read(&dir, name, self.limits.max_file_bytes) {
+            Ok(Some((bytes, signature))) => {
                 let current = Revision::of(&bytes);
                 if *base != current {
                     let theirs = parse_connection(&bytes, self.limits.max_file_bytes);
@@ -1935,17 +2158,17 @@ impl Source {
                     }));
                 }
             }
-            Err(ReadError::NotFound | ReadError::NotRegular) => {
+            Ok(None) | Err(FsError::Link | FsError::NotAFile) => {
                 return Err(WriteError::Conflict(Conflict::Deleted));
             }
-            Err(ReadError::TooLarge) => {
+            Err(FsError::TooLarge { .. }) => {
                 return Err(WriteError::Unreadable(FileError::TooLarge {
                     max: self.limits.max_file_bytes,
                 }));
             }
-            Err(ReadError::Io(error)) => return Err(WriteError::Io(error)),
+            Err(error) => return Err(error.into()),
         }
-        self.trash(dir.as_fd(), path, false)
+        self.trash(&dir, path, false)
     }
 
     /// Deletes a folder with everything in it, recoverably, as [`Source::delete_connection`]
@@ -1982,19 +2205,8 @@ impl Source {
             return Err(WriteError::NotFound);
         }
         let root = self.root_for_write()?;
-        let dir = open_path(root.as_fd(), &path.parent()).map_err(not_found)?;
-        let folder_dir = match open_dir(dir.as_fd(), path.file_name()) {
-            Ok(fd) => fd,
-            Err(error)
-                if matches!(
-                    error.raw_os_error().map(Errno::from_raw_os_error),
-                    Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP)
-                ) =>
-            {
-                return Err(WriteError::Conflict(Conflict::Deleted));
-            }
-            Err(error) => return Err(WriteError::Io(error)),
-        };
+        let dir = open_path(&root, &path.parent()).map_err(not_found)?;
+        let folder_dir = open_dir(&dir, path.file_name()).map_err(gone_or_failed)?;
         // Read what it holds now, as a refresh would, and compare with what was read.
         let mut now = Scan::new();
         now.unshown = Some(UnshownList::default());
@@ -2003,8 +2215,9 @@ impl Source {
             .filter(|deleted| deleted.parent.starts_with(path))
             .map(|deleted| deleted.parent.join(&deleted.hidden))
             .collect();
-        self.load_folder(folder_dir.as_fd(), path, &mut now)?;
-        self.scan_dir(folder_dir.as_fd(), path, &mut now)?;
+        self.load_folder(&folder_dir, path, &mut now)?;
+        self.scan_dir(&folder_dir, path, &mut now)?;
+        // Windows renames no folder that is open.
         drop(folder_dir);
         // What the last refresh left out for a duplicate id is left out of this read too, as
         // long as it did not change.
@@ -2058,28 +2271,30 @@ impl Source {
         if !unshown.is_empty() && accepted != Some(&unshown) {
             return Err(WriteError::Conflict(Conflict::UnshownEntries(unshown)));
         }
-        self.trash(dir.as_fd(), path, true)
+        self.trash(&dir, path, true)
     }
 
     /// Renames an item to its hidden deleted name and forgets it.
     fn trash(
         &mut self,
-        dir: BorrowedFd<'_>,
+        dir: &Dir,
         path: &ItemPath,
         is_folder: bool,
     ) -> Result<Deleted, WriteError> {
         let name = path.file_name();
         let hidden = trash_name(name);
-        fsops::rename(dir, name, dir, &hidden).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => WriteError::Conflict(Conflict::Deleted),
-            _ => write_error(error),
-        })?;
+        let synced = match fsops::rename(dir, name, dir, &hidden) {
+            Ok(synced) => synced,
+            Err(FsError::NotFound) => return Err(WriteError::Conflict(Conflict::Deleted)),
+            Err(error) => return Err(self.change_failed(error)),
+        };
         self.forget(path);
         Ok(Deleted {
             parent: path.parent(),
             original: name.to_owned(),
             hidden,
             is_folder,
+            synced,
         })
     }
 
@@ -2090,7 +2305,7 @@ impl Source {
     /// to try again or to [`Source::keep_for_restore`] it. If someone renamed or moved a folder
     /// above it meanwhile, it is found by its hidden name, which is unique, and comes back there;
     /// [`WriteError::NotFound`] means it is nowhere in the source any more.
-    pub fn undo_delete(&mut self, deleted: &Deleted) -> Result<ItemPath, WriteError> {
+    pub fn undo_delete(&mut self, deleted: &Deleted) -> Result<Placed, WriteError> {
         match self.undo_in_place(deleted) {
             Err(WriteError::NotFound) => {}
             done => return done,
@@ -2101,15 +2316,16 @@ impl Source {
                 original: deleted.original.clone(),
                 hidden: deleted.hidden.clone(),
                 is_folder,
+                synced: deleted.synced,
             }),
             _ => Err(WriteError::NotFound),
         }
     }
 
     /// [`Source::undo_delete`] in the folder the item was deleted in.
-    fn undo_in_place(&mut self, deleted: &Deleted) -> Result<ItemPath, WriteError> {
+    fn undo_in_place(&mut self, deleted: &Deleted) -> Result<Placed, WriteError> {
         let root = self.root_for_write()?;
-        let dir = open_path(root.as_fd(), &deleted.parent).map_err(not_found)?;
+        let dir = open_path(&root, &deleted.parent).map_err(not_found)?;
         let stem = deleted
             .original
             .strip_suffix(CONNECTION_SUFFIX)
@@ -2125,30 +2341,23 @@ impl Source {
                 .take(MAX_NAME_TRIES)
                 .collect()
         };
-        for name in candidates {
-            // Longer than the original only by a `-<n>` suffix; a folder's contents were read
-            // within the limit under its original name.
-            if deleted.parent.child(&name).is_none() {
-                continue;
+        // Longer than the original only by a `-<n>` suffix; a folder's contents were read within
+        // the limit under its original name.
+        let names: Vec<String> = candidates
+            .into_iter()
+            .filter(|name| deleted.parent.child(name).is_some())
+            .collect();
+        match self.rename_to_free(&dir, &deleted.hidden, &dir, &deleted.parent, &names) {
+            Ok(Some(placed)) => {
+                self.refresh();
+                Ok(placed)
             }
-            if stat_entry(dir.as_fd(), &name)?.is_some() {
-                continue;
-            }
-            match fsops::rename(dir.as_fd(), &deleted.hidden, dir.as_fd(), &name) {
-                Ok(_) => {
-                    self.refresh();
-                    return Ok(deleted.parent.join(&name));
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(WriteError::NotFound);
-                }
-                Err(error) => return Err(write_error(error)),
-            }
+            Ok(None) => Err(WriteError::Io(io::Error::other(
+                "no free name to restore to",
+            ))),
+            Err(FsError::NotFound) => Err(WriteError::NotFound),
+            Err(error) => Err(self.change_failed(error)),
         }
-        Err(WriteError::Io(io::Error::other(
-            "no free name to restore to",
-        )))
     }
 
     /// Keeps a deleted item whose Undo was asked for but could not be done (the source was
@@ -2162,19 +2371,15 @@ impl Source {
             return Ok(deleted.clone());
         };
         let root = self.root_for_write()?;
-        let dir = open_path(root.as_fd(), &deleted.parent).map_err(not_found)?;
-        match fsops::rename_noreplace(dir.as_fd(), &deleted.hidden, dir.as_fd(), &kept) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(WriteError::NotFound);
-            }
-            Err(error) => return Err(write_error(error)),
-        }
-        if fsops::sync_dir(dir.as_fd()).is_err() {
-            tracing::debug!("a folder could not be synced after a deleted item was kept");
-        }
+        let dir = open_path(&root, &deleted.parent).map_err(not_found)?;
+        let synced = match fsops::rename(&dir, &deleted.hidden, &dir, &kept) {
+            Ok(synced) => synced,
+            Err(FsError::NotFound) => return Err(WriteError::NotFound),
+            Err(error) => return Err(self.change_failed(error)),
+        };
         Ok(Deleted {
             hidden: kept,
+            synced,
             ..deleted.clone()
         })
     }
@@ -2184,7 +2389,7 @@ impl Source {
     /// renamed or moved meanwhile, it is found by its name, which is unique, in any folder read.
     /// A name that is not a deleted item's is refused with [`WriteError::NotFound`], as is one
     /// that is nowhere any more.
-    pub fn undo_hidden(&mut self, parent: &ItemPath, hidden: &str) -> Result<ItemPath, WriteError> {
+    pub fn undo_hidden(&mut self, parent: &ItemPath, hidden: &str) -> Result<Placed, WriteError> {
         let original = match deleted_original(hidden) {
             Some(original)
                 if is_valid_component(hidden)
@@ -2203,6 +2408,7 @@ impl Source {
             original,
             hidden: hidden.to_owned(),
             is_folder,
+            synced: Synced::Done,
         })
     }
 
@@ -2217,17 +2423,14 @@ impl Source {
     ) -> Result<Option<(ItemPath, bool)>, WriteError> {
         {
             let root = self.root_for_write()?;
-            match open_path(root.as_fd(), parent) {
+            match open_path(&root, parent) {
                 Ok(dir) => {
-                    if let Some(stat) = stat_entry(dir.as_fd(), hidden).map_err(write_error)? {
-                        return Ok(Some((
-                            parent.clone(),
-                            file_type(&stat) == FileType::Directory,
-                        )));
+                    if let Some(found) = look(&dir, hidden)? {
+                        return Ok(Some((parent.clone(), found.kind == EntryKind::Folder)));
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(write_error(error)),
+                Err(error) if is_gone(&error) => {}
+                Err(error) => return Err(error.into()),
             }
         }
         for read_again in [false, true] {
@@ -2237,14 +2440,11 @@ impl Source {
             let root = self.root_for_write()?;
             for path in self.dirs.iter().filter(|path| *path != parent) {
                 // A folder that cannot be opened now is passed over.
-                let Ok(dir) = open_path(root.as_fd(), path) else {
+                let Ok(dir) = open_path(&root, path) else {
                     continue;
                 };
-                if let Ok(Some(stat)) = stat_entry(dir.as_fd(), hidden) {
-                    return Ok(Some((
-                        path.clone(),
-                        file_type(&stat) == FileType::Directory,
-                    )));
+                if let Ok(Some(found)) = look(&dir, hidden) {
+                    return Ok(Some((path.clone(), found.kind == EntryKind::Folder)));
                 }
             }
         }
@@ -2259,43 +2459,42 @@ impl Source {
         let mut found = Vec::new();
         let mut budget = self.limits.max_entries;
         for path in &self.dirs {
-            let Ok(dir) = open_path(root.as_fd(), path) else {
+            let Ok(dir) = open_path(&root, path) else {
                 continue;
             };
-            let mut looked = 0usize;
-            let listed = fsops::each_name(dir.as_fd(), budget, |raw| {
-                looked += 1;
-                let Ok(name) = std::str::from_utf8(raw) else {
-                    return;
-                };
+            let listed = fsops::each_name(&dir, budget, |name| {
                 // The name may be anyone's who can write the folder: only one that brings
                 // back an item under a name an item may have is taken.
                 let Some(original) = restore_original(name)
                     .filter(|original| is_valid_component(original) && !is_hidden(original))
                 else {
-                    return;
+                    return ControlFlow::Continue(());
                 };
                 let is_folder = matches!(
-                    stat_entry(dir.as_fd(), name),
-                    Ok(Some(stat)) if file_type(&stat) == FileType::Directory
+                    look(&dir, name),
+                    Ok(Some(found)) if found.kind == EntryKind::Folder
                 );
                 found.push(Deleted {
                     parent: path.clone(),
                     original: original.to_owned(),
                     hidden: name.to_owned(),
                     is_folder,
+                    synced: Synced::Done,
                 });
+                ControlFlow::Continue(())
             });
-            budget = budget.saturating_sub(looked);
-            if matches!(listed, Ok(true)) {
-                break;
+            if let Ok((looked, more)) = listed {
+                budget = budget.saturating_sub(looked);
+                if more {
+                    break;
+                }
             }
         }
         drop(root);
         let mut restored = Restored::default();
         for deleted in found {
             match self.undo_delete(&deleted) {
-                Ok(path) => restored.restored.push(path),
+                Ok(placed) => restored.restored.push(placed.path),
                 Err(error) => {
                     tracing::debug!("a kept item could not be brought back yet: {error}");
                     restored.failed += 1;
@@ -2307,17 +2506,18 @@ impl Source {
 
     /// Removes a deleted item for good. Once it is removed this succeeds, even if the folder
     /// could not be synced to disk afterwards (at worst a crash brings the hidden item back, and
-    /// the next sweep removes it).
+    /// the next sweep removes it). After an error part of a folder may be gone; what is left is
+    /// hidden, and the sweep's.
     pub fn finish_delete(&mut self, deleted: Deleted) -> Result<(), WriteError> {
         let root = self.root_for_write()?;
-        let dir = match open_path(root.as_fd(), &deleted.parent) {
+        let dir = match open_path(&root, &deleted.parent) {
             Ok(dir) => dir,
             // Its folder went too: nothing left to remove.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(WriteError::Io(error)),
+            Err(FsError::NotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
         };
-        fsops::remove(dir.as_fd(), &deleted.hidden).map_err(write_error)?;
-        if fsops::sync_dir(dir.as_fd()).is_err() {
+        fsops::remove(&dir, &deleted.hidden).map_err(|error| self.change_failed(error))?;
+        if fsops::sync(&dir) == Synced::Failed {
             tracing::debug!("a folder could not be synced after a deleted item was removed");
         }
         Ok(())
@@ -2328,44 +2528,49 @@ impl Source {
     /// temporary files of interrupted writes. Their age comes from the UUID v7 in their names,
     /// never from the file's dates. A leftover that cannot be removed is counted and left; the
     /// sweep goes on with the others. Folders are read entry by entry, without holding their
-    /// listing, and at most [`Limits::max_entries`] entries are looked at in all.
+    /// listing, at most [`Limits::max_entries`] entries are looked at in all, and at most a thousand
+    /// are removed from one folder; the next sweep goes on.
     pub fn sweep_leftovers(&mut self) -> Result<Swept, WriteError> {
         let root = self.root_for_write()?;
         let now = SystemTime::now();
         let mut swept = Swept::default();
         let mut budget = self.limits.max_entries;
         for path in &self.dirs {
-            let dir = match open_path(root.as_fd(), path) {
+            let dir = match open_path(&root, path) {
                 Ok(dir) => dir,
                 // Gone since the refresh.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(FsError::NotFound) => continue,
                 Err(_) => {
                     swept.failed += 1;
                     continue;
                 }
             };
-            let mut looked = 0usize;
-            let listed = fsops::each_name(dir.as_fd(), budget, |raw| {
-                looked += 1;
-                let Ok(name) = std::str::from_utf8(raw) else {
-                    return;
-                };
+            // Removed after the listing, which removing would upset.
+            let mut stale = Vec::new();
+            let listed = fsops::each_name(&dir, budget, |name| {
                 if is_stale_leftover(name, now, LEFTOVER_AGE) {
-                    match fsops::remove(dir.as_fd(), name) {
-                        Ok(()) => swept.removed += 1,
-                        Err(_) => swept.failed += 1,
-                    }
+                    stale.push(name.to_owned());
+                }
+                if stale.len() < SWEEP_BATCH {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
                 }
             });
-            budget = budget.saturating_sub(looked);
+            for name in stale {
+                match fsops::remove(&dir, &name) {
+                    Ok(()) => swept.removed += 1,
+                    Err(_) => swept.failed += 1,
+                }
+            }
             match listed {
-                Ok(false) => {}
                 // The budget is spent.
-                Ok(true) => break,
+                Ok((_, true)) => break,
+                Ok((looked, false)) => budget = budget.saturating_sub(looked),
                 Err(_) => swept.failed += 1,
             }
         }
-        if swept.removed > 0 && fsops::sync_dir(root.as_fd()).is_err() {
+        if swept.removed > 0 && fsops::sync(&root) == Synced::Failed {
             tracing::debug!("a source's folder could not be synced after a sweep");
         }
         tracing::debug!(
@@ -2424,6 +2629,7 @@ impl Scan {
             problems_not_listed: 0,
             dropped: HashMap::new(),
             unread: false,
+            other_spellings: HashSet::new(),
             unshown: None,
             own: Vec::new(),
             seen: 0,
@@ -2616,31 +2822,26 @@ fn derived_names(item: &Item, name: &str) -> Vec<String> {
     }
 }
 
-/// Renames the item at `path` (in `old_dir`) to the first of `names` that is free in `new_dir`,
-/// the folder `new_parent`. Returns where it is, and whether that is on disk.
-fn move_to_free_name(
-    old_dir: BorrowedFd<'_>,
+/// Opens the folder that holds the item's own file: itself, for a folder.
+fn open_file_dir<'a>(
+    parent: &'a Dir,
     path: &ItemPath,
-    new_dir: BorrowedFd<'_>,
-    new_parent: &ItemPath,
-    names: &[String],
-) -> Result<(ItemPath, bool), WriteError> {
-    for name in names {
-        if stat_entry(new_dir, name)?.is_some() {
-            continue;
-        }
-        match fsops::rename(old_dir, path.file_name(), new_dir, name) {
-            Ok(synced) => return Ok((new_parent.join(name), synced)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(WriteError::Conflict(Conflict::Deleted));
-            }
-            Err(error) => return Err(write_error(error)),
-        }
+    is_folder: bool,
+) -> Result<Place<'a>, FsError> {
+    if is_folder {
+        open_dir(parent, path.file_name()).map(Place::Below)
+    } else {
+        Ok(Place::Root(parent))
     }
-    Err(WriteError::Io(io::Error::other(
-        "no free name in the target folder",
-    )))
+}
+
+/// The conflict when the file to put back is not there any more.
+fn gone(is_folder: bool) -> WriteError {
+    WriteError::Conflict(if is_folder {
+        Conflict::FolderChanged { revision: None }
+    } else {
+        Conflict::Deleted
+    })
 }
 
 /// Undoes the first step of a move under a new name whose second step failed: `file` of `dir` gets
@@ -2649,30 +2850,23 @@ fn move_to_free_name(
 /// then nothing is written, and the conflict is returned. A failure to put it back is none: the
 /// item is whole and in its old place, only its name is the new one.
 fn put_back(
-    dir: BorrowedFd<'_>,
+    dir: &Dir,
     file: &str,
     max_bytes: u64,
     written: &[u8],
     old: Option<&[u8]>,
     is_folder: bool,
 ) -> Result<(), WriteError> {
-    let gone = || {
-        WriteError::Conflict(if is_folder {
-            Conflict::FolderChanged { revision: None }
-        } else {
-            Conflict::Deleted
-        })
-    };
-    let (bytes, signature) = match read_bounded(dir, file, max_bytes) {
-        Ok(read) => read,
-        Err(ReadError::NotFound | ReadError::NotRegular) => return Err(gone()),
+    let (bytes, signature) = match fsops::read(dir, file, max_bytes) {
+        Ok(Some(read)) => read,
+        Ok(None) | Err(FsError::Link | FsError::NotAFile) => return Err(gone(is_folder)),
         // Nothing this large was written here.
-        Err(ReadError::TooLarge) => {
+        Err(FsError::TooLarge { .. }) => {
             return Err(WriteError::Unreadable(FileError::TooLarge {
                 max: max_bytes,
             }));
         }
-        Err(ReadError::Io(_)) => {
+        Err(_) => {
             tracing::info!("an item that could not be moved kept its new name");
             return Ok(());
         }
@@ -2693,7 +2887,7 @@ fn put_back(
         }));
     }
     let back = match old {
-        Some(old) => fsops::write_atomic(dir, file, old, Replace::Existing).map(drop),
+        Some(old) => fsops::write(dir, file, old, Replace::Existing).map(drop),
         None => fsops::remove(dir, file),
     };
     if back.is_err() {
@@ -2702,33 +2896,12 @@ fn put_back(
     Ok(())
 }
 
-/// Gives the item at `path` a file name made from its new name, in the folder it is in, when one
-/// is free; otherwise it keeps the one it has, which is only a convenience.
-fn rename_here(dir: BorrowedFd<'_>, path: &ItemPath, names: &[String]) -> (ItemPath, bool) {
-    let parent = path.parent();
-    for name in names {
-        if name == path.file_name() {
-            break;
-        }
-        match stat_entry(dir, name) {
-            Ok(None) => {}
-            Ok(Some(_)) => continue,
-            Err(_) => break,
-        }
-        match fsops::rename(dir, path.file_name(), dir, name) {
-            Ok(synced) => return (parent.join(name), synced),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    (path.clone(), true)
-}
-
 /// An item that is not where it was read was deleted or moved away by someone.
-fn gone_or_io(error: io::Error) -> WriteError {
-    match error.raw_os_error().map(Errno::from_raw_os_error) {
-        Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => WriteError::Conflict(Conflict::Deleted),
-        _ => WriteError::Io(error),
+fn gone_or_failed(error: FsError) -> WriteError {
+    if is_gone(&error) {
+        WriteError::Conflict(Conflict::Deleted)
+    } else {
+        error.into()
     }
 }
 
@@ -2791,34 +2964,11 @@ fn shown_name(name: &str) -> String {
     shown
 }
 
-fn offline_reason(error: &io::Error) -> OfflineReason {
-    match error.raw_os_error().map(Errno::from_raw_os_error) {
-        Some(Errno::NOENT) => OfflineReason::Missing,
-        Some(Errno::NOTDIR) => OfflineReason::NotAFolder,
-        Some(Errno::ACCESS | Errno::PERM) => OfflineReason::PermissionDenied,
-        _ => OfflineReason::Unreachable(error.to_string()),
-    }
-}
-
-fn is_writable(root: &Path, fd: BorrowedFd<'_>) -> bool {
-    let read_only_mount = rustix::fs::fstatvfs(fd)
-        .map(|vfs| vfs.f_flag.contains(StatVfsMountFlags::RDONLY))
-        .unwrap_or(false);
-    !read_only_mount && rustix::fs::access(root, Access::WRITE_OK | Access::EXEC_OK).is_ok()
-}
-
-fn not_found(error: io::Error) -> WriteError {
-    if error.kind() == io::ErrorKind::NotFound {
-        WriteError::NotFound
-    } else {
-        WriteError::Io(error)
-    }
-}
-
-fn write_error(error: io::Error) -> WriteError {
-    match error.raw_os_error().map(Errno::from_raw_os_error) {
-        Some(Errno::ROFS) => WriteError::ReadOnly,
-        _ => WriteError::Io(error),
+/// A folder to work in that is not there.
+fn not_found(error: FsError) -> WriteError {
+    match error {
+        FsError::NotFound => WriteError::NotFound,
+        error => error.into(),
     }
 }
 

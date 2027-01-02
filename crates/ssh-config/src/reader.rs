@@ -3,7 +3,7 @@
 //! `readconf.c`; the two passes of `ssh.c`).
 //!
 //! Each file is read once, through the [`FileProvider`], and kept: it is parsed the first time
-//! it is used, after the owner and mode rule passed on what `fstat` said, and every later pass
+//! it is used, after OpenSSH's rule about who could have written it passed, and every later pass
 //! (each host resolved, each jump host, the final pass) walks the parsed lines. Which lines
 //! apply is decided per pass, exactly as `ssh` decides it while reading: `Host` and `Match`
 //! switch the following lines on or off, an `Include` reads its files with the including
@@ -23,9 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::expand::{TokenSet, Tokens, expand};
-use crate::files::{FileContent, FileData, FileProvider, MAX_FILES, MAX_INCLUDE_DEPTH, glob};
+use crate::files::{
+    Access, FileContent, FileData, FileProvider, MAX_FILES, MAX_INCLUDE_DEPTH, glob,
+};
 use crate::keywords::{self, Directive, LineError, MAX_HOSTS_FILES, MAX_KEY_FILES, Value};
 use crate::lexer::{Args, Lexed, lex};
+use crate::paths::Paths;
 use crate::pattern::{Budget, OverBudget, match_hostname, match_pattern, match_pattern_list};
 use crate::{ConfigError, LocalContext, Undecided, Unevaluated};
 
@@ -37,9 +40,6 @@ pub const MAX_PASS_BYTES: usize = 16 * 1024 * 1024;
 /// How many bytes all the files of one configuration may hold together, counted before any
 /// is parsed (a parsed file takes a few times its size in memory).
 pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
-
-/// OpenSSH's system configuration folder (`SSHDIR`).
-const SYSTEM_DIR: &str = "/etc/ssh";
 
 /// One line, checked.
 #[derive(Debug, Clone)]
@@ -124,24 +124,21 @@ enum Content {
     Refused(Arc<ConfigError>),
 }
 
-/// A file as remembered: absent, read (with what `fstat` said), or refused; kept so it is not
-/// read again.
+/// A file as remembered: absent, read (with who could have written it), or refused; kept so it is
+/// not read again.
 #[derive(Debug, Clone)]
 enum Cached {
     Missing,
-    File {
-        owner: u32,
-        mode: u32,
-        content: Content,
-    },
+    File { access: Access, content: Content },
     Failed(Arc<ConfigError>),
 }
 
 /// The files of one configuration, each read once.
 pub(crate) struct Files {
     provider: Arc<dyn FileProvider>,
-    /// Whether the files are the user's own (`~/.ssh/config`, `/etc/ssh`): only those follow
-    /// OpenSSH's owner and mode rule and quietly skip an `Include` that matches nothing.
+    /// Whether the files are the user's own (`~/.ssh/config`, the system's): only those follow
+    /// OpenSSH's rule about who could have written them and quietly skip an `Include` that matches
+    /// nothing.
     trusted: bool,
     cache: Mutex<FileCache>,
 }
@@ -169,12 +166,6 @@ impl fmt::Debug for Files {
     }
 }
 
-/// OpenSSH's rule for a configuration file it checks (`SSHCONF_CHECKPERM`,
-/// `read_config_file_depth`): owned by root or the user, and not writable by group or others.
-fn owner_and_mode_allowed(owner: u32, mode: u32, uid: u32) -> bool {
-    (owner == 0 || owner == uid) && mode & 0o022 == 0
-}
-
 impl Files {
     pub(crate) fn new(provider: Arc<dyn FileProvider>, trusted: bool) -> Self {
         Self {
@@ -193,12 +184,17 @@ impl Files {
     }
 
     /// The files an `Include` pattern names (`glob(3)`), each pattern matched once.
-    pub(crate) fn glob(&self, pattern: &str, home: &Path) -> Result<Arc<[PathBuf]>, ConfigError> {
+    pub(crate) fn glob(
+        &self,
+        pattern: &str,
+        local: &LocalContext,
+    ) -> Result<Arc<[PathBuf]>, ConfigError> {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = cache.globs.get(pattern) {
             return found.clone().map_err(|error| error.duplicate());
         }
-        let found = glob(self.provider(), pattern, home).map(Arc::from);
+        let found =
+            glob(self.provider(), &local.paths, pattern, &local.include_home).map(Arc::from);
         if cache.globs.len() < MAX_GLOBS {
             cache.globs.insert(
                 pattern.to_owned(),
@@ -222,8 +218,7 @@ impl Files {
         cache.files.insert(
             name.to_path_buf(),
             Cached::File {
-                owner: 0,
-                mode: 0o100_600,
+                access: Access::Judged { safe: true },
                 content: Content::Raw(Arc::from(text)),
             },
         );
@@ -231,8 +226,9 @@ impl Files {
     }
 
     /// The file at `path`, read the first time it is asked for and parsed the first time it
-    /// is used. With `check` (the user id), OpenSSH's owner and mode rule is applied first,
-    /// on what `fstat` said, before the content is looked at. `None` when nothing is there.
+    /// is used. With `check` (the user id), OpenSSH's rule about who could have written it is
+    /// applied first ([`Access::is_allowed`]), before the content is looked at. `None` when nothing
+    /// is there.
     pub(crate) fn get(
         &self,
         path: &Path,
@@ -245,11 +241,7 @@ impl Files {
             }
             let cached = match self.provider.read(path) {
                 Ok(None) => Cached::Missing,
-                Ok(Some(FileData {
-                    content,
-                    owner,
-                    mode,
-                })) => {
+                Ok(Some(FileData { content, access })) => {
                     let bytes: Arc<[u8]> = match content {
                         FileContent::Text(bytes) => Arc::from(bytes),
                         // `fopen` opens a directory and `getline` then fails: no lines.
@@ -260,8 +252,7 @@ impl Files {
                         Cached::Failed(Arc::new(ConfigError::TooMuchInput))
                     } else {
                         Cached::File {
-                            owner,
-                            mode,
+                            access,
                             content: Content::Raw(bytes),
                         }
                     }
@@ -276,13 +267,9 @@ impl Files {
         match cached {
             Cached::Missing => Ok(None),
             Cached::Failed(error) => Err(error.duplicate()),
-            Cached::File {
-                owner,
-                mode,
-                content,
-            } => {
+            Cached::File { access, content } => {
                 if let Some(uid) = check
-                    && !owner_and_mode_allowed(*owner, *mode, uid)
+                    && !access.is_allowed(uid)
                 {
                     return Err(ConfigError::BadOwnerOrMode(path.to_path_buf()));
                 }
@@ -308,7 +295,7 @@ pub(crate) struct TopFile {
     pub(crate) path: PathBuf,
     /// `SSHCONF_USERCONF`: a user's file (`~` and relative `Include`s under `~/.ssh`).
     pub(crate) user: bool,
-    /// `SSHCONF_CHECKPERM`: the owner and mode rule applies.
+    /// `SSHCONF_CHECKPERM`: the rule about who could have written it applies.
     pub(crate) check: bool,
 }
 
@@ -458,6 +445,9 @@ pub(crate) struct Options {
     /// keeps `none` and "not set" alike.
     pub(crate) server_alive_none: bool,
     pub(crate) server_alive_count_max: Option<u32>,
+    pub(crate) identity_agent: Option<String>,
+    /// The path of a `ForwardAgent` line, if one had one.
+    pub(crate) forward_agent: Option<String>,
     /// Other known keywords set by an applying line.
     pub(crate) set: BTreeSet<&'static str>,
     /// Unknown and unsupported keywords on applying lines.
@@ -763,6 +753,14 @@ impl<'a> Resolution<'a> {
                 if let (None, Value::Port(port)) = (options.port, value) {
                     options.port = Some(*port);
                 }
+            }
+            "identityagent" => {
+                first(&mut options.identity_agent);
+                options.set.insert(keyword);
+            }
+            "forwardagent" => {
+                first(&mut options.forward_agent);
+                options.set.insert(keyword);
             }
             "proxycommand" => first(&mut options.proxy_command),
             "proxyjump" => match value {
@@ -1157,9 +1155,9 @@ impl<'a> Resolution<'a> {
                 }
                 continue;
             }
-            let pattern = include_pattern(&expanded, flags.user)
+            let pattern = include_pattern(&expanded, flags.user, &self.local.paths)
                 .map_err(|reason| syntax(path, number, reason))?;
-            let matches = self.files.glob(&pattern, &self.local.include_home)?;
+            let matches = self.files.glob(&pattern, self.local)?;
             if matches.is_empty() && !self.files.trusted() && *active != Applies::No {
                 // An imported configuration brings only its own files: what it would read
                 // from this computer is not read, and said so where it may have mattered.
@@ -1230,17 +1228,22 @@ fn session_type(configured: Option<&str>) -> &'static str {
 }
 
 /// An `Include` path anchored as `readconf.c` anchors it: a user's file may use `~/`, a
-/// system file may not; a relative path is under `~/.ssh` or `/etc/ssh`.
-pub(crate) fn include_pattern(expanded: &str, user: bool) -> Result<String, LineError> {
+/// system file may not; a path that is not full is under `~/.ssh` or the system's folder.
+pub(crate) fn include_pattern(
+    expanded: &str,
+    user: bool,
+    paths: &Paths,
+) -> Result<String, LineError> {
+    let bad = || LineError::quoting("bad include path", expanded);
     if expanded.starts_with('~') && !user {
-        return Err(LineError::quoting("bad include path", expanded));
+        return Err(bad());
     }
-    if expanded.starts_with('/') || expanded.starts_with('~') {
+    if paths.is_full(expanded) || expanded.starts_with('~') {
         Ok(expanded.to_owned())
     } else if user {
         Ok(format!("~/.ssh/{expanded}"))
     } else {
-        Ok(format!("{SYSTEM_DIR}/{expanded}"))
+        paths.system_file(expanded).ok_or_else(bad)
     }
 }
 
@@ -1304,9 +1307,9 @@ impl StaticWalk<'_> {
                     }
                     continue;
                 }
-                let pattern = include_pattern(arg, user)
+                let pattern = include_pattern(arg, user, &self.local.paths)
                     .map_err(|reason| syntax(path, line.number, reason))?;
-                let matches = self.files.glob(&pattern, &self.local.include_home)?;
+                let matches = self.files.glob(&pattern, self.local)?;
                 if matches.is_empty() && !self.files.trusted() {
                     self.not_read += 1;
                 }
@@ -1469,12 +1472,38 @@ mod tests {
 
     #[test]
     fn include_paths_are_anchored() {
+        let unix = |path, user| include_pattern(path, user, &Paths::Unix);
+        assert_eq!(unix("a/*.conf", true).unwrap(), "~/.ssh/a/*.conf");
+        assert_eq!(unix("a.conf", false).unwrap(), "/etc/ssh/a.conf");
+        assert_eq!(unix("/x", false).unwrap(), "/x");
+        assert!(unix("~/x", false).is_err());
+        // Names like any other there.
+        assert_eq!(unix(r"C:\x", true).unwrap(), r"~/.ssh/C:\x");
+    }
+
+    #[test]
+    fn include_paths_are_anchored_on_windows() {
+        let program_data = Some(r"C:\ProgramData".to_owned());
+        let paths = Paths::Windows { program_data };
+        let windows = |path, user| include_pattern(path, user, &paths);
+        assert_eq!(windows(r"a\*.conf", true).unwrap(), r"~/.ssh/a\*.conf");
         assert_eq!(
-            include_pattern("a/*.conf", true).unwrap(),
-            "~/.ssh/a/*.conf"
+            windows("a.conf", false).unwrap(),
+            r"C:\ProgramData\ssh\a.conf"
         );
-        assert_eq!(include_pattern("a.conf", false).unwrap(), "/etc/ssh/a.conf");
-        assert_eq!(include_pattern("/x", false).unwrap(), "/x");
-        assert!(include_pattern("~/x", false).is_err());
+        for full in [
+            r"D:\x",
+            "d:/x",
+            r"\x",
+            "/x",
+            r"__PROGRAMDATA__\ssh\x",
+            r"\\server.example.com\x",
+        ] {
+            assert_eq!(windows(full, true).unwrap(), full);
+            assert_eq!(windows(full, false).unwrap(), full);
+        }
+        assert!(windows(r"~\x", true).is_ok() && windows(r"~\x", false).is_err());
+        let unknown = Paths::Windows { program_data: None };
+        assert!(include_pattern("a.conf", false, &unknown).is_err());
     }
 }

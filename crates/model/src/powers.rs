@@ -54,13 +54,20 @@
 //! user to have allowed each credential for the service, the host and the port it goes to, on every
 //! hop and for the Remote Desktop Gateway ([`CredentialSend`]).
 //!
+//! **So is a certificate that HashiCorp Vault signs** (2027-01-02). A role decides what the user may
+//! do on a server, and whoever writes the file names it, so it is asked about like a credential: the
+//! user allows the role, of the Vault, namespace and mount this computer is set up with
+//! ([`VaultSigner`]), for the service, the host and the port. Another Vault's role of the same name
+//! is another one. Which Vault it is never comes from a file.
+//!
 //! **[`Effective::approvals`] is how the core asks.** It gives every connection of the route, the
 //! target's and each hop's, with its powers and their digest, and every credential the route sends;
-//! or an error where there is no usable route. The core opens a connection only when
-//! [`ConnectApprovals::missing`] finds nothing. Local state keeps the approvals by (source,
-//! connection id) with their [`PowersDigest`], and the allowed credentials by [`SentCredential`],
-//! never in a source. Until then the connection's tunnels start by hand only. [`Effective::powers`]
-//! alone is for showing what one connection may do, in its editor.
+//! or an error where there is no usable route, or a certificate nobody could sign. The core opens a
+//! connection only when [`ConnectApprovals::missing`] finds nothing. Local state keeps the approvals
+//! by (source, connection id) with their [`PowersDigest`], and the allowed credentials and
+//! certificates by [`SentCredential`], never in a source. Until then the connection's tunnels start
+//! by hand only. [`Effective::powers`] alone is for showing what one connection may do, in its
+//! editor.
 //!
 //! # The digest
 //!
@@ -114,7 +121,10 @@ use crate::host::{Endpoint, Host, Port};
 use crate::host_keys::HostKeySettings;
 use crate::id::{ConnectionId, SourceId, TunnelId};
 use crate::jump::{ConnectionIndex, ConnectionRef, JumpError};
-use crate::text::{CertificateFile, CredentialName, HostKeyFile, KeyPath, ProxyCommand, UserName};
+use crate::text::{
+    CertificateFile, CredentialName, HostKeyFile, KeyPath, ProxyCommand, UserName, VaultAddress,
+    VaultMount, VaultNamespace, VaultRole,
+};
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
 const DOMAIN: &[u8] = b"asya-connect-powers-v3";
@@ -441,10 +451,10 @@ fn push_endpoint(out: &mut Vec<u8>, endpoint: &Endpoint) {
     out.extend_from_slice(&endpoint.port.get().to_be_bytes());
 }
 
-/// A host as the digest sees it: a name in lower case with its final dot kept (`db` and `db.`
-/// differ under search domains); an address as the standard library writes it (already
-/// canonical).
-fn canonical_host(host: &Host) -> String {
+/// A host as it is compared and kept, in the digest and in local state: a name in lower case with its
+/// final dot kept (`db` and `db.` are different names under a resolver's search domains); an address
+/// as the standard library writes it (already canonical), an IPv6 zone after `%`.
+pub fn canonical_host(host: &Host) -> String {
     match host {
         Host::Name(name) => name.to_ascii_lowercase(),
         _ => host.to_string(),
@@ -490,6 +500,28 @@ pub enum CredentialService {
     RdpGateway,
 }
 
+impl CredentialService {
+    /// Every service.
+    pub const ALL: [Self; 4] = [Self::Ssh, Self::Rdp, Self::Vnc, Self::RdpGateway];
+
+    /// The name kept in local state: `ssh`, `rdp`, `vnc`, `rdp-gateway`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Rdp => "rdp",
+            Self::Vnc => "vnc",
+            Self::RdpGateway => "rdp-gateway",
+        }
+    }
+
+    /// The service of that name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|service| service.as_str() == name)
+    }
+}
+
 impl From<Protocol> for CredentialService {
     fn from(protocol: Protocol) -> Self {
         match protocol {
@@ -500,12 +532,41 @@ impl From<Protocol> for CredentialService {
     }
 }
 
+/// Where this computer has its certificates signed: the user's own setting, never a file's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VaultSigner {
+    /// The server's address, always written in the same way: what is allowed is kept by it.
+    pub server: VaultAddress,
+    /// Its namespace, when it has one (Vault Enterprise, OpenBao).
+    pub namespace: Option<VaultNamespace>,
+    /// Where its SSH secrets engine is.
+    pub mount: VaultMount,
+}
+
+/// A certificate that HashiCorp Vault or OpenBao signs for one connect.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VaultCertificate {
+    /// Who signs it.
+    pub signer: VaultSigner,
+    /// The role it is signed for, which the connection or its folder names.
+    pub role: VaultRole,
+}
+
+/// What the user is signed in with, by name: never the secret itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UsedCredential {
+    /// A credential of that name.
+    Named(CredentialName),
+    /// A certificate signed for a role.
+    Certificate(VaultCertificate),
+}
+
 /// A credential and where it is sent: what the user allows, and what local state keeps. The port is
 /// part of it, as another port of the same host may be another person's server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentCredential {
-    /// The credential's name (never the credential).
-    pub credential: CredentialName,
+    /// What is sent.
+    pub credential: UsedCredential,
     /// The service.
     pub service: CredentialService,
     /// The host. Names are compared without case.
@@ -534,6 +595,31 @@ pub struct ConnectionPowers {
     pub powers: Powers,
     /// What to keep and compare.
     pub digest: PowersDigest,
+}
+
+/// Why there is no list of what a connect needs: the connection is not opened then.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApprovalsError {
+    /// There is no usable way to it.
+    #[error(transparent)]
+    Way(#[from] JumpError),
+    /// It signs in with a certificate, and nobody is set up to sign one.
+    #[error(transparent)]
+    NoSigner(#[from] NoSigner),
+}
+
+/// A connection signs in with a certificate of a HashiCorp Vault role, and no Vault is set up on
+/// this computer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "This connection signs in with a certificate for the role {role}. Set up HashiCorp Vault in the \
+     settings first."
+)]
+pub struct NoSigner {
+    /// Whose sign-in it is: the connection's, or a jump host's.
+    pub connection: ConnectionRef,
+    /// The role it names.
+    pub role: VaultRole,
 }
 
 /// Everything one connect needs the user to have allowed ([`Effective::approvals`]).
@@ -611,22 +697,28 @@ impl<'a> ConnectApprovals<'a> {
 impl<'a> Effective<'a> {
     /// Everything that opening this connection of `source` needs the user to have allowed: the
     /// powers of it and of every jump host on its way, and the credentials they send. `index` holds
-    /// the connections of every open source.
+    /// the connections of every open source, and `signer` is the Vault the user has set up for SSH
+    /// certificates, if any.
     ///
     /// # Errors
-    /// [`JumpError`] when there is no usable way: the connection is not opened then, so there is
-    /// nothing to approve.
+    /// [`ApprovalsError`] when there is no usable way, or a certificate on it that nobody can sign:
+    /// the connection is not opened then, so there is nothing to approve.
     pub fn approvals(
         &self,
         source: SourceId,
         index: &ConnectionIndex<'a>,
-    ) -> Result<ConnectApprovals<'a>, JumpError> {
+        signer: Option<&VaultSigner>,
+    ) -> Result<ConnectApprovals<'a>, ApprovalsError> {
         let mut way: Vec<(SourceId, Self)> = index
             .route(source, self)?
             .into_iter()
             .map(|hop| (hop.at.source, hop.connection))
             .collect();
         way.push((source, *self));
+        let mut credentials = Vec::new();
+        for (source, connection) in &way {
+            credentials.extend(connection.credentials(*source, signer)?);
+        }
         Ok(ConnectApprovals {
             powers: way
                 .iter()
@@ -639,10 +731,7 @@ impl<'a> Effective<'a> {
                     }
                 })
                 .collect(),
-            credentials: way
-                .iter()
-                .flat_map(|(source, connection)| connection.credentials(*source))
-                .collect(),
+            credentials,
         })
     }
 
@@ -655,26 +744,46 @@ impl<'a> Effective<'a> {
 
     /// The credentials this connection of `source` sends, its jump hosts' not among them: to the
     /// Remote Desktop Gateway it goes through, if it has one, and to its server. One it is asked
-    /// for at every connection has no name and is not listed.
-    pub fn credentials(&self, source: SourceId) -> Vec<CredentialSend<'a>> {
+    /// for at every connection has no name and is not listed, nor is a key file, which is a power.
+    /// `signer` is as in [`Effective::approvals`].
+    ///
+    /// # Errors
+    /// [`NoSigner`] when it signs in with a certificate and `signer` is `None`.
+    pub fn credentials(
+        &self,
+        source: SourceId,
+        signer: Option<&VaultSigner>,
+    ) -> Result<Vec<CredentialSend<'a>>, NoSigner> {
         let saved = self.saved();
         let sign_in = self.sign_in();
         let own = match sign_in.value {
-            SignIn::Credential(name) => Some((name, sign_in.from)),
-            _ => None,
-        };
-        let send = |(name, from): (&CredentialName, Origin<'a>), service, host: &Host, port| {
-            CredentialSend {
-                connection: self.at(source),
-                sent: SentCredential {
-                    credential: name.clone(),
-                    service,
-                    host: host.clone(),
-                    port,
-                },
-                from,
+            SignIn::Credential(name) => Some((UsedCredential::Named(name.clone()), sign_in.from)),
+            SignIn::VaultCertificate(role) => {
+                let signer = signer.ok_or_else(|| NoSigner {
+                    connection: self.at(source),
+                    role: role.clone(),
+                })?;
+                let certificate = VaultCertificate {
+                    signer: signer.clone(),
+                    role: role.clone(),
+                };
+                Some((UsedCredential::Certificate(certificate), sign_in.from))
             }
+            SignIn::Agent | SignIn::KeyFile(_) | SignIn::Ask => None,
         };
+        let send =
+            |(credential, from): (UsedCredential, Origin<'a>), service, host: &Host, port| {
+                CredentialSend {
+                    connection: self.at(source),
+                    sent: SentCredential {
+                        credential,
+                        service,
+                        host: host.clone(),
+                        port,
+                    },
+                    from,
+                }
+            };
         let gateway = match &saved.settings {
             Settings::Rdp(rdp) => rdp.gateway.as_ref(),
             Settings::Ssh(_) | Settings::Vnc(_) => None,
@@ -682,7 +791,9 @@ impl<'a> Effective<'a> {
         let to_gateway = gateway.and_then(|gateway| {
             // Without one of its own it gets the connection's, its folder's too.
             let named = gateway.credential.as_ref();
-            let named = named.map(|name| (name, Origin::Connection)).or(own)?;
+            let named = named
+                .map(|name| (UsedCredential::Named(name.clone()), Origin::Connection))
+                .or_else(|| own.clone())?;
             let port = gateway.effective_port();
             Some(send(
                 named,
@@ -695,7 +806,7 @@ impl<'a> Effective<'a> {
             let service = saved.protocol().into();
             send(own, service, &saved.host, saved.effective_port())
         });
-        to_gateway.into_iter().chain(to_server).collect()
+        Ok(to_gateway.into_iter().chain(to_server).collect())
     }
 
     /// The settings of this connection of `source` that act on the user's computer (the module's
@@ -1282,7 +1393,7 @@ mod tests {
         others: &[(SourceId, &'a Connection)],
     ) -> ConnectApprovals<'a> {
         c.effective(above)
-            .approvals(source(1), &index_of(others))
+            .approvals(source(1), &index_of(others), None)
             .unwrap()
     }
 
@@ -1464,9 +1575,9 @@ mod tests {
         ssh_mut(&mut web).sign_in = sign_in("web");
         let hop = bastion.effective(&[FolderAbove::Read(&shared)]);
         let index = ConnectionIndex::new([(team, SourceConnections::from_iter([hop]))]);
-        let now = web.effective(&[]).approvals(mine, &index).unwrap();
+        let now = web.effective(&[]).approvals(mine, &index, None).unwrap();
         let sent = |name: &str, service, host: &str, port| SentCredential {
-            credential: CredentialName::new(name).unwrap(),
+            credential: UsedCredential::Named(CredentialName::new(name).unwrap()),
             service,
             host: Host::parse(host).unwrap(),
             port: Port::new(port).unwrap(),
@@ -1508,6 +1619,129 @@ mod tests {
         assert!(all.is_empty());
     }
 
+    fn signer(server: &str, namespace: Option<&str>, mount: &str) -> VaultSigner {
+        VaultSigner {
+            server: VaultAddress::new(server).unwrap(),
+            namespace: namespace.map(|text| VaultNamespace::new(text).unwrap()),
+            mount: VaultMount::new(mount).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_certificate_of_a_vault_role_is_asked_about_like_a_credential() {
+        let (mine, team) = (source(1), source(2));
+        let certificate = |role: &str| {
+            OrFolder::Own(SshSignIn::VaultCertificate {
+                role: VaultRole::new(role).unwrap(),
+            })
+        };
+        // The jump host takes its role from its folder in the shared source.
+        let shared = Folder {
+            defaults: FolderDefaults {
+                sign_in: certificate("admin"),
+                ..FolderDefaults::default()
+            },
+            ..Folder::new(Name::new("Shared").unwrap())
+        };
+        let mut bastion = ssh();
+        bastion.host = Host::parse("bastion.example.org").unwrap();
+        let mut web = ssh();
+        web.jump = OrFolder::some(bastion.id);
+        web.port = Some(Port::new(2200).unwrap());
+        ssh_mut(&mut web).sign_in = certificate("ops");
+        let hop = bastion.effective(&[FolderAbove::Read(&shared)]);
+        let index = ConnectionIndex::new([(team, SourceConnections::from_iter([hop]))]);
+        let of = |signer: Option<&VaultSigner>| web.effective(&[]).approvals(mine, &index, signer);
+
+        // Nobody to sign: said, and nothing is opened.
+        assert_eq!(
+            of(None),
+            Err(ApprovalsError::NoSigner(NoSigner {
+                connection: ConnectionRef {
+                    source: team,
+                    id: bastion.id
+                },
+                role: VaultRole::new("admin").unwrap(),
+            }))
+        );
+
+        let vault = signer("https://vault.example.org:8200", None, "ssh");
+        let now = of(Some(&vault)).unwrap();
+        let sent = |signer: &VaultSigner, role: &str, host: &str, port| SentCredential {
+            credential: UsedCredential::Certificate(VaultCertificate {
+                signer: signer.clone(),
+                role: VaultRole::new(role).unwrap(),
+            }),
+            service: CredentialService::Ssh,
+            host: Host::parse(host).unwrap(),
+            port: Port::new(port).unwrap(),
+        };
+        let to_bastion = sent(&vault, "admin", "bastion.example.org", 22);
+        let to_web = sent(&vault, "ops", "web-01.example.org", 2200);
+        let listed: Vec<_> = now
+            .credentials()
+            .iter()
+            .map(|send| (&send.sent, send.from == Origin::Connection))
+            .collect();
+        assert_eq!(listed, [(&to_bastion, false), (&to_web, true)]);
+
+        let missing = |now: &ConnectApprovals<'_>, kept: &[SentCredential]| {
+            let stored = |at| {
+                let mut all = now.powers().iter();
+                let found = all.find(|needed| needed.connection == at);
+                Ok::<_, Infallible>(found.map(|needed| needed.digest))
+            };
+            let missing = now.missing(stored, |sent| Ok(kept.contains(sent))).unwrap();
+            missing.credentials.len()
+        };
+        let kept = [to_bastion, to_web];
+        assert_eq!(missing(&now, &[]), 2);
+        assert_eq!(missing(&now, &kept[1..]), 1);
+        assert_eq!(missing(&now, &kept), 0);
+        // The same roles of another server, namespace or mount are others.
+        for other in [
+            signer("https://vault.example.net:8200", None, "ssh"),
+            signer("https://vault.example.org:8200", Some("team"), "ssh"),
+            signer("https://vault.example.org:8200", None, "ssh-prod"),
+        ] {
+            assert_eq!(missing(&of(Some(&other)).unwrap(), &kept), 2, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_are_compared_in_one_form() {
+        for (host, form) in [
+            ("DB.Example.ORG", "db.example.org"),
+            ("db.", "db."),
+            ("2001:DB8::1", "2001:db8::1"),
+            ("fe80::1%eth0", "fe80::1%eth0"),
+        ] {
+            assert_eq!(canonical_host(&Host::parse(host).unwrap()), form);
+        }
+    }
+
+    #[test]
+    fn a_service_has_one_name() {
+        let names = CredentialService::ALL.map(CredentialService::as_str);
+        assert_eq!(names, ["ssh", "rdp", "vnc", "rdp-gateway"]);
+        for service in CredentialService::ALL {
+            assert_eq!(
+                CredentialService::from_name(service.as_str()),
+                Some(service)
+            );
+        }
+        for other in ["", "SSH", "telnet"] {
+            assert_eq!(CredentialService::from_name(other), None, "{other}");
+        }
+        for (protocol, service) in [
+            (Protocol::Ssh, CredentialService::Ssh),
+            (Protocol::Rdp, CredentialService::Rdp),
+            (Protocol::Vnc, CredentialService::Vnc),
+        ] {
+            assert_eq!(CredentialService::from(protocol), service);
+        }
+    }
+
     #[test]
     fn a_gateway_gets_its_own_credential_or_the_connection_s() {
         let sends = |own: Option<&str>, gateway: Option<&str>, folder: Option<&Folder>| {
@@ -1530,11 +1764,15 @@ mod tests {
             }
             let above: Vec<_> = folder.into_iter().map(FolderAbove::Read).collect();
             c.effective(&above)
-                .credentials(source(1))
+                .credentials(source(1), None)
+                .unwrap()
                 .into_iter()
                 .map(|send| {
+                    let UsedCredential::Named(name) = send.sent.credential else {
+                        panic!("a certificate for a remote screen");
+                    };
                     (
-                        send.sent.credential.as_str().to_owned(),
+                        name.as_str().to_owned(),
                         send.sent.service,
                         send.sent.port.get(),
                         send.from == Origin::Connection,

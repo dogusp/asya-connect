@@ -209,12 +209,16 @@ dependencies = [
  "asya-connect-platform",
  "asya-connect-sandbox",
  "asya-connect-worker",
- "libc",
+ "core-foundation",
  "rustix",
+ "schannel",
+ "security-framework",
+ "security-framework-sys",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -390,8 +394,12 @@ dependencies = [
 name = "asya-connect-sources"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-fs",
  "asya-connect-model",
  "blake2",
+ "dispatch2",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "proptest",
  "rustix",
  "tempfile",
@@ -399,13 +407,16 @@ dependencies = [
  "tokio",
  "toml_edit",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "asya-connect-ssh-config"
 version = "1.0.0-dev"
 dependencies = [
+ "asya-connect-fs",
  "asya-connect-hostkeys",
+ "asya-connect-model",
  "asya-connect-ssh-config",
  "libc",
  "proptest",
@@ -413,6 +424,7 @@ dependencies = [
  "sha1",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -492,6 +504,7 @@ dependencies = [
  "asya-connect-sandbox",
  "asya-connect-worker",
  "bytes",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
@@ -509,6 +522,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "windows-sys 0.61.2",
  "zbus",
  "zeroize",
 ]
@@ -1874,6 +1888,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
+dependencies = [
+ "dispatch2",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2399,6 +2423,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "schannel"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scopeguard"

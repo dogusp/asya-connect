@@ -15,8 +15,14 @@
 //! - writing atomically and never over someone else's change ([`Source::save_connection`],
 //!   [`Conflict`]); deleting recoverably, for Undo ([`Source::delete_connection`],
 //!   [`Source::delete_folder`]);
-//! - noticing changes by others ([`Watcher`]): inotify on local file systems, a timer on
-//!   network ones ([`FsKind`]).
+//! - noticing changes by others ([`Watcher`]): the system says so for a local disk, a timer asks
+//!   for the others ([`WatchMethod`]).
+//!
+//! Linux, Windows and macOS open the same source, also at the same time from a share. What a disk or
+//! a system does in its own way is `asya-connect-fs`'s business; here it is only how changes are
+//! noticed (`watch/`, one file per system, with `raw/` for what needs `unsafe`). What it reports is
+//! passed on as what it is: a save the system could not confirm ([`Saved::synced`]), and a change
+//! that may or may not have been made ([`WriteError::may_have_happened`]).
 //!
 //! Everything in a source may have been written by someone else (ARCHITECTURE section 10.2):
 //! it is parsed with bounds by a memory-safe parser, fuzzed (`fuzz/fuzz_targets/source_file.rs`),
@@ -29,11 +35,13 @@ mod fsops;
 mod index;
 mod location;
 mod names;
+mod raw;
 mod source;
 mod watch;
 
 use std::fmt;
 
+pub use asya_connect_fs::{NameProblem, Synced, VolumeKind};
 use blake2::{Blake2b256, Digest};
 
 pub use error::{
@@ -43,13 +51,13 @@ pub use error::{
 pub use format::{
     FORMAT, Parsed, parse_connection, parse_folder, render_connection, render_folder,
 };
-pub use location::{create_default_source, default_location, default_location_from};
+pub use location::{create_default_source, default_location};
 pub use names::{CONNECTION_SUFFIX, FOLDER_FILE, ItemPath, MAX_PATH_BYTES, stem_for};
 pub use source::{
     Change, ConnectionItem, Deleted, FolderItem, Item, LEFTOVER_AGE, Limits, MAX_PROBLEMS,
-    MAX_UNSHOWN_LISTED, Restored, Saved, Source, SourceState, Swept, Unshown,
+    MAX_UNSHOWN_LISTED, Placed, Restored, Saved, Source, SourceState, Swept, Unshown,
 };
-pub use watch::{FsKind, Notice, POLL_INTERVAL, WatchMethod, Watcher};
+pub use watch::{Notice, POLL_INTERVAL, WatchMethod, Watcher, describe_volume};
 
 /// One version of a file: the BLAKE2b-256 hash of its bytes. An edit is saved only over the
 /// version it started from; any other means someone else changed the file meanwhile.

@@ -118,9 +118,26 @@ CREATE TABLE credential_targets (
 ) STRICT, WITHOUT ROWID;
 ";
 
+/// Version 2 (2027-01-02): the HashiCorp Vault roles that may sign a certificate for a service, host
+/// and port. Who signs is the server's address, its namespace (empty when it has none, which is no
+/// namespace's name) and the mount of its SSH secrets engine.
+const V2: &str = r"
+CREATE TABLE certificate_targets (
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 1024),
+    namespace TEXT NOT NULL CHECK (length(namespace) <= 1024),
+    mount TEXT NOT NULL CHECK (length(mount) BETWEEN 1 AND 1024),
+    role TEXT NOT NULL CHECK (length(role) BETWEEN 1 AND 128),
+    service TEXT NOT NULL CHECK (service IN ('ssh', 'rdp', 'vnc', 'rdp-gateway')),
+    host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    allowed_ms INTEGER NOT NULL,
+    PRIMARY KEY (server, namespace, mount, role, service, host, port)
+) STRICT, WITHOUT ROWID;
+";
+
 /// The statements that take a database from each version to the next: index 0 from an empty
 /// file to version 1, and so on.
-pub(crate) const MIGRATIONS: &[&str] = &[V1];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// The schema version this build writes and reads.
 // The list is a handful of entries long; its length always fits.
@@ -274,7 +291,7 @@ mod tests {
         .unwrap_or(-1)
     }
 
-    /// A chain of three versions, to test the mechanism itself; the product has one so far.
+    /// A chain of three versions, to test the mechanism itself, `ALTER TABLE` included.
     const CHAIN: &[&str] = &[
         "CREATE TABLE a (x INTEGER) STRICT;",
         "ALTER TABLE a ADD COLUMN y INTEGER NOT NULL DEFAULT 7;",

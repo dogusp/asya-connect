@@ -8,7 +8,6 @@
 )]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use asya_connect_model::{
@@ -18,9 +17,14 @@ use asya_connect_model::{
 };
 use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
-    OfflineReason, ProblemKind, Source, SourceState, Swept, WriteError, parse_connection,
+    OfflineReason, ProblemKind, Source, SourceState, Swept, Synced, WriteError, parse_connection,
     render_connection,
 };
+
+// What a system does in its own way: links, rights, and the tests only it has.
+#[cfg_attr(unix, path = "source/unix.rs")]
+#[cfg_attr(windows, path = "source/windows.rs")]
+mod sys;
 
 fn connection(name: &str) -> Connection {
     Connection::new(
@@ -151,18 +155,22 @@ fn symbolic_links_are_never_followed() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     write_connection(outside.path(), "secret.toml", &connection("outside"));
-    std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
-    std::os::unix::fs::symlink(
-        outside.path().join("secret.toml"),
-        dir.path().join("link.toml"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink("/etc/passwd", dir.path().join("passwd.toml")).unwrap();
+    sys::link(outside.path(), &dir.path().join("escape"));
+    sys::link(outside.path(), &dir.path().join("link.toml"));
+    sys::link(&outside.path().join("gone"), &dir.path().join("nowhere"));
 
-    let source = Source::open(dir.path());
+    let mut source = Source::open(dir.path());
     assert_eq!(source.items().count(), 0);
     let kinds: Vec<_> = problem_kinds(&source).into_iter().map(|p| p.1).collect();
     assert_eq!(kinds, vec![ProblemKind::SymbolicLink; 3]);
+    // Nothing is written through one either.
+    for at in ["escape", "link.toml"] {
+        let error = source
+            .create_connection(&path(at), &connection("x"))
+            .unwrap_err();
+        assert!(!error.may_have_happened(), "{error:?}");
+    }
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -235,10 +243,12 @@ fn the_original_keeps_its_id_when_asya_connect_moves_it_or_its_folder() {
     let mut source = Source::open(dir.path());
     let web = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let lab = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Lab").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let saved = source.create_connection(&web, &connection("web")).unwrap();
     source.refresh();
     // A copy turns up next to it.
@@ -250,7 +260,7 @@ fn the_original_keeps_its_id_when_asya_connect_moves_it_or_its_folder() {
     source.refresh();
     assert_eq!(connections(&source), ["web/web.toml"]);
     // Moved by Asya Connect, the original is still the one that holds the id.
-    let moved = source.move_item(&saved.path, &lab).unwrap();
+    let moved = source.move_item(&saved.path, &lab).unwrap().path;
     assert_eq!(connections(&source), [moved.to_string()]);
     // And so when its folder is renamed.
     let Some(Item::Folder(item)) = source.item(&lab) else {
@@ -261,7 +271,8 @@ fn the_original_keeps_its_id_when_asya_connect_moves_it_or_its_folder() {
     let revision = item.revision;
     let renamed = source
         .save_folder(&lab, revision.as_ref(), &folder)
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(connections(&source), [format!("{renamed}/web.toml")]);
     // The folder with the ignored copy in it holds what was read; the copy is not shown, so
     // the user is asked first.
@@ -349,7 +360,7 @@ fn files_that_appear_with_one_id_are_none_of_them_loaded() {
 fn problems_are_bounded() {
     let dir = tempfile::tempdir().unwrap();
     for n in 0..MAX_PROBLEMS + 500 {
-        std::os::unix::fs::symlink("/nowhere", dir.path().join(format!("l{n:05}.toml"))).unwrap();
+        fs::write(dir.path().join(format!("l{n:05}.toml")), "").unwrap();
     }
     let source = Source::open(dir.path());
     assert_eq!(source.problems().len(), MAX_PROBLEMS);
@@ -359,23 +370,14 @@ fn problems_are_bounded() {
 #[test]
 fn paths_longer_than_path_max_are_not_read() {
     let dir = tempfile::tempdir().unwrap();
-    // 20 levels of 250-byte names: about 5,000 bytes, more than the 4,096 a path may have. They
-    // are made one inside the other through descriptors, since the whole path is longer than the
-    // system takes in one call.
-    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::RDONLY;
-    let mut level = rustix::fs::open(dir.path(), flags, rustix::fs::Mode::empty()).unwrap();
+    // 20 levels of 250-byte names: about 5,000 bytes, more than the 4,096 a path may have.
+    let names: Vec<String> = (0..20)
+        .map(|n| format!("{n:02}{}", "x".repeat(248)))
+        .collect();
+    sys::make_nested(dir.path(), &names);
     let mut length = 0;
     let mut depth_read = 0;
-    for n in 0..20 {
-        let name = format!("{n:02}{}", "x".repeat(248));
-        rustix::fs::mkdirat(
-            &level,
-            name.as_str(),
-            rustix::fs::Mode::from_raw_mode(0o755),
-        )
-        .unwrap();
-        level =
-            rustix::fs::openat(&level, name.as_str(), flags, rustix::fs::Mode::empty()).unwrap();
+    for (n, name) in names.iter().enumerate() {
         length += name.len() + usize::from(n > 0);
         if length <= MAX_PATH_BYTES {
             depth_read += 1;
@@ -394,47 +396,6 @@ fn paths_longer_than_path_max_are_not_read() {
     );
     let kinds: Vec<_> = problem_kinds(&source).into_iter().map(|p| p.1).collect();
     assert_eq!(kinds, [ProblemKind::PathTooLong]);
-}
-
-/// Set in the child process of [`many_sibling_folders_load_with_few_open_files`].
-const FEW_FILES: &str = "ASYA_CONNECT_TEST_FEW_OPEN_FILES";
-
-/// A source with 3,000 folders side by side loads under a limit of 256 open files: the scan
-/// keeps only the folders on its way down open. The limit is set in a child process (this test
-/// binary run again for this test alone), never in the process that runs the other tests.
-#[test]
-fn many_sibling_folders_load_with_few_open_files() {
-    if std::env::var_os(FEW_FILES).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "many_sibling_folders_load_with_few_open_files",
-                "--test-threads=1",
-            ])
-            .env(FEW_FILES, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    for n in 0..3000 {
-        fs::create_dir(dir.path().join(format!("d{n:05}"))).unwrap();
-    }
-    write_connection(dir.path(), "zz-last.toml", &connection("last"));
-    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    rustix::process::setrlimit(
-        rustix::process::Resource::Nofile,
-        rustix::process::Rlimit {
-            current: Some(256),
-            maximum: limit.maximum,
-        },
-    )
-    .unwrap();
-    let source = Source::open(dir.path());
-    assert_eq!(source.problems(), []);
-    assert_eq!(source.items().count(), 3001);
-    assert_eq!(connections(&source), ["zz-last.toml"]);
 }
 
 #[test]
@@ -571,7 +532,7 @@ fn a_name_is_used_once_per_folder_by_connections_and_folders_alike() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = Source::open(dir.path());
     let top = ItemPath::root();
-    let lab = source.create_folder(&top, &folder("Lab")).unwrap();
+    let lab = source.create_folder(&top, &folder("Lab")).unwrap().path;
     let cafe = source
         .create_connection(&top, &connection("Caf\u{e9}"))
         .unwrap();
@@ -643,7 +604,7 @@ fn an_item_keeps_its_own_name_in_another_case() {
         .save_connection(&saved.path, &saved.revision, &c)
         .unwrap();
     assert_eq!(saved.path, path("web.toml"));
-    let lab = source.create_folder(&top, &folder("lab")).unwrap();
+    let lab = source.create_folder(&top, &folder("lab")).unwrap().path;
     let Some(Item::Folder(item)) = source.item(&lab) else {
         panic!("no folder");
     };
@@ -652,11 +613,15 @@ fn an_item_keeps_its_own_name_in_another_case() {
     assert_eq!(
         source
             .save_folder(&lab, revision.as_ref(), &properties)
-            .unwrap(),
+            .unwrap()
+            .path,
         lab
     );
     // Moved to where it is: nothing happens.
-    assert_eq!(source.move_item(&saved.path, &top).unwrap(), saved.path);
+    assert_eq!(
+        source.move_item(&saved.path, &top).unwrap().path,
+        saved.path
+    );
     assert_eq!(connections(&source), ["web.toml"]);
 }
 
@@ -689,7 +654,10 @@ fn names_are_written_in_nfc_and_others_are_shown_as_they_are() {
         .create_connection(&top, &connection("U\u{308}nlu\u{308}"))
         .unwrap();
     assert_eq!(name_of(&source, &new.path), "\u{dc}nl\u{fc}");
-    let made = source.create_folder(&top, &folder("o\u{308}rnek")).unwrap();
+    let made = source
+        .create_folder(&top, &folder("o\u{308}rnek"))
+        .unwrap()
+        .path;
     assert_eq!(name_of(&source, &made), "\u{f6}rnek");
 }
 
@@ -883,12 +851,13 @@ fn whatever_may_hold_connections_and_was_not_read_is_said() {
         let source = Source::with_limits(dir.path(), limits);
         source.not_loaded().unknown
     };
-    let link = |to: &str, at: std::path::PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
     let limits = Limits::default();
-    assert!(unknown(&|dir| link("/nowhere", dir.join("x.toml")), limits));
-    assert!(unknown(&|dir| link("/nowhere", dir.join("team")), limits));
+    for name in ["x.toml", "team"] {
+        let link = |dir: &Path| sys::link(&dir.join("nowhere"), &dir.join(name));
+        assert!(unknown(&link, limits));
+    }
     assert!(unknown(
-        &|dir| fs::create_dir(dir.join("bad\nname")).unwrap(),
+        &|dir| fs::create_dir(dir.join("bad\u{200B}name")).unwrap(),
         limits
     ));
     assert!(unknown(
@@ -1047,19 +1016,6 @@ fn a_folder_that_is_a_copy_says_nothing_until_the_other_is_gone() {
     fs::remove_dir_all(dir.path().join("copy")).unwrap();
     source.refresh();
     assert!(!unreadable(&source, "prod"));
-    // A link in place of the file: told once, and not followed.
-    fs::create_dir(dir.path().join("linked")).unwrap();
-    std::os::unix::fs::symlink(
-        dir.path().join("prod/folder.toml"),
-        dir.path().join("linked/folder.toml"),
-    )
-    .unwrap();
-    source.refresh();
-    assert!(unreadable(&source, "linked"));
-    assert_eq!(
-        problem_kinds(&source),
-        [("linked/folder.toml".into(), ProblemKind::SymbolicLink)]
-    );
 }
 
 #[test]
@@ -1085,7 +1041,7 @@ fn an_item_moves_under_a_new_name_in_one_call() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = Source::open(dir.path());
     let top = ItemPath::root();
-    let lab = source.create_folder(&top, &folder("Lab")).unwrap();
+    let lab = source.create_folder(&top, &folder("Lab")).unwrap().path;
     source.create_connection(&lab, &connection("web")).unwrap();
     let web = connection("web");
     let saved = source.create_connection(&top, &web).unwrap();
@@ -1152,9 +1108,9 @@ fn a_folder_moves_under_a_new_name_with_everything_in_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = Source::open(dir.path());
     let top = ItemPath::root();
-    let lab = source.create_folder(&top, &folder("Lab")).unwrap();
+    let lab = source.create_folder(&top, &folder("Lab")).unwrap().path;
     source.create_folder(&lab, &folder("Web")).unwrap();
-    let web = source.create_folder(&top, &folder("Web")).unwrap();
+    let web = source.create_folder(&top, &folder("Web")).unwrap().path;
     let inside = connection("inside");
     source.create_connection(&web, &inside).unwrap();
     fs::create_dir(dir.path().join("by-hand")).unwrap();
@@ -1284,7 +1240,7 @@ fn delete_keeps_the_file_hidden_until_undo_or_finish() {
     assert_eq!(source.refresh(), []);
     assert_eq!(source.items().count(), 0);
 
-    let restored = source.undo_delete(&deleted).unwrap();
+    let restored = source.undo_delete(&deleted).unwrap().path;
     assert_eq!(restored, saved.path);
     assert_eq!(fs::read(dir.path().join("web-02.toml")).unwrap(), original);
     assert_eq!(connections(&source), ["web-02.toml"]);
@@ -1309,7 +1265,10 @@ fn undo_after_the_name_was_taken_uses_a_free_one() {
     source
         .create_connection(&ItemPath::root(), &connection("web"))
         .unwrap();
-    assert_eq!(source.undo_delete(&deleted).unwrap(), path("web-2.toml"));
+    assert_eq!(
+        source.undo_delete(&deleted).unwrap().path,
+        path("web-2.toml")
+    );
     assert_eq!(source.items().count(), 2);
     // Undo loses nothing and renames nothing: the two are marked.
     assert_eq!(source.same_names().len(), 2);
@@ -1324,7 +1283,8 @@ fn an_undo_that_fails_keeps_the_item_until_it_can_come_back() {
     let mut source = Source::open(dir.path());
     let folder = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     source
         .create_connection(&folder, &connection("web-01"))
         .unwrap();
@@ -1336,11 +1296,11 @@ fn an_undo_that_fails_keeps_the_item_until_it_can_come_back() {
         .unwrap();
     let folder_deleted = source.delete_folder(&folder, None).unwrap();
 
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let read_only = sys::read_only(dir.path());
     source.refresh();
     assert!(source.undo_delete(&file).is_err(), "a read-only folder");
     assert!(source.keep_for_restore(&file).is_err());
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    drop(read_only);
     source.refresh();
 
     let kept = source.keep_for_restore(&file).unwrap();
@@ -1388,7 +1348,8 @@ fn a_deleted_item_comes_back_by_its_hidden_name() {
     let mut source = Source::open(dir.path());
     let folder = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     source
         .create_connection(&folder, &connection("web-01"))
         .unwrap();
@@ -1406,7 +1367,10 @@ fn a_deleted_item_comes_back_by_its_hidden_name() {
         later.undo_hidden(&parent, "web"),
         Err(WriteError::NotFound)
     ));
-    assert_eq!(later.undo_hidden(&parent, &hidden).unwrap(), path("web"));
+    assert_eq!(
+        later.undo_hidden(&parent, &hidden).unwrap().path,
+        path("web")
+    );
     assert_eq!(connections(&later), ["web/web-01.toml"]);
     assert!(matches!(
         later.undo_hidden(&parent, &hidden),
@@ -1422,7 +1386,8 @@ fn a_folder_holding_an_item_just_deleted_is_deleted_with_it() {
     let mut source = Source::open(dir.path());
     let folder = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let saved = source
         .create_connection(&folder, &connection("web-01"))
         .unwrap();
@@ -1456,7 +1421,8 @@ fn undo_finds_an_item_whose_folder_was_renamed() {
     let mut source = Source::open(dir.path());
     let folder = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let saved = source
         .create_connection(&folder, &connection("web-01"))
         .unwrap();
@@ -1466,7 +1432,7 @@ fn undo_finds_an_item_whose_folder_was_renamed() {
     fs::rename(dir.path().join("web"), dir.path().join("frontend")).unwrap();
     // Not read since: the folder is found by reading the source again.
     assert_eq!(
-        source.undo_delete(&item).unwrap(),
+        source.undo_delete(&item).unwrap().path,
         path("frontend/web-01.toml")
     );
     assert!(matches!(
@@ -1488,7 +1454,7 @@ fn undo_finds_an_item_whose_folder_was_renamed() {
     fs::rename(dir.path().join("frontend"), dir.path().join("web")).unwrap();
     let (parent, hidden) = item.hidden();
     assert_eq!(
-        source.undo_hidden(parent, hidden).unwrap(),
+        source.undo_hidden(parent, hidden).unwrap().path,
         path("web/web-01.toml")
     );
     assert!(matches!(
@@ -1506,7 +1472,8 @@ fn a_folder_is_deleted_with_everything_in_it_and_comes_back() {
             &ItemPath::root(),
             &Folder::new(Name::new("Production").unwrap()),
         )
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(folder, path("production"));
     source
         .create_connection(&folder, &connection("db"))
@@ -1529,7 +1496,8 @@ fn a_folder_that_changed_since_it_was_read_is_not_deleted() {
     let mut source = Source::open(dir.path());
     let folder = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let saved = source
         .create_connection(&folder, &connection("web"))
         .unwrap();
@@ -1583,7 +1551,10 @@ fn a_folder_with_entries_the_tree_does_not_show_is_deleted_only_when_agreed() {
         &connection("w"),
     );
     fs::create_dir(dir.path().join("prod/.hidden")).unwrap();
-    std::os::unix::fs::symlink("/nowhere", dir.path().join("prod/link.toml")).unwrap();
+    sys::link(
+        &dir.path().join("nowhere"),
+        &dir.path().join("prod/link.toml"),
+    );
     let Err(WriteError::Conflict(Conflict::UnshownEntries(unshown))) =
         source.delete_folder(&prod, None)
     else {
@@ -1633,7 +1604,8 @@ fn items_are_saved_and_deleted_only_as_what_they_are() {
     let mut source = Source::open(dir.path());
     let folder = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let saved = source
         .create_connection(&ItemPath::root(), &connection("web-01"))
         .unwrap();
@@ -1745,7 +1717,7 @@ fn leftovers_of_a_crash_are_swept() {
     let planted = dir.path().join(format!("a/.asya-connect-deleted.{old}.x"));
     fs::create_dir_all(planted.join("locked")).unwrap();
     fs::write(planted.join("locked/f"), b"x").unwrap();
-    fs::set_permissions(planted.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+    let kept = sys::not_removable(&planted.join("locked"), "f");
     fs::create_dir(dir.path().join("z")).unwrap();
     let genuine = dir
         .path()
@@ -1753,7 +1725,7 @@ fn leftovers_of_a_crash_are_swept() {
     fs::write(&genuine, b"x").unwrap();
     source.refresh();
     let swept = source.sweep_leftovers().unwrap();
-    fs::set_permissions(planted.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+    drop(kept);
     assert_eq!(
         swept,
         Swept {
@@ -1771,11 +1743,12 @@ fn folders_are_made_renamed_and_moved() {
     let mut source = Source::open(dir.path());
     let web = source
         .create_folder(&ItemPath::root(), &Folder::new(Name::new("Web").unwrap()))
-        .unwrap();
+        .unwrap()
+        .path;
     let saved = source
         .create_connection(&ItemPath::root(), &connection("web-01"))
         .unwrap();
-    let moved = source.move_item(&saved.path, &web).unwrap();
+    let moved = source.move_item(&saved.path, &web).unwrap().path;
     assert_eq!(moved, path("web/web-01.toml"));
     assert_eq!(connections(&source), ["web/web-01.toml"]);
     assert!(matches!(
@@ -1791,7 +1764,8 @@ fn folders_are_made_renamed_and_moved() {
     folder.name = Name::new("Front end").unwrap();
     let renamed = source
         .save_folder(&web, revision.as_ref(), &folder)
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(renamed, path("front-end"));
     assert_eq!(connections(&source), ["front-end/web-01.toml"]);
     let Some(Item::Folder(item)) = source.item(&renamed) else {
@@ -1872,16 +1846,17 @@ fn a_missing_folder_is_offline_and_keeps_its_last_read() {
 fn a_read_only_folder_is_read_but_never_written() {
     let dir = tempfile::tempdir().unwrap();
     write_connection(dir.path(), "web.toml", &connection("web"));
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = sys::read_only(dir.path());
     let mut source = Source::open(dir.path());
-    let restore = || fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(source.state(), &SourceState::Online { writable: false });
     assert_eq!(connections(&source), ["web.toml"]);
     let error = source
         .create_connection(&ItemPath::root(), &connection("x"))
         .unwrap_err();
     assert!(matches!(error, WriteError::ReadOnly), "{error:?}");
-    restore();
+    drop(read_only);
+    source.refresh();
+    assert!(source.state().is_writable());
 }
 
 /// A folder file whose value, not its form, is wrong.
@@ -1911,7 +1886,8 @@ fn a_folder_file_that_could_not_be_used_is_replaced_only_by_the_call_for_it() {
     assert_eq!(fs::read_to_string(&file).unwrap(), MISTAKEN_FOLDER);
     let at = source
         .replace_unreadable_folder_file(&path("prod"), revision.as_ref(), &folder)
-        .unwrap();
+        .unwrap()
+        .path;
     assert!(!unreadable(&source, at.as_str()));
 
     // What may be a newer version's is not written over by either.
@@ -1973,7 +1949,8 @@ fn a_new_folder_has_nothing_of_the_one_that_was_at_its_path() {
     fs::remove_dir_all(dir.path().join("lab-a")).unwrap();
     let made = source
         .create_folder(&ItemPath::root(), &folder("Lab A"))
-        .unwrap();
+        .unwrap()
+        .path;
     assert_eq!(made, path("lab-a"));
     assert!(source.connection(old.id).is_none());
     assert_eq!(source.not_loaded(), &NotLoaded::default());
@@ -1998,7 +1975,7 @@ fn not_approved(
     let now = source
         .effective(connection.id)
         .unwrap()
-        .approvals(this_source(), &index)
+        .approvals(this_source(), &index, None)
         .unwrap();
     let missing = now.missing(stored, |_| Ok(true)).unwrap();
     missing
@@ -2044,7 +2021,7 @@ fn approved_by_saving(
 ) -> Option<PowersDigest> {
     let index = ConnectionIndex::new([(this_source(), source.connections())]);
     change
-        .allowed(this_source(), &index, stored.as_ref(), |_| {
+        .allowed(this_source(), &index, stored.as_ref(), None, |_| {
             Ok::<_, std::convert::Infallible>(false)
         })
         .unwrap()
@@ -2107,4 +2084,234 @@ fn saving_sees_the_folders_as_they_are_then_and_not_as_they_were_read() {
         None,
         "what was there was not what had been approved"
     );
+}
+
+/// Whether the disk takes `A` and `a` for one name, as those of Windows and macOS usually do.
+fn folds_case(dir: &Path) -> bool {
+    fs::write(dir.join("Case"), "").unwrap();
+    let folds = dir.join("case").exists();
+    fs::remove_file(dir.join("Case")).unwrap();
+    folds
+}
+
+/// A file called `web.toml` and one called `WEB.toml` are two on Linux and one elsewhere: Asya Connect
+/// makes no such pair, and says so of one that is there.
+#[test]
+fn names_that_differ_in_case_alone_are_never_made_and_are_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = ItemPath::root();
+    write_connection(dir.path(), "WEB.TOML", &connection("first"));
+    let mut source = Source::open(dir.path());
+    assert_eq!(connections(&source), ["WEB.TOML"]);
+    assert_eq!(source.problems(), []);
+    let mut c = connection("web");
+    let saved = source.create_connection(&top, &c).unwrap();
+    assert_eq!(saved.path, path("web-2.toml"));
+    let other = source.create_connection(&top, &connection("db")).unwrap();
+    // Nor by a rename, nor by a move.
+    c.name = Name::new("Db").unwrap();
+    source
+        .delete_connection(&other.path, &other.revision)
+        .unwrap();
+    write_connection(dir.path(), "DB.toml", &connection("second"));
+    source.refresh();
+    let saved = source
+        .save_connection(&saved.path, &saved.revision, &c)
+        .unwrap();
+    assert_eq!(saved.path, path("db-2.toml"));
+    let lab = source.create_folder(&top, &folder("lab")).unwrap().path;
+    let inner = source.create_connection(&lab, &connection("x")).unwrap();
+    write_connection(dir.path(), "X.toml", &connection("third"));
+    source.refresh();
+    let moved = source.move_item(&inner.path, &top).unwrap();
+    assert_eq!(moved.path, path("x-2.toml"));
+    assert_eq!(source.problems(), []);
+
+    // Written by others.
+    let dir = tempfile::tempdir().unwrap();
+    let folds = folds_case(dir.path());
+    write_connection(dir.path(), "Web.toml", &connection("one"));
+    write_connection(dir.path(), "web.toml", &connection("two"));
+    let source = Source::open(dir.path());
+    if folds {
+        assert_eq!(source.items().count(), 1);
+        assert_eq!(source.problems(), []);
+    } else {
+        assert_eq!(connections(&source), ["Web.toml", "web.toml"], "both load");
+        assert_eq!(
+            problem_kinds(&source),
+            [(
+                "web.toml".into(),
+                ProblemKind::SameFileName {
+                    other: path("Web.toml")
+                }
+            )]
+        );
+    }
+}
+
+/// `Folder.toml` is a folder's own file on one system and not on another: nobody connects by what
+/// is not known here.
+#[test]
+fn a_folder_s_file_spelled_otherwise_is_told_and_never_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let folds = folds_case(dir.path());
+    let prod = dir.path().join("prod");
+    fs::create_dir(&prod).unwrap();
+    let text = asya_connect_sources::render_folder(&folder("Production"), None);
+    fs::write(prod.join("Folder.toml"), &text).unwrap();
+    let mut source = Source::open(dir.path());
+    let told = ProblemKind::File(FileError::FolderFileName);
+    assert_eq!(
+        problem_kinds(&source),
+        [("prod/Folder.toml".into(), told.clone())]
+    );
+    assert_eq!(unreadable(&source, "prod"), !folds);
+    if folds {
+        assert_eq!(source.item(&path("prod")).unwrap().name(), "Production");
+        return;
+    }
+    assert!(matches!(
+        source.save_folder(&path("prod"), None, &folder("Prod")),
+        Err(WriteError::Unreadable(FileError::FolderFileName))
+    ));
+    assert!(!prod.join("folder.toml").exists());
+    source
+        .replace_unreadable_folder_file(&path("prod"), None, &folder("Prod"))
+        .unwrap();
+    assert!(!unreadable(&source, "prod"));
+    // Theirs is still there, and still told.
+    assert_eq!(fs::read_to_string(prod.join("Folder.toml")).unwrap(), text);
+    assert_eq!(problem_kinds(&source), [("prod/Folder.toml".into(), told)]);
+}
+
+/// What the disk confirms is passed on: a save that a power cut could undo says so.
+#[test]
+fn every_change_says_whether_it_is_on_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let top = ItemPath::root();
+    let lab = source.create_folder(&top, &folder("lab")).unwrap();
+    assert_eq!(lab.synced, sys::SYNCED);
+    let mut c = connection("web");
+    let saved = source.create_connection(&top, &c).unwrap();
+    assert_eq!(saved.synced, sys::SYNCED);
+    c.name = Name::new("db").unwrap();
+    let saved = source
+        .save_connection(&saved.path, &saved.revision, &c)
+        .unwrap();
+    assert_eq!(saved.synced, sys::SYNCED);
+    let same = source
+        .save_connection(&saved.path, &saved.revision, &c)
+        .unwrap();
+    assert_eq!(same.synced, Synced::Done, "nothing was written");
+    let moved = source.move_item(&saved.path, &lab.path).unwrap();
+    assert_eq!(moved.synced, sys::SYNCED);
+    let deleted = source
+        .delete_connection(&moved.path, &saved.revision)
+        .unwrap();
+    assert_eq!(deleted.synced(), sys::SYNCED);
+    assert_eq!(source.undo_delete(&deleted).unwrap().synced, sys::SYNCED);
+}
+
+/// Two computers with the same share open.
+#[test]
+fn two_that_have_one_source_open_never_lose_each_other_s_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = ItemPath::root();
+    let mut c = connection("web");
+    let mut mine = Source::open(dir.path());
+    let saved = mine.create_connection(&top, &c).unwrap();
+    let mut theirs = Source::open(dir.path());
+
+    c.port = Some(Port::new(2201).unwrap());
+    let first = theirs
+        .save_connection(&saved.path, &saved.revision, &c)
+        .unwrap();
+    let mut other = c.clone();
+    other.port = Some(Port::new(2202).unwrap());
+    let error = mine
+        .save_connection(&saved.path, &saved.revision, &other)
+        .unwrap_err();
+    assert!(!error.may_have_happened());
+    let WriteError::Conflict(Conflict::Changed {
+        theirs: found,
+        revision,
+        ..
+    }) = error
+    else {
+        panic!("not a conflict");
+    };
+    assert_eq!((found.unwrap(), revision), (c, first.revision));
+    assert!(matches!(
+        mine.delete_connection(&saved.path, &saved.revision),
+        Err(WriteError::Conflict(Conflict::Changed { .. }))
+    ));
+
+    // Both make a connection of one name, neither having seen the other's.
+    let a = mine.create_connection(&top, &connection("db")).unwrap();
+    let b = theirs.create_connection(&top, &connection("db")).unwrap();
+    assert_eq!((a.path, b.path), (path("db.toml"), path("db-2.toml")));
+    for source in [&mut mine, &mut theirs] {
+        source.refresh();
+        assert_eq!(connections(source), ["db-2.toml", "db.toml", "web.toml"]);
+        assert_eq!(source.same_names().len(), 2, "and they are marked");
+    }
+
+    // Moved away by one, edited by the other.
+    let lab = theirs.create_folder(&top, &folder("lab")).unwrap().path;
+    theirs.move_item(&saved.path, &lab).unwrap();
+    assert!(matches!(
+        mine.save_connection(&saved.path, &first.revision, &other),
+        Err(WriteError::Conflict(Conflict::Deleted))
+    ));
+}
+
+/// Windows takes 260 characters in one path unless it is asked differently; a source may have 4,096.
+#[test]
+fn long_paths_are_worked_in_as_short_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..6).map(|n| format!("{n}{}", "x".repeat(79))).collect();
+    sys::make_nested(dir.path(), &names);
+    let mut source = Source::open(dir.path());
+    assert_eq!(source.problems(), []);
+    let deep = path(&names.join("/"));
+    let mut c = connection("web");
+    let saved = source.create_connection(&deep, &c).unwrap();
+    assert!(saved.path.as_str().len() > 260);
+    c.name = Name::new("db").unwrap();
+    let saved = source
+        .save_connection(&saved.path, &saved.revision, &c)
+        .unwrap();
+    let made = source.create_folder(&deep, &folder("inner")).unwrap().path;
+    let moved = source.move_item(&saved.path, &made).unwrap();
+    assert_eq!(moved.path.as_str(), format!("{deep}/inner/db.toml"));
+    assert_eq!(source.refresh(), []);
+    let deleted = source.delete_folder(&made, None).unwrap();
+    source.undo_delete(&deleted).unwrap();
+    assert_eq!(connections(&source), [moved.path.to_string()]);
+    let deleted = source.delete_folder(&path(&names[0]), None).unwrap();
+    source.finish_delete(deleted).unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// A name no system of this source has is not made, whatever the connection is called.
+#[test]
+fn a_name_reserved_on_windows_is_made_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let top = ItemPath::root();
+    for name in ["con", "NUL", "COM1", "lpt9", "aux"] {
+        let saved = source.create_connection(&top, &connection(name)).unwrap();
+        let made = source
+            .create_folder(&top, &folder(&format!("{name}.d")))
+            .unwrap();
+        for path in [&saved.path, &made.path] {
+            let name = asya_connect_fs::FileName::new(path.as_str()).unwrap();
+            assert_eq!(name.portable(), Ok(()), "{path}");
+        }
+    }
+    source.refresh();
+    assert_eq!(source.items().count(), 10);
+    assert_eq!(source.problems(), []);
 }

@@ -90,12 +90,7 @@ fn p03_an_import_reads_nothing_on_this_computer() {
         "Host prod-db.internal.example.org\n  HostName 192.0.2.3\n",
     )
     .unwrap();
-    let ctx = LocalContext::new(
-        "alice",
-        rustix::process::getuid().as_raw(),
-        dir.path(),
-        "desk.example.org",
-    );
+    let ctx = LocalContext::new("alice", 1000, dir.path(), "desk.example.org");
     // A file that is not configuration would be an error quoting it if it were read.
     let config =
         SshConfig::from_text(&format!("Include {}\n", secret.display()), ctx.clone()).unwrap();

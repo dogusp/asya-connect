@@ -62,8 +62,11 @@ fn fail_to_move(root: &Path, item: &str, act: impl FnOnce(&Path) + 'static) -> W
         .unwrap_err()
 }
 
+/// Whether `error` is what comes of a move into a folder that is gone. Windows keeps a folder that
+/// was removed while it is open as one being removed, and says that.
 fn is_deleted(error: &WriteError) -> bool {
     matches!(error, WriteError::Conflict(Conflict::Deleted))
+        || cfg!(windows) && matches!(error, WriteError::InUse(_) | WriteError::Io(_))
 }
 
 /// The names in `dir`, hidden ones too.
@@ -158,7 +161,7 @@ fn nothing_is_put_back_where_a_folder_s_file_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let handle = open_root(dir.path()).unwrap();
     for old in [None, Some(b"old".as_slice())] {
-        let result = put_back(handle.as_fd(), FOLDER_FILE, 1024, b"new", old, true);
+        let result = put_back(&handle, FOLDER_FILE, 1024, b"new", old, true);
         assert!(
             matches!(
                 result,
@@ -170,4 +173,57 @@ fn nothing_is_put_back_where_a_folder_s_file_is_gone() {
         );
         assert!(names(dir.path()).is_empty());
     }
+}
+
+/// A server that stopped answering may have done what it was asked: what is there is looked at again,
+/// and the error says that it is not known.
+#[test]
+fn after_a_change_nobody_confirmed_the_source_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("share");
+    fs::create_dir(&root).unwrap();
+    let mut source = Source::open(&root);
+    let gone = || FsError::Unreachable(io::Error::other("no answer"));
+    // It was done.
+    let text = render_connection(&connection("Web"), None);
+    fs::write(root.join("web.toml"), text).unwrap();
+    let error = source.change_failed(gone());
+    assert!(matches!(error, WriteError::NotKnown(_)) && error.may_have_happened());
+    assert!(source.item(&path("web.toml")).is_some());
+    // A rename that stopped half-way.
+    fs::hard_link(root.join("web.toml"), root.join("db.toml")).unwrap();
+    let error = source.change_failed(FsError::TwoNames(io::Error::other("no answer")));
+    assert!(matches!(error, WriteError::TwoNames(_)) && error.may_have_happened());
+    assert!(
+        source.problems().iter().any(|p| p.path == "db.toml"),
+        "told as a copy"
+    );
+    // It still does not answer.
+    fs::rename(&root, dir.path().join("away")).unwrap();
+    assert!(source.change_failed(gone()).may_have_happened());
+    assert!(matches!(source.state(), SourceState::Offline { .. }));
+    // A change that failed for another reason was not made.
+    let error = source.change_failed(FsError::InUse(io::Error::other("open")));
+    assert!(matches!(error, WriteError::InUse(_)) && !error.may_have_happened());
+}
+
+/// A name the disk does not keep apart from one that is there, known only from the last listing.
+#[test]
+fn another_spelling_is_not_free() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("LAB")).unwrap();
+    let mut source = Source::open(dir.path());
+    let root = open_root(dir.path()).unwrap();
+    let top = ItemPath::root();
+    for (name, free) in [
+        ("lab", false),
+        ("Lab", false),
+        ("LAB", false),
+        ("lab2", true),
+    ] {
+        assert_eq!(source.is_free(&root, &top, name).unwrap(), free, "{name}");
+    }
+    fs::remove_dir(dir.path().join("LAB")).unwrap();
+    source.forget(&path("LAB"));
+    assert!(source.is_free(&root, &top, "lab").unwrap());
 }

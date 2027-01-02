@@ -4,21 +4,28 @@
 //! 10.6p1's `readconf.c` and `ssh.c` and compared with `ssh -G` by its tests.
 //!
 //! - **The files `ssh` reads**: the user's (`~/.ssh/config`) and then the system's
-//!   (`/etc/ssh/ssh_config`), each with its `Include`s; the first value found wins
-//!   ([`SshConfig::load_openssh`]). `Host` and every `Match` criterion of 10.6 are evaluated
+//!   (`/etc/ssh/ssh_config`, on Windows `%ProgramData%\ssh\ssh_config`), each with its
+//!   `Include`s; the first value found wins ([`SshConfig::load_openssh`]). `Host` and every `Match` criterion of 10.6 are evaluated
 //!   line by line as `ssh` evaluates them, an included file's blocks end with it, and the
 //!   final pass (`Match final`, `CanonicalizeHostname`) is run when asked for.
-//! - **Each file read once**, from the descriptor its type, size, owner and mode were checked
-//!   on ([`SystemFiles`]); OpenSSH's owner and mode rule for the user's file and every
-//!   included one, checked before the file's content is looked at. A [`FileProvider`] can
-//!   serve the files from elsewhere ([`MemoryFiles`]).
+//! - **As the `ssh` of each system**: on Windows `\` divides a path as `/` does, paths may start with
+//!   a drive, `~\` or `__PROGRAMDATA__`, and a path of another computer is never looked at in an
+//!   `Include`, which would sign in there. Everything else is the same everywhere.
+//! - **Each file read once** ([`SystemFiles`]); OpenSSH's rule about who could have written it
+//!   ([`Access`]: its owner and mode, on Windows its access list) for the user's file and every
+//!   included one (on Windows the system's too), checked before the file's content is looked at.
+//!   A [`FileProvider`] can serve the files from elsewhere ([`MemoryFiles`]).
 //! - **The user's own files, or someone else's.** [`SshConfig::load_openssh`] and the other
 //!   `load` constructors read the user's own configuration from this computer, with the
 //!   process environment for `${VAR}`. An imported text or a shared source is read with
 //!   [`SshConfig::from_text`] or [`SshConfig::from_bundle`]: its `Include`s reach only the
 //!   files that came with it (one that matches nothing is reported in
 //!   [`ResolvedHost::unevaluated`]), `${VAR}` sees no environment, and its errors quote none
-//!   of its text ([`ConfigError::redacted`]).
+//!   of its text ([`ConfigError::redacted`]). It is read the same on every system, whichever its
+//!   writer used: in its paths both `/` and `\` divide.
+//! - **No agent of another computer.** On Windows a pipe's name can lead to a server, and opening it
+//!   signs in there with the user's account. An `IdentityAgent` or `ForwardAgent` path that could is
+//!   left out on every system and reported ([`ResolvedHost::refused_agents`]).
 //! - **Bounded work** for any input: file size, total size, include depth and count, `Include`
 //!   path length and directory entries, host names listed, jump-host resolutions, and a step
 //!   budget for pattern matching ([`MAX_FILE_SIZE`], [`MAX_CONFIG_BYTES`],
@@ -67,15 +74,18 @@
 //! # Ok::<(), asya_connect_ssh_config::ConfigError>(())
 //! ```
 
+mod agent;
 mod algorithms;
 mod expand;
 mod files;
 mod jump;
 mod keywords;
 mod lexer;
-mod passwd;
+mod paths;
 mod pattern;
+mod raw;
 mod reader;
+mod sys;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -84,24 +94,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use asya_connect_model::AgentPath;
 use sha1::{Digest, Sha1};
 
+pub use agent::{IdentityAgent, RefusedAgent};
 pub use algorithms::AlgorithmList;
 pub use files::{
-    FileContent, FileData, FileProvider, MAX_FILE_SIZE, MAX_FILES, MAX_GLOB_ENTRIES,
+    Access, FileContent, FileData, FileProvider, MAX_FILE_SIZE, MAX_FILES, MAX_GLOB_ENTRIES,
     MAX_GLOB_PATHS, MAX_INCLUDE_DEPTH, MAX_INCLUDE_PATH, MAX_NAME, MemoryFiles, SystemFiles,
 };
 pub use jump::HopSpec;
 pub use reader::{MAX_CONFIG_BYTES, MAX_PASS_BYTES};
 
 use expand::{TokenSet, Tokens, expand, tilde};
+use paths::Paths;
 use pattern::{Budget, MATCH_STEPS};
 use reader::{Files, JumpHost, Resolution, TopFile};
 
 /// The SSH port.
 const DEFAULT_PORT: u16 = 22;
-/// OpenSSH's system configuration (`_PATH_HOST_CONFIG_FILE`).
-const SYSTEM_CONFIG: &str = "/etc/ssh/ssh_config";
+/// OpenSSH's system configuration (`_PATH_HOST_CONFIG_FILE`), in the system's folder.
+const SYSTEM_CONFIG: &str = "ssh_config";
+/// OpenSSH's known hosts of the whole computer (`_PATH_SSH_SYSTEM_HOSTFILE`,
+/// `_PATH_SSH_SYSTEM_HOSTFILE2`), in the system's folder.
+const SYSTEM_KNOWN_HOSTS: [&str; 2] = ["ssh_known_hosts", "ssh_known_hosts2"];
 /// How deep a chain of jump hosts may nest through their own `ProxyJump`.
 const MAX_JUMP_DEPTH: usize = 8;
 /// How many hops a resolved chain may have.
@@ -194,11 +210,15 @@ pub enum ConfigError {
     #[error("the configuration names more than {MAX_HOST_NAMES} hosts")]
     TooManyHosts,
     /// An `Include` pattern cannot be used: `~user` (another user's home folder), a path
-    /// longer than [`MAX_INCLUDE_PATH`] or with a component longer than [`MAX_NAME`].
+    /// longer than [`MAX_INCLUDE_PATH`] or with a component longer than [`MAX_NAME`]; on Windows
+    /// also one of another computer or a device (`\\server\share`), or `C:name`, which has no
+    /// fixed folder.
     #[error("an Include path cannot be used{}", quoted(.0))]
     BadInclude(Option<String>),
     /// The user's configuration, or an included file, is owned by someone other than the user
-    /// or root, or may be written by others: `ssh` refuses it ("Bad owner or permissions").
+    /// or root, or may be written by others: `ssh` refuses it ("Bad owner or permissions"). On
+    /// Windows: somebody other than the user and the administrators owns or can change it or its
+    /// folder, which there is asked of the system's configuration too.
     #[error("{} has a bad owner or permissions", plain(.0))]
     BadOwnerOrMode(PathBuf),
     /// A token or variable cannot be expanded.
@@ -236,13 +256,15 @@ pub enum ConfigError {
     #[error("the port is not valid")]
     BadPort,
     /// The password database has no entry for this process's user id, or its entry has no
-    /// name or no absolute home folder (`ssh` stops too: "No user exists for uid").
+    /// name or no absolute home folder (`ssh` stops too: "No user exists for uid"); on Windows, the
+    /// user has no profile folder.
     #[error("the local user or home folder is not known")]
     NoLocalUser,
-    /// The password database could not be read (or this user's entry is larger than 1 MiB).
+    /// The password database could not be read (or this user's entry is larger than 1 MiB); on
+    /// Windows, the user's or the computer's name could not be asked for.
     #[error("the local user could not be looked up")]
     LocalUserLookup(#[source] io::Error),
-    /// The local user's name or home folder in the password database is not UTF-8: `%u`,
+    /// The local user's name or home folder is not UTF-8 (on Windows not Unicode): `%u`,
     /// `%d`, `~` and the default remote user are text, and a stand-in would name another
     /// user or folder.
     #[error("the local user's name or home folder is not UTF-8")]
@@ -398,12 +420,20 @@ pub struct LocalContext {
     include_home: PathBuf,
     host_name: String,
     environment: Environment,
+    /// How the paths of a configuration are written.
+    paths: Paths,
+    /// The system's configuration, and the files of its known hosts (`GlobalKnownHostsFile` when
+    /// unset), where their folder is known.
+    system_config: Option<PathBuf>,
+    system_known_hosts: Vec<String>,
 }
 
 impl LocalContext {
     /// Given values, with an empty environment for `${VAR}` (a `${VAR}` then cannot be
     /// expanded) and `home` also standing for `~` in `Include` (see
-    /// [`LocalContext::with_include_home`]).
+    /// [`LocalContext::with_include_home`]). Paths are those of Linux and macOS, on every system:
+    /// this is for tests and for reading what somebody else wrote, and the user's own computer is
+    /// [`LocalContext::from_system`].
     #[must_use]
     pub fn new(
         user: impl Into<String>,
@@ -419,7 +449,22 @@ impl LocalContext {
             home,
             host_name: host_name.into(),
             environment: Environment::Fixed(BTreeMap::new()),
+            paths: Paths::Unix,
+            system_config: None,
+            system_known_hosts: Vec::new(),
         }
+        .with_paths(Paths::Unix)
+    }
+
+    /// Sets how paths are written, and with it where the system's files are.
+    fn with_paths(mut self, paths: Paths) -> Self {
+        self.system_config = paths.system_file(SYSTEM_CONFIG).map(PathBuf::from);
+        self.system_known_hosts = SYSTEM_KNOWN_HOSTS
+            .iter()
+            .filter_map(|name| paths.system_file(name))
+            .collect();
+        self.paths = paths;
+        self
     }
 
     /// Sets the folder `~` stands for in an `Include` path, where `ssh` follows `$HOME`
@@ -436,7 +481,8 @@ impl LocalContext {
         &self.user
     }
 
-    /// The local user id: `%i`.
+    /// The local user id: `%i`. On Windows, which has none, it is 1, as in the `ssh` there, so that a
+    /// path with `%i` names the same file.
     #[must_use]
     pub fn uid(&self) -> u32 {
         self.uid
@@ -483,6 +529,10 @@ impl LocalContext {
     /// `$HOME` that is not an absolute path, which `ssh` would resolve against its working
     /// folder, is not used: the password database's home is.
     ///
+    /// On Windows as OpenSSH for Windows takes them (`get_passwd`): the account's name in small
+    /// letters, with its domain before it (`domain\user`) unless it is an account of this computer;
+    /// the profile folder; 1 for the user id; `gethostname`.
+    ///
     /// Looks the user up through NSS, which may ask a directory service over the network:
     /// call it where blocking is allowed (`tokio::task::spawn_blocking`).
     ///
@@ -491,21 +541,21 @@ impl LocalContext {
     /// user id, [`ConfigError::LocalUserLookup`] when it cannot be read and
     /// [`ConfigError::LocalUserNotUtf8`] when the name or home folder is not UTF-8.
     pub fn from_system() -> Result<Self, ConfigError> {
-        let uid = rustix::process::getuid();
-        let entry = passwd::lookup(uid.as_raw())?;
+        let computer = sys::computer()?;
         let include_home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .filter(|home| home.is_absolute() && uid == rustix::process::geteuid())
-            .unwrap_or_else(|| entry.home.clone());
-        let uname = rustix::system::uname();
-        Ok(Self {
-            user: entry.name,
-            uid: uid.as_raw(),
-            home: entry.home,
-            include_home,
-            host_name: uname.nodename().to_string_lossy().into_owned(),
-            environment: Environment::Process,
-        })
+            .filter(|home| home.is_absolute() && computer.follows_home)
+            .unwrap_or_else(|| computer.home.clone());
+        let mut context = Self::new(
+            computer.user,
+            computer.uid,
+            computer.home,
+            computer.host_name,
+        )
+        .with_include_home(include_home)
+        .with_paths(computer.paths);
+        context.environment = Environment::Process;
+        Ok(context)
     }
 
     /// The tokens about this computer, with `host_arg` as `%n` (and `%h` until known).
@@ -527,6 +577,15 @@ impl LocalContext {
         }
     }
 
+    /// A path of an option as it is written, with `~`, tokens and variables expanded (and
+    /// `__PROGRAMDATA__` on Windows).
+    fn file(&self, written: &str, tokens: &Tokens) -> Result<String, ConfigError> {
+        let environment = |name: &str| self.variable(name);
+        let tilded = tilde(written, &tokens.home, &self.paths)?;
+        let path = expand(&tilded, TokenSet::Files, tokens, &environment)?;
+        Ok(self.paths.with_program_data(&path).into_owned())
+    }
+
     /// The value of `${name}`. A name no environment can hold (empty, with `=` or NUL) has
     /// none, as `getenv` finds none.
     fn variable(&self, name: &str) -> Option<String> {
@@ -539,9 +598,11 @@ impl LocalContext {
         }
     }
 
-    /// This context for a configuration the user did not write: no environment.
-    fn without_environment(mut self) -> Self {
+    /// This context for a configuration the user did not write: no environment, and paths as any
+    /// system may write them. The system's own files stay those of this computer.
+    fn for_someone_elses(mut self) -> Self {
         self.environment = Environment::Fixed(BTreeMap::new());
+        self.paths = Paths::AnySystem;
         self
     }
 }
@@ -659,6 +720,12 @@ pub struct ResolvedHost {
     pub server_alive_interval: Option<u32>,
     /// `ServerAliveCountMax`, if set: how many of those may go unanswered (`ssh`'s default is 3).
     pub server_alive_count_max: Option<u32>,
+    /// `IdentityAgent`, if set and not refused: which ssh-agent signs for this host.
+    pub identity_agent: Option<IdentityAgent>,
+    /// The paths of an `IdentityAgent` or a `ForwardAgent` that were left out, since they could lead
+    /// to another computer or are no full path. With an `IdentityAgent` among them no agent is
+    /// named, which must not be taken for the user's own.
+    pub refused_agents: Vec<RefusedAgent>,
     /// `Match` criteria that were not evaluated for this host.
     pub unevaluated: Vec<Unevaluated>,
     /// Settings that must not be lost and that `ssh` may use for this host: they stand in a block
@@ -713,6 +780,9 @@ pub enum Power {
     GlobalKnownHostsFile(PathBuf),
     /// `RevokedHostKeys`: a file read; one that cannot be read stops the connection.
     RevokedHostKeys(PathBuf),
+    /// `IdentityAgent` at a path of its own: the program there is asked to sign, and learns which
+    /// keys and servers the user has.
+    IdentityAgent(AgentPath),
     /// A `%` token, `${VAR}` or `~` expanded into a value: it says something of this computer
     /// (its user, home, host name or environment) and decides the value.
     Expansion(Expansion),
@@ -727,7 +797,7 @@ pub enum Power {
 /// The keywords OpenSSH 10.6 knows that are read and checked but not carried by
 /// [`ResolvedHost`] (every one but `Host`, `Match`, `Include`, the values [`ResolvedHost`]
 /// holds, `Tag` and `IgnoreUnknown`, which only steer the reading, and `RefuseConnection`,
-/// which is an error); each one set for a host is listed in [`ResolvedHost::unsupported`].
+/// which is an error), and `identityagent`, which is carried, but by no saved connection; each one set for a host is listed in [`ResolvedHost::unsupported`].
 ///
 /// The settings that say how a host key is looked up (`HostKeyAlias`, `UserKnownHostsFile`,
 /// `GlobalKnownHostsFile`, `RevokedHostKeys`) are carried, by [`ResolvedHost`] and by a saved
@@ -853,7 +923,7 @@ pub struct SshConfig {
     local: LocalContext,
 }
 
-/// The files an imported configuration came with, and `/etc/services` for `Port ssh`.
+/// The files an imported configuration came with, and the system's services for `Port ssh`.
 struct Bundle(MemoryFiles);
 
 impl FileProvider for Bundle {
@@ -947,21 +1017,23 @@ struct Spending {
 
 impl SshConfig {
     /// What `ssh` reads: the user's `~/.ssh/config` (under the context's home), then the
-    /// system's `/etc/ssh/ssh_config`.
+    /// system's `/etc/ssh/ssh_config` (on Windows `%ProgramData%\ssh\ssh_config`).
     ///
     /// # Errors
     /// As [`SshConfig::load_with_system`].
     pub fn load_openssh(local: LocalContext) -> Result<Self, ConfigError> {
         let user = local.home.join(".ssh").join("config");
-        Self::load_with_system(&user, Some(Path::new(SYSTEM_CONFIG)), local)
+        let system = local.system_config.clone();
+        Self::load_with_system(&user, system.as_deref(), local)
     }
 
     /// Reads a user configuration file and, if given, a system one, as `ssh` reads them
     /// (`ssh.c` `process_config_files`): the user's first, then the system's, the first value
     /// found winning; each file starts with every line applying. A file that is missing, or
     /// that cannot be opened, is left out, as `ssh` leaves it out. The user's file and every
-    /// included file must pass OpenSSH's owner and mode rule; the system file's relative
-    /// `Include`s are under `/etc/ssh`.
+    /// included file must pass OpenSSH's rule about who could have written them
+    /// ([`ConfigError::BadOwnerOrMode`]), on Windows the system's too; the system file's relative
+    /// `Include`s are under `/etc/ssh` (`%ProgramData%\ssh`).
     ///
     /// For the user's own files only: they are read from this computer, `${VAR}` reads the
     /// context's environment, and errors quote them.
@@ -995,7 +1067,7 @@ impl SshConfig {
             tops.push(TopFile {
                 path: system.to_path_buf(),
                 user: false,
-                check: false,
+                check: local.paths.system_file_is_checked(),
             });
         }
         // `read_config_file`'s answer is ignored for these two: one that cannot be opened is
@@ -1057,6 +1129,10 @@ impl SshConfig {
     /// `Include`s read those, at the paths they would have on this computer, and nothing
     /// else. Their owner and mode are not checked: they are not this computer's files.
     ///
+    /// Which system wrote it is not known, so an `Include` is read the same on all of them: `/` and
+    /// `\` both divide its parts, nothing in it is quoted, a drive may come first, and names count as
+    /// they are written. One that names nothing that way is reported like any other.
+    ///
     /// # Errors
     /// As [`SshConfig::from_text`].
     pub fn from_bundle(
@@ -1064,7 +1140,7 @@ impl SshConfig {
         bundle: MemoryFiles,
         local: LocalContext,
     ) -> Result<Self, ConfigError> {
-        let local = local.without_environment();
+        let local = local.for_someone_elses();
         let files = Files::new(Arc::new(Bundle(bundle)), false);
         let read = files
             .insert_text(Path::new(TEXT_NAME), text.as_bytes())
@@ -1308,8 +1384,7 @@ impl SshConfig {
             paths
                 .iter()
                 .map(|path| {
-                    let tilded = tilde(path, &tokens.home)?;
-                    let result = expand(&tilded, TokenSet::Files, &tokens, &environment)?;
+                    let result = self.local.file(path, &tokens)?;
                     if let Some(keyword) = keyword {
                         record(&mut expansions, keyword, path, &result);
                     }
@@ -1340,13 +1415,35 @@ impl SshConfig {
         let revoked = known_hosts_list(options.revoked_host_keys.as_ref(), &[]);
         let revoked_host_keys = files(Some("revokedhostkeys"), &revoked)?;
         // `GlobalKnownHostsFile` is used as written.
+        let system_known_hosts: Vec<&str> = self
+            .local
+            .system_known_hosts
+            .iter()
+            .map(String::as_str)
+            .collect();
         let global_known_hosts_files: Vec<PathBuf> = known_hosts_list(
             options.global_known_hosts_files.as_ref(),
-            &["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"],
+            &system_known_hosts,
         )
-        .into_iter()
-        .map(PathBuf::from)
+        .iter()
+        .map(|path| PathBuf::from(self.local.paths.with_program_data(path).into_owned()))
         .collect();
+
+        let mut refused_agents = Vec::new();
+        let mut agent = |keyword, written: Option<&String>| match written {
+            Some(written) => agent::read(
+                keyword,
+                written,
+                &tokens,
+                &self.local,
+                self.files.trusted(),
+                &mut refused_agents,
+            ),
+            None => Ok(None),
+        };
+        let identity_agent = agent("identityagent", options.identity_agent.as_ref())?;
+        // Of a path to forward only whether it may be named is told: no connection carries it.
+        agent("forwardagent", options.forward_agent.as_ref())?;
 
         let proxy = match (hops, command) {
             (Some(hops), _) => Proxy::Jump(self.resolve_chain(&hops, depth, spending)?),
@@ -1410,6 +1507,9 @@ impl SshConfig {
                 .cloned()
                 .map(Power::RevokedHostKeys),
         );
+        if let Some(IdentityAgent::At(agent)) = &identity_agent {
+            powers.push(Power::IdentityAgent(agent.clone()));
+        }
         powers.extend(expansions.iter().cloned().map(Power::Expansion));
         let host_key_algorithms = options
             .host_key_algorithms
@@ -1467,6 +1567,8 @@ impl SshConfig {
                 .server_alive_interval
                 .or(options.server_alive_none.then_some(0)),
             server_alive_count_max: options.server_alive_count_max,
+            identity_agent,
+            refused_agents,
             unevaluated,
             undecided: options.undecided,
             expansions,
@@ -1712,6 +1814,117 @@ mod tests {
         }
         assert!(most.0 * 10_000 < TOTAL_STEPS / 2, "{most:?}");
         assert!(most.1 * 10_000 < TOTAL_WALK / 2, "{most:?}");
+    }
+
+    /// A computer with Windows, as [`LocalContext::from_system`] would say it is.
+    fn windows() -> LocalContext {
+        LocalContext::new("alice", 1, r"C:\Users\alice", "desk").with_paths(Paths::Windows {
+            program_data: Some(r"C:\ProgramData".to_owned()),
+        })
+    }
+
+    #[test]
+    fn windows_has_its_own_folders_and_paths() {
+        let user = r"C:\Users\alice\.ssh\config";
+        let system = windows().system_config.unwrap();
+        assert_eq!(system, Path::new(r"C:\ProgramData\ssh\ssh_config"));
+        let files = MemoryFiles::new()
+            .with_file(
+                user,
+                "Include conf.d\\*.conf ~\\more __PROGRAMDATA__/team/x\r\n\
+                 IdentityFile ~\\.ssh\\id_%i\r\nIdentityFile D:\\keys\\id\r\n\
+                 UserKnownHostsFile __PROGRAMDATA__\\ssh\\team\r\n",
+                0,
+                0o644,
+            )
+            .with_file(
+                r"C:\Users\alice\.ssh\conf.d\a.conf",
+                "Port 2201\r\n",
+                0,
+                0o644,
+            )
+            .with_file(r"C:\Users\alice\more", "User from-more\r\n", 0, 0o644)
+            .with_file(r"C:\ProgramData\team\x", "HostKeyAlias team\r\n", 0, 0o644)
+            .with_file(&system, "Include site\r\n", 0, 0o644)
+            .with_file(
+                r"C:\ProgramData\ssh\site",
+                "HostName site.example.org\r\n",
+                0,
+                0o644,
+            );
+        let load = |files: MemoryFiles| {
+            SshConfig::load_with_system_from(
+                Arc::new(files),
+                Path::new(user),
+                Some(&system),
+                windows(),
+            )
+        };
+        let host = load(files).unwrap().resolve(&Query::new("a")).unwrap();
+        assert_eq!((host.user.as_str(), host.port), ("from-more", 2201));
+        assert_eq!(host.host_name, "site.example.org");
+        assert_eq!(host.host_key_alias.as_deref(), Some("team"));
+        assert_eq!(
+            host.identity_files,
+            [
+                PathBuf::from(r"C:\Users\alice/.ssh\id_1"),
+                PathBuf::from(r"D:\keys\id")
+            ]
+        );
+        assert_eq!(
+            host.user_known_hosts_files,
+            [PathBuf::from(r"C:\ProgramData\ssh\team")]
+        );
+        assert_eq!(
+            host.global_known_hosts_files,
+            [
+                PathBuf::from(r"C:\ProgramData\ssh\ssh_known_hosts"),
+                PathBuf::from(r"C:\ProgramData\ssh\ssh_known_hosts2")
+            ]
+        );
+        // Every user may make a folder in `%ProgramData%`, so there the system's file is checked too.
+        let error =
+            load(MemoryFiles::new().with_file(&system, "Port 2\n", 1001, 0o666)).unwrap_err();
+        assert!(matches!(error, ConfigError::BadOwnerOrMode(_)), "{error:?}");
+        // No file of another computer is looked for.
+        for path in [
+            "//server.example.com/share/x",
+            r"\\\\server.example.com\share\x",
+        ] {
+            let text = format!("Include {path}\n");
+            let error = load(MemoryFiles::new().with_file(user, text, 0, 0o644)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::BadInclude(_)),
+                "{path}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_somebody_else_wrote_is_read_the_same_on_every_system() {
+        let text = "Include conf.d\\a //server.example.com/x\nHost *\n  \
+                    IdentityFile ~\\.ssh\\id\n  IdentityFile C:\\keys\\id\n";
+        for (local, home) in [(local(), "/h"), (windows(), r"C:\Users\alice")] {
+            let bundle = MemoryFiles::new().with_file(
+                format!("{home}/.ssh/conf.d/a"),
+                "Host a\n  Port 2201\n",
+                0,
+                0o644,
+            );
+            let config = SshConfig::from_bundle(text, bundle, local).unwrap();
+            assert_eq!(config.host_names(), ["a"], "{home}");
+            assert_eq!(config.includes_not_read(), 1, "{home}");
+            let host = config.resolve(&Query::new("a")).unwrap();
+            assert_eq!(host.port, 2201, "{home}");
+            assert_eq!(
+                host.identity_files,
+                [
+                    PathBuf::from(format!("{home}/.ssh/id")),
+                    PathBuf::from(r"C:\keys\id")
+                ],
+                "{home}"
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! against the build's algorithm table, and forwarding specifications are checked for their
 //! arguments, not parsed. A keyword `ssh` does not know is not an error here (distributions
 //! add their own, such as Fedora's `GSSAPIKexAlgorithms`): it is reported in
-//! [`crate::ResolvedHost::unsupported`] instead.
+//! [`crate::ResolvedHost::unsupported`] instead. One more is known, Apple's `UseKeychain`.
 
 use crate::files::FileProvider;
 use crate::jump;
@@ -168,6 +168,9 @@ fn lookup(keyword: &str) -> Option<(&'static str, Kind)> {
         "rsaauthentication" => ("rsaauthentication", Unsupported),
         "rhostsrsaauthentication" => ("rhostsrsaauthentication", Unsupported),
         "compressionlevel" => ("compressionlevel", Unsupported),
+        // Apple's `ssh` keeps passphrases in the keychain with it; here it does nothing. Known on
+        // every system, so that it is told of also where `IgnoreUnknown` covers it.
+        "usekeychain" => ("usekeychain", Unsupported),
         "gssapiauthentication" => ("gssapiauthentication", Flag),
         "gssapidelegatecredentials" => ("gssapidelegatecredentials", Flag),
         "pkcs11provider" | "smartcarddevice" => ("pkcs11provider", Text),
@@ -671,14 +674,15 @@ fn read(
         Kind::IdentityAgent => {
             let value = non_empty_single(args, name)?;
             agent_path(value)?;
-            other(name)
+            set(name, Value::Text(value.to_owned()))
         }
         Kind::ForwardAgent => {
             let value = non_empty_single(args, name)?;
-            if !FLAG.iter().any(|flag| flag.eq_ignore_ascii_case(value)) {
-                agent_path(value)?;
+            if FLAG.iter().any(|flag| flag.eq_ignore_ascii_case(value)) {
+                return other(name);
             }
-            other(name)
+            agent_path(value)?;
+            set(name, Value::Text(value.to_owned()))
         }
         Kind::CanonicalDomains => {
             list_with_none(args, name, true)?;
@@ -814,7 +818,7 @@ fn multistate(
 }
 
 /// `IdentityAgent` and `ForwardAgent` paths: `${VAR}` well formed, a legacy `$VAR` a valid
-/// name.
+/// name. Where the path leads is looked at when it is expanded (`agent`).
 fn agent_path(value: &str) -> Result<(), LineError> {
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -1071,6 +1075,18 @@ mod tests {
         assert_eq!(
             read_line("KerberosAuthentication yes"),
             Directive::Unsupported("kerberosauthentication")
+        );
+        assert_eq!(
+            read_line("UseKeychain yes"),
+            Directive::Unsupported("usekeychain")
+        );
+        assert_eq!(
+            read_line(r#"IdentityAgent "\\.\pipe\x""#),
+            Directive::Set {
+                keyword: "identityagent",
+                // One `\` is gone: `ssh` takes two of them for a quoted one.
+                value: Value::Text(r"\.\pipe\x".to_owned())
+            }
         );
         assert_eq!(read_line("Protocol 2"), Directive::Ignored);
         assert_eq!(

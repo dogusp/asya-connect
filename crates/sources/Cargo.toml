@@ -9,21 +9,54 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-blake2.workspace = true
+asya-connect-fs = { path = "../fs" }
 asya-connect-model = { path = "../model" }
-rustix = { workspace = true, features = ["std", "fs"] }
+blake2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "time", "macros"] }
+# `sync`: from the thread or queue that Windows and macOS report changes on.
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 toml_edit = { workspace = true, features = ["parse", "display"] }
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# inotify, and the folders it watches.
+rustix = { workspace = true, features = ["std", "fs"] }
+# `net`: waiting on inotify's descriptor.
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+# `ReadDirectoryChangesW` and waiting for it.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# File System Events: declarations of Apple's headers by the `objc2` project, as in
+# crates/platform (docs/PORT.md section 7).
+dispatch2 = { workspace = true, features = ["std"] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "CFArray",
+    "CFString",
+] }
+objc2-core-services = { workspace = true, features = [
+    "std",
+    "FSEvents",
+    "dispatch2",
+] }
 
 [dev-dependencies]
 asya-connect-model = { path = "../model", features = ["proptest"] }
 proptest = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 # `process` for the open-file limit of a test's child process.
 rustix = { workspace = true, features = ["std", "fs", "process"] }
-tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]
 workspace = true

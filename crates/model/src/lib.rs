@@ -67,12 +67,15 @@ pub use jump::{
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
 pub use powers::{
-    ConnectApprovals, ConnectionPowers, CredentialSend, CredentialService, HopPower, JumpPower,
-    MissingApprovals, Powers, PowersDigest, Recipient, SentCredential, TunnelPower, TunnelReach,
+    ApprovalsError, ConnectApprovals, ConnectionPowers, CredentialSend, CredentialService,
+    HopPower, JumpPower, MissingApprovals, NoSigner, Powers, PowersDigest, Recipient,
+    SentCredential, TunnelPower, TunnelReach, UsedCredential, VaultCertificate, VaultSigner,
+    canonical_host,
 };
 pub use text::{
-    CertificateFile, CredentialName, Description, Domain, HostKeyAlias, HostKeyFile, KeyPath,
-    LoadBalanceInfo, Name, Notes, ProxyCommand, ServerFolder, TerminalType, UserName, VaultRole,
-    is_plain_line, looks_like_secret, sanitize_line,
+    AgentPath, CertificateFile, CredentialName, Description, Domain, HostKeyAlias, HostKeyFile,
+    KeyPath, LoadBalanceInfo, Name, Notes, ProxyCommand, ServerFolder, TerminalType, UserName,
+    VaultAddress, VaultMount, VaultNamespace, VaultRole, is_plain_line, looks_like_secret,
+    sanitize_line,
 };
 pub use typed::{AllowedBySaving, TypedChange};

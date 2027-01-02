@@ -265,6 +265,10 @@ pub enum FieldProblem {
          as NUL), or ends in a dot or a space."
     )]
     WindowsName,
+    /// A named pipe of Windows (`\\.\pipe\…`) without a name, or with a part that leads out of where
+    /// pipes are: after `\\.\pipe\..` a path can name another computer.
+    #[error("Write the name of a pipe as \\\\.\\pipe\\name, without . or .. in it.")]
+    PipeName,
     /// A path below the home folder, about to be used where the home folder is not known.
     #[error("Your home folder could not be found on this computer.")]
     NoHomeFolder,

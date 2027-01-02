@@ -2,6 +2,7 @@
 //! `vdollar_percent_expand` in `misc.c`; the tokens of `ssh_config(5)` "TOKENS").
 
 use crate::ConfigError;
+use crate::paths::Paths;
 
 /// The values the tokens stand for, for one connection (`struct ssh_conn_info` in `ssh.c`).
 #[derive(Debug, Clone, Default)]
@@ -127,22 +128,28 @@ fn unknown_token(text: &str) -> ConfigError {
 
 /// `tilde_expand`: `~` and `~/path` against the home directory. `~user` is refused: looking up
 /// other users' homes is not something a connection manager needs, and OpenSSH would fail too
-/// for a user that does not exist.
-pub(crate) fn tilde(path: &str, home: &str) -> Result<String, ConfigError> {
+/// for a user that does not exist. Where `\` divides a path, `~\path` is `~/path`, as in OpenSSH
+/// for Windows; the path of a configuration from an unknown system comes out with `/` alone, so
+/// that it is the same whichever system reads it.
+pub(crate) fn tilde(path: &str, home: &str, paths: &Paths) -> Result<String, ConfigError> {
     let Some(rest) = path.strip_prefix('~') else {
         return Ok(path.to_owned());
     };
-    let rest = if rest.is_empty() {
-        ""
-    } else if let Some(after) = rest.strip_prefix('/') {
-        after.trim_start_matches('/')
-    } else {
-        return Err(ConfigError::Expansion {
+    let rest = paths
+        .below_home(rest)
+        .ok_or_else(|| ConfigError::Expansion {
             text: Some(crate::excerpt(path)),
             reason: "~user paths are not supported".to_owned(),
-        });
+        })?;
+    let rest = match paths {
+        Paths::AnySystem => rest.replace('\\', "/"),
+        Paths::Unix | Paths::Windows { .. } => rest.to_owned(),
     };
-    let slash = if home.ends_with('/') { "" } else { "/" };
+    let slash = if home.ends_with(|c: char| paths.divides(c)) {
+        ""
+    } else {
+        "/"
+    };
     Ok(format!("{home}{slash}{rest}"))
 }
 
@@ -213,10 +220,35 @@ mod tests {
 
     #[test]
     fn tildes() {
-        assert_eq!(tilde("~", "/home/a").unwrap(), "/home/a/");
-        assert_eq!(tilde("~/", "/home/a").unwrap(), "/home/a/");
-        assert_eq!(tilde("~//x", "/home/a/").unwrap(), "/home/a/x");
-        assert_eq!(tilde("/abs/~", "/home/a").unwrap(), "/abs/~");
-        assert!(tilde("~bob/x", "/home/a").is_err());
+        let unix = |path, home| tilde(path, home, &Paths::Unix);
+        assert_eq!(unix("~", "/home/a").unwrap(), "/home/a/");
+        assert_eq!(unix("~/", "/home/a").unwrap(), "/home/a/");
+        assert_eq!(unix("~//x", "/home/a/").unwrap(), "/home/a/x");
+        assert_eq!(unix("/abs/~", "/home/a").unwrap(), "/abs/~");
+        assert!(unix("~bob/x", "/home/a").is_err());
+        assert!(unix(r"~\x", "/home/a").is_err());
+    }
+
+    #[test]
+    fn tildes_where_backslashes_divide() {
+        let windows = Paths::Windows { program_data: None };
+        let home = r"C:\Users\a";
+        for (path, expected) in [
+            (r"~\.ssh\id", r"C:\Users\a/.ssh\id"),
+            (r"~\\.ssh\id", r"C:\Users\a/.ssh\id"),
+            ("~/.ssh/id", r"C:\Users\a/.ssh/id"),
+        ] {
+            assert_eq!(tilde(path, home, &windows).unwrap(), expected, "{path}");
+        }
+        assert_eq!(tilde("~/x", r"C:\", &windows).unwrap(), r"C:\x");
+        assert!(tilde(r"~bob\x", home, &windows).is_err());
+        // From an unknown system: the same on all of them.
+        for path in [r"~\.ssh\id", r"~/.ssh\id", "~/.ssh/id"] {
+            assert_eq!(
+                tilde(path, "/home/a", &Paths::AnySystem).unwrap(),
+                "/home/a/.ssh/id",
+                "{path}"
+            );
+        }
     }
 }

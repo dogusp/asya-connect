@@ -34,11 +34,13 @@ connections/                    the source's folder (the default source; any fol
 - Everything else is ignored without a message: other files (`README.md`, an editor's backup),
   sockets, FIFOs and devices.
 
-The **default source** is `$XDG_DATA_HOME/asya-connect/connections`, that is
-`~/.local/share/asya-connect/connections` when `XDG_DATA_HOME` is not set (an empty or relative
-`XDG_DATA_HOME` is ignored, as the XDG Base Directory specification says). Asya Connect makes it at
-first start, and makes sure, at every start, that it and `~/.local/share/asya-connect` are private
-to the user (mode 0700): group and other permissions are taken off folders that have them, never
+The **default source** is `connections` in Asya Connect's data folder:
+`$XDG_DATA_HOME/asya-connect/connections` on Linux, that is `~/.local/share/asya-connect/connections`
+when `XDG_DATA_HOME` is not set (an empty or relative one is ignored, as the XDG Base Directory
+specification says); `%LOCALAPPDATA%\Asya Connect\connections` on Windows;
+`~/Library/Application Support/Asya Connect/connections` on macOS. Asya Connect makes it at
+first start, and makes sure, at every start, that it and the data folder are private
+to the user (mode 0700; an access list on Windows): group and other permissions are taken off folders that have them, never
 added, and no other folder is touched.
 
 ## Names
@@ -62,6 +64,12 @@ added, and no other folder is touched.
   becomes `web-01.toml`. A name with nothing left becomes `connection` or `folder`. If the file name is
   taken, `-2`, `-3`… is added (`web-01-2.toml`). A connection never gets `folder.toml`. Lower
   case, so two names never differ only in case on a case-insensitive share (SMB).
+- **Names on other systems.** `.toml` is taken in any case. A file called `Folder.toml` in another
+  case than `folder.toml` is reported, and where it is another file, what the folder says is not known
+  until it is renamed. A name Windows cannot have (`a:b`, `con`, one ending in a dot or space) is
+  loaded and reported on Linux and macOS, and only reported on Windows. Two names that differ only in
+  case or in Unicode form are both loaded where the disk keeps them apart, and reported. Asya Connect
+  never makes a name of either kind: a name counts as taken when another spelling of it is there.
 - File names do not have to follow this: a file named by hand keeps its name until the
   connection is renamed in Asya Connect, which then renames the file to match.
 
@@ -502,8 +510,8 @@ instead of writing.
 ## Reading
 
 - The source's own folder may be reached through symbolic links (the user chose the path).
-  **Inside it, no symbolic link is followed**: every name is opened relative to its folder with
-  `O_NOFOLLOW`, one at a time, so a link (or a name swapped for one while Asya Connect looks) cannot
+  **Inside it, no symbolic link is followed**: every name is opened relative to its folder,
+  one at a time, without following a link or a junction, so a link (or a name swapped for one while Asya Connect looks) cannot
   lead outside the source. A link is reported and ignored.
 - Files are opened non-blocking and checked to be regular files after opening, so a FIFO put in
   place of a file cannot stall Asya Connect.
@@ -542,8 +550,15 @@ instead of writing.
   hash differs, or the file is gone, nothing is written and both versions are handed to the conflict
   screen (DESIGN `conflict.png`), which saves over their version once the user chose. A
   cryptographic hash, so a writer cannot craft a change that keeps the hash. Between that check
-  and the rename there is a window of microseconds in which another computer's save could still
-  be replaced; file locks would not close it on NFS and SMB, where they are unreliable.
+  and the rename there is a window of microseconds, longer on a slow share, in which another
+  computer's save could still be replaced. There are no lock files: two computers may have one source
+  open, and locks would not close that window on NFS and SMB, where they are unreliable.
+- **A change whose answer never came** may or may not have been made: the source is read again and the
+  user is told so. On a share without an exclusive rename a file can be left under two names then;
+  that is said too, and its second name is reported as a copy.
+- **On Windows** no call puts a folder's names on the disk, so there a save says that this was not
+  offered instead of that it was done. A file another program holds open is not changed, and the error
+  says that it is in use.
 - **New files** never replace one: they are renamed into place with `RENAME_NOREPLACE`, or on
   file systems without it (NFS) linked into place (`link` fails if the name exists) and the
   temporary name removed; if the old name cannot be removed, the link is taken back, so a file is
@@ -629,7 +644,8 @@ Leftovers are removed when they are more than **a week** old. The age comes from
 the computer that made the leftover, and computers sharing a source do not agree on the time to
 the minute; a week is far more than any Undo and any difference between clocks, so a colleague's
 item in its 8 seconds of Undo is never removed. A leftover that cannot be removed is counted and
-left for the next time, and does not stop the others; folders are read entry by entry, without
+left for the next time, and does not stop the others; a sweep removes at most 1,000 from one folder, and
+the next one goes on; folders are read entry by entry, without
 holding their listing.
 
 **A shared source has one gap**, written down here because it cannot be closed without a server:
@@ -645,21 +661,19 @@ first).
 
 ## Watching for changes by others
 
-- On a **local** file system Asya Connect watches every folder of the source with inotify and
-  refreshes when something changes (after 200 ms of quiet, at most 1 s after the first change;
-  events about hidden names alone are ignored). New folders are watched after the refresh that finds
-  them, and one more refresh catches what was written into them before.
-- On **NFS, SMB/CIFS, FUSE** (sshfs, rclone, gvfs) and other network or cluster file systems
-  (9p, Ceph, AFS, Coda, GFS2, OCFS2, Lustre, GPFS, VirtualBox shared folders, OrangeFS, NCP),
-  found by the `statfs` magic number, inotify does not see other computers' changes, so the
-  source is refreshed **every 10 seconds** and when the window gains focus. Unknown file systems
-  are taken as local.
-- Each folder is watched through a descriptor opened the way a refresh opens it (one name at a
-  time, no symbolic link followed) and handed to inotify as `/proc/self/fd/<n>`, so a folder
-  swapped for a link is never watched where the link points.
-- If inotify cannot be set up (no instances or watches left, no `/proc`), the source is polled
-  instead.
-- If the kernel's event queue overflows, the whole source is refreshed.
+- On a **local** disk the system says when something changed: inotify with one watch for each folder on
+  Linux, `ReadDirectoryChangesW` for the whole tree on Windows, File System Events for the whole tree on
+  macOS. A refresh follows after 200 ms of quiet, at most 1 s after the first change; events about
+  hidden names alone are ignored. On Linux new folders are watched after the refresh that finds them,
+  and one more refresh catches what was written into them before.
+- On **every other** disk (NFS, SMB, FUSE such as sshfs, rclone and gvfs, other network and cluster file
+  systems, or one of an unknown kind) the system does not see other computers' changes, or we cannot
+  tell, so the source is refreshed **every 10 seconds** and when the window gains focus.
+- On Linux each folder is watched through a descriptor opened the way a refresh opens it (one name at a
+  time, no symbolic link followed) and handed to inotify as `/proc/self/fd/<n>`, so a folder swapped
+  for a link is never watched where the link points.
+- If the system cannot watch (on Linux: no instances or watches left, no `/proc`), the source is polled
+  instead. If it lost events, the whole source is refreshed.
 
 ## Offline and read-only sources
 

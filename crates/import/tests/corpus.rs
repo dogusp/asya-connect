@@ -17,8 +17,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use asya_connect_import::{
-    Import, ImportError, InputFile, NameSet, SkipReason, csv, mremoteng, rdm, rdp, remmina,
-    ssh_config,
+    Import, ImportError, InputFile, NameSet, NotCarriedReason, Note, SkipReason, csv, mremoteng,
+    rdm, rdp, remmina, ssh_config,
 };
 use asya_connect_model::{Connection, ConnectionIndex, SourceConnections, SourceId};
 use asya_connect_ssh_config::{LocalContext, SshConfig};
@@ -156,6 +156,27 @@ fn any_part_of_an_import_holds_together() {
                 assert_eq!(import.check(), Ok(()), "{format}/{name}: {ticked}");
             }
         }
+    }
+}
+
+#[test]
+fn every_agent_of_another_computer_is_told_of() {
+    let bytes = std::fs::read(corpus("ssh_config").join("agents")).unwrap();
+    let import = read_ssh_config("agents", &bytes).unwrap();
+    assert_eq!(import.connections.len(), 9);
+    for imported in &import.connections {
+        assert!(
+            imported.notes.iter().any(|note| matches!(
+                note,
+                Note::NotCarried {
+                    reason: NotCarriedReason::NotHere,
+                    ..
+                }
+            )),
+            "{}: {:?}",
+            imported.connection.name.as_str(),
+            imported.notes
+        );
     }
 }
 

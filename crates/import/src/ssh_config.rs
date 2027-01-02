@@ -33,8 +33,13 @@
 //! Reported: every keyword `crates/ssh-config` reads but does not carry (agent and X11 forwarding,
 //! forwardings, algorithms…), `CertificateFile`, any other host-key setting that is
 //! not valid in a connection (left out), the `Match` criteria it did not evaluate (an `exec`
-//! command is never run), the files it includes that did not come along, and every value a `%` token, `${VAR}` or `~` was expanded into for the
-//! host name or the user.
+//! command is never run), the files it includes that did not come along, and every value a `%`
+//! token, `${VAR}` or `~` was expanded into for the host name or the user. An `IdentityAgent` or a
+//! `ForwardAgent` whose path leads to another computer has a note that says so
+//! ([`NotCarriedReason::NotHere`]).
+//!
+//! A file is read the same whichever system it was written on and whichever reads it: in its paths
+//! `/` and `\` both divide (`crates/ssh-config`), and what is below the home folder is written `~/…`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -545,6 +550,13 @@ fn host_keys(
 
 /// Notes what the resolution holds that the connection does not carry.
 fn report(resolved: &ResolvedHost, draft: &mut Draft) {
+    let is_refused = |keyword: &str| {
+        let mut refused = resolved.refused_agents.iter();
+        refused.any(|agent| agent.keyword == keyword)
+    };
+    for agent in &resolved.refused_agents {
+        draft.not_carried(agent.keyword, NotCarriedReason::NotHere);
+    }
     // A file can set any number of keywords nobody knows, for every host: the ones that matter
     // are looked for, and of the others only as many as are listed are quoted.
     for keyword in NOT_YET {
@@ -552,6 +564,7 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
             .unsupported
             .binary_search_by(|known| known.as_str().cmp(keyword))
             .is_ok()
+            && !is_refused(keyword)
         {
             draft.not_carried(keyword, NotCarriedReason::NotYet);
         }
@@ -559,7 +572,7 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
     let rest: Vec<&String> = resolved
         .unsupported
         .iter()
-        .filter(|keyword| !NOT_YET.contains(&keyword.as_str()))
+        .filter(|keyword| !NOT_YET.contains(&keyword.as_str()) && !is_refused(keyword))
         .collect();
     draft.note_all(Weight::Rest, &rest, |keyword| Note::NotCarried {
         setting: Label::new(keyword),
@@ -582,7 +595,7 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
             Power::CaSignatureAlgorithms(_) => {
                 draft.not_carried("casignaturealgorithms", NotCarriedReason::NotSupported);
             }
-            // Carried (`draft`, `host_keys`), or reported below.
+            // Carried (`draft`, `host_keys`), or reported above or below.
             Power::ProxyCommand(_)
             | Power::HostKeyAlias(_)
             | Power::UserKnownHostsFile(_)
@@ -590,6 +603,7 @@ fn report(resolved: &ResolvedHost, draft: &mut Draft) {
             | Power::RevokedHostKeys(_)
             | Power::MatchExec(_)
             | Power::IdentityFile(_)
+            | Power::IdentityAgent(_)
             | Power::Expansion(_) => {}
         }
     }
@@ -1208,6 +1222,73 @@ mod tests {
             OrFolder::Folder,
             "the exec block was not applied"
         );
+    }
+
+    #[test]
+    fn an_agent_of_another_computer_is_told_of() {
+        let reasons = |line: &str| -> Vec<(String, NotCarriedReason)> {
+            let import = import_text(&format!("Host k\n  HostName 192.0.2.3\n  {line}\n"));
+            let notes = import.connections[0].notes.iter();
+            notes
+                .map(|note| match note {
+                    Note::NotCarried { setting, reason } => (setting.as_str().to_owned(), *reason),
+                    other => panic!("{line}: {other:?}"),
+                })
+                .collect()
+        };
+        for path in [
+            r#""\\\\server.example.com\\pipe\\x""#,
+            "//./pipe/../UNC/server.example.com/pipe/x",
+        ] {
+            let agent = reasons(&format!("IdentityAgent {path}"));
+            let refused = NotCarriedReason::NotHere;
+            assert_eq!(agent, [("identityagent".to_owned(), refused)], "{path}");
+            let forwarded = reasons(&format!("ForwardAgent {path}"));
+            assert_eq!(forwarded, [("forwardagent".to_owned(), refused)], "{path}");
+        }
+        // One of this computer is only a setting Asya Connect does not keep.
+        assert_eq!(
+            reasons("IdentityAgent //./pipe/openssh-ssh-agent"),
+            [("identityagent".to_owned(), NotCarriedReason::NotSupported)]
+        );
+        assert_eq!(
+            reasons("ForwardAgent yes"),
+            [("forwardagent".to_owned(), NotCarriedReason::NotYet)]
+        );
+        // Apple's own, also where the file says to overlook it.
+        assert_eq!(
+            reasons("IgnoreUnknown UseKeychain\n  UseKeychain yes"),
+            [("usekeychain".to_owned(), NotCarriedReason::NotSupported)]
+        );
+    }
+
+    #[test]
+    fn a_file_of_windows_is_read_the_same_everywhere() {
+        let text = "Host k\r\n  HostName 192.0.2.3\r\n  IdentityFile ~\\.ssh\\id_k\r\n  \
+                    UserKnownHostsFile \"C:\\keys\\team hosts\" ~/.ssh\\hosts\r\n";
+        // The home folder of the computer that reads it, on each kind of system.
+        for home in ["/home/alice", r"C:\Users\alice"] {
+            let local = LocalContext::new("alice", 1000, PathBuf::from(home), "laptop");
+            let config = SshConfig::from_text(text, local.clone()).unwrap();
+            let import = import(&config, &local);
+            let Settings::Ssh(ssh) = &import.connections[0].connection.settings else {
+                panic!()
+            };
+            assert!(
+                matches!(
+                    &ssh.sign_in,
+                    OrFolder::Own(SshSignIn::KeyFile(path)) if path.as_str() == "~/.ssh/id_k"
+                ),
+                "{home}: {:?}",
+                ssh.sign_in
+            );
+            let file = |text: &str| HostKeyFile::new(text).unwrap();
+            assert_eq!(
+                ssh.host_keys.user_known_hosts,
+                Some(vec![file(r"C:\keys\team hosts"), file("~/.ssh/hosts")]),
+                "{home}"
+            );
+        }
     }
 
     #[test]

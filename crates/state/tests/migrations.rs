@@ -18,11 +18,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use asya_connect_model::{ConnectionId, CredentialName, Host, Port, PowersDigest, SourceId};
+use asya_connect_model::{
+    ConnectionId, CredentialName, CredentialService, Host, Port, PowersDigest, SentCredential,
+    SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultRole, VaultSigner,
+};
 use asya_connect_sources::ItemPath;
 use asya_connect_state::{
-    Bell, ConnectionKey, CredentialService, CredentialTarget, CursorShape, DownloadFolder,
-    NameClash, SCHEMA_VERSION, Store, Switch, TreeRow, WindowState,
+    Bell, ConnectionKey, CursorShape, DownloadFolder, NameClash, SCHEMA_VERSION, Store, Switch,
+    TreeRow, WindowState,
 };
 use common::folder;
 
@@ -129,6 +132,29 @@ INSERT INTO credential_targets VALUES
     ('team-deploy', 'ssh', 'db.example.org', 22, 1766400000000);
 ";
 
+/// What version 2 added, frozen on 2027-01-02. Never edited.
+const V2_FROZEN: &str = r"
+CREATE TABLE certificate_targets (
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 1024),
+    namespace TEXT NOT NULL CHECK (length(namespace) <= 1024),
+    mount TEXT NOT NULL CHECK (length(mount) BETWEEN 1 AND 1024),
+    role TEXT NOT NULL CHECK (length(role) BETWEEN 1 AND 128),
+    service TEXT NOT NULL CHECK (service IN ('ssh', 'rdp', 'vnc', 'rdp-gateway')),
+    host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    allowed_ms INTEGER NOT NULL,
+    PRIMARY KEY (server, namespace, mount, role, service, host, port)
+) STRICT, WITHOUT ROWID;
+PRAGMA user_version = 2;
+";
+
+/// Version 2's row, frozen with it.
+const V2_ROWS: &str = r"
+INSERT INTO certificate_targets VALUES
+    ('https://vault.example.org:8200', '', 'ssh', 'ops', 'ssh', 'db.example.org', 22,
+     1767312000000);
+";
+
 /// The download folder in the rows.
 fn transfers() -> String {
     format!("{}home/u/Transfers", common::ROOT)
@@ -139,12 +165,16 @@ fn fixture(version: u32, path: &Path) {
     match version {
         // Version 0: an empty file, as a first start leaves before SQLite writes anything.
         0 => fs::write(path, b"").unwrap(),
-        1 => {
+        1 | 2 => {
             let conn = rusqlite::Connection::open(path).unwrap();
             conn.execute_batch(V1_FROZEN).unwrap();
             // The rows are as frozen; only a full path begins in its own way on Windows.
             let rows = V1_ROWS.replace("/home/u/Transfers", &transfers());
             conn.execute_batch(&rows).unwrap();
+            if version == 2 {
+                conn.execute_batch(V2_FROZEN).unwrap();
+                conn.execute_batch(V2_ROWS).unwrap();
+            }
         }
         other => panic!("no fixture for version {other}: add one with the migration"),
     }
@@ -216,13 +246,29 @@ fn check(version: u32, store: &Store) {
             .is_approved(key, &PowersDigest::from_bytes([7; 32]))
             .unwrap()
     );
-    let name = CredentialName::new("team-deploy").unwrap();
-    let target = CredentialTarget::new(
-        CredentialService::Ssh,
-        Host::parse("db.example.org").unwrap(),
-        Port::SSH,
+    let to_the_database = |credential| SentCredential {
+        credential,
+        service: CredentialService::Ssh,
+        host: Host::parse("db.example.org").unwrap(),
+        port: Port::SSH,
+    };
+    let named = UsedCredential::Named(CredentialName::new("team-deploy").unwrap());
+    let named = to_the_database(named);
+    assert!(store.is_credential_allowed(&named).unwrap());
+    let certificate = to_the_database(UsedCredential::Certificate(VaultCertificate {
+        signer: VaultSigner {
+            server: VaultAddress::new("https://vault.example.org:8200").unwrap(),
+            namespace: None,
+            mount: VaultMount::new("ssh").unwrap(),
+        },
+        role: VaultRole::new("ops").unwrap(),
+    }));
+    let allowed = store.is_credential_allowed(&certificate).unwrap();
+    assert_eq!(
+        allowed,
+        version >= 2,
+        "what an older version never asked is not allowed"
     );
-    assert!(store.is_credential_allowed(&name, &target).unwrap());
 }
 
 /// The schema's statements, as SQLite keeps them, in order.

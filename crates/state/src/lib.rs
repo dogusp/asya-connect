@@ -14,8 +14,9 @@
 //! - **switches** that hold for all connections ([`Switch`]: the line-break paste question);
 //! - **approvals of powers** keyed by (source, connection id, digest) ([`Store::approve`],
 //!   ARCHITECTURE section 10.3), with the time and Withdraw;
-//! - **credentials allowed for a service, host and port** ([`Store::allow_credential`],
-//!   [`CredentialTarget`], ARCHITECTURE section 10.3).
+//! - **credentials allowed for a service, host and port**, and the HashiCorp Vault roles that may
+//!   sign a certificate for one ([`Store::allow_credential`],
+//!   [`SentCredential`](asya_connect_model::SentCredential), ARCHITECTURE section 10.3).
 //!
 //! Everything about a connection is keyed by [`ConnectionKey`], (source's local id, connection
 //! id), never by the id alone. Not here, by the documents: the list of sources with their local
@@ -25,7 +26,8 @@
 //! only asks again.
 //!
 //! **No secret is kept here**: no table has a column for a password, key, passphrase or token
-//! (the schema test `no_column_can_hold_a_secret`), a credential is only ever named.
+//! (the schema test `no_column_can_hold_a_secret`), a credential is only ever named, and a role by
+//! its Vault's address, namespace and mount.
 //!
 //! **Damage** is recovered by itself: a database that is not a regular file, another user's, hard
 //! linked, not a database, corrupt, another program's or holding a schema other than its
@@ -53,10 +55,9 @@ pub use file::{MAX_DAMAGED_COPIES, default_path};
 pub use schema::SCHEMA_VERSION;
 pub use store::{BUSY_TIMEOUT, Journal, MAX_VALUE_BYTES, Opened, Recovery, Store};
 pub use values::{
-    Approval, Bell, ConnectionKey, CredentialService, CredentialTarget, CredentialUse, CursorShape,
-    DownloadFolder, DownloadPath, FontSize, MAX_EXPANDED, MAX_FOLDER_BYTES, MAX_RECENT,
-    MAX_WINDOW_SIDE, NameClash, Overrides, RecentConnection, SchemeName, Scrollback, Switch,
-    TreeRow, TreeState, WindowState, canonical_host,
+    Approval, Bell, ConnectionKey, CredentialUse, CursorShape, DownloadFolder, DownloadPath,
+    FontSize, MAX_EXPANDED, MAX_FOLDER_BYTES, MAX_RECENT, MAX_WINDOW_SIDE, NameClash, Overrides,
+    RecentConnection, SchemeName, Scrollback, Switch, TreeRow, TreeState, WindowState,
 };
 
 #[cfg(test)]
