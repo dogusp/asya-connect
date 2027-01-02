@@ -14,7 +14,7 @@ use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
 use crate::address::{ApiPath, MountPath, Name};
-use crate::client::{Client, check_status};
+use crate::client::{Client, check_status, check_token_status};
 use crate::error::Error;
 use crate::json;
 use crate::secret::{SecretText, VaultToken};
@@ -243,6 +243,7 @@ impl Client {
                 body: Some(Body::json(body)),
             })
             .await?;
+        check_token_status(answer.status, &answer.body)?;
         let signed_in = parse_auth(answer.status, &answer.body, Instant::now())?;
         let lease = signed_in.lease;
         let capped = increment.is_some_and(|wanted| lease.ttl() < wanted.min(MAX_TTL));
@@ -263,7 +264,7 @@ impl Client {
                 body: Some(Body::json(Zeroizing::new(b"{}".to_vec()))),
             })
             .await?;
-        check_status(answer.status, &answer.body)
+        check_token_status(answer.status, &answer.body)
     }
 }
 
@@ -375,7 +376,7 @@ struct LookupData {
 /// Parses the answer to `lookup-self`. Its `id` field is the token itself and is skipped, never
 /// kept.
 pub(crate) fn parse_lookup(status: u16, body: &[u8], now: Instant) -> Result<TokenInfo, Error> {
-    check_status(status, body)?;
+    check_token_status(status, body)?;
     let parsed: LookupBody = json::parse(body, LOOKUP)?;
     let data = parsed.data.ok_or(json::Malformed { what: LOOKUP })?;
     // Whole seconds, rounded down: a token in its last second says 0 as one that never expires

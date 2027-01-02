@@ -19,9 +19,12 @@
 //!    reason: the receiver reads it with `pread` into its own buffer and parses only that copy,
 //!    so a sender that kept a copy and changed it meanwhile changes nothing the receiver uses.
 //!
-//! A secret that is not handed over, or is received and not read, is overwritten with zeros when
-//! its [`SecretFd`] is dropped: a helper that did not start, a send that failed, a request that
-//! was cancelled. Only [`SecretFd::handed_over`] closes a descriptor without wiping it, because
+//! A secret that is not handed over, or is accepted by [`SecretFd::from_fd`] and then not read, is
+//! overwritten with zeros when its [`SecretFd`] is dropped: a helper that did not start, a send
+//! that failed, a request that was cancelled. A descriptor that [`SecretFd::from_fd`] refuses, or
+//! that comes with a message that carries none, is only closed: it may be any file, and is not
+//! this crate's to overwrite. So a receiver takes the secrets of a message before it checks what
+//! else came with it. Only [`SecretFd::handed_over`] closes a descriptor without wiping it, because
 //! the two processes share the file and wiping it then would take the secret from the receiver.
 //! A receiver that dies before it reads leaves the wiping to the kernel, which frees the pages
 //! with the last descriptor and never gives them to anyone without clearing them.

@@ -40,7 +40,7 @@ use crate::wiped::WipedText;
 
 /// The version of the vault-client helper's protocol, checked in the handshake. It changes
 /// whenever an encoded message or answer changes.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The longest server address, in bytes (`asya_connect_hashivault::MAX_ADDRESS_LEN`).
 pub const MAX_ADDRESS_LEN: usize = 2048;
@@ -1165,9 +1165,16 @@ pub enum ServerProblem {
     /// 400.
     #[error("Vault refused the request")]
     BadRequest,
-    /// 401 and 403.
+    /// 403 from Vault itself: the token is not valid (any more), or not allowed this, or not
+    /// from this network.
     #[error("permission denied")]
     PermissionDenied,
+    /// 403 from Vault, saying that the token is revoked, expired or unknown.
+    #[error("the token is no longer valid")]
+    TokenInvalid,
+    /// 401, or a 403 that Vault did not write: a proxy, a firewall, a network's sign-in page.
+    #[error("the request was refused before it reached Vault")]
+    NotVault,
     /// 404.
     #[error("not found")]
     NotFound,

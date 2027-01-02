@@ -124,6 +124,9 @@ quick-xml = { version = "0.43.0", default-features = false }
 # Also the name rule of crates/model (one Unicode version with its folding table).
 unicode-normalization = { version = "0.1.26", default-features = false }
 
+# Compares two Vault tokens in constant time (crates/hashivault).
+subtle = { version = "2.6.1", default-features = false }
+
 # The HashiCorp Vault / OpenBao client (crates/hashivault), ARCHITECTURE sections 2.3 and 9:
 # HTTP/1.1 through hyper's connection API over the socket the broker opened; TLS by rustls with
 # its default aws-lc-rs provider (post-quantum hybrid key exchange) and the system's CA bundle;

@@ -361,7 +361,7 @@ async fn userpass_policies_renewal_and_revocation() {
             matches!(
                 gone,
                 Error::Server {
-                    kind: ServerErrorKind::PermissionDenied,
+                    kind: ServerErrorKind::PermissionDenied | ServerErrorKind::TokenInvalid,
                     ..
                 }
             ),
@@ -391,7 +391,7 @@ async fn token_sign_in() {
             matches!(
                 bad,
                 Error::Server {
-                    kind: ServerErrorKind::PermissionDenied,
+                    kind: ServerErrorKind::PermissionDenied | ServerErrorKind::TokenInvalid,
                     ..
                 }
             ),

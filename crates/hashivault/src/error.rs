@@ -120,9 +120,18 @@ pub enum ServerErrorKind {
     /// 400: the request was refused as invalid (often a wrong user name or password on sign-in,
     /// a role that does not exist, or a principal the role does not allow).
     BadRequest,
-    /// 403: the token is missing, expired, revoked or lacks a policy for this path; or a wrong
-    /// password on sign-in.
+    /// 403 with Vault's error body: the token is missing, expired, revoked, used from a network it
+    /// is not bound to, or lacks a policy for this path; or a wrong password on sign-in. Which of
+    /// them it was, the answer does not say.
     PermissionDenied,
+    /// 403 to a request about the token itself (lookup, renewal, revocation), with a body in which
+    /// Vault says that the token is invalid: it was revoked, has expired or never existed. Vault
+    /// says so from 1.17 on; OpenBao and older servers answer [`Self::PermissionDenied`].
+    TokenInvalid,
+    /// 401, which Vault never answers for a token, or a 403 without Vault's error body: something
+    /// in between refused the request (a proxy, a firewall, a sign-in page of the network). It
+    /// says nothing about the token.
+    NotVault,
     /// 404: nothing at this path (or no permission to know).
     NotFound,
     /// 405: the path does not accept this operation (often a wrong mount type).
@@ -145,7 +154,8 @@ impl ServerErrorKind {
     pub(crate) fn from_status(status: u16) -> Self {
         match status {
             400 => Self::BadRequest,
-            401 | 403 => Self::PermissionDenied,
+            // A 403 that is Vault's own is told apart by its body (`client::check_status`).
+            401 | 403 => Self::NotVault,
             404 => Self::NotFound,
             405 => Self::UnsupportedOperation,
             412 => Self::Inconsistent,
@@ -161,6 +171,8 @@ impl ServerErrorKind {
         match self {
             Self::BadRequest => "Vault refused the request",
             Self::PermissionDenied => "permission denied",
+            Self::TokenInvalid => "the token is no longer valid",
+            Self::NotVault => "the request was refused before it reached Vault",
             Self::NotFound => "not found",
             Self::UnsupportedOperation => "this path does not support the operation",
             Self::RateLimited => "Vault is limiting requests",
@@ -240,7 +252,7 @@ mod tests {
     #[test]
     fn server_errors_read_well_and_stay_bounded() {
         let error = Error::Server {
-            kind: ServerErrorKind::from_status(403),
+            kind: ServerErrorKind::PermissionDenied,
             status: 403,
             messages: ServerText::from_messages(["permission denied"]),
         };

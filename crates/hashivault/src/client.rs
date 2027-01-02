@@ -1,5 +1,7 @@
 //! The client: one connection to one Vault or OpenBao server, and the settings it was made with.
 
+use std::borrow::Cow;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::address::{Namespace, VaultAddress};
@@ -95,19 +97,50 @@ impl From<ParseError> for Error {
 }
 
 /// Turns a status that is not a success into [`Error::Server`], with Vault's messages escaped
-/// and bounded. A body that is not Vault's error JSON gives no messages, never its content.
+/// and bounded. A body that is not Vault's error JSON gives no messages, never its content, and
+/// a 403 with such a body, or without a message, is not Vault's ([`ServerErrorKind::NotVault`]).
 pub(crate) fn check_status(status: u16, body: &[u8]) -> Result<(), Error> {
+    check(status, body, false)
+}
+
+/// As [`check_status`], for a request about the token itself: a 403 in which Vault says that the
+/// token is invalid is [`ServerErrorKind::TokenInvalid`]. Only for those requests, as a sign-in
+/// method may use the same words for what the user signs in with.
+pub(crate) fn check_token_status(status: u16, body: &[u8]) -> Result<(), Error> {
+    check(status, body, true)
+}
+
+fn check(status: u16, body: &[u8], about_token: bool) -> Result<(), Error> {
     if (200..300).contains(&status) {
         return Ok(());
     }
-    let messages = json::parse::<ErrorBody<'_>>(body, "an error")
-        .map(|parsed| ServerText::from_messages(parsed.errors.iter().map(|m| m.as_ref())))
+    let errors = json::parse::<ErrorBody<'_>>(body, "an error")
+        .map(|parsed| parsed.errors)
         .unwrap_or_default();
+    let kind = match status {
+        403 if about_token && says_invalid(&errors) => ServerErrorKind::TokenInvalid,
+        403 if !errors.is_empty() => ServerErrorKind::PermissionDenied,
+        _ => ServerErrorKind::from_status(status),
+    };
     Err(Error::Server {
-        kind: ServerErrorKind::from_status(status),
+        kind,
         status,
-        messages,
+        messages: ServerText::from_messages(errors.iter().map(AsRef::as_ref)),
     })
+}
+
+/// Whether Vault's messages name a token that does not exist (any more). Vault joins two errors,
+/// `permission denied` and `invalid token`, in one message with a line for each, both as list
+/// items (`* `); a token that is alive but not allowed, or used from a network it is not bound
+/// to, gets `permission denied` alone.
+fn says_invalid(errors: &[Cow<'_, str>]) -> bool {
+    let has = |wanted: &str| {
+        errors
+            .iter()
+            .flat_map(|message| message.lines())
+            .any(|line| line.trim().trim_start_matches("* ") == wanted)
+    };
+    has("permission denied") && has("invalid token")
 }
 
 #[cfg(test)]
@@ -125,5 +158,66 @@ mod tests {
         let error = check_status(502, b"<html>proxy said hunter2</html>").unwrap_err();
         assert!(!error.to_string().contains("hunter2"));
         assert!(check_status(204, b"").is_ok());
+    }
+
+    fn kind(result: Result<(), Error>) -> ServerErrorKind {
+        match result {
+            Err(Error::Server { kind, .. }) => kind,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_a_403_with_vault_s_body_is_vault_s_refusal() {
+        let denied = br#"{"errors":["permission denied"]}"#.as_slice();
+        for check in [check_status, check_token_status] {
+            assert_eq!(kind(check(403, denied)), ServerErrorKind::PermissionDenied);
+            for body in [
+                b"<html><h1>403 Forbidden</h1></html>".as_slice(),
+                b"",
+                b"{}",
+                br#"{"message":"Forbidden"}"#,
+                br#"{"errors":[]}"#,
+                br#"{"errors":"permission denied"}"#,
+                br#"{"errors":[{"code":1020}]}"#,
+                br#"["permission denied"]"#,
+            ] {
+                assert_eq!(kind(check(403, body)), ServerErrorKind::NotVault);
+            }
+            // Vault has no 401 for a token, whatever the body looks like.
+            for body in [denied, b"<html>sign in to the network</html>", b""] {
+                assert_eq!(kind(check(401, body)), ServerErrorKind::NotVault);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dead_token_is_told_from_a_refused_one_where_vault_says_so() {
+        // As `go-multierror` joins the two, in Vault 1.17 and later.
+        let dead =
+            br#"{"errors":["2 errors occurred:\n\t* permission denied\n\t* invalid token\n\n"]}"#;
+        assert_eq!(
+            kind(check_token_status(403, dead)),
+            ServerErrorKind::TokenInvalid
+        );
+        // Said of something else, in a request that is not about the token.
+        assert_eq!(
+            kind(check_status(403, dead)),
+            ServerErrorKind::PermissionDenied
+        );
+        for body in [
+            br#"{"errors":["1 error occurred:\n\t* permission denied\n\n"]}"#.as_slice(),
+            br#"{"errors":["invalid token"]}"#,
+            br#"{"errors":["permission denied: not an invalid token"]}"#,
+        ] {
+            assert_eq!(
+                kind(check_token_status(403, body)),
+                ServerErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(
+            kind(check_token_status(500, dead)),
+            ServerErrorKind::Internal
+        );
     }
 }

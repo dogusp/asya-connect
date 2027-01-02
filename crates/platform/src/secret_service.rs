@@ -22,7 +22,9 @@
 //!   the same attributes (`CreateItem(replace = true)`). A locked collection or item is
 //!   unlocked first; when the service needs the user's word it returns a prompt, which is shown
 //!   (`Prompt("")`) and waited for (`Completed`), for at most [`PROMPT_TIMEOUT`].
-//! - **Reads and deletes** search the attributes in every collection.
+//! - **Reads and deletes** search the attributes in every collection. After the user chose
+//!   another default collection, the same attributes may be in several: a read prefers the default
+//!   one, and a write deletes the others that are not locked.
 //! - **Prompts** are for what the user just asked for. Work in the background passes
 //!   [`Prompting::Never`]: a locked item is then [`SecretServiceError::Locked`], nothing is asked
 //!   to be unlocked and no prompt is shown.
@@ -124,6 +126,27 @@ impl fmt::Debug for SecretKey {
         f.debug_struct("SecretKey")
             .field("schema", &self.schema)
             .finish_non_exhaustive()
+    }
+}
+
+/// Every secret found under one key ([`SecretService::load_all`]).
+#[derive(Default)]
+pub struct StoredSecrets {
+    /// Those that could be read.
+    pub secrets: Vec<Zeroizing<Vec<u8>>>,
+    /// How many are larger than [`MAX_SECRET_BYTES`], and were not read.
+    pub too_large: usize,
+    /// How many are locked.
+    pub locked: usize,
+}
+
+impl fmt::Debug for StoredSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredSecrets")
+            .field("secrets", &self.secrets.len())
+            .field("too_large", &self.too_large)
+            .field("locked", &self.locked)
+            .finish()
     }
 }
 
@@ -332,8 +355,9 @@ impl SecretService {
     }
 
     /// Stores `secret` under `key` in the default collection, replacing what was stored under
-    /// the same key; `label` is what keyring managers show. The user is waiting for it: a locked
-    /// keyring shows its prompt.
+    /// the same key there, and deletes what other collections that are not locked hold under it;
+    /// `label` is what keyring managers show. The user is waiting for it: a locked keyring shows
+    /// its prompt.
     ///
     /// # Errors
     ///
@@ -345,9 +369,7 @@ impl SecretService {
         label: &str,
         secret: &[u8],
     ) -> Result<(), SecretServiceError> {
-        let service = proxy(&self.connection, SERVICE_PATH, SERVICE).await?;
-        let reply = timed(service.call_method("ReadAlias", &("default",))).await?;
-        let collection: OwnedObjectPath = body(&reply)?;
+        let collection = self.default_collection().await?;
         if collection.as_str() == NONE {
             return Err(SecretServiceError::NoDefaultCollection);
         }
@@ -367,12 +389,23 @@ impl SecretService {
         };
         let wire = (self.session.as_ref(), parameters, value, "text/plain");
         let reply = timed(collection.call_method("CreateItem", &(properties, wire, true))).await?;
-        let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) = body(&reply)?;
-        self.prompt(&prompt, Prompting::Allowed).await
+        let (item, prompt): (OwnedObjectPath, OwnedObjectPath) = body(&reply)?;
+        let result = self.prompt(&prompt, Prompting::Allowed).await?;
+        // Created behind a prompt, the item is named by the prompt's result.
+        let created = if item.as_str() == NONE {
+            result.and_then(|result| OwnedObjectPath::try_from(result).ok())
+        } else {
+            Some(item)
+        };
+        if let Some(created) = created {
+            self.remove_others(key, &created).await;
+        }
+        Ok(())
     }
 
-    /// The secret stored under `key`, if any (the first found when several are, one that is not
-    /// locked before one that is).
+    /// The secret stored under `key`, if any. When several are, as after the user chose another
+    /// default collection, the one in the default collection, where [`store`](Self::store) writes;
+    /// after that one that is not locked before one that is.
     ///
     /// # Errors
     ///
@@ -385,16 +418,67 @@ impl SecretService {
         prompting: Prompting,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretServiceError> {
         let (unlocked, locked) = self.search(key).await?;
-        let item = match unlocked.into_iter().next() {
-            Some(item) => item,
-            None => {
-                let Some(item) = locked.into_iter().next() else {
-                    return Ok(None);
-                };
-                self.unlock(std::slice::from_ref(&item), prompting).await?;
-                item
-            }
+        let mut items: Vec<(OwnedObjectPath, bool)> = unlocked
+            .into_iter()
+            .map(|item| (item, false))
+            .chain(locked.into_iter().map(|item| (item, true)))
+            .collect();
+        if items.len() > 1 {
+            let inside = format!("{}/", self.default_collection().await?.as_str());
+            items.sort_by_key(|(item, locked)| (!item.as_str().starts_with(&inside), *locked));
+        }
+        let Some((item, locked)) = items.into_iter().next() else {
+            return Ok(None);
         };
+        if locked {
+            self.unlock(std::slice::from_ref(&item), prompting).await?;
+        }
+        self.read(&item).await.map(Some)
+    }
+
+    /// Every secret stored under `key`, in every collection. A locked one is unlocked when
+    /// prompts are allowed; one that stays locked, because they are not or because the user
+    /// dismissed the prompt, is only counted.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretServiceError::Dismissed`] when the user dismissed the prompt and nothing could be
+    /// read without it; others as their names say.
+    pub async fn load_all(
+        &self,
+        key: &SecretKey,
+        prompting: Prompting,
+    ) -> Result<StoredSecrets, SecretServiceError> {
+        let (mut items, mut locked) = self.search(key).await?;
+        if !locked.is_empty() && prompting == Prompting::Allowed {
+            match self.unlock(&locked, prompting).await {
+                Ok(()) => items.append(&mut locked),
+                Err(SecretServiceError::Dismissed) => {
+                    (items, locked) = self.search(key).await?;
+                    if items.is_empty() && !locked.is_empty() {
+                        return Err(SecretServiceError::Dismissed);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let mut stored = StoredSecrets {
+            locked: locked.len(),
+            ..StoredSecrets::default()
+        };
+        for item in &items {
+            match self.read(item).await {
+                Ok(secret) => stored.secrets.push(secret),
+                Err(SecretServiceError::TooLarge) => stored.too_large += 1,
+                Err(SecretServiceError::Locked) => stored.locked += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The secret of `item`, which is not locked.
+    async fn read(&self, item: &OwnedObjectPath) -> Result<Zeroizing<Vec<u8>>, SecretServiceError> {
         let item = proxy(&self.connection, item.as_str(), ITEM).await?;
         let reply = timed(item.call_method("GetSecret", &(self.session.as_ref(),))).await?;
         let (session, parameters, value, _content_type): WireSecret = body(&reply)?;
@@ -418,33 +502,81 @@ impl SecretService {
         if value.len() > MAX_SECRET_BYTES {
             return Err(SecretServiceError::TooLarge);
         }
-        Ok(Some(value))
+        Ok(value)
     }
 
-    /// Deletes every secret stored under `key`; whether there was one.
+    /// Deletes every secret stored under `key`; whether there was one. Those that are not locked
+    /// go first, and one that cannot be deleted does not keep the others.
     ///
     /// # Errors
     ///
-    /// [`SecretServiceError::Dismissed`] when the user did not unlock it;
-    /// [`SecretServiceError::Locked`] when one is locked, or the service asks before it deletes,
-    /// and `prompting` is [`Prompting::Never`]; others as their names say.
+    /// The first failure, after everything else was tried: [`SecretServiceError::Dismissed`] when
+    /// the user did not unlock a locked one; [`SecretServiceError::Locked`] when one is locked,
+    /// or the service asks before it deletes, and `prompting` is [`Prompting::Never`]; others as
+    /// their names say.
     pub async fn delete(
         &self,
         key: &SecretKey,
         prompting: Prompting,
     ) -> Result<bool, SecretServiceError> {
-        let (mut items, locked) = self.search(key).await?;
-        if !locked.is_empty() {
-            self.unlock(&locked, prompting).await?;
-            items.extend(locked);
-        }
+        let (items, locked) = self.search(key).await?;
+        let mut outcome = Ok(!items.is_empty() || !locked.is_empty());
         for item in &items {
-            let proxy = proxy(&self.connection, item.as_str(), ITEM).await?;
-            let reply = timed(proxy.call_method("Delete", &())).await?;
-            let prompt: OwnedObjectPath = body(&reply)?;
-            self.prompt(&prompt, prompting).await?;
+            if let Err(error) = self.remove(item, prompting).await {
+                outcome = outcome.and(Err(error));
+            }
         }
-        Ok(!items.is_empty())
+        if !locked.is_empty() {
+            match self.unlock(&locked, prompting).await {
+                Ok(()) => {
+                    for item in &locked {
+                        if let Err(error) = self.remove(item, prompting).await {
+                            outcome = outcome.and(Err(error));
+                        }
+                    }
+                }
+                Err(error) => outcome = outcome.and(Err(error)),
+            }
+        }
+        outcome
+    }
+
+    /// Deletes one item.
+    async fn remove(
+        &self,
+        item: &OwnedObjectPath,
+        prompting: Prompting,
+    ) -> Result<(), SecretServiceError> {
+        let proxy = proxy(&self.connection, item.as_str(), ITEM).await?;
+        let reply = timed(proxy.call_method("Delete", &())).await?;
+        let prompt: OwnedObjectPath = body(&reply)?;
+        self.prompt(&prompt, prompting).await?;
+        Ok(())
+    }
+
+    /// Deletes what is stored under `key` besides `created`, which was stored just now: copies in
+    /// other collections, left from when one of them was the default. Best effort and without
+    /// prompts, as the user asked for the new one to be stored, not for this; `load` prefers the
+    /// new one to what stays.
+    async fn remove_others(&self, key: &SecretKey, created: &OwnedObjectPath) {
+        let Ok((items, _locked)) = self.search(key).await else {
+            return;
+        };
+        // Only when the service names the new item the same way here; otherwise it could be
+        // taken for one of the others.
+        if !items.contains(created) {
+            return;
+        }
+        for item in items.iter().filter(|item| *item != created) {
+            let _ = self.remove(item, Prompting::Never).await;
+        }
+    }
+
+    /// The path of the default collection; `/` when there is none.
+    async fn default_collection(&self) -> Result<OwnedObjectPath, SecretServiceError> {
+        let service = proxy(&self.connection, SERVICE_PATH, SERVICE).await?;
+        let reply = timed(service.call_method("ReadAlias", &("default",))).await?;
+        body(&reply)
     }
 
     /// The items stored under `key`: the unlocked ones and the locked ones.
@@ -475,18 +607,20 @@ impl SecretService {
         let paths: Vec<&OwnedObjectPath> = objects.iter().collect();
         let reply = timed(service.call_method("Unlock", &(paths,))).await?;
         let (_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = body(&reply)?;
-        self.prompt(&prompt, prompting).await
+        self.prompt(&prompt, prompting).await?;
+        Ok(())
     }
 
-    /// Shows a prompt the service returned and waits for its `Completed` signal; nothing to do
-    /// for the path `/`. Without prompting it is withdrawn instead, never shown.
+    /// Shows a prompt the service returned and waits for its `Completed` signal, whose result it
+    /// returns; nothing to do for the path `/`. Without prompting it is withdrawn instead, never
+    /// shown.
     async fn prompt(
         &self,
         prompt: &OwnedObjectPath,
         prompting: Prompting,
-    ) -> Result<(), SecretServiceError> {
+    ) -> Result<Option<OwnedVariant>, SecretServiceError> {
         if prompt.as_str() == NONE {
-            return Ok(());
+            return Ok(None);
         }
         let proxy = proxy(&self.connection, prompt.as_str(), PROMPT).await?;
         if prompting == Prompting::Never {
@@ -495,6 +629,10 @@ impl SecretService {
         }
         // Subscribed before the prompt is shown, so its answer cannot be missed.
         let mut completed = timed(proxy.receive_signal("Completed")).await?;
+        let mut shown = Shown {
+            proxy: proxy.clone(),
+            over: false,
+        };
         timed(proxy.call_method("Prompt", &("",))).await?;
         let signal = match tokio::time::timeout(self.prompt_timeout, completed.next()).await {
             Ok(Some(signal)) => signal,
@@ -502,14 +640,38 @@ impl SecretService {
             Err(_) => {
                 // Withdraw the prompt the user did not answer.
                 let _ = tokio::time::timeout(CALL_TIMEOUT, proxy.call_method("Dismiss", &())).await;
+                shown.over = true;
                 return Err(SecretServiceError::TimedOut);
             }
         };
-        let (dismissed, _result): (bool, OwnedVariant) = body(&signal)?;
+        shown.over = true;
+        let (dismissed, result): (bool, OwnedVariant) = body(&signal)?;
         if dismissed {
             Err(SecretServiceError::Dismissed)
         } else {
-            Ok(())
+            Ok(Some(result))
+        }
+    }
+}
+
+/// A prompt on the user's screen. One that nobody waits for any more (the caller was cancelled)
+/// is withdrawn: answered later, it would store or delete something that the caller has given up.
+struct Shown {
+    proxy: zbus::Proxy<'static>,
+    /// It was answered or withdrawn.
+    over: bool,
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        if self.over {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let proxy = self.proxy.clone();
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(CALL_TIMEOUT, proxy.call_method("Dismiss", &())).await;
+            });
         }
     }
 }

@@ -68,8 +68,9 @@ use crate::isolation::{Isolation, IsolationLevel};
 use crate::session::{Process, kernel_view};
 
 pub use account::{
-    AccountEvent, RENEWAL_FLOOR, RETRY_EVERY, RenewalPace, SecretServiceStore, TokenStore,
-    TokenStoreError, VaultAccount, VaultAccountError,
+    AccountEvent, KeptToken, KeptTokens, REFUSED_RETRY_EVERY, RENEWAL_FLOOR, RETRY_EVERY,
+    RenewalPace, Resumed, SecretServiceStore, TokenOrigin, TokenStore, TokenStoreError,
+    VaultAccount, VaultAccountError,
 };
 pub use asya_connect_platform::secret_service::Prompting;
 

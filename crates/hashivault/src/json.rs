@@ -73,10 +73,11 @@ pub(crate) enum ParseError {
     Malformed(Malformed),
 }
 
-/// Vault's error body: `{"errors": ["…"]}`. Anything else in an error response is ignored.
+/// Vault's error body: `{"errors": ["…"]}`. Without that list it is not one; anything next to it
+/// is ignored.
 #[derive(Deserialize)]
 pub(crate) struct ErrorBody<'a> {
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     pub(crate) errors: Vec<std::borrow::Cow<'a, str>>,
 }
 

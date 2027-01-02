@@ -22,7 +22,9 @@
 )]
 #![allow(clippy::print_stderr, reason = "a skipped live test says why")]
 
-use asya_connect_core::{Prompting, SecretServiceStore, ServerTrust, TokenStore, VaultServer};
+use asya_connect_core::{
+    Prompting, SecretServiceStore, ServerTrust, TokenOrigin, TokenStore, VaultServer,
+};
 use asya_connect_hashivault::{Namespace, SecretText, VaultAddress, VaultToken};
 use asya_connect_platform::secret_service::SecretService;
 use asya_connect_platform::{BusAddress, SessionBus};
@@ -44,7 +46,7 @@ async fn kept(store: &SecretServiceStore, server: &VaultServer) -> Option<String
         .load(server, Prompting::Allowed)
         .await
         .unwrap()
-        .map(|token| token.expose_secret().to_owned())
+        .map(|kept| kept.token.expose_secret().to_owned())
 }
 
 #[tokio::test]
@@ -71,16 +73,33 @@ async fn tokens_are_kept_replaced_kept_apart_and_forgotten() {
     );
 
     assert_eq!(kept(&store, &vault).await, None);
-    store.store(&vault, &token("hvs.first")).await.unwrap();
+    store
+        .store(&vault, &token("hvs.first"), TokenOrigin::SignIn)
+        .await
+        .unwrap();
     assert_eq!(kept(&store, &vault).await.as_deref(), Some("hvs.first"));
     // The same server and namespace: replaced, not added.
-    store.store(&vault, &token("hvs.second")).await.unwrap();
+    store
+        .store(&vault, &token("hvs.second"), TokenOrigin::Given)
+        .await
+        .unwrap();
     assert_eq!(kept(&store, &vault).await.as_deref(), Some("hvs.second"));
     // Another namespace of the same server is another item.
     assert_eq!(kept(&store, &team).await, None);
-    store.store(&team, &token("hvs.team")).await.unwrap();
+    store
+        .store(&team, &token("hvs.team"), TokenOrigin::SignIn)
+        .await
+        .unwrap();
     assert_eq!(kept(&store, &team).await.as_deref(), Some("hvs.team"));
     assert_eq!(kept(&store, &vault).await.as_deref(), Some("hvs.second"));
+
+    // With where it came from, and only once.
+    let all = store.load_all(&vault, Prompting::Never).await.unwrap();
+    assert_eq!(all.tokens.len(), 1);
+    assert_eq!(all.tokens[0].origin, TokenOrigin::Given);
+    assert!(all.unreadable.is_none() && all.locked == 0);
+    let team_token = store.load(&team, Prompting::Never).await.unwrap().unwrap();
+    assert_eq!(team_token.origin, TokenOrigin::SignIn);
 
     store.delete(&vault, Prompting::Allowed).await.unwrap();
     assert_eq!(kept(&store, &vault).await, None);

@@ -29,8 +29,9 @@ use std::time::{Duration, SystemTime};
 
 use asya_connect_broker::{Broker, BrokerConfig};
 use asya_connect_core::{
-    OpenLinkFailed, Prompting, ServerTrust, TokenStore, TokenStoreError, UrlOpener, VaultAccount,
-    VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
+    KeptToken, KeptTokens, OpenLinkFailed, Prompting, Resumed, ServerTrust, TokenOrigin,
+    TokenStore, TokenStoreError, UrlOpener, VaultAccount, VaultAccountError, VaultClient,
+    VaultClientConfig, VaultClientError, VaultServer,
 };
 use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri};
 use asya_connect_hashivault::{
@@ -331,33 +332,61 @@ async fn userpass_policies_renewal_and_revocation() {
 
         client.revoke_self(&vault, &user_token).await.unwrap();
         let gone = client.lookup_self(&vault, &user_token).await.unwrap_err();
-        assert_eq!(
-            server_problem(&gone).map(|p| p.0),
-            Some(ServerProblem::PermissionDenied),
-            "{}: {gone:?}",
-            server.name
-        );
+        assert!(is_gone(&gone), "{}: {gone:?}", server.name);
     }
+}
+
+/// Whether the server says that the token is dead: Vault by name from 1.17 on, OpenBao as any
+/// other refusal.
+fn is_gone(error: &VaultClientError) -> bool {
+    matches!(
+        server_problem(error),
+        Some((
+            ServerProblem::PermissionDenied | ServerProblem::TokenInvalid,
+            403
+        ))
+    )
 }
 
 /// Tokens kept in memory, in place of the Secret Service.
 #[derive(Default, Clone)]
-struct MemoryStore(Arc<Mutex<Option<String>>>);
+struct MemoryStore(Arc<Mutex<Option<(String, TokenOrigin)>>>);
+
+impl MemoryStore {
+    fn kept(&self) -> Option<KeptToken> {
+        let kept = self.0.lock().unwrap();
+        kept.as_ref().map(|(text, origin)| KeptToken {
+            token: token(text),
+            origin: *origin,
+        })
+    }
+}
 
 impl TokenStore for MemoryStore {
     async fn load(
         &self,
         _server: &VaultServer,
         _prompting: Prompting,
-    ) -> Result<Option<VaultToken>, TokenStoreError> {
-        Ok(self.0.lock().unwrap().as_deref().map(token))
+    ) -> Result<Option<KeptToken>, TokenStoreError> {
+        Ok(self.kept())
+    }
+    async fn load_all(
+        &self,
+        _server: &VaultServer,
+        _prompting: Prompting,
+    ) -> Result<KeptTokens, TokenStoreError> {
+        Ok(KeptTokens {
+            tokens: self.kept().into_iter().collect(),
+            ..KeptTokens::default()
+        })
     }
     async fn store(
         &self,
         _server: &VaultServer,
         token: &VaultToken,
+        origin: TokenOrigin,
     ) -> Result<(), TokenStoreError> {
-        *self.0.lock().unwrap() = Some(token.expose_secret().to_owned());
+        *self.0.lock().unwrap() = Some((token.expose_secret().to_owned(), origin));
         Ok(())
     }
     async fn delete(
@@ -389,9 +418,9 @@ async fn an_account_signs_in_uses_its_token_and_revokes_it_at_sign_out() {
             )
             .await
             .unwrap();
-        let kept = store.0.lock().unwrap().clone().unwrap();
+        let kept = store.kept().unwrap().token;
         let secret = account
-            .with_token(async |client, vault, token| {
+            .with_token(Prompting::Allowed, async |client, vault, token| {
                 client
                     .kv_read(
                         vault,
@@ -409,21 +438,26 @@ async fn an_account_signs_in_uses_its_token_and_revokes_it_at_sign_out() {
         assert!(store.0.lock().unwrap().is_none());
         // Revoked at the server, not only forgotten here.
         let gone = client
-            .lookup_self(&vault(&server.address), &token(&kept))
+            .lookup_self(&vault(&server.address), &kept)
             .await
             .unwrap_err();
-        assert_eq!(
-            server_problem(&gone).map(|p| p.0),
-            Some(ServerProblem::PermissionDenied),
-            "{}: {gone:?}",
-            server.name
-        );
+        assert!(is_gone(&gone), "{}: {gone:?}", server.name);
         assert!(matches!(
             account
-                .with_token(async |client, vault, token| client.lookup_self(vault, token).await)
+                .with_token(Prompting::Allowed, async |client, vault, token| {
+                    client.lookup_self(vault, token).await
+                })
                 .await,
             Err(VaultAccountError::NotSignedIn)
         ));
+        // A dead token at start: forgotten where the server says that it is invalid, otherwise
+        // kept and reported.
+        *store.0.lock().unwrap() = Some((kept.expose_secret().to_owned(), TokenOrigin::SignIn));
+        match account.resume().await.unwrap() {
+            Resumed::Expired => assert!(store.kept().is_none()),
+            Resumed::Refused { .. } => assert!(store.kept().is_some()),
+            other => panic!("{}: {other:?}", server.name),
+        }
     }
 }
 

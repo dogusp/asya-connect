@@ -1132,14 +1132,15 @@ parses nothing the server sent:
   every socket comes from the broker), non-dumpable, no core dumps; reduced isolation only when
   the user allowed it for sessions. Then `Ready` with the facts, one request, its answer, exit. A
   channel that closes ends it at once, whatever it was doing, and a panic is reported as `Fatal`.
-- **The messages** (`asya_connect_ipc::vault`, protocol version 1, each bounded and checked while it
+- **The messages** (`asya_connect_ipc::vault`, protocol version 2, each bounded and checked while it
   is decoded): main → helper `Request` (address, namespace, trust, the two timeouts, the
   operation and its names) with its descriptors in a fixed order (`VaultRequest::fd_layout`):
   the broker's connected socket, the OIDC listeners, the token or password in a sealed one-shot
   `memfd` (`SecretFd`: `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, read once into wiped memory
-  and zero-filled behind the reader; one that was never sent, or was received and never read, is
-  zero-filled when it is dropped), the chosen CA file in another; `Socket` with the second
-  connection of an OIDC sign-in. Helper → main: `Ready`, `Fatal`, `OpenUrl`, `NeedSocket`,
+  and zero-filled behind the reader; one that was never sent, or was accepted and never read, is
+  zero-filled when it is dropped, and one that is refused, which may be any file, is only closed;
+  the helper takes its secrets before it checks the sockets), the chosen CA file in another;
+  `Socket` with the second connection of an OIDC sign-in. Helper → main: `Ready`, `Fatal`, `OpenUrl`, `NeedSocket`,
   `Failed` (the library's error kinds, server messages escaped and cut) and `Done` with the
   answer in a sealed `memfd` of at most 8 MiB: KV fields as wiped text, a listing, metadata, a
   certificate's wire bytes and fields, a CA key, a sign-in's token and lease, a token's lease,
@@ -1179,13 +1180,24 @@ parses nothing the server sent:
   would expire before then is left to. A renewal that gives no time (`lease_duration` 0) means
   that the token has expired: only a lookup or a sign-in says 0 for a token that never expires,
   and a lookup that says 0 together with an `expire_time` is a token in its last second.
-  - **A 403 is no proof that a token is dead.** Vault answers it for a dead token and for a live
-    one whose policies do not allow the request. After a 403 to `renew-self` or `revoke-self` the
-    token is looked up (`lookup-self`). Vault knows it: a renewal keeps the token, reports
-    "renewal not permitted" with the time it has left, and is not tried again; a sign-out reports
-    that the token was not revoked. Refused there too: it is dead and forgotten. No answer: a
-    renewal is tried again, a sign-out reports that the token was not revoked. What the lookup
-    cannot tell apart is in 10.5.
+  - **Who refused** (2027-01-02). Only a 403 whose body is Vault's `{"errors": [...]}` with at least
+    one message is Vault's refusal. A 401, or a 403 with any other body, is a proxy's, a firewall's
+    or a captive portal's (`NotVault`): it counts as no answer, so the timer tries again, a start
+    leaves the token kept, and a sign-out says that the token was not revoked.
+  - **A 403 is no proof that a token is dead.** Vault 1.17 and later add `invalid token` to
+    `permission denied` for a token that is revoked, expired or unknown (`TokenInvalid`): that is
+    proof. OpenBao (2.0 to 2.6) and older Vaults say only `permission denied`, and every server
+    says the same of a live token whose policies do not allow the request, or that is used from
+    outside its `token_bound_cidrs`. The latter is checked before any request is handled,
+    `lookup-self` included, and such a token works again from its own network. So after
+    `permission denied` to a renewal or a revocation the token is looked up. Vault knows it: the
+    renewal reports "renewal not permitted" with the time it has left, and is not tried again; the
+    sign-out reports that it was not revoked. Refused there too: **the timer keeps the token**,
+    reports it once (`TokenRefused`, so that the interface can offer a new sign-in), and asks
+    again, after half the time left and at most every 5 minutes, until the lease ends.
+  - **When a lease ends**, the token in the keyring is looked up once more. One that is alive
+    (another Asya Connect renewed or replaced it) is taken up; one that Vault refuses is deleted;
+    without an answer it stays kept. The account is then signed out.
   - **Nothing in the background asks the user.** The timer reads and deletes the token without
     letting the keyring prompt (`Prompting::Never`); a locked keyring is a failed renewal, tried
     again like the others.
@@ -1193,11 +1205,28 @@ parses nothing the server sent:
     ends the timer, and waits for its end, before it touches the keyring, so an old renewal can
     neither renew nor forget a new token. If the change fails or is cancelled, the timer goes on
     with what the account still holds.
-  - **At start** a kept token is taken up only if Vault still takes it.
-  - **Sign-out** revokes the token, then deletes it from the keyring, also when the server did not
-    revoke it. The account counts as signed out only once the outcome is known: both done; not
-    revoked (it stays valid at the server until it expires); revoked, but still in the keyring;
-    or neither, which reports both reasons and leaves the account signed in.
+  - **At start** a kept token is looked up, and when that is refused without a reason, renewed
+    (`default`, which allows both, may be missing from a role while another policy allows the
+    renewal). Either one working takes it up. The outcomes the interface gets: nothing kept,
+    signed in, expired (proven dead, forgotten), refused (both refused: it stays kept for another
+    start on another network, and the account is not signed in), and unreadable (the item is not a
+    token: left for a sign-in to replace or a sign-out to delete).
+  - **Whose token it is** is kept with it: one from a sign-in is ours, one the user pasted is
+    theirs (an item without the mark counts as theirs). Ours is revoked, best effort and in the
+    background, when it could not be kept, and when a later sign-in has replaced it. Theirs is
+    revoked only by a sign-out; and storing a pasted token revokes nothing, as it may be a child
+    of the one it replaces and would be revoked with it.
+  - **A store without an answer** (a time-out, a sign-in cancelled while it stores) is settled by
+    reading the item back and comparing it with the new token in constant time, at once or by the
+    timer (up to 10 times, 30 s apart). Only then is it decided which token the account holds and
+    which is revoked. A prompt of the keyring that nobody waits for any more is withdrawn.
+  - **Sign-out** revokes every token kept for the server, then deletes them from the keyring, also
+    when the server did not revoke them. The account counts as signed out only once the outcome is
+    known: all done; not revoked (it stays valid at the server until it expires); refused both the
+    revocation and the lookup, so that the server no longer accepts it and the revocation could not
+    be confirmed; revoked, but still in the keyring; an item that was not a token, removed; a token
+    left in another keyring that stayed locked; or neither revoked nor deleted, which reports both
+    reasons and leaves the account signed in.
   - **An unencrypted server** (`http://`, 10.5) is told to the interface by
     `VaultServer::is_encrypted`, so that the sign-in screen can warn before it asks for a
     credential.
@@ -1210,7 +1239,11 @@ parses nothing the server sent:
   closed port, a port already taken, the account's renewal, capping, failed renewals, revocation
   elsewhere, resume and sign-out, a token that may not renew or revoke itself, a renewal without
   time left, the floor between renewals, a locked keyring, a new sign-in while the old renewal is
-  at work, and every way a sign-out can fail); the test worker for helpers that claim confinement they do
+  at work, a firewall's 403, a 401 and Vault's own 403 for the timer, the start and the sign-out,
+  a token refused everything that works again or does not, replaced and unkept tokens revoked and
+  pasted ones not, a store that times out or is cancelled with and without having stored, an item
+  that is no token, several tokens, and every way a sign-out can fail); the test worker for
+  helpers that claim confinement they do
   not have, make a forbidden system call (killed by `SIGSYS`), try to open or create files
   (every one `EACCES`), send garbage, a second `Ready`, an answer to another operation, an
   unsealed, oversized or undecodable answer, hostile text, duplicate names, a certificate whose
@@ -1389,9 +1422,16 @@ still open).
   number starts with a zero byte is closed and another opened (one in 256, at most four tries).
 - **Prompts** are shown only for what the user asked for. Work in the background passes
   `Prompting::Never`: a locked item is then an error, `Unlock` is not called, and a prompt the
-  service returns for a deletion is dismissed, not shown.
+  service returns for a deletion is dismissed, not shown. A prompt whose caller was cancelled is
+  withdrawn, so that a late answer stores and deletes nothing.
+- **Several items with the same attributes** (2027-01-02) are possible after the user chose another
+  default keyring, as a write replaces only within one. A read takes the default keyring's; a write
+  then deletes the others that are not locked, without asking; `load_all` and a deletion reach all
+  of them, and one that is locked, or too large, keeps neither the rest from being read nor from
+  being deleted.
 - **Tests**: another implementation's vectors (`oo7`), and a fake service on a private bus, with a
-  bus monitor that looks for the token in every message and finds it only in a `plain` session;
+  bus monitor that looks for the token in every message and finds it only in a `plain` session,
+  copies in a second keyring, locked and not, and a cancelled prompt;
   `crates/core/tests/secret_service_live.rs` runs against a real keyring (GNOME Keyring,
   `ksecretd`, KeePassXC).
 
@@ -1510,6 +1550,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `aes-gcm`, `pbkdf2` | 0.11, 0.13 | MIT/Apache-2.0 | import | open mRemoteNG's passwords: AES-256-GCM with a 128-bit nonce and PBKDF2-HMAC-SHA1, as mRemoteNG's BouncyCastle provider writes them (RustCrypto; `aes-gcm` is already in the tree through `ssh-key`, its RUSTSEC-2023-0096 fixed from 0.10.3) |
   | `cbc`, `des` | 0.2, 0.9 | MIT/Apache-2.0 | import (`cbc`: platform too) | open Remmina's passwords, 3DES-CBC as `remmina_crypt.c` writes them (RustCrypto; `des` is already in the tree through `ssh-key`). `des` only reads what Remmina wrote and never protects anything of ours; `cbc` also carries the Secret Service session, whose specification asks for it |
   | `aes`, `crypto-bigint`, `hkdf`, `sha2` | 0.9, 0.7, 0.13, 0.11 | MIT/Apache-2.0 | platform | the Secret Service's encrypted session (section 6); RustCrypto, all but `hkdf` already in the tree |
+  | `subtle` | 2.6 | BSD-3-Clause | hashivault | compares two Vault tokens in constant time; already in the tree |
   | `rusqlite` with `libsqlite3-sys` (`bundled`) | 0.44, 0.41 (SQLite 3.55.0) | MIT; SQLite itself public domain | state | local state (3.4). The standard SQLite binding for Rust (first release 2014-11, latest 2026-12-10, both crates from the rusqlite project), safe API over the C library, no default features (no statement cache, no extension-loading API, no WebAssembly) and `limits` for `sqlite3_limit`. Extension loading is compiled into the bundled SQLite, off at runtime and switched off explicitly on every connection. The SQLite amalgamation is bundled and statically linked so every distribution runs one known version with `STRICT` tables, the defensive flag and `SQLITE_OPEN_NOFOLLOW`. RustSec has four advisories, all fixed long before these versions (rusqlite RUSTSEC-2020-0014 and 2021-0128; libsqlite3-sys RUSTSEC-2022-0090 and 2026-0459, SQLite CVEs); SQLite's own CVEs are filed against `libsqlite3-sys`, so `cargo-deny`'s daily advisory run flags a bundled SQLite that needs updating, and it is updated by raising `rusqlite` and `libsqlite3-sys` together. The file is our own, so a hostile database needs the user's own write access |
 
   System libraries the app links: Qt 6.12 (Core, Gui, Qml, Quick, Quick Shapes, Quick Templates;
@@ -1661,19 +1702,26 @@ nothing in `crates/` depends on the interface toolkit).
   not signed: a program that owns `org.freedesktop.secrets` before the real keyring does is handed
   the token, and the bus lets any program of the user take a free name. The 1024-bit group is the
   only one the specification has and is within reach of a state's means, so a recorded trace is not
-  safe for ever; a Vault token is short-lived, which is what bounds it. A keyring that supports
+  safe for ever. What bounds it is the token's lease, which the server sets: 32 days by default
+  (768 h), renewable up to its maximum, unless the role gives less. A keyring that supports
   only `plain` gets the token in the clear. In the main process zbus's message buffers (the token
   itself in a `plain` session, only its ciphertext otherwise), HKDF's inner state and copies on the
   stack are freed, not wiped.
-- **A live token that may not look itself up cannot be told from a dead one**: Vault answers 403 to
-  both. Every token may ask `lookup-self` through Vault's `default` policy, unless it was made
-  without it or the policy was changed. Such a token is taken for dead once it is also refused a
-  renewal or a revocation: it is forgotten here, a sign-out reports success, and it stays valid at
-  the server until it expires.
-- **Tokens Asya Connect leaves behind.** A token replaced by a new sign-in, or one that could not be
-  kept after the sign-in, is not revoked at the server and lives there until it expires. One that
-  died while the keyring was locked stays in the keyring, of no use, until the next start or
-  sign-in.
+- **A live token that is refused everything cannot be told from a dead one** on OpenBao and on
+  Vault before 1.17: one used from a network it is not bound to (`token_bound_cidrs`), or one whose
+  policies allow it neither `lookup-self` nor `renew-self`. It is kept until its lease ends, then
+  deleted here as dead. A sign-out removes it, and says that its revocation could not be confirmed:
+  if it was alive, it stays valid at the server until it expires.
+- **Anyone who can answer in Vault's place can pretend to refuse.** A proxy that terminates TLS with
+  a CA this computer trusts can send Vault's own error body, and the token is then treated as above.
+- **Tokens Asya Connect leaves behind.** Revoking a replaced or unkept token is tried once: without
+  an answer, or if Asya Connect ends first, it lives at the server until it expires. So does one
+  whose storing the keyring never confirmed, and one that a pasted token replaced. A dead token
+  stays in the keyring, of no use, when it died while the keyring was locked, when the keyring asks
+  before it deletes, when Asya Connect was not running, or when the server could not be reached at
+  the end of its lease; the next start, sign-in or sign-out clears it away. A token in a second
+  keyring (after the default one was changed) that is locked when a new one is stored stays there:
+  it is not used while the default keyring has one, and a sign-out asks to unlock it.
 - A secret handed to a vault-client helper that dies before reading it is not overwritten by us; the
   kernel frees the pages with the last descriptor and clears them before anyone gets them again.
 - A user can allow reduced isolation on a kernel without Landlock; Asya Connect then says so on
@@ -1723,3 +1771,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | The first release is v1.0.0 with everything; Flatpak, AppImage, `.rpm`, `.deb`, `.exe`, `.dmg` on GitHub only | CLAUDE.md |
 | 2027-01-02 | macOS worker: `sandbox_init` with our own `deny default` profile, taken by the worker | 1.1 |
 | 2027-01-02 | The Secret Service session is encrypted, `plain` only when the keyring supports nothing else (replaces the `plain` session of 2026-12-22); still our own client, on RustCrypto | 6 |
+| 2027-01-02 | A Vault token is forgotten only on proof or at the end of its lease; a token from a sign-in is revoked when it is replaced or could not be kept | 4.5, 10.5 |

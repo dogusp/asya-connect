@@ -223,7 +223,8 @@ struct Handed {
     trust: Trust,
 }
 
-/// Checks the descriptors in the order of `request`'s layout and takes them.
+/// Checks the descriptors, each at its place in `request`'s layout, and takes them. The secrets
+/// come first: once read they are wiped from their files, whatever is wrong with the rest.
 fn take_fds(
     request: &VaultRequest,
     fds: Vec<OwnedFd>,
@@ -233,16 +234,34 @@ fn take_fds(
         Stop::Protocol(format!("the {what} was refused: {error}"))
     };
     let layout = request.fd_layout();
-    let mut fds = fds.into_iter();
-    let mut next = || {
-        fds.next()
+    let mut fds: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
+    let mut take = |position: usize| {
+        fds.get_mut(position)
+            .and_then(Option::take)
             .ok_or_else(|| Stop::Protocol("a descriptor is missing".to_owned()))
     };
-    let socket = ConnectedSocket::from_fd(next()?).map_err(|e| refused("socket", e))?;
+    let credential = layout
+        .credential
+        .map(|position| {
+            SecretFd::from_fd(take(position)?, MAX_CREDENTIAL_BYTES)
+                .and_then(SecretFd::read_and_wipe)
+                .map_err(|e| refused("credential", e))
+        })
+        .transpose()?;
+    let ca_file = layout
+        .ca_file
+        .map(|position| {
+            SecretFd::from_fd(take(position)?, MAX_CA_FILE_BYTES)
+                .and_then(SecretFd::read_and_wipe)
+                .map_err(|e| refused("CA file", e))
+        })
+        .transpose()?;
+    let socket =
+        ConnectedSocket::from_fd(take(layout.socket)?).map_err(|e| refused("socket", e))?;
     let socket = tokio_stream(socket.into_tcp_stream())?;
     let mut listeners = Vec::with_capacity(layout.listeners.len());
-    for _ in layout.listeners.clone() {
-        let listener = ListeningSocket::from_fd(next()?)
+    for position in layout.listeners {
+        let listener = ListeningSocket::from_fd(take(position)?)
             .map_err(|e| refused("listener", e))?
             .into_tcp_listener();
         let listener = listener
@@ -251,23 +270,11 @@ fn take_fds(
             .map_err(|error| Stop::Protocol(format!("a listener cannot be used: {error}")))?;
         listeners.push(listener);
     }
-    let credential = match layout.credential {
-        Some(_) => Some(
-            SecretFd::from_fd(next()?, MAX_CREDENTIAL_BYTES)
-                .and_then(SecretFd::read_and_wipe)
-                .map_err(|e| refused("credential", e))?,
-        ),
-        None => None,
-    };
-    let trust = match request.trust {
-        TrustSource::CaFile => {
-            let pem = SecretFd::from_fd(next()?, MAX_CA_FILE_BYTES)
-                .and_then(SecretFd::read_and_wipe)
-                .map_err(|e| refused("CA file", e))?;
-            Trust::from_pem(&pem).map_err(|error| Stop::Failed(tls_failure(&error)))?
-        }
-        TrustSource::System => system_trust.map_err(|error| Stop::Failed(tls_failure(&error)))?,
-    };
+    let trust = match ca_file {
+        Some(pem) => Trust::from_pem(&pem),
+        None => system_trust,
+    }
+    .map_err(|error| Stop::Failed(tls_failure(&error)))?;
     Ok(Handed {
         socket,
         listeners,
@@ -779,6 +786,8 @@ fn failure(error: &VaultError) -> VaultFailure {
             kind: match kind {
                 ServerErrorKind::BadRequest => ServerProblem::BadRequest,
                 ServerErrorKind::PermissionDenied => ServerProblem::PermissionDenied,
+                ServerErrorKind::TokenInvalid => ServerProblem::TokenInvalid,
+                ServerErrorKind::NotVault => ServerProblem::NotVault,
                 ServerErrorKind::NotFound => ServerProblem::NotFound,
                 ServerErrorKind::UnsupportedOperation => ServerProblem::UnsupportedOperation,
                 ServerErrorKind::RateLimited => ServerProblem::RateLimited,
@@ -839,5 +848,56 @@ fn oidc_problem(error: &OidcError) -> OidcProblem {
         OidcError::NoCode => OidcProblem::NoCode,
         OidcError::BrowserNotOpened => OidcProblem::BrowserNotOpened,
         _ => OidcProblem::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt as _;
+
+    use asya_connect_ipc::vault::RequestTimeouts;
+
+    use super::*;
+
+    /// A secret as it is handed over, and a second look at its file.
+    fn secret(text: &[u8]) -> (OwnedFd, File) {
+        let secret = SecretFd::create(text).unwrap();
+        let handed = secret.as_fd().try_clone_to_owned().unwrap();
+        let observer = File::from(secret.as_fd().try_clone_to_owned().unwrap());
+        secret.handed_over();
+        (handed, observer)
+    }
+
+    fn content(file: &File, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0xff; len];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn the_secrets_are_wiped_also_when_another_descriptor_is_refused() {
+        let request = VaultRequest {
+            address: BoundedString::truncating("https://vault.example:8200"),
+            namespace: None,
+            trust: TrustSource::CaFile,
+            timeouts: RequestTimeouts::new(Duration::from_secs(1), Duration::from_secs(1)).unwrap(),
+            operation: Operation::LookupSelf,
+        };
+        let (token, token_file) = secret(b"hvs.token");
+        let (ca, ca_file) = secret(b"a CA file");
+        assert_eq!(content(&token_file, 9), b"hvs.token");
+        let not_a_socket = OwnedFd::from(File::open("/dev/null").unwrap());
+        match take_fds(
+            &request,
+            vec![not_a_socket, token, ca],
+            Err(TlsError::CaFile),
+        ) {
+            Err(Stop::Protocol(what)) => assert!(what.contains("the socket"), "{what}"),
+            Err(_) => panic!("another failure"),
+            Ok(_) => panic!("a file passed for a socket"),
+        }
+        assert_eq!(content(&token_file, 9), [0; 9]);
+        assert_eq!(content(&ca_file, 9), [0; 9]);
     }
 }

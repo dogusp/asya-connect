@@ -119,6 +119,8 @@ struct State {
     unlocks: u32,
     /// Items ask before they are deleted.
     ask_to_delete: bool,
+    /// Items locked on their own, as KeePassXC or a second keyring has them, by path.
+    locked_items: Vec<String>,
     /// `GetSecret` says the item is locked although the search did not.
     locked_on_read: bool,
     encryption: Encryption,
@@ -150,6 +152,12 @@ fn path(text: &str) -> zbus::fdo::Result<OwnedObjectPath> {
 
 fn locked_error() -> zbus::fdo::Error {
     zbus::fdo::Error::AccessDenied("org.freedesktop.Secret.Error.IsLocked".to_owned())
+}
+
+impl State {
+    fn is_locked(&self, item: &str) -> bool {
+        self.locked || self.locked_items.iter().any(|locked| locked == item)
+    }
 }
 
 /// The Secret Service's own errors, by their names on the bus.
@@ -225,7 +233,7 @@ impl FakeService {
         attributes: HashMap<String, String>,
     ) -> zbus::fdo::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
         let state = lock(&self.0);
-        let found: Vec<OwnedObjectPath> = state
+        let (locked, unlocked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = state
             .items
             .iter()
             .filter(|item| {
@@ -234,12 +242,8 @@ impl FakeService {
                     .all(|(name, value)| item.attributes.get(name) == Some(value))
             })
             .filter_map(|item| path(&item.path).ok())
-            .collect();
-        Ok(if state.locked {
-            (Vec::new(), found)
-        } else {
-            (found, Vec::new())
-        })
+            .partition(|item| state.is_locked(item.as_str()));
+        Ok((unlocked, locked))
     }
 
     async fn unlock(
@@ -250,7 +254,10 @@ impl FakeService {
         let number = {
             let mut state = lock(&self.0);
             state.unlocks += 1;
-            if !state.locked {
+            if !objects
+                .iter()
+                .any(|object| state.is_locked(object.as_str()))
+            {
                 return Ok((objects, path("/")?));
             }
             state.next += 1;
@@ -307,7 +314,9 @@ impl FakePrompt {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let dismissed = answer == PromptAnswer::Dismiss;
             if !dismissed {
-                lock(&state).locked = false;
+                let mut state = lock(&state);
+                state.locked = false;
+                state.locked_items.clear();
             }
             let _ = connection
                 .emit_signal(
@@ -360,7 +369,10 @@ impl FakeCollection {
                 None => return Err(zbus::fdo::Error::InvalidArgs("the session".to_owned())),
             };
             if replace {
-                state.items.retain(|item| item.attributes != attributes);
+                // In this collection only, as real keyrings do.
+                state.items.retain(|item| {
+                    item.attributes != attributes || !item.path.starts_with(COLLECTION_PATH)
+                });
             }
             state.next += 1;
             let item_path = format!("{COLLECTION_PATH}/i{}", state.next);
@@ -390,7 +402,7 @@ struct FakeItem(Shared, String);
 impl FakeItem {
     fn get_secret(&self, session: OwnedObjectPath) -> Result<WireSecret, SecretError> {
         let state = lock(&self.0);
-        if state.locked || state.locked_on_read {
+        if state.is_locked(&self.1) || state.locked_on_read {
             return Err(SecretError::IsLocked(self.1.clone()));
         }
         let item = state
@@ -426,7 +438,7 @@ impl FakeItem {
     ) -> zbus::fdo::Result<OwnedObjectPath> {
         let prompt = {
             let mut state = lock(&self.0);
-            if state.locked {
+            if state.is_locked(&self.1) {
                 return Err(locked_error());
             }
             if !state.ask_to_delete {
@@ -461,6 +473,7 @@ async fn fake_service(
         prompts_dismissed: 0,
         unlocks: 0,
         ask_to_delete: false,
+        locked_items: Vec::new(),
         locked_on_read: false,
         encryption: Encryption::Supported,
         zero_first: 0,
@@ -888,5 +901,154 @@ async fn work_in_the_background_never_shows_a_prompt() -> TestResult {
     let state = lock(&state);
     assert_eq!((state.prompts_shown, state.prompts_dismissed), (0, 1));
     assert_eq!(state.items.len(), 1);
+    Ok(())
+}
+
+/// Puts a copy of the one item, with another secret, into a second keyring, as the default one
+/// was before the user chose another. Its path.
+async fn add_old_copy(
+    service: &zbus::Connection,
+    state: &Shared,
+    secret: &[u8],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let path = "/org/freedesktop/secrets/collection/old/i1".to_owned();
+    {
+        let mut state = lock(state);
+        let attributes = state.items[0].attributes.clone();
+        // Before the other, so that a search finds it first.
+        state.items.insert(
+            0,
+            Item {
+                path: path.clone(),
+                label: "Vault token".to_owned(),
+                attributes,
+                secret: secret.to_vec(),
+                content_type: "text/plain".to_owned(),
+            },
+        );
+    }
+    service
+        .object_server()
+        .at(path.as_str(), FakeItem(Arc::clone(state), path.clone()))
+        .await?;
+    Ok(path)
+}
+
+/// The secrets kept, in the service's order.
+fn stored(state: &Shared) -> Vec<Vec<u8>> {
+    let state = lock(state);
+    state.items.iter().map(|item| item.secret.clone()).collect()
+}
+
+#[tokio::test]
+async fn copies_in_other_keyrings_are_read_last_and_go_with_the_next_store() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    secrets.store(&key(), "Vault token", b"hvs.now").await?;
+    let old = add_old_copy(&service, &state, b"hvs.old").await?;
+
+    // The default keyring's first, whatever the service found first.
+    let read = secrets.load(&key(), Prompting::Never).await?;
+    assert_eq!(read.as_deref().map(Vec::as_slice), Some(&b"hvs.now"[..]));
+    // Also when that one is locked and the old copy is not: an old token is not the answer.
+    let current = lock(&state).items[1].path.clone();
+    lock(&state).locked_items = vec![current];
+    assert!(matches!(
+        secrets.load(&key(), Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+    lock(&state).locked_items.clear();
+    let all = secrets.load_all(&key(), Prompting::Never).await?;
+    assert_eq!((all.secrets.len(), all.too_large, all.locked), (2, 0, 0));
+    assert!(!format!("{all:?}").contains("hvs"));
+
+    // A locked copy is left alone by a store, without a prompt.
+    lock(&state).locked_items = vec![old];
+    secrets.store(&key(), "Vault token", b"hvs.next").await?;
+    assert_eq!(stored(&state), [b"hvs.old".to_vec(), b"hvs.next".to_vec()]);
+    assert_eq!(lock(&state).prompts_shown, 0);
+    // One that is not locked goes.
+    lock(&state).locked_items.clear();
+    secrets.store(&key(), "Vault token", b"hvs.last").await?;
+    assert_eq!(stored(&state), [b"hvs.last".to_vec()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_locked_copy_keeps_neither_the_others_from_being_read_nor_from_being_deleted()
+-> TestResult {
+    let bus = PrivateBus::start()?;
+    let (service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    secrets.store(&key(), "Vault token", b"hvs.now").await?;
+    let old = add_old_copy(&service, &state, b"hvs.old").await?;
+    {
+        let mut state = lock(&state);
+        state.locked_items = vec![old];
+        state.prompt = PromptAnswer::Dismiss;
+        state.unlocks = 0;
+    }
+    let all = secrets.load_all(&key(), Prompting::Never).await?;
+    assert_eq!((all.secrets.len(), all.locked), (1, 1));
+    assert_eq!(lock(&state).unlocks, 0);
+    // The user has forgotten the old keyring's password and dismisses its prompt.
+    let all = secrets.load_all(&key(), Prompting::Allowed).await?;
+    assert_eq!((all.secrets.len(), all.locked), (1, 1));
+    assert_eq!(lock(&state).prompts_shown, 1);
+
+    assert!(matches!(
+        secrets.delete(&key(), Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+    assert_eq!(stored(&state), [b"hvs.old".to_vec()]);
+    // Nothing but a locked one: the dismissed prompt is the answer.
+    assert!(matches!(
+        secrets.load_all(&key(), Prompting::Allowed).await,
+        Err(SecretServiceError::Dismissed)
+    ));
+    lock(&state).prompt = PromptAnswer::Accept;
+    let all = secrets.load_all(&key(), Prompting::Allowed).await?;
+    assert_eq!((all.secrets.len(), all.locked), (1, 0));
+    assert!(secrets.delete(&key(), Prompting::Allowed).await?);
+    assert!(stored(&state).is_empty());
+
+    // One too large to be a token is counted, not read, and can be deleted.
+    secrets.store(&key(), "Vault token", b"x").await?;
+    lock(&state).pad_secret = asya_connect_platform::secret_service::MAX_SECRET_BYTES;
+    let all = secrets.load_all(&key(), Prompting::Never).await?;
+    assert_eq!((all.secrets.len(), all.too_large), (0, 1));
+    assert!(secrets.delete(&key(), Prompting::Never).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_prompt_nobody_waits_for_any_more_is_withdrawn() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (_service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    {
+        let mut state = lock(&state);
+        state.locked = true;
+        state.prompt = PromptAnswer::Never;
+    }
+    let wait = async |what: fn(&State) -> bool| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !what(&lock(&state)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    };
+    // The sign-in that stores is cancelled while the user looks at the prompt.
+    let key = key();
+    tokio::select! {
+        stored = secrets.store(&key, "Vault token", b"hvs.token") => {
+            return Err(format!("the prompt was never answered: {stored:?}").into());
+        }
+        shown = wait(|state| state.prompts_shown == 1) => shown?,
+    }
+    wait(|state| state.prompts_dismissed == 1).await?;
+    assert!(stored(&state).is_empty());
     Ok(())
 }

@@ -24,6 +24,7 @@ use std::fmt;
 use bytes::Buf;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::de::{self, Deserialize, Deserializer, Visitor};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Text that is a secret: a password, a token, a secret's field, an OIDC authorisation code.
@@ -129,6 +130,16 @@ impl VaultToken {
     #[must_use]
     pub fn expose_secret(&self) -> &str {
         self.0.expose_secret()
+    }
+
+    /// Whether `other` is the same token, compared in constant time (their lengths are not a
+    /// secret).
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.expose_secret()
+            .as_bytes()
+            .ct_eq(other.expose_secret().as_bytes())
+            .into()
     }
 
     /// Gives up the token as plain secret text, for the Secret Service.
@@ -266,6 +277,15 @@ mod tests {
         let longest = "a".repeat(MAX_TOKEN_LEN);
         assert!(VaultToken::new(SecretText::copy_from(&longest)).is_ok());
         assert!(VaultToken::new(SecretText::copy_from("hvs.CAESIabc~!")).is_ok());
+    }
+
+    #[test]
+    fn the_same_token_is_recognised() {
+        let token = |text: &str| VaultToken::new(SecretText::copy_from(text)).unwrap();
+        assert!(token("hvs.one").is_same(&token("hvs.one")));
+        for other in ["hvs.two", "hvs.on", "hvs.one1"] {
+            assert!(!token("hvs.one").is_same(&token(other)));
+        }
     }
 
     #[test]

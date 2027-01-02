@@ -54,6 +54,8 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 # A signed certificate's extensions and critical options, which `asya-connect-hostkeys` does not
 # keep.
 ssh-key = { workspace = true, features = ["alloc"] }
+# Compares two tokens in constant time.
+subtle.workspace = true
 thiserror.workspace = true
 # The runtime of the helper (current-thread), timers for every timeout, the callback listener and
 # the channel its connections report on.
