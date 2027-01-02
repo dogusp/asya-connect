@@ -11,7 +11,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use asya_connect_model::{Connection, Folder, Host, Name, Port, Protocol};
+use asya_connect_model::{
+    Connection, ConnectionIndex, Folder, FolderDefaults, Host, JumpError, Name, NotLoaded,
+    OrFolder, Origin, Port, Protocol, SourceId, UserName,
+};
 use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
     OfflineReason, ProblemKind, Source, SourceState, Swept, WriteError, parse_connection,
@@ -756,12 +759,12 @@ fn a_duplicate_on_a_share_is_loaded_marked_and_can_be_edited() {
 
 #[test]
 fn a_jump_host_is_found_across_sources() {
-    use asya_connect_model::{ConnectionIndex, ConnectionRef, JumpError, SourceId};
+    use asya_connect_model::ConnectionRef;
     let (mine_dir, team_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let bastion = connection("bastion-01");
     write_connection(team_dir.path(), "bastion.toml", &bastion);
     let mut web = connection("web");
-    web.jump = Some(bastion.id);
+    web.jump = OrFolder::some(bastion.id);
     write_connection(mine_dir.path(), "web.toml", &web);
     let mine = Source::open(mine_dir.path());
     let mut team = Source::open(team_dir.path());
@@ -771,11 +774,8 @@ fn a_jump_host_is_found_across_sources() {
         id: bastion.id,
     };
     {
-        let index = ConnectionIndex::new(
-            mine.connections()
-                .map(|c| (mine_id, c))
-                .chain(team.connections().map(|c| (team_id, c))),
-        );
+        let index =
+            ConnectionIndex::new([(mine_id, mine.connections()), (team_id, team.connections())]);
         assert_eq!(index.resolve(mine_id, bastion.id).unwrap().at, at);
         let dependents = index.dependents(at);
         assert_eq!(dependents.len(), 1);
@@ -785,15 +785,424 @@ fn a_jump_host_is_found_across_sources() {
     fs::remove_file(team_dir.path().join("bastion.toml")).unwrap();
     write_connection(team_dir.path(), "bastion.toml", &connection("bastion-01"));
     team.refresh();
-    let index = ConnectionIndex::new(
-        mine.connections()
-            .map(|c| (mine_id, c))
-            .chain(team.connections().map(|c| (team_id, c))),
-    );
+    let index =
+        ConnectionIndex::new([(mine_id, mine.connections()), (team_id, team.connections())]);
     assert_eq!(
         index.resolve(mine_id, bastion.id),
         Err(JumpError::Missing(bastion.id))
     );
+}
+
+/// Whether the folder at `at` has a file that could not be used.
+fn unreadable(source: &Source, at: &str) -> bool {
+    match source.item(&path(at)) {
+        Some(Item::Folder(folder)) => {
+            assert!(!folder.unreadable || folder.folder.is_none());
+            folder.unreadable
+        }
+        _ => panic!("no folder"),
+    }
+}
+
+/// A source with a jump host in another source, for what the own source does not load.
+fn resolves(mine: &Source, jump: &Connection) -> Result<(), JumpError> {
+    let team_dir = tempfile::tempdir().unwrap();
+    write_connection(team_dir.path(), "copy.toml", jump);
+    let team = Source::open(team_dir.path());
+    let (mine_id, team_id) = (SourceId::generate(), SourceId::generate());
+    let index =
+        ConnectionIndex::new([(mine_id, mine.connections()), (team_id, team.connections())]);
+    index.resolve(mine_id, jump.id).map(|hop| {
+        assert_eq!(hop.at.source, team_id);
+    })
+}
+
+#[test]
+fn a_jump_host_with_a_mistake_in_its_file_is_not_replaced_by_a_copy_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let bastion = connection("bastion");
+    let mut source = Source::open(dir.path());
+    assert_eq!(source.not_loaded(), &NotLoaded::default());
+    assert_eq!(resolves(&source, &bastion), Ok(()), "it is only elsewhere");
+
+    // A mistake in the file: its id can still be read.
+    let text = render_connection(&bastion, None);
+    let broken = text.replacen("protocol = \"ssh\"", "protocol = \"telnet\"", 1);
+    assert_ne!(text, broken);
+    fs::write(dir.path().join("bastion.toml"), &broken).unwrap();
+    // The second refresh takes the failure from the one before, with the same id.
+    for _ in 0..2 {
+        source.refresh();
+        assert!(source.not_loaded().ids.contains(&bastion.id));
+        assert!(!source.not_loaded().unknown);
+        assert_eq!(
+            resolves(&source, &bastion),
+            Err(JumpError::NotLoaded(bastion.id))
+        );
+        assert!(
+            matches!(
+                source.create_connection(&ItemPath::root(), &bastion),
+                Err(WriteError::DuplicateId)
+            ),
+            "nor is its id given to another one"
+        );
+    }
+
+    // Not even TOML: nobody knows whose it is.
+    fs::write(dir.path().join("bastion.toml"), "id = ").unwrap();
+    source.refresh();
+    assert!(source.not_loaded().ids.is_empty() && source.not_loaded().unknown);
+    assert_eq!(
+        resolves(&source, &bastion),
+        Err(JumpError::NotAllRead(bastion.id))
+    );
+
+    // Two files with one id: both left out.
+    write_connection(dir.path(), "bastion.toml", &bastion);
+    write_connection(dir.path(), "second.toml", &bastion);
+    source.refresh();
+    assert_eq!(
+        resolves(&source, &bastion),
+        Err(JumpError::NotLoaded(bastion.id))
+    );
+
+    // Gone: only the other source has it.
+    for file in ["bastion.toml", "second.toml"] {
+        fs::remove_file(dir.path().join(file)).unwrap();
+    }
+    source.refresh();
+    assert_eq!(source.not_loaded(), &NotLoaded::default());
+    assert_eq!(resolves(&source, &bastion), Ok(()));
+}
+
+#[test]
+fn whatever_may_hold_connections_and_was_not_read_is_said() {
+    let unknown = |make: &dyn Fn(&Path), limits: Limits| {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path());
+        let source = Source::with_limits(dir.path(), limits);
+        source.not_loaded().unknown
+    };
+    let link = |to: &str, at: std::path::PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
+    let limits = Limits::default();
+    assert!(unknown(&|dir| link("/nowhere", dir.join("x.toml")), limits));
+    assert!(unknown(&|dir| link("/nowhere", dir.join("team")), limits));
+    assert!(unknown(
+        &|dir| fs::create_dir(dir.join("bad\nname")).unwrap(),
+        limits
+    ));
+    assert!(unknown(
+        &|dir| fs::write(dir.join("big.toml"), vec![b'#'; 70 * 1024]).unwrap(),
+        limits
+    ));
+    let shallow = Limits {
+        max_depth: 1,
+        ..limits
+    };
+    let deep = |dir: &Path| fs::create_dir_all(dir.join("a/b")).unwrap();
+    assert!(unknown(&deep, shallow));
+    assert!(!unknown(&deep, limits));
+    let few = Limits {
+        max_items: 1,
+        ..limits
+    };
+    let two = |dir: &Path| {
+        for name in ["a.toml", "b.toml"] {
+            write_connection(dir, name, &connection(name));
+        }
+    };
+    assert!(unknown(&two, few));
+    // Nothing of these can be a connection.
+    let harmless = |dir: &Path| {
+        fs::write(dir.join("README.md"), "text").unwrap();
+        fs::write(dir.join(".hidden.toml"), "text").unwrap();
+        fs::write(dir.join("folder.toml"), "text").unwrap();
+        fs::create_dir(dir.join("lab")).unwrap();
+        fs::write(dir.join("lab/folder.toml"), "text").unwrap();
+    };
+    assert!(!unknown(&harmless, limits));
+}
+
+/// A folder's file with defaults, written by somebody else.
+fn write_defaults(dir: &Path, name: &str, defaults: FolderDefaults) -> Folder {
+    let folder = Folder {
+        defaults,
+        ..folder(name)
+    };
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("folder.toml"),
+        asya_connect_sources::render_folder(&folder, None),
+    )
+    .unwrap();
+    folder
+}
+
+fn user(name: &str) -> OrFolder<Option<UserName>> {
+    OrFolder::some(UserName::new(name).unwrap())
+}
+
+#[test]
+fn a_connection_takes_what_the_folders_above_it_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let bastion = connection("bastion");
+    let (prod, web) = (dir.path().join("prod"), dir.path().join("prod/by-hand/web"));
+    let production = write_defaults(
+        &prod,
+        "Production",
+        FolderDefaults {
+            user: user("deploy"),
+            jump: OrFolder::some(bastion.id),
+            ..FolderDefaults::default()
+        },
+    );
+    let inner = write_defaults(
+        &web,
+        "Web",
+        FolderDefaults {
+            user: user("www"),
+            ..FolderDefaults::default()
+        },
+    );
+    write_connection(&prod, "bastion.toml", &bastion);
+    let (a, b) = (connection("a"), connection("b"));
+    write_connection(&web, "a.toml", &a);
+    write_connection(dir.path(), "b.toml", &b);
+    let mut source = Source::open(dir.path());
+
+    let found = source.effective(a.id).unwrap();
+    assert_eq!(found.user().value.unwrap().as_str(), "www");
+    assert_eq!(found.user().from, Origin::Folder(&inner));
+    assert_eq!(found.jump().value, Some(bastion.id));
+    assert_eq!(found.jump().from, Origin::Folder(&production));
+    assert_eq!(source.effective(b.id).unwrap().jump().from, Origin::Nobody);
+    // The same through the list the index is made of.
+    let all = source.connections();
+    let listed = |id| *all.connections.iter().find(|c| c.saved().id == id).unwrap();
+    for id in [a.id, b.id, bastion.id] {
+        assert_eq!(listed(id), source.effective(id).unwrap());
+    }
+    assert_eq!(listed(bastion.id).jump().value, None, "not through itself");
+
+    // What the folder's page would change, before it is saved.
+    let edited = Folder {
+        defaults: FolderDefaults::default(),
+        ..production.clone()
+    };
+    let preview = source.connections_with(&path("prod"), &edited);
+    assert!(preview.connections.iter().all(|c| !c.takes_from(edited.id)));
+    assert_eq!(
+        all.connections
+            .iter()
+            .filter(|c| c.takes_from(production.id))
+            .count(),
+        2
+    );
+
+    // A mistake in the inner folder's file: what it says is not known, and nobody connects past
+    // it. It stays so at the next refresh, and goes with the mistake.
+    let good = fs::read(web.join("folder.toml")).unwrap();
+    fs::write(web.join("folder.toml"), "format = 1\nid = \n").unwrap();
+    for _ in 0..2 {
+        source.refresh();
+        assert!(unreadable(&source, "prod/by-hand/web"));
+        assert!(!unreadable(&source, "prod/by-hand"), "it has no file");
+        assert_eq!(source.problems().len(), 1);
+        let id = SourceId::generate();
+        let index = ConnectionIndex::new([(id, source.connections())]);
+        assert_eq!(
+            index.route(id, &source.effective(a.id).unwrap()),
+            Err(JumpError::FolderNotRead(a.id))
+        );
+    }
+    fs::write(web.join("folder.toml"), good).unwrap();
+    source.refresh();
+    assert!(!unreadable(&source, "prod/by-hand/web"));
+    assert_eq!(
+        source.effective(a.id).unwrap().user().from,
+        Origin::Folder(&inner)
+    );
+}
+
+#[test]
+fn a_folder_that_is_a_copy_says_nothing_until_the_other_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    write_defaults(
+        &dir.path().join("prod"),
+        "Production",
+        FolderDefaults::default(),
+    );
+    fs::create_dir(dir.path().join("copy")).unwrap();
+    fs::copy(
+        dir.path().join("prod/folder.toml"),
+        dir.path().join("copy/folder.toml"),
+    )
+    .unwrap();
+    let mut source = Source::open(dir.path());
+    for _ in 0..2 {
+        assert!(unreadable(&source, "prod") && unreadable(&source, "copy"));
+        assert_eq!(source.problems().len(), 2);
+        source.refresh();
+    }
+    fs::remove_dir_all(dir.path().join("copy")).unwrap();
+    source.refresh();
+    assert!(!unreadable(&source, "prod"));
+    // A link in place of the file: told once, and not followed.
+    fs::create_dir(dir.path().join("linked")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("prod/folder.toml"),
+        dir.path().join("linked/folder.toml"),
+    )
+    .unwrap();
+    source.refresh();
+    assert!(unreadable(&source, "linked"));
+    assert_eq!(
+        problem_kinds(&source),
+        [("linked/folder.toml".into(), ProblemKind::SymbolicLink)]
+    );
+}
+
+#[test]
+fn the_original_can_be_edited_while_a_copy_of_it_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let mut web = connection("web");
+    let saved = source.create_connection(&ItemPath::root(), &web).unwrap();
+    fs::copy(dir.path().join("web.toml"), dir.path().join("a-copy.toml")).unwrap();
+    source.refresh();
+    assert_eq!(connections(&source), ["web.toml"]);
+    web.port = Some(Port::new(2222).unwrap());
+    source
+        .save_connection(&saved.path, &saved.revision, &web)
+        .unwrap();
+    source.refresh();
+    assert_eq!(connections(&source), ["web.toml"]);
+    assert_eq!(source.connection(web.id).unwrap().connection, web);
+}
+
+#[test]
+fn an_item_moves_under_a_new_name_in_one_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let top = ItemPath::root();
+    let lab = source.create_folder(&top, &folder("Lab")).unwrap();
+    source.create_connection(&lab, &connection("web")).unwrap();
+    let web = connection("web");
+    let saved = source.create_connection(&top, &web).unwrap();
+    // A comment by hand, which a save keeps.
+    let file = dir.path().join("web.toml");
+    let text = fs::read_to_string(&file).unwrap() + "# by hand\n";
+    fs::write(&file, &text).unwrap();
+    let new = Name::new("web-2").unwrap();
+    let before = tree(dir.path());
+
+    // Every refusal leaves everything as it was.
+    assert!(matches!(
+        source.move_item_as(&saved.path, Some(&saved.revision), &lab, &new),
+        Err(WriteError::Conflict(Conflict::Changed { .. }))
+    ));
+    source.refresh();
+    let revision = asya_connect_sources::Revision::of(text.as_bytes());
+    assert_eq!(
+        taken_by(source.move_item_as(
+            &saved.path,
+            Some(&revision),
+            &lab,
+            &Name::new("WEB").unwrap()
+        )),
+        "lab/web.toml"
+    );
+    assert!(matches!(
+        source.move_item_as(&saved.path, Some(&revision), &path("nowhere"), &new),
+        Err(WriteError::NotFound)
+    ));
+    assert!(matches!(
+        source.move_item_as(&path("x.toml"), Some(&revision), &lab, &new),
+        Err(WriteError::NotFound)
+    ));
+    assert_eq!(tree(dir.path()), before);
+
+    let moved = source
+        .move_item_as(&saved.path, Some(&revision), &lab, &new)
+        .unwrap();
+    assert_eq!(moved.path, path("lab/web-2.toml"));
+    assert!(!file.exists());
+    let item = source.connection(web.id).unwrap();
+    assert_eq!((&item.path, item.revision), (&moved.path, moved.revision));
+    assert_eq!(item.connection, Connection { name: new, ..web });
+    let text = fs::read_to_string(dir.path().join("lab/web-2.toml")).unwrap();
+    assert!(text.ends_with("# by hand\n"), "{text}");
+
+    // Into the folder it is in: only renamed.
+    let again = source
+        .move_item_as(
+            &moved.path,
+            Some(&moved.revision),
+            &lab,
+            &Name::new("web-3").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(again.path, path("lab/web-3.toml"));
+    assert_eq!(connections(&source), ["lab/web-3.toml", "lab/web.toml"]);
+    assert!(hidden_entries(&dir.path().join("lab")).is_empty());
+}
+
+#[test]
+fn a_folder_moves_under_a_new_name_with_everything_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Source::open(dir.path());
+    let top = ItemPath::root();
+    let lab = source.create_folder(&top, &folder("Lab")).unwrap();
+    source.create_folder(&lab, &folder("Web")).unwrap();
+    let web = source.create_folder(&top, &folder("Web")).unwrap();
+    let inside = connection("inside");
+    source.create_connection(&web, &inside).unwrap();
+    fs::create_dir(dir.path().join("by-hand")).unwrap();
+    source.refresh();
+    let item = |source: &Source, at: &ItemPath| match source.item(at) {
+        Some(Item::Folder(folder)) => folder.clone(),
+        _ => panic!("no folder"),
+    };
+    let before = item(&source, &web);
+    let name = Name::new("Web 2").unwrap();
+    assert!(matches!(
+        source.move_item_as(&web, before.revision.as_ref(), &web, &name),
+        Err(WriteError::IntoItself)
+    ));
+    assert!(matches!(
+        source.move_item_as(&web, None, &lab, &name),
+        Err(WriteError::Conflict(Conflict::FolderChanged {
+            revision: Some(_)
+        }))
+    ));
+    let moved = source
+        .move_item_as(&web, before.revision.as_ref(), &lab, &name)
+        .unwrap();
+    assert_eq!(moved.path, path("lab/web-2"));
+    let after = item(&source, &moved.path);
+    assert_eq!(after.revision, Some(moved.revision));
+    assert_eq!(after.folder.as_ref().unwrap().name, name);
+    assert_eq!(
+        after.folder.as_ref().unwrap().id,
+        before.folder.as_ref().unwrap().id
+    );
+    assert_eq!(
+        source.connection(inside.id).unwrap().path,
+        path("lab/web-2/inside.toml")
+    );
+
+    // One made by hand gets a file, for its name.
+    let moved = source
+        .move_item_as(&path("by-hand"), None, &lab, &Name::new("Örnek").unwrap())
+        .unwrap();
+    assert_eq!(item(&source, &moved.path).name(), "Örnek");
+    assert!(
+        dir.path()
+            .join(moved.path.as_str())
+            .join("folder.toml")
+            .exists()
+    );
+    assert!(!dir.path().join("by-hand").exists());
 }
 
 #[test]
@@ -1263,6 +1672,14 @@ fn a_folder_file_that_is_not_a_file_is_not_written_over() {
         source.save_folder(&path("web"), None, &folder),
         Err(WriteError::Unreadable(FileError::NotAFile))
     ));
+    assert!(unreadable(&source, "web"));
+    assert_eq!(
+        problem_kinds(&source),
+        [(
+            "web/folder.toml".into(),
+            ProblemKind::File(FileError::NotAFile)
+        )]
+    );
     // A folder file that appeared since the folder was read is a conflict.
     fs::create_dir(dir.path().join("lab")).unwrap();
     source.refresh();

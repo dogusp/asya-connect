@@ -26,6 +26,7 @@
 mod error;
 mod format;
 mod fsops;
+mod index;
 mod location;
 mod names;
 mod source;

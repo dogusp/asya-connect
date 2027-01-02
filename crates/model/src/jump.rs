@@ -14,6 +14,16 @@
 //! 3. if several have it, none is taken ([`JumpError::Ambiguous`]); if none has,
 //!    it is not found ([`JumpError::Missing`]).
 //!
+//! **What a source did not load is not absent.** A source may know of a connection and not have it: a
+//! second file with the id, a file with a mistake in it ([`NotLoaded`]). Then its own connections
+//! do not get a jump host of that id from elsewhere ([`JumpError::NotLoaded`]); nor do they while
+//! the source has connection files whose ids are not known at all ([`JumpError::NotAllRead`]), as
+//! the jump host may be one of them. A mistake in one file never sends a connection through a
+//! copy of its bastion that lies in another source.
+//!
+//! What a connection leaves to its folder is looked up the same way, from the same source: the
+//! index is made of [`Effective`] connections, so a folder's jump host counts like one's own.
+//!
 //! Nothing is guessed, neither by name nor by order. A copied source keeps going through its own
 //! bastions, a shared source can go through a bastion each user keeps in a source of their own, and
 //! since the source and the id found are in the digest of the connection's powers
@@ -22,7 +32,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::connection::{Connection, Protocol};
+use crate::connection::Protocol;
+use crate::effective::{Effective, Origin};
 use crate::id::{ConnectionId, SourceId};
 
 /// The most hops before the target. OpenSSH sets no limit; a chain longer than this is far more
@@ -44,6 +55,21 @@ pub enum JumpError {
     /// A hop names a connection that is not loaded (deleted, or in a source that is offline).
     #[error("The jump host {0} is not in any source. Choose another jump host.")]
     Missing(ConnectionId),
+    /// The connection's own source (or, where it has none, another one) has a file of this id that
+    /// is not loaded: it has a mistake, or another file has the same id.
+    #[error("The file of the jump host {0} could not be used. See the problems of its source.")]
+    NotLoaded(ConnectionId),
+    /// A hop is not among what was read of the connection's own source, which has connection
+    /// files that could not be read: it may be one of them.
+    #[error(
+        "The jump host {0} was not found, and some files of this source could not be read. See the \
+         problems of the source."
+    )]
+    NotAllRead(ConnectionId),
+    /// A connection leaves its jump host to its folder, and the folder's file could not be read:
+    /// whether it goes through one is not known. The id is the connection's.
+    #[error("The folder's settings could not be read, so the jump host of {0} is not known.")]
+    FolderNotRead(ConnectionId),
     /// A hop is not in the connection's own source, and several other sources have one with its
     /// id.
     #[error("More than one source has the jump host {0}. Choose the jump host again.")]
@@ -107,8 +133,38 @@ pub struct ConnectionRef {
 pub struct RouteHop<'a> {
     /// Which connection it is.
     pub at: ConnectionRef,
-    /// The connection.
-    pub connection: &'a Connection,
+    /// The connection, with what its folders give it.
+    pub connection: Effective<'a>,
+}
+
+/// What a source has and did not load, as far as jump hosts go.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotLoaded {
+    /// The ids of connection files that are there and were not loaded.
+    pub ids: HashSet<ConnectionId>,
+    /// Whether there are, or may be, connection files whose id is not known: a file that could not
+    /// be read, a folder that could not be listed, more items than are read.
+    pub unknown: bool,
+}
+
+/// The connections of one source, for the index. What it did not load belongs to it, so that no
+/// index is made that takes it for absent.
+#[derive(Debug, Clone, Default)]
+pub struct SourceConnections<'a> {
+    /// The connections it loaded, with what their folders give them.
+    pub connections: Vec<Effective<'a>>,
+    /// What it did not load.
+    pub not_loaded: NotLoaded,
+}
+
+/// Connections of a source that loaded everything.
+impl<'a> FromIterator<Effective<'a>> for SourceConnections<'a> {
+    fn from_iter<I: IntoIterator<Item = Effective<'a>>>(connections: I) -> Self {
+        Self {
+            connections: connections.into_iter().collect(),
+            not_loaded: NotLoaded::default(),
+        }
+    }
 }
 
 /// Every connection of the user's open sources, to answer what one connection alone cannot: what
@@ -120,25 +176,42 @@ pub struct RouteHop<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionIndex<'a> {
     /// In the order given.
-    entries: Vec<(ConnectionRef, &'a Connection)>,
+    entries: Vec<RouteHop<'a>>,
     /// Positions in `entries`.
     by_id: HashMap<ConnectionId, Vec<usize>>,
+    /// The sources that have a file of this id they did not load.
+    not_loaded: HashMap<ConnectionId, Vec<SourceId>>,
+    /// The sources with connection files whose ids are not known.
+    incomplete: HashSet<SourceId>,
 }
 
 impl<'a> ConnectionIndex<'a> {
-    /// The index of `connections`, each with the source it is in.
-    pub fn new(connections: impl IntoIterator<Item = (SourceId, &'a Connection)>) -> Self {
+    /// The index of these sources.
+    pub fn new(sources: impl IntoIterator<Item = (SourceId, SourceConnections<'a>)>) -> Self {
         let mut index = Self::default();
-        for (source, connection) in connections {
-            let at = ConnectionRef {
-                source,
-                id: connection.id,
-            };
-            let position = index.entries.len();
-            index.entries.push((at, connection));
-            index.by_id.entry(at.id).or_default().push(position);
+        for (source, held) in sources {
+            for connection in held.connections {
+                let at = ConnectionRef {
+                    source,
+                    id: connection.saved().id,
+                };
+                let position = index.entries.len();
+                index.entries.push(RouteHop { at, connection });
+                index.by_id.entry(at.id).or_default().push(position);
+            }
+            for id in held.not_loaded.ids {
+                index.not_loaded.entry(id).or_default().push(source);
+            }
+            if held.not_loaded.unknown {
+                index.incomplete.insert(source);
+            }
         }
         index
+    }
+
+    /// Every connection of the index, in the order given.
+    pub fn connections(&self) -> impl Iterator<Item = RouteHop<'a>> {
+        self.entries.iter().copied()
     }
 
     /// The connections with `id`, in every source.
@@ -148,11 +221,12 @@ impl<'a> ConnectionIndex<'a> {
             .into_iter()
             .flatten()
             .filter_map(|&position| self.entries.get(position))
-            .map(|&(at, connection)| RouteHop { at, connection })
+            .copied()
     }
 
     /// The connection `jump` means in a connection of `source` (the module's rule). An error is
-    /// [`JumpError::Missing`] or [`JumpError::Ambiguous`]: what the tree marks as "no jump host".
+    /// [`JumpError::Missing`], [`JumpError::Ambiguous`], [`JumpError::NotLoaded`] or
+    /// [`JumpError::NotAllRead`]: what the tree marks as "no jump host".
     pub fn resolve(&self, source: SourceId, jump: ConnectionId) -> Result<RouteHop<'a>, JumpError> {
         let only = |mut holders: std::vec::IntoIter<RouteHop<'a>>| {
             let first = holders.next();
@@ -164,10 +238,27 @@ impl<'a> ConnectionIndex<'a> {
         let (own, others): (Vec<_>, Vec<_>) = self
             .holders(jump)
             .partition(|holder| holder.at.source == source);
-        if own.is_empty() {
-            only(others.into_iter())
-        } else {
-            only(own.into_iter())
+        if !own.is_empty() {
+            return only(own.into_iter());
+        }
+        let not_loaded = self.not_loaded.get(&jump).map_or(&[][..], Vec::as_slice);
+        if not_loaded.contains(&source) {
+            return Err(JumpError::NotLoaded(jump));
+        }
+        if self.incomplete.contains(&source) {
+            return Err(JumpError::NotAllRead(jump));
+        }
+        // Another source's file counts as one that has the id: it is not passed over for a third
+        // source's, nor taken as it is not there to take. A source that loaded one of two files
+        // with the id has it once.
+        let elsewhere = not_loaded
+            .iter()
+            .filter(|holder| !others.iter().any(|other| other.at.source == **holder))
+            .count();
+        match (others.len(), elsewhere) {
+            (_, 0) => only(others.into_iter()),
+            (0, 1) => Err(JumpError::NotLoaded(jump)),
+            _ => Err(JumpError::Ambiguous(jump)),
         }
     }
 
@@ -175,20 +266,21 @@ impl<'a> ConnectionIndex<'a> {
     /// [`jump_chain`] lists them; each hop's own jump host is looked up from the hop's source.
     /// `connection` is passed apart from the index, so the editor can check a value before it is
     /// saved.
+    ///
+    /// This is the one place that says which way a connection takes. An error is never a direct
+    /// connection.
     pub fn route(
         &self,
         source: SourceId,
-        connection: &Connection,
+        connection: &Effective<'_>,
     ) -> Result<Vec<RouteHop<'a>>, JumpError> {
-        let mut seen = HashSet::from([ConnectionRef {
-            source,
-            id: connection.id,
-        }]);
+        let id = connection.saved().id;
+        let mut seen = HashSet::from([ConnectionRef { source, id }]);
         let mut route: Vec<RouteHop<'a>> = Vec::new();
-        let mut next = connection.jump.map(|jump| (source, jump));
+        let mut next = next_hop(source, connection)?;
         while let Some((from, jump)) = next {
             // Named by itself: also when it is new and not in the index yet.
-            if from == source && jump == connection.id {
+            if from == source && jump == id {
                 return Err(JumpError::Cycle(jump));
             }
             let hop = self.resolve(from, jump)?;
@@ -198,41 +290,69 @@ impl<'a> ConnectionIndex<'a> {
             if route.len() == MAX_JUMP_HOPS {
                 return Err(JumpError::TooManyHops);
             }
-            if hop.connection.protocol() != Protocol::Ssh {
+            if hop.connection.saved().protocol() != Protocol::Ssh {
                 return Err(JumpError::NotSsh(jump));
             }
             route.push(hop);
-            next = hop.connection.jump.map(|jump| (hop.at.source, jump));
+            next = next_hop(hop.at.source, &hop.connection)?;
         }
         route.reverse();
         Ok(route)
     }
 
-    /// The connections that use `of` as their own jump host, in the order the index was given
-    /// them: whom a move, a deletion or an edit of it concerns. A connection that goes through
-    /// it only further out is not listed; its own jump host is.
+    /// The connections that use `of` as their own jump host, by themselves or from their folder,
+    /// in the order the index was given them: whom a move, a deletion or an edit of it concerns. A
+    /// connection that goes through it only further out is not listed; its own jump host is.
     #[must_use]
     pub fn dependents(&self, of: ConnectionRef) -> Vec<ConnectionRef> {
         self.entries
             .iter()
-            .filter(|(at, connection)| {
-                connection.jump == Some(of.id)
-                    && self.resolve(at.source, of.id).is_ok_and(|hop| hop.at == of)
+            .filter(|entry| {
+                entry.connection.jump().value == Some(of.id)
+                    && self
+                        .resolve(entry.at.source, of.id)
+                        .is_ok_and(|hop| hop.at == of)
             })
-            .map(|(at, _)| *at)
+            .map(|entry| entry.at)
             .collect()
     }
+}
+
+/// The jump host `connection` of `source` names, and the source it is looked up from.
+fn next_hop(
+    source: SourceId,
+    connection: &Effective<'_>,
+) -> Result<Option<(SourceId, ConnectionId)>, JumpError> {
+    let jump = connection.jump();
+    if jump.from == Origin::NotRead {
+        return Err(JumpError::FolderNotRead(connection.saved().id));
+    }
+    Ok(jump.value.map(|jump| (source, jump)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::Connection;
+    use crate::effective::{FolderAbove, FolderDefaults, OrFolder};
+    use crate::folder::Folder;
     use crate::host::Host;
     use crate::text::Name;
 
+    /// The index of connections that take nothing from a folder, in sources that loaded all.
+    fn index_of<'a>(
+        connections: impl IntoIterator<Item = (SourceId, &'a Connection)>,
+    ) -> ConnectionIndex<'a> {
+        ConnectionIndex::new(
+            connections
+                .into_iter()
+                .map(|(source, c)| (source, SourceConnections::from_iter([c.effective(&[])]))),
+        )
+    }
+
     fn connection(name: &str, jump: Option<ConnectionId>) -> Connection {
         Connection {
-            jump,
+            jump: OrFolder::from_option(jump),
             ..Connection::new(
                 Name::new(name).unwrap(),
                 Host::parse("web-01.example.org").unwrap(),
@@ -258,7 +378,7 @@ mod tests {
         let bastion = connection("bastion", None);
         let web = connection("web", Some(bastion.id));
         // A copied source holds the same ids: each copy goes through its own bastion.
-        let index = ConnectionIndex::new([
+        let index = index_of([
             (team, &bastion),
             (team, &web),
             (copy, &bastion),
@@ -279,7 +399,7 @@ mod tests {
             Err(JumpError::Ambiguous(bastion.id))
         );
         // One other source has it: that one.
-        let index = ConnectionIndex::new([(team, &bastion), (mine, &web)]);
+        let index = index_of([(team, &bastion), (mine, &web)]);
         assert_eq!(
             index.resolve(mine, bastion.id).map(|hop| hop.at),
             Ok(at(team, &bastion))
@@ -287,12 +407,15 @@ mod tests {
         assert_eq!(index.dependents(at(team, &bastion)), [at(mine, &web)]);
         // And none: not found, never another one of the same name.
         let other = connection("bastion", None);
-        let index = ConnectionIndex::new([(team, &other), (mine, &web)]);
+        let index = index_of([(team, &other), (mine, &web)]);
         assert_eq!(
             index.resolve(mine, bastion.id),
             Err(JumpError::Missing(bastion.id))
         );
-        assert_eq!(index.route(mine, &web), Err(JumpError::Missing(bastion.id)));
+        assert_eq!(
+            index.route(mine, &web.effective(&[])),
+            Err(JumpError::Missing(bastion.id))
+        );
     }
 
     #[test]
@@ -303,7 +426,7 @@ mod tests {
             id: bastion.id,
             ..connection("bastion copied by hand", None)
         };
-        let index = ConnectionIndex::new([(source, &bastion), (source, &twin)]);
+        let index = index_of([(source, &bastion), (source, &twin)]);
         assert_eq!(
             index.resolve(source, bastion.id),
             Err(JumpError::Ambiguous(bastion.id))
@@ -321,7 +444,7 @@ mod tests {
         };
         let inner = connection("inner", Some(outer.id));
         let target = connection("target", Some(inner.id));
-        let index = ConnectionIndex::new([
+        let index = index_of([
             (mine, &outer),
             (mine, &target),
             (team, &team_outer),
@@ -329,10 +452,10 @@ mod tests {
         ]);
         // The hop's jump host is looked up from the hop's source, not from the target's.
         let route: Vec<_> = index
-            .route(mine, &target)
+            .route(mine, &target.effective(&[]))
             .unwrap()
             .into_iter()
-            .map(|hop| (hop.at, hop.connection.name.as_str()))
+            .map(|hop| (hop.at, hop.connection.saved().name.as_str()))
             .collect();
         assert_eq!(
             route,
@@ -341,7 +464,7 @@ mod tests {
                 (at(team, &inner), "inner")
             ]
         );
-        assert_eq!(index.route(mine, &outer), Ok(Vec::new()));
+        assert_eq!(index.route(mine, &outer.effective(&[])), Ok(Vec::new()));
         // Only the next hop's dependents are listed.
         assert_eq!(index.dependents(at(team, &team_outer)), [at(team, &inner)]);
         assert!(index.dependents(at(mine, &outer)).is_empty());
@@ -352,22 +475,31 @@ mod tests {
         let source = SourceId::generate();
         let mut a = connection("a", None);
         let b = connection("b", Some(a.id));
-        a.jump = Some(b.id);
+        a.jump = OrFolder::some(b.id);
         let target = connection("target", Some(a.id));
-        let index = ConnectionIndex::new([(source, &a), (source, &b), (source, &target)]);
-        assert_eq!(index.route(source, &target), Err(JumpError::Cycle(a.id)));
-        assert_eq!(index.route(source, &a), Err(JumpError::Cycle(a.id)));
+        let index = index_of([(source, &a), (source, &b), (source, &target)]);
+        assert_eq!(
+            index.route(source, &target.effective(&[])),
+            Err(JumpError::Cycle(a.id))
+        );
+        assert_eq!(
+            index.route(source, &a.effective(&[])),
+            Err(JumpError::Cycle(a.id))
+        );
         // A new connection, not in the index, that names itself.
         let mut new = connection("new", None);
-        new.jump = Some(new.id);
-        assert_eq!(index.route(source, &new), Err(JumpError::Cycle(new.id)));
+        new.jump = OrFolder::some(new.id);
+        assert_eq!(
+            index.route(source, &new.effective(&[])),
+            Err(JumpError::Cycle(new.id))
+        );
 
         let mut desk = connection("desk", None);
         desk.settings = Protocol::Rdp.default_settings();
         let through = connection("through", Some(desk.id));
-        let index = ConnectionIndex::new([(source, &desk), (source, &through)]);
+        let index = index_of([(source, &desk), (source, &through)]);
         assert_eq!(
-            index.route(source, &through),
+            index.route(source, &through.effective(&[])),
             Err(JumpError::NotSsh(desk.id))
         );
 
@@ -376,16 +508,160 @@ mod tests {
             let previous = chain.last().map(|c| c.id);
             chain.push(connection(&n.to_string(), previous));
         }
-        let index = ConnectionIndex::new(chain.iter().map(|c| (source, c)));
+        let index = index_of(chain.iter().map(|c| (source, c)));
         assert_eq!(
             index
-                .route(source, &chain[MAX_JUMP_HOPS])
+                .route(source, &chain[MAX_JUMP_HOPS].effective(&[]))
                 .map(|route| route.len()),
             Ok(MAX_JUMP_HOPS)
         );
         assert_eq!(
-            index.route(source, &chain[MAX_JUMP_HOPS + 1]),
+            index.route(source, &chain[MAX_JUMP_HOPS + 1].effective(&[])),
             Err(JumpError::TooManyHops)
+        );
+    }
+
+    /// One source with connections it did not load.
+    fn held<'a>(
+        connections: &[&'a Connection],
+        ids: &[ConnectionId],
+        unknown: bool,
+    ) -> SourceConnections<'a> {
+        SourceConnections {
+            connections: connections.iter().map(|c| c.effective(&[])).collect(),
+            not_loaded: NotLoaded {
+                ids: ids.iter().copied().collect(),
+                unknown,
+            },
+        }
+    }
+
+    #[test]
+    fn a_jump_host_that_is_there_and_not_loaded_is_never_replaced() {
+        let [mine, team, other] = [(); 3].map(|()| SourceId::generate());
+        let bastion = connection("bastion", None);
+        let web = connection("web", Some(bastion.id));
+        let resolve = |sources: Vec<(SourceId, SourceConnections<'_>)>| {
+            let index = ConnectionIndex::new(sources);
+            assert_eq!(
+                index.route(mine, &web.effective(&[])).map(|_| ()),
+                index.resolve(mine, bastion.id).map(|_| ()),
+            );
+            index.resolve(mine, bastion.id).map(|hop| hop.at.source)
+        };
+        let team_has = |ids: &[ConnectionId], unknown| (team, held(&[&bastion], ids, unknown));
+        // The own source has the file and could not use it: another source's is not taken.
+        assert_eq!(
+            resolve(vec![
+                (mine, held(&[&web], &[bastion.id], false)),
+                team_has(&[], false)
+            ]),
+            Err(JumpError::NotLoaded(bastion.id))
+        );
+        // Nor while it has files whose ids nobody knows.
+        assert_eq!(
+            resolve(vec![(mine, held(&[&web], &[], true)), team_has(&[], false)]),
+            Err(JumpError::NotAllRead(bastion.id))
+        );
+        // Another id that was not loaded says nothing about this one.
+        let unrelated = ConnectionId::generate();
+        assert_eq!(
+            resolve(vec![
+                (mine, held(&[&web], &[unrelated], false)),
+                team_has(&[], false)
+            ]),
+            Ok(team)
+        );
+        // What the own source did load is the jump host, whatever else it did not.
+        assert_eq!(
+            resolve(vec![
+                (mine, held(&[&web, &bastion], &[bastion.id], true)),
+                team_has(&[], false)
+            ]),
+            Ok(mine)
+        );
+        // Another source's unread files matter only when they are known to have the id.
+        assert_eq!(
+            resolve(vec![
+                (mine, held(&[&web], &[], false)),
+                team_has(&[bastion.id], true)
+            ]),
+            Ok(team),
+            "one of two files with the id is loaded: the one that held it"
+        );
+        assert_eq!(
+            resolve(vec![
+                (mine, held(&[&web], &[], false)),
+                (team, held(&[], &[bastion.id], false)),
+            ]),
+            Err(JumpError::NotLoaded(bastion.id))
+        );
+        assert_eq!(
+            resolve(vec![
+                (mine, held(&[&web], &[], false)),
+                team_has(&[], false),
+                (other, held(&[], &[bastion.id], false)),
+            ]),
+            Err(JumpError::Ambiguous(bastion.id))
+        );
+    }
+
+    #[test]
+    fn a_folder_s_jump_host_is_a_jump_host() {
+        let (mine, team) = (SourceId::generate(), SourceId::generate());
+        let bastion = connection("bastion", None);
+        let web = connection("web", None);
+        let desk = connection("desk", None);
+        let production = Folder {
+            defaults: FolderDefaults {
+                jump: OrFolder::some(bastion.id),
+                ..FolderDefaults::default()
+            },
+            ..Folder::new(Name::new("Production").unwrap())
+        };
+        let above = [FolderAbove::Read(&production)];
+        let source: SourceConnections<'_> = [
+            bastion.effective(&above),
+            web.effective(&above),
+            desk.effective(&[]),
+        ]
+        .into_iter()
+        .collect();
+        let index = ConnectionIndex::new([(team, source)]);
+        let route = index.route(team, &web.effective(&above)).unwrap();
+        assert_eq!(route.len(), 1);
+        assert_eq!(route[0].at, at(team, &bastion));
+        assert_eq!(index.dependents(at(team, &bastion)), [at(team, &web)]);
+        assert_eq!(
+            index.route(team, &bastion.effective(&above)),
+            Ok(Vec::new())
+        );
+        // Looked up from the folder's source, as a connection's own.
+        assert_eq!(
+            index
+                .route(mine, &web.effective(&above))
+                .map(|r| r[0].at.source),
+            Ok(team)
+        );
+        // A folder that could not be read: no way at all, never the direct one.
+        assert_eq!(
+            index.route(team, &web.effective(&[FolderAbove::NotRead])),
+            Err(JumpError::FolderNotRead(web.id))
+        );
+    }
+
+    #[test]
+    fn a_hop_s_folder_that_could_not_be_read_stops_the_route() {
+        let source = SourceId::generate();
+        let bastion = connection("bastion", None);
+        let web = connection("web", Some(bastion.id));
+        let held: SourceConnections<'_> = [bastion.effective(&[FolderAbove::NotRead])]
+            .into_iter()
+            .collect();
+        let index = ConnectionIndex::new([(source, held)]);
+        assert_eq!(
+            index.route(source, &web.effective(&[])),
+            Err(JumpError::FolderNotRead(bastion.id))
         );
     }
 

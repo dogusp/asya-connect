@@ -4,4 +4,4 @@ name = "win-jump"
 protocol = "rdp"
 host = "192.0.2.20"
 user = "operator"
-rdp = { domain = "EXAMPLE", credential = "win-operator", gateway_host = "gw.example.org", gateway_port = 443, screen = "1920x1080", share_folder = true }
+rdp = { domain = "EXAMPLE", credential = "win-operator", gateway_host = "gw.example.org", gateway_port = 443, screen = "1920x1080", share_folder = true, share_microphone = true, load_balance_info = "tsv://MS Terminal Services Plugin.1.Farm", admin_session = true, require_nla = true, keyboard_layout = "0000041f" }

@@ -84,8 +84,9 @@ Each has a recommendation, which the boards draw. The alternative is one line.
 9. **Folders carry defaults** (user name, sign-in, jump host) that their connections take when they say nothing
    themselves (I6). ARCHITECTURE 3.1 plans it; the file format does not have it. *Alternative:* name and notes
    only.
-10. **Every source except My connections counts as shared** for the approval question (B1), also a folder on
-    this disk, since it may be synced. *Alternative:* only NFS and SMB shares count.
+10. **Every source except My connections counts as shared** in the words of the approval question (B1), also a folder on
+    this disk, since it may be synced. Since 2027-01-02 the question itself is asked in every source for powers that the user
+    did not type in the editor (DESIGN, "The approval card"). *Alternative:* only NFS and SMB shares count.
 
 ## Rules for every board
 
@@ -360,7 +361,7 @@ RDP's and VNC's Advanced pages.
 | Allowed | one line, 48 high, check mark `pos`: "Allowed on this computer on 22 December" · button **Withdraw**; `small`: "Runs the proxy command, forwards your SSH agent" |
 | Changed since | warning triangle: "**Changed since you allowed it on 22 December**", the list with "New" and "Changed" badges, **Allow on this computer** |
 | Edited, not saved | "Save first, then allow what you saved." Allow unavailable |
-| In My connections | no card; an imported proxy command has the Off card with "This command came with an import." |
+| In My connections | the same card (2027-01-02); what the user typed here is allowed by saving it, so the Off card shows only for what came otherwise, such as an import |
 | Cannot be allowed | "Folder missing: ~/Shared/win-jump" · **Choose…** |
 
 **Withdraw** acts at once: the card goes back to Off and the message says "web-02 may no longer use your computer."

@@ -12,6 +12,8 @@
 //!   each is valid by construction and refuses control characters, direction-changing characters
 //!   and lengths beyond its maximum, because a connection may come from a shared source or an
 //!   import written by someone else;
+//! - what a folder says for the connections in it ([`FolderDefaults`]), and what a connection
+//!   comes to with it ([`Effective`]), which is what connects;
 //! - errors that name the field they belong to ([`FieldError`]), the checks that span fields
 //!   ([`Connection::check`]);
 //! - the name rule: one name once per folder ([`names`]);
@@ -19,9 +21,9 @@
 //!   means, the route through it, and who goes through a connection;
 //! - the order of the tree ([`natural_cmp`]) and the field-by-field comparison of the conflict
 //!   screen ([`Connection::differences`], [`Connection::take`]);
-//! - the settings that act on the user's own computer ([`Connection::powers`]), which a
-//!   connection from a shared source uses only after the user approved them, and their digest
-//!   ([`PowersDigest`]).
+//! - the settings that act on the user's own computer ([`Effective::powers`]), which every
+//!   connection uses only after the user approved them, their digest ([`PowersDigest`]), and all
+//!   the approvals one connect needs ([`Effective::approvals`]).
 //!
 //! **No secret lives here.** A connection names its credential ([`CredentialName`]) or a key
 //! file's path ([`KeyPath`]); there is no field that holds a password, a passphrase, a private key
@@ -29,6 +31,7 @@
 //! referenced, not copied"; the test `no_secrets` proves it field by field).
 
 mod connection;
+mod effective;
 mod error;
 mod fold_table;
 mod folder;
@@ -45,21 +48,28 @@ mod text;
 mod unicode_tables;
 
 pub use connection::{
-    Connection, Forward, MAX_TUNNELS, Protocol, RdpGateway, RdpScreen, RdpSettings, RdpShare,
-    ScreenSize, Settings, SshSettings, SshSignIn, Tunnel, TunnelStart, VncSettings,
+    Connection, Forward, KeepAlive, KeyboardLayout, MAX_TUNNELS, Protocol, RdpGateway, RdpScreen,
+    RdpSettings, RdpShare, ScreenSize, Settings, SshSettings, SshSignIn, Tunnel, TunnelStart,
+    VncSettings,
 };
+pub use effective::{Effective, FolderAbove, FolderDefaults, Found, OrFolder, Origin, SignIn};
 pub use error::{Field, FieldError, FieldProblem, TunnelField};
 pub use folder::Folder;
 pub use host::{Endpoint, Host, Port};
 pub use host_keys::{HostKeySettings, MAX_HOST_KEY_FILES, MAX_HOST_KEY_FILES_CHARS};
 pub use id::{ConnectionId, FolderId, SourceId, TunnelId};
 pub use jump::{
-    ConnectionIndex, ConnectionRef, JumpError, JumpHop, MAX_JUMP_HOPS, RouteHop, jump_chain,
+    ConnectionIndex, ConnectionRef, JumpError, JumpHop, MAX_JUMP_HOPS, NotLoaded, RouteHop,
+    SourceConnections, jump_chain,
 };
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
-pub use powers::{HopPower, JumpPower, Powers, PowersDigest, Recipient, TunnelPower, TunnelReach};
+pub use powers::{
+    ConnectApprovals, ConnectionPowers, HopPower, JumpPower, Powers, PowersDigest, Recipient,
+    TunnelPower, TunnelReach,
+};
 pub use text::{
-    CredentialName, Description, Domain, HostKeyAlias, HostKeyFile, KeyPath, Name, Notes,
-    ProxyCommand, UserName, VaultRole, is_plain_line, looks_like_secret, sanitize_line,
+    CertificateFile, CredentialName, Description, Domain, HostKeyAlias, HostKeyFile, KeyPath,
+    LoadBalanceInfo, Name, Notes, ProxyCommand, ServerFolder, TerminalType, UserName, VaultRole,
+    is_plain_line, looks_like_secret, sanitize_line,
 };

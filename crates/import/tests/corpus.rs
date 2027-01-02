@@ -19,7 +19,7 @@ use asya_connect_import::{
     Import, ImportError, InputFile, NameSet, SkipReason, csv, mremoteng, rdm, rdp, remmina,
     ssh_config,
 };
-use asya_connect_model::{Connection, SourceId};
+use asya_connect_model::{Connection, ConnectionIndex, SourceConnections, SourceId};
 use asya_connect_ssh_config::{LocalContext, SshConfig};
 
 type Read = fn(&str, &[u8]) -> Result<Import, ImportError>;
@@ -147,7 +147,7 @@ fn any_part_of_an_import_holds_together() {
             let count = read(&name, &bytes).unwrap().connections.len();
             for ticked in 0..count {
                 let mut import = read(&name, &bytes).unwrap();
-                let way = import.connections[ticked].connection.jump.is_some();
+                let way = import.connections[ticked].connection.jump.named().is_some();
                 let along = import.take_only(&HashSet::from([ticked]));
                 assert_eq!(way, along > 0, "{format}/{name}: {ticked}");
                 assert_eq!(import.connections.len(), 1 + along);
@@ -171,7 +171,9 @@ fn a_file_imported_twice_adds_nothing() {
                 .collect();
             let mut again = read(&name, &bytes).unwrap();
             let count = again.connections.len();
-            let present = again.skip_present(source, first.iter().map(|c| (source, c)));
+            let held: SourceConnections<'_> = first.iter().map(|c| c.effective(&[])).collect();
+            let known = ConnectionIndex::new([(source, held)]);
+            let present = again.skip_present(source, &[], &known);
             assert_eq!(present, count, "{format}/{name}");
             assert!(again.connections.is_empty() && again.secrets.is_empty());
             let listed = again

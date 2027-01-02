@@ -787,7 +787,7 @@ mod tests {
         };
         assert_eq!(files.folder, Some(1));
         assert_eq!(files.connection.port, Some(Port::new(3390).unwrap()));
-        assert_eq!(files.connection.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(files.connection.user.named().unwrap().as_str(), "alice");
         assert!(files.notes.contains(&Note::NotCarried {
             setting: Label::new("AlternateShell"),
             reason: NotCarriedReason::Command
@@ -825,7 +825,7 @@ mod tests {
         let [server, default] = &import.connections[..] else {
             panic!("{:?}", import.connections)
         };
-        assert_eq!(server.connection.user.as_ref().unwrap().as_str(), "bob");
+        assert_eq!(server.connection.user.named().unwrap().as_str(), "bob");
         let Settings::Rdp(rdp) = &server.connection.settings else {
             panic!()
         };
@@ -878,7 +878,7 @@ mod tests {
         );
         let c = &import.connections[0];
         assert_eq!(c.connection.name.as_str(), "abc");
-        assert_eq!(c.connection.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(c.connection.user.named().unwrap().as_str(), "alice");
         assert_eq!(c.connection.port, Some(Port::new(3390).unwrap()));
         let said = |setting: &str| {
             c.notes.contains(&Note::NotCarried {

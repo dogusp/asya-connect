@@ -89,7 +89,7 @@ pub enum CredentialRole {
 }
 
 /// A setting of an imported connection that acts on the user's own computer (a "power",
-/// ARCHITECTURE 10.3; `asya_connect_model::Connection::powers` has their full contents). The
+/// ARCHITECTURE 10.3; `asya_connect_model::Effective::powers` has their full contents). The
 /// file's writer chose it, not the user, so it is used only after the user allowed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -114,8 +114,12 @@ pub enum ImportedPower {
     SharePrinters,
     /// It shares the smart cards.
     ShareSmartCards,
+    /// It lets the remote computer hear the microphone.
+    ShareMicrophone,
     /// It shares the clipboard with a VNC server.
     VncClipboard,
+    /// It takes a VNC server that the authorities of a file it names vouch for.
+    VncAuthorities,
 }
 
 /// Something said about one imported connection or folder.
@@ -294,7 +298,7 @@ pub enum NotCarriedReason {
     /// Asya Connect has no such setting.
     NotSupported,
     /// Asya Connect does not carry it from this format yet: SSH certificate files, and the agent,
-    /// X11 and port forwardings of an `ssh_config`.
+    /// X11 and port forwardings and the keep-alives of an `ssh_config`.
     NotYet,
     /// A command run on this computer or the server (pre-connection scripts, start programs):
     /// never imported.
@@ -490,6 +494,12 @@ pub enum SkipReason {
     /// It (or its SSH tunnel) goes through a `ProxyCommand` that a connection cannot hold. The
     /// command is not quoted: it may hold a password.
     ProxyCommand {
+        /// What is wrong with it.
+        problem: FieldProblem,
+    },
+    /// It names a list of revoked host keys that a connection cannot hold: without the list, a key
+    /// that was taken back would be trusted.
+    RevokedHostKeys {
         /// What is wrong with it.
         problem: FieldProblem,
     },

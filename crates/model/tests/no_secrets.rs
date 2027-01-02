@@ -17,12 +17,13 @@
 )]
 
 use asya_connect_model::{
-    Connection, ConnectionId, ConnectionIndex, ConnectionRef, CredentialName, Description, Domain,
-    Endpoint, Folder, FolderId, Forward, HopPower, Host, HostKeyAlias, HostKeyFile,
-    HostKeySettings, JumpError, JumpPower, KeyPath, Name, Notes, Port, Powers, Protocol,
-    ProxyCommand, RdpGateway, RdpScreen, RdpSettings, RdpShare, Recipient, ScreenSize, Settings,
-    SourceId, SshSettings, SshSignIn, Tunnel, TunnelId, TunnelPower, TunnelStart, UserName,
-    VaultRole, VncSettings,
+    CertificateFile, Connection, ConnectionId, ConnectionIndex, ConnectionRef, CredentialName,
+    Description, Domain, Endpoint, Folder, FolderDefaults, FolderId, Forward, HopPower, Host,
+    HostKeyAlias, HostKeyFile, HostKeySettings, JumpError, JumpPower, KeepAlive, KeyPath,
+    KeyboardLayout, LoadBalanceInfo, Name, Notes, OrFolder, Port, Powers, Protocol, ProxyCommand,
+    RdpGateway, RdpScreen, RdpSettings, RdpShare, Recipient, ScreenSize, ServerFolder, Settings,
+    SourceConnections, SourceId, SshSettings, SshSignIn, TerminalType, Tunnel, TunnelId,
+    TunnelPower, TunnelStart, UserName, VaultRole, VncSettings,
 };
 
 /// Field names that would mean a secret is stored.
@@ -41,7 +42,12 @@ fn sample_connections() -> Vec<Connection> {
     let host = Host::parse("web-01.example.org").unwrap();
     let ssh = Connection {
         settings: Settings::Ssh(SshSettings {
-            sign_in: SshSignIn::Credential(CredentialName::new("team-deploy").unwrap()),
+            sign_in: OrFolder::Own(SshSignIn::Credential(
+                CredentialName::new("team-deploy").unwrap(),
+            )),
+            terminal_type: Some(TerminalType::new("vt100").unwrap()),
+            start_folder: Some(ServerFolder::new("/srv/www").unwrap()),
+            keep_alive: KeepAlive::default(),
             forward_agent: true,
             forward_x11: true,
             tunnels: vec![Tunnel {
@@ -73,7 +79,7 @@ fn sample_connections() -> Vec<Connection> {
     let rdp = Connection {
         settings: Settings::Rdp(RdpSettings {
             domain: Some(Domain::new("EXAMPLE").unwrap()),
-            credential: Some(CredentialName::new("win-operator").unwrap()),
+            credential: OrFolder::some(CredentialName::new("win-operator").unwrap()),
             gateway: Some(RdpGateway {
                 host: host.clone(),
                 port: None,
@@ -82,12 +88,17 @@ fn sample_connections() -> Vec<Connection> {
             screen: RdpScreen::Fixed(ScreenSize::new(1920, 1080).unwrap()),
             all_monitors: true,
             share: RdpShare::default(),
+            load_balance_info: Some(LoadBalanceInfo::new("tsv://farm").unwrap()),
+            admin_session: true,
+            require_nla: true,
+            keyboard_layout: KeyboardLayout::new(0x041f),
         }),
         ..Connection::new(Name::new("win-jump").unwrap(), host.clone(), Protocol::Rdp)
     };
     let vnc = Connection {
         settings: Settings::Vnc(VncSettings {
-            credential: Some(CredentialName::new("kiosk").unwrap()),
+            credential: OrFolder::some(CredentialName::new("kiosk").unwrap()),
+            ca_file: Some(CertificateFile::new("~/ca.pem").unwrap()),
             ..VncSettings::default()
         }),
         ..Connection::new(Name::new("kiosk-lobby").unwrap(), host, Protocol::Vnc)
@@ -108,31 +119,26 @@ fn walk(connection: &Connection) {
         settings,
     } = connection;
     let _: (&ConnectionId, &Name, &Host, &Option<Port>) = (id, name, host, port);
-    let _: (&Option<UserName>, &Option<ConnectionId>, &Option<Notes>) = (user, jump, notes);
+    let _: (&OrFolder<Option<UserName>>, &Option<Notes>) = (user, notes);
+    let _: &OrFolder<Option<ConnectionId>> = jump;
     match settings {
         Settings::Ssh(SshSettings {
             sign_in,
+            terminal_type,
+            start_folder,
+            keep_alive,
             forward_agent,
             forward_x11,
             tunnels,
             proxy_command,
             host_keys,
         }) => {
+            let _: (&Option<TerminalType>, &Option<ServerFolder>) = (terminal_type, start_folder);
+            let _: (u16, u16) = (keep_alive.interval(), keep_alive.missed());
             walk_host_keys(host_keys);
             let _: (&bool, &bool, &Option<ProxyCommand>) =
                 (forward_agent, forward_x11, proxy_command);
-            match sign_in {
-                SshSignIn::Credential(name) => {
-                    let _: &CredentialName = name;
-                }
-                SshSignIn::VaultCertificate { role } => {
-                    let _: &VaultRole = role;
-                }
-                SshSignIn::Agent | SshSignIn::Ask => {}
-                SshSignIn::KeyFile(path) => {
-                    let _: &KeyPath = path;
-                }
-            }
+            walk_sign_in(sign_in);
             for Tunnel {
                 id,
                 listen,
@@ -162,9 +168,15 @@ fn walk(connection: &Connection) {
             screen,
             all_monitors,
             share,
+            load_balance_info,
+            admin_session,
+            require_nla,
+            keyboard_layout,
         }) => {
-            let _: (&Option<Domain>, &Option<CredentialName>, &bool) =
-                (domain, credential, all_monitors);
+            let _: (&Option<Domain>, &OrFolder<Option<CredentialName>>) = (domain, credential);
+            let _: [&bool; 3] = [all_monitors, admin_session, require_nla];
+            let _: (&Option<LoadBalanceInfo>, &Option<KeyboardLayout>) =
+                (load_balance_info, keyboard_layout);
             if let Some(RdpGateway {
                 host,
                 port,
@@ -185,17 +197,44 @@ fn walk(connection: &Connection) {
                 folder,
                 printers,
                 smart_cards,
+                microphone,
             } = share;
-            let _: [&bool; 5] = [clipboard, sound, folder, printers, smart_cards];
+            let _: [&bool; 6] = [clipboard, sound, folder, printers, smart_cards, microphone];
         }
         Settings::Vnc(VncSettings {
             credential,
             scale_to_window,
             view_only,
             clipboard,
+            shared,
+            require_encryption,
+            ca_file,
         }) => {
-            let _: (&Option<CredentialName>, &bool, &bool, &bool) =
-                (credential, scale_to_window, view_only, clipboard);
+            let _: (&OrFolder<Option<CredentialName>>, &Option<CertificateFile>) =
+                (credential, ca_file);
+            let _: [&bool; 5] = [
+                scale_to_window,
+                view_only,
+                clipboard,
+                shared,
+                require_encryption,
+            ];
+        }
+    }
+}
+
+fn walk_sign_in(sign_in: &OrFolder<SshSignIn>) {
+    match sign_in {
+        OrFolder::Folder => {}
+        OrFolder::Own(SshSignIn::Credential(name)) => {
+            let _: &CredentialName = name;
+        }
+        OrFolder::Own(SshSignIn::VaultCertificate { role }) => {
+            let _: &VaultRole = role;
+        }
+        OrFolder::Own(SshSignIn::Agent | SshSignIn::Ask) => {}
+        OrFolder::Own(SshSignIn::KeyFile(path)) => {
+            let _: &KeyPath = path;
         }
     }
 }
@@ -224,8 +263,21 @@ fn walk_recipient(recipient: &Recipient) {
 }
 
 fn walk_folder(folder: &Folder) {
-    let Folder { id, name, notes } = folder;
+    let Folder {
+        id,
+        name,
+        notes,
+        defaults,
+    } = folder;
     let _: (&FolderId, &Name, &Option<Notes>) = (id, name, notes);
+    let FolderDefaults {
+        user,
+        sign_in,
+        jump,
+    } = defaults;
+    let _: &OrFolder<Option<UserName>> = user;
+    let _: &OrFolder<Option<ConnectionId>> = jump;
+    walk_sign_in(sign_in);
 }
 
 fn walk_powers(powers: &Powers) {
@@ -241,7 +293,9 @@ fn walk_powers(powers: &Powers) {
         share_folder,
         share_printers,
         share_smart_cards,
+        share_microphone,
         vnc_clipboard,
+        vnc_ca_file,
     } = powers;
     walk_recipient(recipient);
     walk_host_keys(host_keys);
@@ -260,18 +314,20 @@ fn walk_powers(powers: &Powers) {
             }
         }
         Some(JumpPower::Unusable { jump, error }) => {
-            let _: (&ConnectionId, &JumpError) = (jump, error);
+            let _: (&Option<ConnectionId>, &JumpError) = (jump, error);
         }
         None => {}
     }
     let _: (&bool, &bool, &Option<KeyPath>, &Option<ProxyCommand>) =
         (forward_agent, forward_x11, key_file, proxy_command);
-    let _: (&bool, &bool, &bool, &bool) = (
+    let _: &Option<CertificateFile> = vnc_ca_file;
+    let _: [&bool; 5] = [
         share_folder,
         share_printers,
         share_smart_cards,
+        share_microphone,
         vnc_clipboard,
-    );
+    ];
     for TunnelPower {
         id,
         listen,
@@ -287,12 +343,13 @@ fn walk_powers(powers: &Powers) {
 fn every_field_is_a_name_an_address_a_path_a_flag_or_an_id() {
     let (source, mut connections) = (SourceId::generate(), sample_connections());
     let bastion = connections[0].id;
-    connections[1].jump = Some(bastion);
-    connections[2].jump = Some(ConnectionId::generate());
-    let index = ConnectionIndex::new(connections.iter().map(|c| (source, c)));
+    connections[1].jump = OrFolder::some(bastion);
+    connections[2].jump = OrFolder::some(ConnectionId::generate());
+    let held: SourceConnections<'_> = connections.iter().map(|c| c.effective(&[])).collect();
+    let index = ConnectionIndex::new([(source, held)]);
     for connection in &connections {
         walk(connection);
-        walk_powers(&connection.powers(source, &index));
+        walk_powers(&connection.effective(&[]).powers(source, &index));
     }
     walk_folder(&Folder::new(Name::new("Production").unwrap()));
 }

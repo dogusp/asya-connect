@@ -74,7 +74,7 @@ impl Import {
         let jump_of = |from: usize| {
             self.connections
                 .get(from)
-                .and_then(|imported| imported.connection.jump)
+                .and_then(|imported| imported.connection.jump.named().copied())
                 .and_then(|jump| at.get(&jump).copied())
         };
         let mut needed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();

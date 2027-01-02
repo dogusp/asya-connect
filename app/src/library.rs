@@ -1144,8 +1144,13 @@ impl Task {
                         .map_err(|error| Refused::Write(old, error))
                 }
                 RenameTarget::Folder { folder, revision } => {
-                    if !matches!(source.item(&path), Some(Item::Folder(_))) {
+                    let Some(Item::Folder(item)) = source.item(&path) else {
                         return Err(Refused::Gone(old));
+                    };
+                    // What it says for its connections is not known, and a new `folder.toml`
+                    // would take its place.
+                    if item.unreadable {
+                        return Err(Refused::Unreadable(old));
                     }
                     let folder = match folder {
                         Some(mut folder) => {
@@ -1202,6 +1207,8 @@ enum Refused {
     Changed(String),
     /// Every name a copy could take is taken; the item's name as shown.
     NoName(String),
+    /// The folder's `folder.toml` is there and could not be used; the folder's name.
+    Unreadable(String),
     /// The source refused; the item's name.
     Write(String, WriteError),
 }
@@ -1214,6 +1221,11 @@ impl Refused {
             Self::NoName(name) => format!(
                 "{} was not {done}: its folder holds too many copies of it. Rename or delete some \
                  of them first.",
+                isolate(name)
+            ),
+            Self::Unreadable(name) => format!(
+                "{} was not {done}: its folder.toml has a mistake in it, or the id of another \
+                 folder. Mend that file first.",
                 isolate(name)
             ),
             Self::Write(name, error) => not_done(name, done, error),

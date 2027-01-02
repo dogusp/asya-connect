@@ -1,7 +1,9 @@
 //! What the fuzz targets in `fuzz/` need to reach the readers behind an encryption. Only with the
 //! feature `fuzzing`, which the product never enables.
 
-pub use asya_connect_model::{Connection, CredentialName, SourceId};
+pub use asya_connect_model::{
+    Connection, ConnectionIndex, CredentialName, SourceConnections, SourceId,
+};
 
 use crate::mremoteng::{DEFAULT_PASSWORD, NOT_PROTECTED, encrypt};
 

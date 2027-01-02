@@ -13,7 +13,7 @@ use asya_connect_import::{
     CredentialRole, FileNote, Import, InputFile, NameSet, Note, SecretKind, SkipReason, csv,
     mremoteng, rdm, rdp, remmina, ssh_config,
 };
-use asya_connect_model::{Connection, Host, Port, RdpScreen, Settings, SshSignIn};
+use asya_connect_model::{Connection, Host, OrFolder, Port, RdpScreen, Settings, SshSignIn};
 use asya_connect_ssh_config::{LocalContext, SshConfig};
 use secrecy::ExposeSecret;
 
@@ -74,16 +74,16 @@ fn an_ssh_config() {
         ]
     );
     let bastion = named(&import, "bastion");
-    assert_eq!(bastion.user, None, "alice is the local user");
+    assert_eq!(bastion.user, OrFolder::Folder, "alice is the local user");
     assert_eq!(
         named(&import, "web-01").host,
         Host::parse("web-01.example.com").unwrap()
     );
-    assert_eq!(named(&import, "web-02").jump, Some(bastion.id));
+    assert_eq!(named(&import, "web-02").jump, OrFolder::some(bastion.id));
     let inner = named(&import, "inner.example.com");
-    assert_eq!(inner.jump, Some(bastion.id));
+    assert_eq!(inner.jump, OrFolder::some(bastion.id));
     let db = named(&import, "db");
-    assert_eq!(db.jump, Some(inner.id));
+    assert_eq!(db.jump, OrFolder::some(inner.id));
     assert_eq!(db.port, Some(Port::new(2222).unwrap()));
     let legacy = &import.connections[5];
     let Settings::Ssh(ssh) = &legacy.connection.settings else {
@@ -133,7 +133,7 @@ fn remmina_profiles_with_their_key() {
     .unwrap();
     sound(&import);
     let bastion = named(&import, "bastion.example.com");
-    assert_eq!(named(&import, "Web").jump, Some(bastion.id));
+    assert_eq!(named(&import, "Web").jump, OrFolder::some(bastion.id));
     assert_eq!(import.secrets.len(), 2);
     let passphrase = import
         .secrets
@@ -155,9 +155,9 @@ fn an_mremoteng_file() {
     sound(&import);
     assert_eq!(import.folders[0].folder.name.as_str(), "Office");
     let jump = named(&import, "Jump");
-    assert_eq!(named(&import, "Web").jump, Some(jump.id));
+    assert_eq!(named(&import, "Web").jump, OrFolder::some(jump.id));
     assert_eq!(
-        named(&import, "Desk").user.as_ref().unwrap().as_str(),
+        named(&import, "Desk").user.named().unwrap().as_str(),
         "alice"
     );
     // Desk and Jump share the folder's password.
@@ -185,7 +185,7 @@ fn remote_desktop_manager_exports() {
         let import = rdm::import(&fixture(name)).unwrap();
         sound(&import);
         let files = named(&import, "Files");
-        assert_eq!(files.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(files.user.named().unwrap().as_str(), "alice");
         assert_eq!(import.secrets[0].suggested_name.as_str(), "Office account");
         assert!(import.file_notes.contains(&FileNote::PasswordsInClearText));
     }
@@ -209,11 +209,11 @@ fn a_csv_file_placed_into_a_folder() {
     let mut import = csv::import(&fixture("connections.csv")).unwrap();
     sound(&import);
     let web = named(&import, "web-01");
-    assert_eq!(web.jump, Some(named(&import, "bastion").id));
+    assert_eq!(web.jump, OrFolder::some(named(&import, "bastion").id));
     let Settings::Ssh(ssh) = &named(&import, "bastion").settings else {
         panic!("SSH")
     };
-    assert!(matches!(&ssh.sign_in, SshSignIn::KeyFile(_)));
+    assert!(matches!(&ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(_))));
     import.place_into(&NameSet::from_names(["prod", "screen"]));
     assert_eq!(import.folders[0].folder.name.as_str(), "Prod (2)");
 }

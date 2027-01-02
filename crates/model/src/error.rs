@@ -33,6 +33,14 @@ pub enum Field {
     VaultRole,
     /// The path of an SSH key file.
     KeyFile,
+    /// The terminal type an SSH server is told (`TERM`).
+    TerminalType,
+    /// The folder on the server the Files pane starts in.
+    StartFolder,
+    /// The seconds between two SSH keep-alives.
+    KeepAlive,
+    /// How many SSH keep-alives may go unanswered.
+    KeepAliveCount,
     /// Whether the SSH agent is forwarded.
     ForwardAgent,
     /// Whether X11 windows are forwarded.
@@ -74,6 +82,14 @@ pub enum Field {
     RdpAllMonitors,
     /// What is shared with the remote computer.
     RdpShare,
+    /// The RDP load balancing info.
+    RdpLoadBalanceInfo,
+    /// Whether RDP asks for the administrative session.
+    RdpAdminSession,
+    /// Whether RDP insists on Network Level Authentication.
+    RdpRequireNla,
+    /// The RDP keyboard layout.
+    RdpKeyboardLayout,
     /// The credential name a VNC connection signs in with.
     VncCredential,
     /// Whether the VNC screen is scaled to the window.
@@ -82,6 +98,12 @@ pub enum Field {
     VncViewOnly,
     /// Whether the VNC clipboard is shared.
     VncClipboard,
+    /// Whether others who are connected over VNC stay.
+    VncShared,
+    /// Whether VNC connects only when encrypted.
+    VncRequireEncryption,
+    /// The file of the certificate authorities that vouch for a VNC server.
+    VncCaFile,
 }
 
 /// A part of one tunnel.
@@ -116,6 +138,10 @@ impl fmt::Display for Field {
             Self::SshCredential | Self::RdpCredential | Self::VncCredential => "Credential",
             Self::VaultRole => "HashiCorp Vault role",
             Self::KeyFile => "Key file",
+            Self::TerminalType => "Terminal type",
+            Self::StartFolder => "Start in",
+            Self::KeepAlive => "Keep-alive every",
+            Self::KeepAliveCount => "Give up after",
             Self::ForwardAgent => "Forward my SSH agent",
             Self::ForwardX11 => "Forward X11 windows",
             Self::ProxyCommand => "Proxy command",
@@ -143,9 +169,16 @@ impl fmt::Display for Field {
             Self::RdpScreen => "Screen size",
             Self::RdpAllMonitors => "Use all my monitors",
             Self::RdpShare => "Share with the remote computer",
+            Self::RdpLoadBalanceInfo => "Load balancing info",
+            Self::RdpAdminSession => "Administrative session",
+            Self::RdpRequireNla => "Insist on Network Level Authentication",
+            Self::RdpKeyboardLayout => "Keyboard layout",
             Self::VncScale => "Scale to window",
             Self::VncViewOnly => "View only",
             Self::VncClipboard => "Clipboard",
+            Self::VncShared => "Let others stay connected",
+            Self::VncRequireEncryption => "Only connect when encrypted",
+            Self::VncCaFile => "Certificate authority",
         };
         f.write_str(text)
     }
@@ -226,6 +259,17 @@ pub enum FieldProblem {
         /// The largest allowed side.
         max: u16,
     },
+    /// A number outside what the field allows.
+    #[error("Enter a whole number from {min} to {max}.")]
+    NumberOutOfRange {
+        /// The smallest allowed value.
+        min: u32,
+        /// The largest allowed value.
+        max: u32,
+    },
+    /// A keyboard layout that is not 8 hexadecimal digits, or is 0.
+    #[error("A keyboard layout is 8 hexadecimal digits, such as 0000041f.")]
+    InvalidKeyboardLayout,
     /// A connection that names itself as its jump host.
     #[error("A connection cannot be its own jump host.")]
     JumpToSelf,

@@ -29,5 +29,9 @@ fuzz_target!(|bytes: &[u8]| {
         let rewritten = render_folder(&parsed.value, std::str::from_utf8(bytes).ok());
         let again = parse_folder(rewritten.as_bytes(), u64::MAX, "folder");
         assert!(matches!(&again, Ok(a) if a.value == parsed.value));
+        // Fresh.
+        let fresh = render_folder(&parsed.value, None);
+        let again = parse_folder(fresh.as_bytes(), MAX, "folder");
+        assert!(matches!(&again, Ok(a) if a.value == parsed.value && a.unknown_keys.is_empty()));
     }
 });

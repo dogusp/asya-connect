@@ -407,6 +407,74 @@ text_type!(
     extra = check_key_path
 );
 
+text_type!(
+    /// The terminal type an SSH server is told (`TERM`), a name of its terminfo database: 1 to 64
+    /// letters, digits, `.`, `_`, `+` or `-`, starting with a letter or a digit. The server's
+    /// programs look a file up by it, so nothing that could be a path is allowed.
+    TerminalType,
+    Rule::line(64),
+    extra = check_terminal_type
+);
+
+impl TerminalType {
+    /// The type when a connection names none: what Asya Connect's terminal is.
+    pub const DEFAULT: &'static str = "xterm-256color";
+}
+
+text_type!(
+    /// A folder on the server, where the Files pane starts: 1 to 1,024 characters on one line.
+    /// Any path the server understands (`/srv/www`, `projects` below the home folder,
+    /// `/C:/Users`); it is only ever given to the server, never to this computer.
+    ServerFolder,
+    Rule::line(1024)
+);
+
+text_type!(
+    /// The load balancing info of a Remote Desktop farm, as its `.rdp` file has it
+    /// (`loadbalanceinfo`, such as `tsv://MS Terminal Services Plugin.1.Farm`): 1 to 200 printable
+    /// ASCII characters.
+    ///
+    /// It is sent in the first packet of the connection, as the line its routing token stands in
+    /// (MS-RDPBCGR 2.2.1.1), before anything is encrypted or checked. A line end could start
+    /// another field there, and is refused like every control character; the length keeps the
+    /// packet within the 255 bytes its header can count, with what else it carries.
+    LoadBalanceInfo,
+    Rule::line(200),
+    extra = check_load_balance_info
+);
+
+text_type!(
+    /// The path of a file of certificate authorities (PEM) on this computer: absolute, or
+    /// starting with `~/`, 1 to 1,024 characters on one line.
+    ///
+    /// The authorities in it vouch for the server, so it is a power ([`crate::Powers`]) as the
+    /// files of host keys are, and read under the same conditions as a [`HostKeyFile`].
+    CertificateFile,
+    Rule::line(1024),
+    extra = check_key_path
+);
+
+fn check_terminal_type(text: &str) -> Result<(), FieldProblem> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-');
+    if !text.starts_with(|c: char| c.is_ascii_alphanumeric()) || !text.chars().all(allowed) {
+        return Err(FieldProblem::InvalidCharacter {
+            allowed: "letters, digits, dots, underscores, plus signs and hyphens, a letter or a \
+                      digit first",
+        });
+    }
+    Ok(())
+}
+
+fn check_load_balance_info(text: &str) -> Result<(), FieldProblem> {
+    if text.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        Ok(())
+    } else {
+        Err(FieldProblem::InvalidCharacter {
+            allowed: "letters without accents, digits, spaces and punctuation",
+        })
+    }
+}
+
 fn check_user(text: &str) -> Result<(), FieldProblem> {
     let shell = |c: char| c.is_whitespace() || "'`\"$;&<>|(){}".contains(c);
     if text.starts_with('-') || text.ends_with('\\') || text.chars().any(shell) {
@@ -735,6 +803,67 @@ mod tests {
         );
         assert_eq!(
             KeyPath::new("~user/.ssh/id"),
+            Err(FieldProblem::NotAbsolutePath)
+        );
+    }
+
+    #[test]
+    fn terminal_types_are_names_of_a_terminfo_entry() {
+        for good in [
+            TerminalType::DEFAULT,
+            "vt100",
+            "screen.xterm-256color",
+            "9term",
+            "xterm+256",
+        ] {
+            assert!(TerminalType::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "../x", "a/b", "-x", ".x", "xterm 1", "x;id", "x\u{e9}", "$TERM",
+        ] {
+            assert!(
+                matches!(
+                    TerminalType::new(bad),
+                    Err(FieldProblem::InvalidCharacter { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(TerminalType::new("x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn load_balancing_info_is_one_printable_ascii_line() {
+        for good in [
+            "tsv://MS Terminal Services Plugin.1.Farm",
+            "Cookie: msts=1.2.3",
+        ] {
+            assert!(LoadBalanceInfo::new(good).is_ok(), "{good}");
+        }
+        assert_eq!(
+            LoadBalanceInfo::new("tsv://farm\r\nCookie: x"),
+            Err(FieldProblem::ControlCharacter)
+        );
+        assert!(matches!(
+            LoadBalanceInfo::new("tsv://f\u{e4}rm"),
+            Err(FieldProblem::InvalidCharacter { .. })
+        ));
+        assert!(LoadBalanceInfo::new("x".repeat(200)).is_ok());
+        assert!(LoadBalanceInfo::new("x".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn a_start_folder_is_any_path_and_a_certificate_file_one_of_this_computer() {
+        for good in ["/srv/www", "projects/web", "~", "/C:/Users/web"] {
+            assert!(ServerFolder::new(good).is_ok(), "{good}");
+        }
+        assert_eq!(
+            ServerFolder::new("/srv\n/www"),
+            Err(FieldProblem::ControlCharacter)
+        );
+        assert!(CertificateFile::new("~/team-ca.pem").is_ok());
+        assert_eq!(
+            CertificateFile::new("team-ca.pem"),
             Err(FieldProblem::NotAbsolutePath)
         );
     }

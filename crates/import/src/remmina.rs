@@ -26,7 +26,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use asya_connect_model::{
-    Domain, Field, KeyPath, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings, SshSignIn,
+    Domain, Field, KeyPath, LoadBalanceInfo, OrFolder, Protocol, RdpGateway, RdpScreen, ScreenSize,
+    Settings, SshSignIn,
 };
 use base64ct::{Base64, Encoding};
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
@@ -376,7 +377,7 @@ impl Reader<'_> {
                         CredentialRole::KeyPassphrase,
                     );
                     if let Settings::Ssh(ssh) = &mut draft.settings {
-                        ssh.sign_in = SshSignIn::KeyFile(path);
+                        ssh.sign_in = OrFolder::Own(SshSignIn::KeyFile(path));
                     }
                 } else if get("passphrase").is_some() {
                     draft.credential_not_imported(
@@ -390,7 +391,7 @@ impl Reader<'_> {
                     draft.note(Note::Adjusted(Adjustment::AgentKeys));
                 }
                 if let Settings::Ssh(ssh) = &mut draft.settings {
-                    ssh.sign_in = SshSignIn::Agent;
+                    ssh.sign_in = OrFolder::Own(SshSignIn::Agent);
                 }
             }
             4 => draft.not_carried("Kerberos (GSSAPI) sign-in", NotCarriedReason::NotSupported),
@@ -506,7 +507,16 @@ impl Reader<'_> {
         if group.get("smartcardname").is_some() || group.get("smartcard_pin").is_some() {
             draft.credential_not_imported(CredentialRole::SignIn, CredentialProblem::SmartCardPin);
         }
+        let load_balance_info = group
+            .get("loadbalanceinfo")
+            .and_then(|info| draft.typed(Field::RdpLoadBalanceInfo, info, LoadBalanceInfo::new));
         if let Settings::Rdp(rdp) = &mut draft.settings {
+            rdp.load_balance_info = load_balance_info;
+            rdp.admin_session = group.get("console").and_then(flag) == Some(true);
+            // Of the kinds it may be told to use, the one that insists on it.
+            rdp.require_nla = group.get("security") == Some("nla");
+            // The device to record from; "0" is none.
+            rdp.share.microphone = group.get("microphone").is_some_and(|device| device != "0");
             rdp.domain = domain;
             rdp.gateway = gateway;
             rdp.screen = screen;
@@ -517,13 +527,7 @@ impl Reader<'_> {
             rdp.share.smart_cards = group.get("sharesmartcard").and_then(flag) == Some(true);
             rdp.share.folder = folder;
         }
-        for key in [
-            "microphone",
-            "shareparallel",
-            "shareserial",
-            "usb",
-            "loadbalanceinfo",
-        ] {
+        for key in ["shareparallel", "shareserial", "usb"] {
             if group.get(key).is_some_and(|v| v != "0") {
                 draft.not_carried(key, NotCarriedReason::NotSupported);
             }
@@ -739,6 +743,42 @@ mod tests {
     }
 
     #[test]
+    fn a_farm_an_administrative_session_nla_and_the_microphone_are_read() {
+        let read = |lines: &str| {
+            let import = profile(&format!(
+                "[remmina]\nname=Desk\nprotocol=RDP\nserver=192.0.2.1\n{lines}"
+            ));
+            let imported = &import.connections[0];
+            let Settings::Rdp(rdp) = &imported.connection.settings else {
+                panic!()
+            };
+            (rdp.clone(), imported.notes.clone())
+        };
+        let (rdp, notes) = read(
+            "loadbalanceinfo=tsv://MS Terminal Services Plugin.1.Farm\nconsole=1\nsecurity=nla\n\
+             microphone=sys:pulse\n",
+        );
+        assert_eq!(
+            rdp.load_balance_info.as_ref().unwrap().as_str(),
+            "tsv://MS Terminal Services Plugin.1.Farm"
+        );
+        assert!(rdp.admin_session && rdp.require_nla && rdp.share.microphone);
+        let power = Note::PowerOn(crate::ImportedPower::ShareMicrophone);
+        assert!(notes.contains(&power));
+        let named = |key: &str| {
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::NotCarried { setting, .. } if setting.as_str() == key))
+        };
+        assert!(!named("microphone") && !named("loadbalanceinfo"));
+        for lines in ["", "console=0\nsecurity=tls\nmicrophone=0\n"] {
+            let (rdp, _) = read(lines);
+            assert!(!rdp.admin_session && !rdp.require_nla && !rdp.share.microphone);
+            assert!(rdp.load_balance_info.is_none());
+        }
+    }
+
+    #[test]
     fn ssh_profiles_sign_in_as_remmina_does() {
         let text = format!(
             "[remmina]\nname=Web\nprotocol=SFTP\nserver=web.example.com\nusername=alice\n\
@@ -752,7 +792,7 @@ mod tests {
             panic!()
         };
         assert!(
-            matches!(&ssh.sign_in, SshSignIn::KeyFile(p) if p.as_str() == "/home/alice/.ssh/id_ed25519")
+            matches!(&ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(p)) if p.as_str() == "/home/alice/.ssh/id_ed25519")
         );
         assert_eq!(
             ssh.proxy_command.as_ref().unwrap().as_str(),
@@ -765,9 +805,9 @@ mod tests {
             matches!(&import.secrets[0].kind, SecretKind::KeyPassphrase { key_file } if key_file.as_str().ends_with("id_ed25519"))
         );
         for (auth, expected) in [
-            ("2", SshSignIn::Agent),
-            ("3", SshSignIn::Agent),
-            ("5", SshSignIn::Ask),
+            ("2", OrFolder::Own(SshSignIn::Agent)),
+            ("3", OrFolder::Own(SshSignIn::Agent)),
+            ("5", OrFolder::Folder),
         ] {
             let import = profile(&format!(
                 "[remmina]\nname=x\nprotocol=SSH\nserver=192.0.2.1\nssh_auth={auth}\n"
@@ -806,8 +846,11 @@ mod tests {
         let bastion = &import.connections[0].connection;
         assert_eq!(bastion.port, Some(Port::new(2222).unwrap()));
         let a = &import.connections[1];
-        assert_eq!(a.connection.jump, Some(bastion.id));
-        assert_eq!(import.connections[2].connection.jump, Some(bastion.id));
+        assert_eq!(a.connection.jump, OrFolder::some(bastion.id));
+        assert_eq!(
+            import.connections[2].connection.jump,
+            OrFolder::some(bastion.id)
+        );
         assert_eq!(a.connection.host, Host::parse("127.0.0.1").unwrap());
         assert_eq!(a.connection.port, Some(Port::new(5901).unwrap()));
         assert!(
@@ -913,14 +956,14 @@ mod tests {
         let [bastion, desk] = &import.connections[..] else {
             panic!("{import:?}")
         };
-        assert_eq!(desk.connection.jump, Some(bastion.connection.id));
-        assert_eq!(desk.connection.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(desk.connection.jump, OrFolder::some(bastion.connection.id));
+        assert_eq!(desk.connection.user.named().unwrap().as_str(), "alice");
         assert_eq!(
             bastion.connection.host,
             Host::parse("bastion.example.com").unwrap()
         );
         assert_eq!(bastion.connection.port, Some(Port::new(2222).unwrap()));
-        assert_eq!(bastion.connection.user.as_ref().unwrap().as_str(), "carol");
+        assert_eq!(bastion.connection.user.named().unwrap().as_str(), "carol");
         assert_eq!(import.secrets[0].value.expose_secret(), "hunter2");
         assert_eq!(bastion.credentials.len(), 1);
         assert!(desk.credentials.is_empty());
@@ -931,7 +974,7 @@ mod tests {
         // Switched off, there is none.
         let off = profile(&old.replace("ssh_enabled=1", "ssh_enabled=0"));
         assert_eq!(off.connections.len(), 1);
-        assert_eq!(off.connections[0].connection.jump, None);
+        assert_eq!(off.connections[0].connection.jump, OrFolder::Folder);
     }
 
     #[test]
@@ -943,16 +986,16 @@ mod tests {
         let [bastion, web] = &import.connections[..] else {
             panic!("{import:?}")
         };
-        assert_eq!(web.connection.jump, Some(bastion.connection.id));
+        assert_eq!(web.connection.jump, OrFolder::some(bastion.connection.id));
         for connection in [bastion, web] {
             assert_eq!(
-                connection.connection.user.as_ref().unwrap().as_str(),
+                connection.connection.user.named().unwrap().as_str(),
                 "carol"
             );
             let Settings::Ssh(ssh) = &connection.connection.settings else {
                 panic!()
             };
-            assert_eq!(ssh.sign_in, SshSignIn::Agent);
+            assert_eq!(ssh.sign_in, OrFolder::Own(SshSignIn::Agent));
         }
         // Without a server, its own host is in `ssh_server`.
         for enabled in ["ssh_enabled=1\n", "ssh_enabled=0\n", ""] {
@@ -963,8 +1006,8 @@ mod tests {
                 panic!("{import:?}")
             };
             assert_eq!(old.connection.host, Host::parse("web.example.com").unwrap());
-            assert_eq!(old.connection.user.as_ref().unwrap().as_str(), "carol");
-            assert_eq!(old.connection.jump, None);
+            assert_eq!(old.connection.user.named().unwrap().as_str(), "carol");
+            assert_eq!(old.connection.jump, OrFolder::Folder);
         }
     }
 

@@ -26,8 +26,8 @@ connections/                    the source's folder (the default source; any fol
 ```
 
 - **A connection** is a file whose name ends in `.toml`, other than `folder.toml`.
-- **A folder** is a directory. Its `folder.toml`, if there is one, gives it an id, a name and
-  notes. A directory without one is still a folder: its name is the directory's name, and it has
+- **A folder** is a directory. Its `folder.toml`, if there is one, gives it an id, a name, notes
+  and defaults for its connections. A directory without one is still a folder: its name is the directory's name, and it has
   no id until Asya Connect saves its properties.
 - **Which folder** a connection is in is the directory its file is in; there is no key for it.
 - A `folder.toml` directly in the source's own folder is reserved and ignored.
@@ -82,6 +82,10 @@ notes = "Nginx front end"
 [ssh]
 sign_in = "credential"
 credential = "team-deploy"
+terminal_type = "xterm-256color"
+start_folder = "/srv/www"
+keep_alive = 30
+keep_alive_count = 3
 forward_agent = false
 forward_x11 = false
 
@@ -107,8 +111,8 @@ enabled = true
 | `protocol` | string | yes | `ssh`, `rdp` or `vnc`. |
 | `host` | string | yes | A DNS name, an IPv4 address or an IPv6 address (see Hosts). |
 | `port` | integer | no | 1 to 65535. Absent: 22, 3389 or 5900 by protocol. |
-| `user` | string | no | The user to sign in as: 1 to 256 characters, one line (`@` and `\` allowed). No whitespace, none of `` ' ` " $ ; & < > \| ( ) { } ``, no `-` first and no `\` last: a user name is expanded into commands (`%r` in a `ProxyCommand`), and these are the characters OpenSSH 9.6 refuses there for that reason (CVE-2023-51385), plus `$` and whitespace. |
-| `jump` | string | no | The id of the SSH connection to go through, in this source or, if this source has none with that id, in another one (see Jump hosts). Its own `jump`, if any, comes before it; at most 8 hops, no cycles, every hop SSH (checked when connecting, since hops may be in other sources). For RDP and VNC the session runs in an SSH tunnel through it. |
+| `user` | string | no | The user to sign in as. Absent: what the folder says; `""`: no user name, whatever the folder says (see Folder defaults). 1 to 256 characters, one line (`@` and `\` allowed). No whitespace, none of `` ' ` " $ ; & < > \| ( ) { } ``, no `-` first and no `\` last: a user name is expanded into commands (`%r` in a `ProxyCommand`), and these are the characters OpenSSH 9.6 refuses there for that reason (CVE-2023-51385), plus `$` and whitespace. |
+| `jump` | string | no | The id of the SSH connection to go through. Absent: what the folder says; `""`: none, a direct connection, whatever the folder says (see Folder defaults). It is looked up in this source or, if this source has none with that id, in another one (see Jump hosts). Its own `jump`, if any, comes before it; at most 8 hops, no cycles, every hop SSH (checked when connecting, since hops may be in other sources). For RDP and VNC the session runs in an SSH tunnel through it. |
 | `notes` | string | no | 1 to 2,048 characters; new lines and tabs allowed, otherwise as Text says. CRLF line ends are read as LF. Notes that look like they hold a secret (a private key block, `password=…`, a password given to a command) load with a warning. |
 | `ssh`, `rdp`, `vnc` | table | no | The protocol's settings; absent means all defaults. Only the table of `protocol` is read; Asya Connect removes the others when it rewrites the file. |
 
@@ -116,10 +120,14 @@ enabled = true
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `sign_in` | string | `"ask"` | `ask` (every time, nothing saved), `credential`, `vault-certificate` (a certificate signed by HashiCorp Vault / OpenBao), `agent` (the user's ssh-agent), `key-file`. |
+| `sign_in` | string | the folder's | `ask` (every time, nothing saved), `credential`, `vault-certificate` (a certificate signed by HashiCorp Vault / OpenBao), `agent` (the user's ssh-agent), `key-file`. Absent: what the folder says, and `ask` when no folder says it. |
 | `credential` | string | | The credential's name, 1 to 128 characters, one line. Required with `sign_in = "credential"`. |
 | `vault_role` | string | | The SSH role that signs: 1 to 128 of `A–Z a–z 0–9 . _ -`, not only dots. Required with `vault-certificate`. |
 | `key_file` | string | | The private key's path, starting with `/` or `~/`, 1 to 1,024 characters. Required with `key-file`. Only the path is kept; the key stays where it is. |
+| `terminal_type` | string | `"xterm-256color"` | What the server is told the terminal is (`TERM`): 1 to 64 of `A–Z a–z 0–9 . _ + -`, starting with a letter or a digit. |
+| `start_folder` | string | the home folder | The folder on the server the Files pane starts in: 1 to 1,024 characters, one line, in the server's own writing (`/srv/www`, or `projects` below the home folder). It is only ever given to the server. |
+| `keep_alive` | integer | `30` | Ask a silent server every so many seconds whether it is there: 1 to 3,600, or `0` for never. |
+| `keep_alive_count` | integer | `3` | Give up after so many questions without an answer: 1 to 100. |
 | `forward_agent` | boolean | `false` | Forward the user's ssh-agent. |
 | `forward_x11` | boolean | `false` | Forward X11 windows. |
 | `proxy_command` | string | | A `ProxyCommand` kept from an import, 1 to 1,024 characters, one line. **It never runs because a file says so**: it is a power (see Powers). A command that looks like it holds a secret (`sshpass -p`, `-pw`, `--password`) loads with a warning. |
@@ -133,6 +141,10 @@ The four host-key keys belong to this connection alone: a jump host is a connect
 They are powers (see Powers). The three lists hold at most 32 files each, OpenSSH's own limit, and
 at most 2,048 characters together. The files are only read; a key the user trusts is saved in Asya
 Connect's own file, which is read as well whatever these say.
+
+There are no keys for algorithm lists: Asya Connect's defaults are secure and follow OpenSSH's.
+What the terminal looks like and how it behaves for the user (font, colours, the paste question,
+where downloads go) is each user's own and has no key either.
 
 `credential`, `vault_role` and `key_file` are ignored unless `sign_in` names them; Asya Connect
 removes them when it rewrites the file with another `sign_in`.
@@ -155,7 +167,7 @@ removes them when it rewrites the file with another `sign_in`.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `domain` | string | | The Windows domain, 1 to 255 characters, one line. |
-| `credential` | string | | The credential's name; absent asks at every connection. |
+| `credential` | string | the folder's | The credential's name; `""` asks at every connection, whatever the folder says (see Folder defaults). |
 | `gateway_host` | string | | A Remote Desktop Gateway; absent connects directly. |
 | `gateway_port` | integer | `443` | Only with `gateway_host`. |
 | `gateway_credential` | string | the connection's | Only with `gateway_host`. |
@@ -166,15 +178,26 @@ removes them when it rewrites the file with another `sign_in`.
 | `share_folder` | boolean | `false` | Share a folder the user picks when connecting (never the whole disk). |
 | `share_printers` | boolean | `false` | Share printers. |
 | `share_smart_cards` | boolean | `false` | Share smart cards. |
+| `share_microphone` | boolean | `false` | Let the remote computer hear the microphone. |
+| `load_balance_info` | string | | What a farm's load balancer is told, as `loadbalanceinfo` in its `.rdp` file (`tsv://MS Terminal Services Plugin.1.Farm`): 1 to 200 printable ASCII characters. It is sent in the first packet, so no line end is allowed. |
+| `admin_session` | boolean | `false` | Ask for the administrative session (`mstsc /admin`). |
+| `require_nla` | boolean | `false` | Connect only to a server with Network Level Authentication. The server's certificate is checked either way. |
+| `keyboard_layout` | string | this computer's | The keyboard layout on the server: its Windows identifier, 8 hexadecimal digits (`"0000041f"`, Turkish Q), not zero. |
+
+The picture's quality, the frame limit, the desktop's effects, which of the monitors are used and
+the path of the shared folder are each user's own and have no keys.
 
 ### `[vnc]`
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `credential` | string | | The credential's name; absent asks at every connection. |
+| `credential` | string | the folder's | The credential's name; `""` asks at every connection, whatever the folder says (see Folder defaults). |
 | `scale_to_window` | boolean | `true` | Scale the screen to the window, keeping its aspect ratio. |
 | `view_only` | boolean | `false` | Send no input. |
 | `clipboard` | boolean | `false` | Share the clipboard. |
+| `shared` | boolean | `true` | Let others who are connected stay (the shared flag of RFC 6143, 7.3.1). |
+| `require_encryption` | boolean | `false` | Connect only when the session is encrypted, by VNC itself or by a jump host; without it the user is asked once per server. |
+| `ca_file` | string | the system's authorities | A PEM file of the certificate authorities that vouch for the server: a path starting with `/` or `~/`, 1 to 1,024 characters. It is a power (see Powers). |
 
 ### Hosts
 
@@ -245,7 +268,8 @@ compares names.
 
 ### Jump hosts
 
-`jump` holds only an id, and ids are unique only inside a source: a source copied to another folder
+A jump host comes from the connection's own `jump` or from its folder's (see Folder defaults); what
+follows is the same for both. `jump` holds only an id, and ids are unique only inside a source: a source copied to another folder
 holds the same ones. The file cannot say which source it means either, because a source has no
 identity of its own in the format: the id Asya Connect knows it by is local to each computer, and
 its name and folder differ from user to user. So the id is looked up:
@@ -255,6 +279,14 @@ its name and folder differ from user to user. So the id is looked up:
    is the jump host;
 3. when several have it, none is taken, and the user is asked to choose the jump host again; when
    none has it, the jump host is **not found**.
+
+**What a source did not load is not absent.** If a file of the connection's own source has the id
+and was not loaded (a mistake in it, or a second file with the id), the jump host is not taken from
+another source: the connection stops and says so. The same holds while that source has connection
+files or folders that could not be read at all, when the id is not among what was: the jump host
+may be in one of them. Where other sources are asked, a file there that has the id and was not
+loaded counts as one that has it. So a mistake in one file never sends a connection through a copy
+of its bastion in another source.
 
 A hop's own `jump` is looked up the same way, starting from the source the hop is in. A jump host
 that is not found or not clear is marked on the connections that name it ("no jump host") and stops
@@ -280,6 +312,12 @@ format = 1
 id = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c12"
 name = "Production"
 notes = "Owned by the platform team."
+
+[defaults]
+user = "deploy"
+sign_in = "credential"
+credential = "team-deploy"
+jump = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0e"
 ```
 
 | Key | Type | Required | Meaning |
@@ -288,10 +326,39 @@ notes = "Owned by the platform team."
 | `id` | string | yes | The folder's stable id, as for connections. |
 | `name` | string | no | Its name in the tree, as for connections. Absent: the directory's name. |
 | `notes` | string | no | As for connections. |
+| `defaults` | table | no | What its connections take when they do not say it themselves. |
 
-Defaults that a folder's connections inherit (ARCHITECTURE section 3.1 mentions them) are not in
-format 1: no screen for a folder's properties is drawn yet, and they come with it. A newer Asya
-Connect that adds them keeps format 1 readable by this one, through unknown keys.
+### Folder defaults
+
+`[defaults]` has the keys `user`, `jump`, `sign_in`, `credential`, `vault_role` and `key_file`, each
+with the meaning and the limits it has in a connection. All are optional. They hold for every
+connection in the folder and in the folders below it:
+
+- **The connection's own value wins**, then the nearest folder's that says anything, then the next
+  one up. Each of the three (user, sign-in, jump host) is looked up apart. The sign-in is one
+  value: its `credential`, `vault_role` or `key_file` comes from where its `sign_in` does.
+- **Absent and empty are two things.** An absent key leaves the value to the folder above. `""` for
+  `user`, `jump` and the `credential` of `[rdp]` and `[vnc]` says *none* and ends the search, in a
+  connection and in a folder; for a sign-in of SSH or a folder, `sign_in = "ask"` does.
+- **RDP and VNC take only a credential.** When the folder that decides says anything else (a key
+  file, the agent, a certificate), they ask; a folder further up is not taken instead, since the
+  nearer one replaced it.
+- **A connection with its own `proxy_command`** says with it how the server is reached, and takes no
+  jump host from a folder.
+- **A jump host in the folder it is the default of** does not go through itself: for that connection
+  the default is passed over, and the next folder up is asked. Any other circle is an error when
+  connecting, as always.
+- **A `folder.toml` that cannot be used** leaves its folder's defaults unknown. A connection below
+  it that would have asked that folder has no user name and asks for its sign-in, and is not
+  opened while its jump host is unknown: it never connects directly because of a mistake in a file.
+  A directory without a `folder.toml` says nothing, which is no mistake.
+
+Asya Connect shows where a value comes from ("deploy, from Production"). Editing a folder's
+defaults changes every connection that takes them, and asks for approval again where a power is
+concerned (see Powers). Moving a connection to another folder does the same.
+
+An import writes only what its file says: a value the file leaves open is absent, so the folder it
+goes into decides it.
 
 ## Powers
 
@@ -300,16 +367,27 @@ A few settings act on the user's own computer, not only on the server (ARCHITECT
 `ssh.proxy_command`, the four host-key keys (`ssh.host_key_alias` lets another host's saved key
 vouch for this server; `ssh.user_known_hosts`, `ssh.global_known_hosts` and `ssh.revoked_host_keys`
 decide which keys are trusted), every enabled tunnel, and `rdp.share_folder`, `rdp.share_printers`,
-`rdp.share_smart_cards`, and `vnc.clipboard`. Whoever can write a shared source could set them, so
-**a connection uses its powers only after the user approved them on their own computer**. The
+`rdp.share_smart_cards`, `rdp.share_microphone`, `vnc.clipboard` and `vnc.ca_file` (the authorities
+in that file vouch for the server). A `jump` and a `key_file` count the same when they come from a
+folder's defaults. **A connection uses its powers only after the user approved them on their own
+computer, whatever source it is in**, My connections too: a file there may come from an import or
+from another program, and a route crosses sources. What the user typed is not asked about again:
+saving it in Asya Connect's own editor approves it, unless the connection had powers the user had
+not approved before. Anything that arrives in another way (an import, a shared source, a file
+written by hand, a copy, a move to another source) has no approval, and is asked about. So nothing
+in the format, and nothing else, has to remember that a command was not typed by the user.
+
+To open a connection, its own powers and those of every jump host on its way must be approved, each
+under its own id. The
 approval is local state, kept by (source, connection id, digest of exactly those settings and of
 whom they go to), never written to a source. Powers are given to a server, so the digest covers the
 connection's protocol, host, effective port (the protocol's default when `port` is absent) and user
-too, whenever there is at least one power. For `jump` it covers the whole route as it is found now
+(its folder's when it has none of its own) too, whenever there is at least one power. For `jump` it covers the whole route as it is found now
 (see Jump hosts): of each hop the source and the id, its host, port and user, and its host-key
 keys; what else a hop may do here is approved for the hop itself. When any power changes, the same
 powers point at another server or user, or a jump host is now another connection or elsewhere, Asya
-Connect asks again. Until a connection's powers are approved its tunnels start only by hand, and
+Connect asks again. The digest covers what the values come to, not where they come from: a folder's
+new jump host asks again for every connection that takes it, and for no other. Until a connection's powers are approved its tunnels start only by hand, and
 nothing else of the list is used. The digest is BLAKE2b-256 over a canonical encoding, specified in
 `crates/model/src/powers.rs`: it does not change with key order, comments, tunnel order, ids or
 descriptions, or the case of a host name or an alias, and changes with any change to a power or to
@@ -322,7 +400,13 @@ When a `proxy_command` is run (M3), an expanded value can never become shell syn
 a shell gives meaning to is refused, as OpenSSH 9.6 and later do.
 
 A key file named here is read only as a regular file of bounded size, opened non-blocking, so a
-FIFO or a device put at its path cannot stall Asya Connect. The same holds for the host-key files.
+FIFO or a device put at its path cannot stall Asya Connect. The same holds for the host-key files
+and for `vnc.ca_file`.
+
+**A shared source** is every source but My connections, the one Asya Connect made itself: any folder
+the user added may be somebody else's to write. Nothing in this section depends on it. It decides
+only what the window says ("everyone who uses this source sees this"), and the list of sources on
+each computer knows which one is My connections, wherever its folder lies.
 
 ## Unknown keys
 
@@ -361,6 +445,7 @@ source can read it. Its value is never shown.
 | Entries looked at (of any kind) | 1,000,000 per source | the rest of the source is not read |
 | String values | as each key says above | the file is not read |
 | Tunnels | 32 per connection | the file is not read |
+| `keep_alive`, `keep_alive_count` | 0 to 3,600, 1 to 100 | the file is not read |
 | Host-key files | 32 per list, 2,048 characters in all three together | the file is not read |
 | TOML nesting | the parser's limit (`toml_edit`, bounded by default) | the file is not read |
 | A path inside the source | 4,096 bytes | what the folder holds is not read |
@@ -391,6 +476,8 @@ instead of writing.
   none is loaded until one of them gets a new id: a newcomer never takes an id, nor the local
   state kept for it. A new item is not given an id that a file left out this way holds. A folder whose `folder.toml` repeats an id keeps its place in the tree
   without its properties, by the same rule.
+- **A `folder.toml` that could not be used** is a problem of its folder, not of what is in it: the
+  folder and its connections load, and what it says for them is not known (see Folder defaults).
 - **The source's folder itself** is remembered by its device and inode. If another folder is at
   its path at a refresh (a share was unmounted and its empty mount point is read, or the folder
   was replaced), the refresh says so before what that did to the items, and no write goes to the
@@ -432,6 +519,10 @@ instead of writing.
   Renaming a folder works the same way (its `folder.toml` first, then the directory).
 - **Moving** an item within a source is a rename (keeping its file name if it is free in the
   target folder). Copying to another source is a new item with a new id.
+- **Moving under a new name**, when the target folder has the old one, is one step for the user:
+  everything that could refuse it is checked first, then the new name is written, then the item is
+  moved. A crash in between leaves it where it was under its new name; if the move fails, the file
+  is put back as it was. It is never there twice.
 - **A name the folder has already** is refused before anything is written (see Names). The check
   is against what was last read, so it cannot see a name another computer takes in the same
   moment; both items then stay, marked.
@@ -541,6 +632,9 @@ first).
 ## Compatibility
 
 - `format` changes only when an older Asya Connect could misread a file. New keys do not change it:
-  they are unknown keys to an older Asya Connect, which keeps them.
+  they are unknown keys to an older Asya Connect, which keeps them. A new key that an older one could
+  not pass over safely (one that says how a server is reached, or that makes a check stricter)
+  raises `format`. The keys of this document are all part of format 1, as no version was released
+  without them.
 - A file with a higher `format` is shown as a problem ("written by a newer Asya Connect") and never
   rewritten.

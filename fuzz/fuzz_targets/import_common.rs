@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 
-use asya_connect_import::fuzzing::{Connection, CredentialName, SourceId};
+use asya_connect_import::fuzzing::{
+    Connection, ConnectionIndex, CredentialName, SourceConnections, SourceId,
+};
 use asya_connect_import::{Import, NameSet, SecretKind};
 
 /// Uses an import as Asya Connect does. `read` reads the same input again: an import cannot be
@@ -40,7 +42,9 @@ pub fn settle(read: impl Fn() -> Option<Import>, choice: u64) {
         .collect();
     if let Some(mut again) = read() {
         let count = again.connections.len();
-        let present = again.skip_present(source, existing.iter().map(|c| (source, c)));
+        let held: SourceConnections<'_> = existing.iter().map(|c| c.effective(&[])).collect();
+        let known = ConnectionIndex::new([(source, held)]);
+        let present = again.skip_present(source, &[], &known);
         assert_eq!(present, count);
         assert!(again.connections.is_empty() && again.secrets.is_empty());
     }
@@ -48,7 +52,8 @@ pub fn settle(read: impl Fn() -> Option<Import>, choice: u64) {
     // With only a part of it there, the rest still has every jump host.
     if let Some(mut part) = read() {
         let some: Vec<&Connection> = existing.iter().step_by(2).collect();
-        part.skip_present(source, some.iter().map(|&c| (source, c)));
+        let held: SourceConnections<'_> = some.iter().map(|c| c.effective(&[])).collect();
+        part.skip_present(source, &[], &ConnectionIndex::new([(source, held)]));
         let known: HashSet<_> = some.iter().map(|c| c.id).collect();
         assert_eq!(part.check_with(|id| known.contains(&id)), Ok(()));
     }

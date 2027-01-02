@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use asya_connect_model::{ConnectionId, Folder, FolderId, Name, Protocol};
+use asya_connect_model::{ConnectionId, Folder, FolderDefaults, FolderId, Name, Protocol};
 use asya_connect_sources::{FsKind, ItemPath, OfflineReason, Revision};
 
 use super::*;
@@ -19,6 +19,7 @@ fn folder(at: &str, name: &str) -> FolderNode {
             id: FolderId::generate(),
             name: Name::new(name).unwrap(),
             notes: None,
+            defaults: FolderDefaults::default(),
         }),
         revision: Some(Revision::of(name.as_bytes())),
     }

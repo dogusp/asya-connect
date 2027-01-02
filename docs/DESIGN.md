@@ -451,8 +451,12 @@ interface code follows them now. The decisions they carry, with their reasons:
   the page of each one that is elsewhere ("Forwards your SSH agent (Tunnels)"), because one
   approval covers the digest of all of them. "Allow on this computer" records the approval for
   (source, connection id, digest); afterwards the card is one line, "Allowed on this computer on
-  22 December", with Withdraw. Saving the editor never approves anything: a change that came
-  from the share would otherwise be approved by saving an unrelated field. Not drawn yet
+  22 December", with Withdraw. Every source asks, My connections too, since a route can go through a
+  shared one (2027-01-02). What the user typed in the editor is allowed by saving it
+  (`Powers::approved_by_saving`), so nobody is asked about their own typing; but when the connection
+  already had powers that were not allowed, saving allows nothing: a change that came from the share
+  or an import would otherwise be approved by saving an unrelated field. The card also lists the
+  powers of every jump host on the way, by connection. Not drawn yet
   (2026-12-22): that "Allowed on … · Withdraw" state of the card, and the approval question
   asked when connecting; both are drawn and shown to the owner in M2, with the credential
   questions asked at connect time, before they are built (ROADMAP M2).

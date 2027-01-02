@@ -393,12 +393,15 @@ All paths follow the XDG base directories.
 ### 3.1 Sources
 
 A source is a folder. Every connection is one file `<name>.toml`; every folder is a directory with
-an optional `folder.toml` (description, defaults inherited by its connections). Each file carries
+an optional `folder.toml` (name, notes, defaults for its connections). Each file carries
 `format = 1`, a stable `id` (UUID v7, so a rename or move keeps history and local state), and only
 non-secret fields: a credential is named (`credential = "team-deploy"`), never stored. Only what
-changes how the server behaves is a connection field (terminal type, SFTP start folder,
-keep-alive, the SSH Advanced fields); appearance and habits (font size, colours, cursor,
-scrollback, bell, copy on select, the paste question, hidden files, download folder) are
+changes how the server behaves, or how it is reached and checked, is a connection field (terminal
+type, SFTP start folder, keep-alive, the SSH Advanced fields; RDP load balancing info,
+administrative session, insisting on NLA, keyboard layout; VNC shared session, only when encrypted,
+certificate authority file); appearance and habits (font size, colours, cursor,
+scrollback, bell, copy on select, the paste question, hidden files, download folder, picture
+quality, frame limit, desktop effects, monitors, the shared folder's path) are
 per-user overrides in local state, so one person's choices never change a team's file
 (2026-12-22, DESIGN "The M2 screens").
 
@@ -434,6 +437,18 @@ per-user overrides in local state, so one person's choices never change a team's
   the powers digest (10.3), so a planted connection with a bastion's id, or a hop that moved, asks
   again. `ConnectionIndex` (`crates/model/src/jump.rs`) resolves, walks the route and answers which
   connections use an item as their jump host (format: `docs/source-format.md` "Jump hosts").
+- **What a source did not load is not absent** (2027-01-02, from the security review). A jump host
+  whose file in the connection's own source could not be used is an error, never looked up in
+  another source; so is one that is not found while that source has files of unknown id.
+- **Folders carry defaults** (2027-01-02): user, sign-in and jump host. The connection's own value
+  wins, then the nearest folder's, each value apart; "none" is a value, so a connection in a folder
+  with a jump host can still go directly. A folder whose file cannot be read leaves them unknown, and
+  a connection that needs its jump host is not opened. `Effective` (`crates/model/src/effective.rs`)
+  is the only place that resolves them and says where each came from; powers, routes and the
+  editor all use it. The user, sign-in and jump host of an import are written only when its file
+  says them.
+- **A shared source is every source but My connections** (2027-01-02). Only wording depends on it;
+  approvals do not (10.3).
 - **The SSH host-key settings are connection fields** (2027-01-02): `HostKeyAlias`,
   `UserKnownHostsFile`, `GlobalKnownHostsFile` and `RevokedHostKeys`, of the connection and, as each
   jump host is a connection, of every hop. Leaving an alias out of an import would show a false
@@ -570,7 +585,8 @@ they open no file, reach no network, log nothing and run nothing.
   host, port, user, gateway, proxy command and host-key name, and all of that for every jump host
   before it. 192.0.2.5 behind one site's jump host is not 192.0.2.5 behind another's. An imported
   jump host stays where the existing one could not be found without doubt from the source the
-  import goes into.
+  import goes into. Both sides are compared with what the folders above them say, the import's as
+  if it were already in the folder it goes into.
 - **What the screen needs** (`docs/design/to-draw.md`, boards A1 to A3):
   `Import::needed_jump_hosts` gives the jump hosts that ticked connections go through and the user
   did not tick, with who needs them; `Import::take_only` takes the ticked ones and those jump
@@ -1661,9 +1677,9 @@ nothing in `crates/` depends on the interface toolkit).
 | A server or network attacker impersonates a host | host keys and certificates checked against our stores, no way to switch the check off; a changed key cannot be accepted in one click (DESIGN principle 6) |
 | Terminal output acts outside the screen | dangerous sequences off or filtered (untrusted-remote skill): no clipboard write by default, no reports that echo input, links only on click |
 | A shared source or import carries a command | nothing in a source or import runs by itself; a command such as `ProxyCommand` runs only after the user approved that exact command on this computer |
-| An imported file gives its connections powers or names one of the user's credentials (2027-01-02, from the review of the imports) | the two rows below hold for every imported connection, also one in the user's own source: the user chose the file, not each setting in it. The import marks both on each connection (`ImportedConnection::approvals`, 3.3), and the core must (1) keep a local record, by (source, connection id), that the connection was imported, from before its file is written until its powers are approved, so that a crash in between never leaves it trusted; (2) use none of its powers before the user allowed them for that digest; (3) give none of the credentials its file names, sign-in or gateway, nor a HashiCorp Vault role, to its service, host and port before the user allowed it; (4) take "import" itself as neither answer, though the import screen may ask both at once, listing each. A credential the user kept from the file for that connection (`assign_credential`) is the user's own choice and is recorded as allowed for it |
-| A shared source turns on settings that act on the user's computer (2026-12-22, from the review of `crates/sources`) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP printer and smart card sharing, and commands are **powers**: a connection from a shared source, and an imported one in any source, uses them only after the user approved them locally, keyed by (source, connection id, digest of exactly those settings) and asked again whenever the digest changes; until then its tunnels start by hand. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
-| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a shared or imported connection uses a credential name with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
+| An imported file gives its connections powers or names one of the user's credentials (2027-01-02, from the review of the imports) | the two rows below hold for every imported connection, also one in the user's own source: the user chose the file, not each setting in it. The import marks both on each connection (`ImportedConnection::approvals`, 3.3), and the core must (1) record no approval when it writes an import: that alone says it was not typed by the user, so a crash at any moment never leaves it trusted; (2) use none of its powers before the user allowed them for that digest; (3) give none of the credentials its file names, sign-in or gateway, nor a HashiCorp Vault role, to its service, host and port before the user allowed it; (4) take "import" itself as neither answer, though the import screen may ask both at once, listing each. A credential the user kept from the file for that connection (`assign_credential`) is the user's own choice and is recorded as allowed for it |
+| A connection file turns on settings that act on the user's computer, in any source (2026-12-22, from the review of `crates/sources`; every source since 2027-01-02) | agent forwarding, X11 forwarding, tunnels (remote tunnels reach into the user's network, local and SOCKS listeners on anything but loopback face it), a key file path, the host-key alias and the known-hosts and revocation files, a jump host (the digest covers each hop as it was resolved: its source, id, host, port, user and host-key settings), RDP folder, printer, smart card and microphone sharing, the VNC clipboard and certificate authority file, and commands are **powers**: a connection uses them only after the user approved them locally, whatever source it is in, since a route crosses sources and a file in the user's own source may come from an import or another program. What the user typed in Asya Connect's own editor is approved by saving it there; whatever arrives in another way has no approval and is asked about. Approvals are keyed by (source, connection id, digest of exactly those settings, as they come out with the folder's defaults) and asked again whenever the digest changes; until then the connection's tunnels start by hand. Opening a connection needs the approval of every jump host on its way too: `Effective::approvals` (`crates/model/src/powers.rs`) gives all of them and is the only way the core asks. A key file is read only if it is a regular file of bounded size, never blocking. The digest also covers the protocol, host, port and user the powers are used with, so moving an approved connection to another server asks again. `ProxyCommand` runs without a shell, or refuses shell metacharacters in what it expands (as OpenSSH 9.6 does after CVE-2023-51385). Local state (approvals, pinned identities, recent connections) is keyed by (source, id), never by the id alone; when two files claim one id, the file at the path that held it keeps it and the other is shown as a conflict, never loaded silently |
+| A shared source or an imported file names a credential to exfiltrate it to an attacker's host | credentials are bound to connections by the user: the first time a connection, in any source, uses a credential name that the user did not choose for it in the editor with a service, host and port it has not been used with before, Asya Connect asks. The key is (credential name, service, host, port), the service being the protocol or the Remote Desktop Gateway (2026-12-22, from the review of `crates/state`): keyed by name and host alone, a credential allowed for `host:22` would be sent to whatever answers on `host:2222`, a server another user of that computer may run |
 | A link connects silently | links open the connect dialog filled in; they never connect by themselves |
 | A program on the session bus forges a portal answer to the portal helper (2026-12-22) | a `Response` is taken only from the connection that answered the call (the bus sets every sender); answers are bounded and checked again in the main process; the helper holds no secret, so tracing or driving it gains nothing the same user's program does not already have (section 6) |
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |
@@ -1837,3 +1853,5 @@ nothing in `crates/` depends on the interface toolkit).
 | 2027-01-02 | macOS worker: `sandbox_init` with our own `deny default` profile, taken by the worker | 1.1 |
 | 2027-01-02 | The Secret Service session is encrypted, `plain` only when the keyring supports nothing else (replaces the `plain` session of 2026-12-22); still our own client, on RustCrypto | 6 |
 | 2027-01-02 | A Vault token is forgotten only on proof or at the end of its lease; a token from a sign-in is revoked when it is replaced or could not be kept | 4.5, 10.5 |
+| 2027-01-02 | Powers need approval in every source, for the connection and every jump host on its way; what the user types in the editor is approved by saving it | 3.1, 10.3 |
+| 2027-01-02 | Folders carry defaults (user, sign-in, jump host); the nearest folder that says something decides, "none" can be said too, and an unreadable folder stops what depends on it | 3.1 |

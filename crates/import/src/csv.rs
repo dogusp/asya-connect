@@ -20,7 +20,9 @@
 
 use std::rc::Rc;
 
-use asya_connect_model::{CredentialName, Domain, Field, KeyPath, Protocol, Settings, SshSignIn};
+use asya_connect_model::{
+    CredentialName, Domain, Field, KeyPath, OrFolder, Protocol, Settings, SshSignIn,
+};
 use zeroize::Zeroizing;
 
 use crate::Import;
@@ -286,19 +288,19 @@ fn add_row<'r>(builder: &mut Builder, exact: &dyn Fn(Column) -> &'r str) -> Resu
     match &mut draft.settings {
         Settings::Ssh(ssh) => {
             if let Some(credential) = credential {
-                ssh.sign_in = SshSignIn::Credential(credential);
+                ssh.sign_in = OrFolder::Own(SshSignIn::Credential(credential));
             }
         }
-        Settings::Rdp(rdp) => rdp.credential = credential,
-        Settings::Vnc(vnc) => vnc.credential = credential,
+        Settings::Rdp(rdp) => rdp.credential = OrFolder::from_option(credential),
+        Settings::Vnc(vnc) => vnc.credential = OrFolder::from_option(credential),
     }
     if !key_file.is_empty() {
         if protocol == Protocol::Ssh {
             let path = draft.typed(Field::KeyFile, key_file, KeyPath::new);
             if let (Some(path), Settings::Ssh(ssh)) = (path, &mut draft.settings)
-                && ssh.sign_in == SshSignIn::Ask
+                && ssh.sign_in == OrFolder::Folder
             {
-                ssh.sign_in = SshSignIn::KeyFile(path);
+                ssh.sign_in = OrFolder::Own(SshSignIn::KeyFile(path));
             }
         } else {
             draft.not_carried("key_file", NotCarriedReason::NotSupported);
@@ -316,12 +318,12 @@ fn add_row<'r>(builder: &mut Builder, exact: &dyn Fn(Column) -> &'r str) -> Resu
     }
     let password = exact(Column::Password);
     if !password.trim().is_empty() {
-        let asks = match &draft.settings {
-            Settings::Ssh(ssh) => ssh.sign_in == SshSignIn::Ask,
-            Settings::Rdp(rdp) => rdp.credential.is_none(),
-            Settings::Vnc(vnc) => vnc.credential.is_none(),
+        let says_nothing = match &draft.settings {
+            Settings::Ssh(ssh) => ssh.sign_in == OrFolder::Folder,
+            Settings::Rdp(rdp) => rdp.credential == OrFolder::Folder,
+            Settings::Vnc(vnc) => vnc.credential == OrFolder::Folder,
         };
-        if asks {
+        if says_nothing {
             let user = draft.user.clone();
             draft.secret(
                 SecretKind::Password { user },
@@ -367,13 +369,13 @@ mod tests {
         };
         assert_eq!(web.folder, Some(1));
         assert_eq!(web.connection.port, Some(Port::new(2222).unwrap()));
-        assert_eq!(web.connection.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(web.connection.user.named().unwrap().as_str(), "alice");
         assert_eq!(
             web.connection.notes.as_ref().unwrap().as_str(),
             "first, \"quoted\"\nsecond"
         );
         assert!(matches!(&web.connection.settings, Settings::Ssh(s)
-            if matches!(&s.sign_in, SshSignIn::KeyFile(p) if p.as_str() == "~/.ssh/id_ed25519")));
+            if matches!(&s.sign_in, OrFolder::Own(SshSignIn::KeyFile(p)) if p.as_str() == "~/.ssh/id_ed25519")));
         assert_eq!(desk.connection.port, None, "the default port is no port");
         assert!(matches!(&desk.connection.settings, Settings::Rdp(r)
             if r.domain.as_ref().unwrap().as_str() == "EXAMPLE"));
@@ -433,7 +435,11 @@ mod tests {
         let [e] = &import.connections[..] else {
             panic!("only e is imported");
         };
-        assert_eq!(e.connection.user, None, "an unsafe user name is dropped");
+        assert_eq!(
+            e.connection.user,
+            OrFolder::Folder,
+            "an unsafe user name is dropped"
+        );
         assert!(matches!(
             &e.notes[0],
             Note::Dropped {
@@ -456,8 +462,14 @@ mod tests {
                 .find(|c| c.connection.name.as_str() == n)
                 .map(|c| c.connection.id)
         };
-        assert_eq!(import.connections[0].connection.jump, id("bastion"));
-        assert_eq!(import.connections[2].connection.jump, id("web"));
+        assert_eq!(
+            import.connections[0].connection.jump.named().copied(),
+            id("bastion")
+        );
+        assert_eq!(
+            import.connections[2].connection.jump.named().copied(),
+            id("web")
+        );
     }
 
     #[test]

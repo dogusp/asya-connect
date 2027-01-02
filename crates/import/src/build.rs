@@ -12,8 +12,9 @@ use std::rc::Rc;
 
 use asya_connect_model::{
     Connection, ConnectionId, CredentialName, Field, FieldProblem, Folder, Host, HostKeyFile,
-    HostKeySettings, MAX_JUMP_HOPS, Name, NameSet, Notes, Port, Protocol, ProxyCommand, RdpGateway,
-    Settings, SshSignIn, UserName, looks_like_secret, name_key, sanitize_line, unique_name,
+    HostKeySettings, LoadBalanceInfo, MAX_JUMP_HOPS, Name, NameSet, Notes, OrFolder, Port,
+    Protocol, ProxyCommand, RdpGateway, Settings, SshSignIn, UserName, looks_like_secret, name_key,
+    sanitize_line, unique_name,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -408,10 +409,11 @@ impl Draft {
         };
         let settings = match &self.settings {
             Settings::Ssh(ssh) => {
-                let sign_in = match &ssh.sign_in {
-                    SshSignIn::KeyFile(path) => path.as_str().len(),
-                    SshSignIn::Credential(name) => name.as_str().len(),
-                    SshSignIn::VaultCertificate { .. } | SshSignIn::Agent | SshSignIn::Ask => 0,
+                let sign_in = match ssh.sign_in.own() {
+                    Some(SshSignIn::KeyFile(path)) => path.as_str().len(),
+                    Some(SshSignIn::Credential(name)) => name.as_str().len(),
+                    Some(SshSignIn::VaultCertificate { role }) => role.as_str().len(),
+                    Some(SshSignIn::Agent | SshSignIn::Ask) | None => 0,
                 };
                 sign_in
                     + text(ssh.proxy_command.as_ref().map(ProxyCommand::as_str))
@@ -419,10 +421,11 @@ impl Draft {
             }
             Settings::Rdp(rdp) => {
                 text(rdp.domain.as_ref().map(|d| d.as_str()))
-                    + text(rdp.credential.as_ref().map(CredentialName::as_str))
+                    + text(rdp.credential.named().map(CredentialName::as_str))
+                    + text(rdp.load_balance_info.as_ref().map(LoadBalanceInfo::as_str))
                     + rdp.gateway.as_ref().map_or(0, |g| host(&g.host))
             }
-            Settings::Vnc(vnc) => text(vnc.credential.as_ref().map(CredentialName::as_str)),
+            Settings::Vnc(vnc) => text(vnc.credential.named().map(CredentialName::as_str)),
         };
         let jump = match &self.jump {
             Some(JumpRef::Name(name)) => name.len(),
@@ -807,8 +810,9 @@ impl Builder {
                     name,
                     host: draft.host,
                     port: draft.port,
-                    user: draft.user,
-                    jump,
+                    // What the file does not say is left to the folder it goes into.
+                    user: OrFolder::from_option(draft.user),
+                    jump: OrFolder::from_option(jump),
                     notes: draft.notes_text,
                     settings: draft.settings,
                 },

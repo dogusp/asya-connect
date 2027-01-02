@@ -49,11 +49,16 @@ impl HostKeySettings {
     /// [`MAX_HOST_KEY_FILES_CHARS`] characters together. Each list that is over, alone or with
     /// the lists before it that are not, is named by one error, so leaving out the lists named
     /// gives settings that hold.
+    ///
+    /// The revocation files are counted first: leaving out a file of trusted keys only asks about
+    /// a key again, leaving out one of these would trust a revoked key. So they are never what
+    /// does not fit because of the others.
     #[must_use]
     pub fn check(&self) -> Vec<FieldError> {
         let mut errors = Vec::new();
         let mut used = 0usize;
         for (field, files) in [
+            (Field::RevokedHostKeys, self.revoked.as_slice()),
             (
                 Field::UserKnownHosts,
                 self.user_known_hosts.as_deref().unwrap_or_default(),
@@ -62,7 +67,6 @@ impl HostKeySettings {
                 Field::GlobalKnownHosts,
                 self.global_known_hosts.as_deref().unwrap_or_default(),
             ),
-            (Field::RevokedHostKeys, self.revoked.as_slice()),
         ] {
             if files.len() > MAX_HOST_KEY_FILES {
                 let max = MAX_HOST_KEY_FILES;
@@ -111,10 +115,11 @@ mod tests {
         };
         assert!(settings.check().is_empty(), "exactly the limits");
         settings.revoked = files(1, 2);
+        // What is over is a list of trusted keys, never the revoked ones.
         assert_eq!(
             settings.check(),
             [FieldError::new(
-                Field::RevokedHostKeys,
+                Field::GlobalKnownHosts,
                 FieldProblem::PathsTooLong {
                     max: MAX_HOST_KEY_FILES_CHARS
                 }
@@ -131,5 +136,11 @@ mod tests {
                 }
             )]
         );
+        // Revocation files that do not fit by themselves are named, and the others then do.
+        settings.user_known_hosts = None;
+        settings.revoked = files(3, 1024);
+        let errors = settings.check();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].field, Field::RevokedHostKeys);
     }
 }

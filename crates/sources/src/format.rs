@@ -11,11 +11,12 @@
 use std::str::FromStr;
 
 use asya_connect_model::{
-    Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, FieldProblem, Folder,
-    FolderId, Forward, Host, HostKeyAlias, HostKeyFile, HostKeySettings, KeyPath as KeyFilePath,
-    Name, Notes, Port, Protocol, ProxyCommand, RdpGateway, RdpScreen, RdpSettings, RdpShare,
-    ScreenSize, Settings, SshSettings, SshSignIn, Tunnel, TunnelId, TunnelStart, UserName,
-    VaultRole, VncSettings,
+    CertificateFile, Connection, ConnectionId, CredentialName, Description, Domain, Endpoint,
+    Field, FieldProblem, Folder, FolderDefaults, FolderId, Forward, Host, HostKeyAlias,
+    HostKeyFile, HostKeySettings, KeepAlive, KeyPath as KeyFilePath, KeyboardLayout,
+    LoadBalanceInfo, Name, Notes, OrFolder, Port, Protocol, ProxyCommand, RdpGateway, RdpScreen,
+    RdpSettings, RdpShare, ScreenSize, ServerFolder, Settings, SshSettings, SshSignIn,
+    TerminalType, Tunnel, TunnelId, TunnelStart, UserName, VaultRole, VncSettings,
 };
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
@@ -51,6 +52,10 @@ const SSH_KEYS: &[&str] = &[
     "credential",
     "vault_role",
     "key_file",
+    "terminal_type",
+    "start_folder",
+    "keep_alive",
+    "keep_alive_count",
     "forward_agent",
     "forward_x11",
     "proxy_command",
@@ -84,9 +89,30 @@ const RDP_KEYS: &[&str] = &[
     "share_folder",
     "share_printers",
     "share_smart_cards",
+    "share_microphone",
+    "load_balance_info",
+    "admin_session",
+    "require_nla",
+    "keyboard_layout",
 ];
-const VNC_KEYS: &[&str] = &["credential", "scale_to_window", "view_only", "clipboard"];
-const FOLDER_KEYS: &[&str] = &["format", "id", "name", "notes"];
+const VNC_KEYS: &[&str] = &[
+    "credential",
+    "scale_to_window",
+    "view_only",
+    "clipboard",
+    "shared",
+    "require_encryption",
+    "ca_file",
+];
+const FOLDER_KEYS: &[&str] = &["format", "id", "name", "notes", "defaults"];
+const DEFAULTS_KEYS: &[&str] = &[
+    "user",
+    "sign_in",
+    "credential",
+    "vault_role",
+    "key_file",
+    "jump",
+];
 
 /// The listening host of a tunnel whose file names none: this computer's (or, for a remote
 /// tunnel, the server's) loopback address, as OpenSSH does.
@@ -121,8 +147,8 @@ pub fn parse_connection(bytes: &[u8], max_bytes: u64) -> Result<Parsed<Connectio
         })?;
     let host = root.required("host", Host::parse)?;
     let port = root.port("port")?;
-    let user = root.optional("user", UserName::new)?;
-    let jump = root.optional("jump", ConnectionId::parse)?;
+    let user = root.or_folder("user", UserName::new)?;
+    let jump = root.or_folder("jump", ConnectionId::parse)?;
     let notes = root.optional("notes", notes)?;
     found.check_text(&KeyPath::top("notes"), notes.as_ref().map(Notes::as_str));
 
@@ -166,7 +192,31 @@ pub fn parse_folder(
     };
     let notes = root.optional("notes", notes)?;
     found.check_text(&KeyPath::top("notes"), notes.as_ref().map(Notes::as_str));
-    Ok(found.finish(Folder { id, name, notes }))
+    let defaults = match root.table("defaults")? {
+        None => FolderDefaults::default(),
+        Some(table) => {
+            found.unknown(&table, DEFAULTS_KEYS);
+            FolderDefaults {
+                user: table.or_folder("user", UserName::new)?,
+                sign_in: read_sign_in(&table)?,
+                jump: table.or_folder("jump", ConnectionId::parse)?,
+            }
+        }
+    };
+    Ok(found.finish(Folder {
+        id,
+        name,
+        notes,
+        defaults,
+    }))
+}
+
+/// The id a connection file that could not be used says it has, if that much of it can be read:
+/// whoever looks for that connection then learns that it is here, and does not take another
+/// source's for it.
+pub(crate) fn connection_id_in(bytes: &[u8]) -> Option<ConnectionId> {
+    let doc = DocumentMut::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
+    ConnectionId::parse(doc.get("id")?.as_str()?).ok()
 }
 
 /// Writes a connection file. With `previous` (the file's current text), the result keeps its
@@ -183,12 +233,8 @@ pub fn render_connection(connection: &Connection, previous: Option<&str>) -> Str
     set_str(root, "protocol", Some(connection.protocol().as_str()));
     set_str(root, "host", Some(&connection.host.to_string()));
     set_int(root, "port", connection.port.map(|p| i64::from(p.get())));
-    set_str(root, "user", connection.user.as_ref().map(UserName::as_str));
-    set_str(
-        root,
-        "jump",
-        connection.jump.map(|j| j.to_string()).as_deref(),
-    );
+    set_or_folder(root, "user", &connection.user);
+    set_or_folder(root, "jump", &connection.jump);
     set_str(root, "notes", connection.notes.as_ref().map(Notes::as_str));
     // Only the connection's own protocol has a table; another one's settings are dropped.
     for protocol in Protocol::ALL {
@@ -214,6 +260,7 @@ pub fn render_folder(folder: &Folder, previous: Option<&str>) -> String {
     set_str(root, "id", Some(&folder.id.to_string()));
     set_str(root, "name", Some(folder.name.as_str()));
     set_str(root, "notes", folder.notes.as_ref().map(Notes::as_str));
+    write_defaults(root, &folder.defaults);
     doc.to_string()
 }
 
@@ -431,6 +478,33 @@ impl<'t> Reader<'t> {
         })
     }
 
+    /// A value that can be left to the folder: absent leaves it, an empty text says "none".
+    fn or_folder<T>(
+        &self,
+        key: &str,
+        make: impl FnOnce(&'t str) -> Result<T, FieldProblem>,
+    ) -> Result<OrFolder<Option<T>>, FileError> {
+        if self.str(key)? == Some("") {
+            return Ok(OrFolder::Own(None));
+        }
+        Ok(OrFolder::from_option(self.optional(key, make)?))
+    }
+
+    /// A whole number of 16 bits, or `default`; what it may be is for the value made of it.
+    fn number(&self, key: &str, default: u16) -> Result<u16, FileError> {
+        match self.get(key) {
+            None => Ok(default),
+            Some(item) => {
+                let number = item.as_integer().ok_or(FileError::WrongType {
+                    key: self.path.child(key),
+                    expected: "a whole number",
+                })?;
+                // Out of range for any of them; the check of the value says which range it is.
+                Ok(u16::try_from(number).unwrap_or(u16::MAX))
+            }
+        }
+    }
+
     fn port(&self, key: &str) -> Result<Option<Port>, FileError> {
         match self.get(key) {
             None => Ok(None),
@@ -565,24 +639,46 @@ const SIGN_IN_WORDS: [&str; 5] = [
     "key-file",
 ];
 
+/// How to sign in, of an SSH connection or a folder; absent leaves it to the folder above.
+fn read_sign_in(table: &Reader<'_>) -> Result<OrFolder<SshSignIn>, FileError> {
+    let Some(word) = table.word(
+        "sign_in",
+        "ask, credential, vault-certificate, agent, key-file",
+        &SIGN_IN_WORDS,
+    )?
+    else {
+        return Ok(OrFolder::Folder);
+    };
+    Ok(OrFolder::Own(match word {
+        0 => SshSignIn::Ask,
+        1 => SshSignIn::Credential(table.required("credential", CredentialName::new)?),
+        2 => SshSignIn::VaultCertificate {
+            role: table.required("vault_role", VaultRole::new)?,
+        },
+        3 => SshSignIn::Agent,
+        _ => SshSignIn::KeyFile(table.required("key_file", KeyFilePath::new)?),
+    }))
+}
+
+fn read_keep_alive(ssh: &Reader<'_>) -> Result<KeepAlive, FileError> {
+    let defaults = KeepAlive::default();
+    let interval = ssh.number("keep_alive", defaults.interval())?;
+    let missed = ssh.number("keep_alive_count", defaults.missed())?;
+    KeepAlive::new(interval, missed).map_err(|error| FileError::Invalid {
+        key: ssh.path.child(match error.field {
+            Field::KeepAliveCount => "keep_alive_count",
+            _ => "keep_alive",
+        }),
+        problem: error.problem,
+    })
+}
+
 fn read_ssh(root: &Reader<'_>, found: &mut Found) -> Result<SshSettings, FileError> {
     let Some(ssh) = root.table("ssh")? else {
         return Ok(SshSettings::default());
     };
     found.unknown(&ssh, SSH_KEYS);
-    let sign_in = match ssh.word(
-        "sign_in",
-        "ask, credential, vault-certificate, agent, key-file",
-        &SIGN_IN_WORDS,
-    )? {
-        None | Some(0) => SshSignIn::Ask,
-        Some(1) => SshSignIn::Credential(ssh.required("credential", CredentialName::new)?),
-        Some(2) => SshSignIn::VaultCertificate {
-            role: ssh.required("vault_role", VaultRole::new)?,
-        },
-        Some(3) => SshSignIn::Agent,
-        Some(_) => SshSignIn::KeyFile(ssh.required("key_file", KeyFilePath::new)?),
-    };
+    let sign_in = read_sign_in(&ssh)?;
     let mut tunnels = Vec::new();
     for tunnel in ssh.tables("tunnels")? {
         found.unknown(&tunnel, TUNNEL_KEYS);
@@ -595,6 +691,9 @@ fn read_ssh(root: &Reader<'_>, found: &mut Found) -> Result<SshSettings, FileErr
     );
     Ok(SshSettings {
         sign_in,
+        terminal_type: ssh.optional("terminal_type", TerminalType::new)?,
+        start_folder: ssh.optional("start_folder", ServerFolder::new)?,
+        keep_alive: read_keep_alive(&ssh)?,
         forward_agent: ssh.bool("forward_agent", false)?,
         forward_x11: ssh.bool("forward_x11", false)?,
         tunnels,
@@ -710,7 +809,7 @@ fn read_rdp(root: &Reader<'_>, found: &mut Found) -> Result<RdpSettings, FileErr
     let defaults = RdpShare::default();
     Ok(RdpSettings {
         domain: rdp.optional("domain", Domain::new)?,
-        credential: rdp.optional("credential", CredentialName::new)?,
+        credential: rdp.or_folder("credential", CredentialName::new)?,
         gateway,
         screen,
         all_monitors: rdp.bool("all_monitors", false)?,
@@ -720,7 +819,12 @@ fn read_rdp(root: &Reader<'_>, found: &mut Found) -> Result<RdpSettings, FileErr
             folder: rdp.bool("share_folder", defaults.folder)?,
             printers: rdp.bool("share_printers", defaults.printers)?,
             smart_cards: rdp.bool("share_smart_cards", defaults.smart_cards)?,
+            microphone: rdp.bool("share_microphone", defaults.microphone)?,
         },
+        load_balance_info: rdp.optional("load_balance_info", LoadBalanceInfo::new)?,
+        admin_session: rdp.bool("admin_session", false)?,
+        require_nla: rdp.bool("require_nla", false)?,
+        keyboard_layout: rdp.optional("keyboard_layout", KeyboardLayout::parse)?,
     })
 }
 
@@ -731,10 +835,13 @@ fn read_vnc(root: &Reader<'_>, found: &mut Found) -> Result<VncSettings, FileErr
     found.unknown(&vnc, VNC_KEYS);
     let defaults = VncSettings::default();
     Ok(VncSettings {
-        credential: vnc.optional("credential", CredentialName::new)?,
+        credential: vnc.or_folder("credential", CredentialName::new)?,
         scale_to_window: vnc.bool("scale_to_window", defaults.scale_to_window)?,
         view_only: vnc.bool("view_only", defaults.view_only)?,
         clipboard: vnc.bool("clipboard", defaults.clipboard)?,
+        shared: vnc.bool("shared", defaults.shared)?,
+        require_encryption: vnc.bool("require_encryption", defaults.require_encryption)?,
+        ca_file: vnc.optional("ca_file", CertificateFile::new)?,
     })
 }
 
@@ -774,6 +881,14 @@ fn set_str(table: &mut Table, key: &str, value: Option<&str>) {
     set(table, key, value.map(Value::from));
 }
 
+/// What is left to the folder has no key; "none" is an empty text.
+fn set_or_folder<T: ToString>(table: &mut Table, key: &str, value: &OrFolder<Option<T>>) {
+    let text = value
+        .own()
+        .map(|value| value.as_ref().map_or_else(String::new, T::to_string));
+    set_str(table, key, text.as_deref());
+}
+
 fn set_int(table: &mut Table, key: &str, value: Option<i64>) {
     set(table, key, value.map(Value::from));
 }
@@ -806,20 +921,57 @@ fn table_mut<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
         .expect("the item was just set to a table")
 }
 
-fn write_ssh(ssh: &mut Table, settings: &SshSettings) {
-    let (word, credential, role, key_file) = match &settings.sign_in {
-        SshSignIn::Ask => ("ask", None, None, None),
-        SshSignIn::Credential(name) => ("credential", Some(name.as_str()), None, None),
-        SshSignIn::VaultCertificate { role } => {
-            ("vault-certificate", None, Some(role.as_str()), None)
-        }
-        SshSignIn::Agent => ("agent", None, None, None),
-        SshSignIn::KeyFile(path) => ("key-file", None, None, Some(path.as_str())),
+/// How to sign in, with the keys of the other ways taken out.
+fn write_sign_in(table: &mut Table, sign_in: &OrFolder<SshSignIn>) {
+    let (word, credential, role, key_file) = match sign_in {
+        OrFolder::Folder => (None, None, None, None),
+        OrFolder::Own(own) => match own {
+            SshSignIn::Ask => (Some("ask"), None, None, None),
+            SshSignIn::Credential(name) => (Some("credential"), Some(name.as_str()), None, None),
+            SshSignIn::VaultCertificate { role } => {
+                (Some("vault-certificate"), None, Some(role.as_str()), None)
+            }
+            SshSignIn::Agent => (Some("agent"), None, None, None),
+            SshSignIn::KeyFile(path) => (Some("key-file"), None, None, Some(path.as_str())),
+        },
     };
-    set_str(ssh, "sign_in", Some(word));
-    set_str(ssh, "credential", credential);
-    set_str(ssh, "vault_role", role);
-    set_str(ssh, "key_file", key_file);
+    set_str(table, "sign_in", word);
+    set_str(table, "credential", credential);
+    set_str(table, "vault_role", role);
+    set_str(table, "key_file", key_file);
+}
+
+/// What a folder says for its connections. A folder that says nothing has no table, unless one
+/// with keys this version does not know, or an empty one, is there.
+fn write_defaults(root: &mut Table, defaults: &FolderDefaults) {
+    if defaults.is_empty() && !root.contains_key("defaults") {
+        return;
+    }
+    let table = table_mut(root, "defaults");
+    let was_empty = table.is_empty();
+    set_or_folder(table, "user", &defaults.user);
+    write_sign_in(table, &defaults.sign_in);
+    set_or_folder(table, "jump", &defaults.jump);
+    if table.is_empty() && !was_empty {
+        root.remove("defaults");
+    }
+}
+
+fn write_ssh(ssh: &mut Table, settings: &SshSettings) {
+    write_sign_in(ssh, &settings.sign_in);
+    set_str(
+        ssh,
+        "terminal_type",
+        settings.terminal_type.as_ref().map(TerminalType::as_str),
+    );
+    set_str(
+        ssh,
+        "start_folder",
+        settings.start_folder.as_ref().map(ServerFolder::as_str),
+    );
+    let keep_alive = settings.keep_alive;
+    set_int(ssh, "keep_alive", Some(keep_alive.interval().into()));
+    set_int(ssh, "keep_alive_count", Some(keep_alive.missed().into()));
     set_bool(ssh, "forward_agent", settings.forward_agent);
     set_bool(ssh, "forward_x11", settings.forward_x11);
     set_str(
@@ -936,11 +1088,7 @@ fn write_tunnel(table: &mut Table, tunnel: &Tunnel, id: &str) {
 
 fn write_rdp(rdp: &mut Table, settings: &RdpSettings) {
     set_str(rdp, "domain", settings.domain.as_ref().map(Domain::as_str));
-    set_str(
-        rdp,
-        "credential",
-        settings.credential.as_ref().map(CredentialName::as_str),
-    );
+    set_or_folder(rdp, "credential", &settings.credential);
     let gateway = settings.gateway.as_ref();
     set_str(
         rdp,
@@ -971,17 +1119,41 @@ fn write_rdp(rdp: &mut Table, settings: &RdpSettings) {
     set_bool(rdp, "share_folder", settings.share.folder);
     set_bool(rdp, "share_printers", settings.share.printers);
     set_bool(rdp, "share_smart_cards", settings.share.smart_cards);
+    set_bool(rdp, "share_microphone", settings.share.microphone);
+    set_str(
+        rdp,
+        "load_balance_info",
+        settings
+            .load_balance_info
+            .as_ref()
+            .map(LoadBalanceInfo::as_str),
+    );
+    set_bool(rdp, "admin_session", settings.admin_session);
+    set_bool(rdp, "require_nla", settings.require_nla);
+    // Read without case: an identifier written in capitals stays as it is.
+    let layout = settings.keyboard_layout;
+    let same_layout = rdp
+        .get("keyboard_layout")
+        .and_then(Item::as_str)
+        .is_some_and(|text| KeyboardLayout::parse(text).ok() == layout);
+    if layout.is_none() || !same_layout {
+        let text = layout.map(|layout| layout.to_string());
+        set_str(rdp, "keyboard_layout", text.as_deref());
+    }
 }
 
 fn write_vnc(vnc: &mut Table, settings: &VncSettings) {
-    set_str(
-        vnc,
-        "credential",
-        settings.credential.as_ref().map(CredentialName::as_str),
-    );
+    set_or_folder(vnc, "credential", &settings.credential);
     set_bool(vnc, "scale_to_window", settings.scale_to_window);
     set_bool(vnc, "view_only", settings.view_only);
     set_bool(vnc, "clipboard", settings.clipboard);
+    set_bool(vnc, "shared", settings.shared);
+    set_bool(vnc, "require_encryption", settings.require_encryption);
+    set_str(
+        vnc,
+        "ca_file",
+        settings.ca_file.as_ref().map(CertificateFile::as_str),
+    );
 }
 
 #[cfg(test)]
@@ -1004,6 +1176,8 @@ colour = "blue" # a key from a newer Asya Connect
 [ssh]
 sign_in = "credential"
 credential = "team-deploy"
+keep_alive = 30
+keep_alive_count = 3
 forward_agent = false
 forward_x11 = false
 future_option = 3
@@ -1040,7 +1214,9 @@ enabled = false
         };
         assert_eq!(
             ssh.sign_in,
-            SshSignIn::Credential(CredentialName::new("team-deploy").unwrap())
+            OrFolder::Own(SshSignIn::Credential(
+                CredentialName::new("team-deploy").unwrap()
+            ))
         );
         assert_eq!(ssh.tunnels.len(), 2);
         assert_eq!(ssh.tunnels[1].forward, Forward::Socks);
@@ -1083,7 +1259,7 @@ enabled = false
             unreachable!()
         };
         ssh.tunnels.reverse();
-        ssh.sign_in = SshSignIn::Agent;
+        ssh.sign_in = OrFolder::Own(SshSignIn::Agent);
         let text = render_connection(&c, Some(WEB_01));
         assert!(text.starts_with("# Front end, managed by the web team.\n"));
         assert!(
@@ -1156,6 +1332,285 @@ revoked_host_keys = []
         assert!(!written.contains("user_known_hosts"), "{written}");
         assert!(written.contains("team \"hosts\"") && written.contains("# none\n"));
         assert!(written.contains(r#"revoked_host_keys = ["~/.ssh/revoked", "/etc/ssh/revoked"]"#));
+    }
+
+    /// The top of a file, for the tests that write the rest.
+    fn file(protocol: &str, rest: &str) -> String {
+        format!(
+            "format = 1\nid = \"0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0e\"\nname = \"x\"\n\
+             protocol = \"{protocol}\"\nhost = \"192.0.2.10\"\n{rest}"
+        )
+    }
+
+    fn read(text: &str) -> Connection {
+        let parsed = parse_connection(text.as_bytes(), MAX).unwrap();
+        assert!(parsed.unknown_keys.is_empty(), "{:?}", parsed.unknown_keys);
+        parsed.value
+    }
+
+    #[test]
+    fn what_is_left_to_the_folder_is_not_what_is_said_to_be_none() {
+        for (protocol, none) in [
+            ("ssh", "[ssh]\nsign_in = \"ask\"\n"),
+            ("rdp", "[rdp]\ncredential = \"\"\n"),
+            ("vnc", "[vnc]\ncredential = \"\"\n"),
+        ] {
+            let text = file(protocol, "");
+            let left = read(&text);
+            assert_eq!(left.user, OrFolder::Folder);
+            assert_eq!(left.jump, OrFolder::Folder);
+            let written = render_connection(&left, Some(&text));
+            for key in ["user", "jump", "sign_in", "credential"] {
+                assert!(!written.contains(key), "{written}");
+            }
+            assert_eq!(read(&written), left);
+
+            let text = file(
+                protocol,
+                &format!("user = \"\"\njump = \"\" # direct\n{none}"),
+            );
+            let said = read(&text);
+            assert_eq!(said.user, OrFolder::Own(None));
+            assert_eq!(said.jump, OrFolder::Own(None));
+            match &said.settings {
+                Settings::Ssh(s) => assert_eq!(s.sign_in, OrFolder::Own(SshSignIn::Ask)),
+                Settings::Rdp(s) => assert_eq!(s.credential, OrFolder::Own(None)),
+                Settings::Vnc(s) => assert_eq!(s.credential, OrFolder::Own(None)),
+            }
+            let written = render_connection(&said, Some(&text));
+            assert!(
+                written.contains("user = \"\"\njump = \"\" # direct\n"),
+                "{written}"
+            );
+            assert!(written.contains(none.lines().last().unwrap()), "{written}");
+            assert_eq!(read(&written), said);
+            assert_eq!(read(&render_connection(&said, None)), said);
+        }
+    }
+
+    #[test]
+    fn a_file_of_before_the_newer_keys_has_their_defaults() {
+        let ssh = read(&file(
+            "ssh",
+            "[ssh]\nsign_in = \"agent\"\nforward_agent = true\n",
+        ));
+        let Settings::Ssh(ssh) = &ssh.settings else {
+            unreachable!()
+        };
+        assert_eq!(ssh.keep_alive, KeepAlive::default());
+        assert!(ssh.terminal_type.is_none() && ssh.start_folder.is_none());
+        let rdp = read(&file("rdp", "[rdp]\nshare_folder = true\n"));
+        let Settings::Rdp(rdp) = &rdp.settings else {
+            unreachable!()
+        };
+        assert!(!rdp.share.microphone && !rdp.admin_session && !rdp.require_nla);
+        let vnc = read(&file("vnc", "[vnc]\nview_only = true\n"));
+        let Settings::Vnc(vnc) = &vnc.settings else {
+            unreachable!()
+        };
+        assert!(vnc.shared && !vnc.require_encryption && vnc.ca_file.is_none());
+    }
+
+    #[test]
+    fn the_keys_of_the_other_pages_are_read_and_kept_as_written() {
+        for (protocol, rest) in [
+            (
+                "ssh",
+                "[ssh]\nterminal_type = \"vt100\" # an old one\nstart_folder = \"/srv/www\"\n\
+                 keep_alive = 0\nkeep_alive_count = 5\nforward_agent = false\nforward_x11 = false\n",
+            ),
+            (
+                "rdp",
+                "[rdp]\nscreen = \"fit-window\"\nall_monitors = false\nshare_clipboard = true\n\
+                 share_sound = true\nshare_folder = false\nshare_printers = false\n\
+                 share_smart_cards = false\nshare_microphone = true\n\
+                 load_balance_info = \"tsv://MS Terminal Services Plugin.1.Farm\"\n\
+                 admin_session = true\nrequire_nla = true\nkeyboard_layout = \"0001041F\"\n",
+            ),
+            (
+                "vnc",
+                "[vnc]\nscale_to_window = true\nview_only = false\nclipboard = false\n\
+                 shared = false\nrequire_encryption = true\nca_file = '~/team-ca.pem'\n",
+            ),
+        ] {
+            let text = file(protocol, rest);
+            let c = read(&text);
+            assert_eq!(render_connection(&c, Some(&text)), text);
+            assert_eq!(read(&render_connection(&c, None)), c);
+            match &c.settings {
+                Settings::Ssh(ssh) => {
+                    assert_eq!(ssh.terminal_type.as_ref().unwrap().as_str(), "vt100");
+                    assert_eq!(ssh.start_folder.as_ref().unwrap().as_str(), "/srv/www");
+                    assert_eq!(ssh.keep_alive, KeepAlive::new(0, 5).unwrap());
+                }
+                Settings::Rdp(rdp) => {
+                    assert!(rdp.share.microphone && rdp.admin_session && rdp.require_nla);
+                    assert_eq!(rdp.keyboard_layout, KeyboardLayout::new(0x0001_041f));
+                    assert!(rdp.load_balance_info.is_some());
+                }
+                Settings::Vnc(vnc) => {
+                    assert!(!vnc.shared && vnc.require_encryption);
+                    assert_eq!(vnc.ca_file.as_ref().unwrap().as_str(), "~/team-ca.pem");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_of_the_other_pages_are_checked() {
+        let error = |protocol: &str, line: &str| {
+            let text = file(protocol, &format!("[{protocol}]\n{line}\n"));
+            parse_connection(text.as_bytes(), MAX).unwrap_err()
+        };
+        let invalid = |table: &str, key: &str, problem| FileError::Invalid {
+            key: KeyPath::top(table).child(key),
+            problem,
+        };
+        let range = |min, max| FieldProblem::NumberOutOfRange { min, max };
+        for value in ["-1", "3601", "65536", "9223372036854775807"] {
+            assert_eq!(
+                error("ssh", &format!("keep_alive = {value}")),
+                invalid("ssh", "keep_alive", range(0, 3600))
+            );
+        }
+        for value in ["0", "101", "-5"] {
+            assert_eq!(
+                error("ssh", &format!("keep_alive_count = {value}")),
+                invalid("ssh", "keep_alive_count", range(1, 100))
+            );
+        }
+        assert!(matches!(
+            error("ssh", "keep_alive = \"30\""),
+            FileError::WrongType { .. }
+        ));
+        assert!(matches!(
+            error("ssh", "terminal_type = \"../x\""),
+            FileError::Invalid { .. }
+        ));
+        assert_eq!(
+            error("rdp", "keyboard_layout = \"tr\""),
+            invalid(
+                "rdp",
+                "keyboard_layout",
+                FieldProblem::InvalidKeyboardLayout
+            )
+        );
+        assert_eq!(
+            error("rdp", "load_balance_info = \"a\\r\\nb\""),
+            invalid("rdp", "load_balance_info", FieldProblem::ControlCharacter)
+        );
+        assert_eq!(
+            error("vnc", "ca_file = \"ca.pem\""),
+            invalid("vnc", "ca_file", FieldProblem::NotAbsolutePath)
+        );
+    }
+
+    #[test]
+    fn a_folder_s_defaults_are_read_changed_and_taken_away() {
+        let text = r#"format = 1
+id = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0f"
+name = "Production"
+
+[defaults]
+user = "deploy" # everywhere
+sign_in = "credential"
+credential = "team-deploy"
+jump = "0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0e"
+terminal = "dark"
+"#;
+        let parsed = parse_folder(text.as_bytes(), MAX, "prod").unwrap();
+        assert_eq!(parsed.unknown_keys, ["defaults.terminal"]);
+        let mut folder = parsed.value;
+        assert_eq!(folder.defaults.user.named().unwrap().as_str(), "deploy");
+        assert!(matches!(
+            &folder.defaults.sign_in,
+            OrFolder::Own(SshSignIn::Credential(name)) if name.as_str() == "team-deploy"
+        ));
+        assert!(folder.defaults.jump.named().is_some());
+        assert_eq!(render_folder(&folder, Some(text)), text);
+
+        folder.defaults.user = OrFolder::Own(None);
+        folder.defaults.sign_in = OrFolder::Own(SshSignIn::KeyFile(
+            KeyFilePath::new("~/.ssh/id_ed25519").unwrap(),
+        ));
+        folder.defaults.jump = OrFolder::Folder;
+        let written = render_folder(&folder, Some(text));
+        assert!(written.contains("user = \"\" # everywhere\n"), "{written}");
+        assert!(written.contains("terminal = \"dark\""));
+        assert!(!written.contains("credential") && !written.contains("jump"));
+        let again = parse_folder(written.as_bytes(), MAX, "prod").unwrap();
+        assert_eq!(again.value, folder);
+
+        // Nothing said any more: the table stays for the key of a newer version alone.
+        folder.defaults = FolderDefaults::default();
+        let written = render_folder(&folder, Some(text));
+        assert!(written.contains("[defaults]\nterminal"), "{written}");
+        let own = text.replace("terminal = \"dark\"\n", "");
+        assert!(!render_folder(&folder, Some(&own)).contains("defaults"));
+        assert!(!render_folder(&folder, None).contains("defaults"));
+        // And a file that never had one gets none.
+        let plain =
+            "format = 1\nid = \"0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0f\"\nname = \"Production\"\n";
+        assert_eq!(render_folder(&folder, Some(plain)), plain);
+    }
+
+    #[test]
+    fn a_folder_s_defaults_are_checked() {
+        let error = |line: &str| {
+            let text = format!(
+                "format = 1\nid = \"0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0f\"\n[defaults]\n{line}\n"
+            );
+            parse_folder(text.as_bytes(), MAX, "prod").unwrap_err()
+        };
+        let key = |key: &str| KeyPath::top("defaults").child(key);
+        assert_eq!(
+            error("sign_in = \"credential\""),
+            FileError::Missing {
+                key: key("credential")
+            }
+        );
+        assert_eq!(
+            error("user = \"a b\""),
+            FileError::Invalid {
+                key: key("user"),
+                problem: FieldProblem::UnsafeUserName,
+            }
+        );
+        assert_eq!(
+            error("jump = \"bastion\""),
+            FileError::Invalid {
+                key: key("jump"),
+                problem: FieldProblem::InvalidId,
+            }
+        );
+        let text = "format = 1\nid = \"0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0f\"\ndefaults = 1\n";
+        assert!(matches!(
+            parse_folder(text.as_bytes(), MAX, "prod"),
+            Err(FileError::WrongType { .. })
+        ));
+    }
+
+    #[test]
+    fn the_id_of_a_file_that_cannot_be_used_is_still_read() {
+        let id = ConnectionId::parse("0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c0d").unwrap();
+        let broken = [
+            WEB_01.replacen("port = 22", "port = 0", 1),
+            WEB_01.replacen("format = 1", "format = 2", 1),
+            WEB_01.replacen("protocol = \"ssh\"", "", 1),
+        ];
+        for text in broken {
+            assert!(parse_connection(text.as_bytes(), MAX).is_err());
+            assert_eq!(connection_id_in(text.as_bytes()), Some(id));
+        }
+        for bytes in [
+            &b"id = "[..],
+            b"\xff",
+            b"id = 1",
+            b"id = \"x\"",
+            b"format = 1",
+        ] {
+            assert_eq!(connection_id_in(bytes), None);
+        }
     }
 
     #[test]

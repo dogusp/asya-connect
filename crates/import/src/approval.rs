@@ -3,7 +3,7 @@
 //! read from the connection itself, never from what the file or the import helper says about it,
 //! so nothing can be left out of the list.
 
-use asya_connect_model::{Connection, CredentialName, Settings, SshSignIn, VaultRole};
+use asya_connect_model::{Connection, CredentialName, OrFolder, Settings, SshSignIn, VaultRole};
 
 use crate::report::{CredentialRole, ImportedPower};
 
@@ -31,16 +31,17 @@ impl Approvals {
     }
 }
 
-/// The powers of `connection`.
+/// The powers of `connection` that its file gave it. What a folder gives it on top is in the
+/// model's list (`asya_connect_model::Effective::powers`), which decides once it is saved.
 pub(crate) fn powers(connection: &Connection) -> Vec<ImportedPower> {
     let mut powers = settings_powers(&connection.settings);
-    if connection.jump.is_some() {
+    if connection.jump.named().is_some() {
         powers.insert(0, ImportedPower::Jump);
     }
     powers
 }
 
-/// The powers among a protocol's settings: every one of `Connection::powers` but the jump host,
+/// The powers among a protocol's settings: every one of `Effective::powers` but the jump host,
 /// which is not a setting of the protocol.
 pub(crate) fn settings_powers(settings: &Settings) -> Vec<ImportedPower> {
     let all = match settings {
@@ -49,7 +50,7 @@ pub(crate) fn settings_powers(settings: &Settings) -> Vec<ImportedPower> {
             (ssh.forward_agent, ImportedPower::AgentForwarding),
             (ssh.forward_x11, ImportedPower::X11Forwarding),
             (
-                matches!(ssh.sign_in, SshSignIn::KeyFile(_)),
+                matches!(ssh.sign_in, OrFolder::Own(SshSignIn::KeyFile(_))),
                 ImportedPower::KeyFile,
             ),
             (ssh.proxy_command.is_some(), ImportedPower::ProxyCommand),
@@ -62,8 +63,12 @@ pub(crate) fn settings_powers(settings: &Settings) -> Vec<ImportedPower> {
             (rdp.share.folder, ImportedPower::ShareFolder),
             (rdp.share.printers, ImportedPower::SharePrinters),
             (rdp.share.smart_cards, ImportedPower::ShareSmartCards),
+            (rdp.share.microphone, ImportedPower::ShareMicrophone),
         ],
-        Settings::Vnc(vnc) => vec![(vnc.clipboard, ImportedPower::VncClipboard)],
+        Settings::Vnc(vnc) => vec![
+            (vnc.clipboard, ImportedPower::VncClipboard),
+            (vnc.ca_file.is_some(), ImportedPower::VncAuthorities),
+        ],
     };
     all.into_iter()
         .filter_map(|(on, power)| on.then_some(power))
@@ -74,11 +79,11 @@ pub(crate) fn settings_powers(settings: &Settings) -> Vec<ImportedPower> {
 pub(crate) fn credentials(settings: &Settings) -> Vec<(CredentialRole, CredentialName)> {
     let sign_in = match settings {
         Settings::Ssh(ssh) => match &ssh.sign_in {
-            SshSignIn::Credential(name) => Some(name),
+            OrFolder::Own(SshSignIn::Credential(name)) => Some(name),
             _ => None,
         },
-        Settings::Rdp(rdp) => rdp.credential.as_ref(),
-        Settings::Vnc(vnc) => vnc.credential.as_ref(),
+        Settings::Rdp(rdp) => rdp.credential.named(),
+        Settings::Vnc(vnc) => vnc.credential.named(),
     };
     let gateway = match settings {
         Settings::Rdp(rdp) => rdp.gateway.as_ref().and_then(|g| g.credential.as_ref()),
@@ -97,7 +102,7 @@ pub(crate) fn credentials(settings: &Settings) -> Vec<(CredentialRole, Credentia
 pub(crate) fn vault_role(settings: &Settings) -> Option<VaultRole> {
     match settings {
         Settings::Ssh(ssh) => match &ssh.sign_in {
-            SshSignIn::VaultCertificate { role } => Some(role.clone()),
+            OrFolder::Own(SshSignIn::VaultCertificate { role }) => Some(role.clone()),
             _ => None,
         },
         _ => None,
@@ -107,8 +112,8 @@ pub(crate) fn vault_role(settings: &Settings) -> Option<VaultRole> {
 #[cfg(test)]
 mod tests {
     use asya_connect_model::{
-        ConnectionId, ConnectionIndex, Host, HostKeyAlias, KeyPath, Name, Protocol, ProxyCommand,
-        RdpGateway, SourceId,
+        CertificateFile, ConnectionId, ConnectionIndex, Host, HostKeyAlias, KeyPath, Name,
+        Protocol, ProxyCommand, RdpGateway, SourceId,
     };
     use proptest::prelude::*;
 
@@ -135,12 +140,12 @@ mod tests {
     #[test]
     fn every_power_is_asked_about() {
         let ssh = imported(Protocol::Ssh, |connection| {
-            connection.jump = Some(ConnectionId::generate());
+            connection.jump = OrFolder::some(ConnectionId::generate());
             if let Settings::Ssh(ssh) = &mut connection.settings {
                 ssh.host_keys.alias = Some(HostKeyAlias::new("other").unwrap());
                 ssh.forward_agent = true;
                 ssh.forward_x11 = true;
-                ssh.sign_in = SshSignIn::KeyFile(KeyPath::new("~/.ssh/id").unwrap());
+                ssh.sign_in = OrFolder::Own(SshSignIn::KeyFile(KeyPath::new("~/.ssh/id").unwrap()));
                 ssh.proxy_command = Some(ProxyCommand::new("nc %h %p").unwrap());
             }
         });
@@ -158,9 +163,13 @@ mod tests {
         let vnc = imported(Protocol::Vnc, |connection| {
             if let Settings::Vnc(vnc) = &mut connection.settings {
                 vnc.clipboard = true;
+                vnc.ca_file = Some(CertificateFile::new("~/ca.pem").unwrap());
             }
         });
-        assert_eq!(vnc.approvals().powers, [ImportedPower::VncClipboard]);
+        assert_eq!(
+            vnc.approvals().powers,
+            [ImportedPower::VncClipboard, ImportedPower::VncAuthorities]
+        );
     }
 
     #[test]
@@ -168,7 +177,7 @@ mod tests {
         let name = |text: &str| CredentialName::new(text).unwrap();
         let rdp = imported(Protocol::Rdp, |connection| {
             if let Settings::Rdp(rdp) = &mut connection.settings {
-                rdp.credential = Some(name("office"));
+                rdp.credential = OrFolder::some(name("office"));
                 rdp.gateway = Some(RdpGateway {
                     host: Host::parse("gw.example.com").unwrap(),
                     port: None,
@@ -190,7 +199,7 @@ mod tests {
         let role = VaultRole::new("admin").unwrap();
         let ssh = imported(Protocol::Ssh, |connection| {
             if let Settings::Ssh(ssh) = &mut connection.settings {
-                ssh.sign_in = SshSignIn::VaultCertificate { role: role.clone() };
+                ssh.sign_in = OrFolder::Own(SshSignIn::VaultCertificate { role: role.clone() });
             }
         });
         assert_eq!(ssh.approvals().vault_role, Some(role));
@@ -203,8 +212,9 @@ mod tests {
         fn nothing_the_model_calls_a_power_is_left_out(
             connection in asya_connect_model::strategies::connection()
         ) {
-            let none: [(SourceId, &Connection); 0] = [];
-            let model = connection.powers(SourceId::generate(), &ConnectionIndex::new(none));
+            let model = connection
+                .effective(&[])
+                .powers(SourceId::generate(), &ConnectionIndex::default());
             let expected: Vec<ImportedPower> = [
                 (model.jump.is_some(), ImportedPower::Jump),
                 (!model.host_keys.is_default(), ImportedPower::HostKeyLookup),
@@ -216,7 +226,9 @@ mod tests {
                 (model.share_folder, ImportedPower::ShareFolder),
                 (model.share_printers, ImportedPower::SharePrinters),
                 (model.share_smart_cards, ImportedPower::ShareSmartCards),
+                (model.share_microphone, ImportedPower::ShareMicrophone),
                 (model.vnc_clipboard, ImportedPower::VncClipboard),
+                (model.vnc_ca_file.is_some(), ImportedPower::VncAuthorities),
             ]
             .into_iter()
             .filter_map(|(on, power)| on.then_some(power))

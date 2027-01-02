@@ -1,5 +1,11 @@
-//! Connections: what the editor shows for SSH, RDP and VNC (DESIGN `editor.png`,
-//! `editor-rdp.png`, `editor-tunnels.png`), and the checks that span more than one field.
+//! Connections: what the editor shows for SSH, RDP and VNC (DESIGN `editor.png`, `editor-rdp.png`,
+//! `editor-vnc.png`, `editor-tunnels.png` and the Terminal, Files and Advanced pages), and the
+//! checks that span more than one field. Only what changes how the server behaves is here; what
+//! each user chooses for themselves (fonts, picture quality, the path of a shared folder) is local
+//! state.
+//!
+//! What a connection may leave to its folder (the user name, the sign-in, the jump host) is an
+//! [`OrFolder`]; what it comes to is an [`crate::Effective`], and that is what connects.
 //!
 //! A connection holds no secret, and none of these types can hold one: there is no password,
 //! passphrase, key or token field anywhere. Where a connection signs in with something secret, it
@@ -7,14 +13,18 @@
 //! stays in the user's own store.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU32;
 
+use crate::effective::OrFolder;
 use crate::error::{Field, FieldError, FieldProblem, TunnelField};
 use crate::host::{Endpoint, Host, Port};
 use crate::host_keys::HostKeySettings;
 use crate::id::{ConnectionId, TunnelId};
 use crate::text::{
-    CredentialName, Description, Domain, KeyPath, Name, Notes, ProxyCommand, UserName, VaultRole,
+    CertificateFile, CredentialName, Description, Domain, KeyPath, LoadBalanceInfo, Name, Notes,
+    ProxyCommand, ServerFolder, TerminalType, UserName, VaultRole,
 };
 
 /// The most tunnels one connection has.
@@ -79,11 +89,15 @@ pub struct Connection {
     pub host: Host,
     /// The port; `None` means the protocol's default.
     pub port: Option<Port>,
-    /// The user to sign in as; `None` means asked for (or, for SSH, the local user name).
-    pub user: Option<UserName>,
+    /// The user to sign in as; `Own(None)` names none: asked for (or, for SSH, the local user
+    /// name), whatever the folder has.
+    pub user: OrFolder<Option<UserName>>,
     /// The SSH connection to go through: its own jump host, if it has one, comes before it. For
-    /// RDP and VNC the session runs inside an SSH tunnel through it.
-    pub jump: Option<ConnectionId>,
+    /// RDP and VNC the session runs inside an SSH tunnel through it. `Own(None)` connects
+    /// directly, whatever the folder has.
+    ///
+    /// Never what decides the way a connection takes: that is [`crate::ConnectionIndex::route`].
+    pub jump: OrFolder<Option<ConnectionId>>,
     /// Free notes.
     pub notes: Option<Notes>,
     /// What only this protocol has.
@@ -112,11 +126,18 @@ impl Settings {
     }
 }
 
-/// SSH settings (`editor.png`, `editor-tunnels.png`).
+/// SSH settings (`editor.png`, `editor-tunnels.png`, `editor-terminal.png`, `editor-files.png`,
+/// `editor-advanced.png`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SshSettings {
     /// How the connection signs in.
-    pub sign_in: SshSignIn,
+    pub sign_in: OrFolder<SshSignIn>,
+    /// What the server is told the terminal is (`TERM`); `None` for [`TerminalType::DEFAULT`].
+    pub terminal_type: Option<TerminalType>,
+    /// The folder on the server the Files pane starts in; `None` is the home folder.
+    pub start_folder: Option<ServerFolder>,
+    /// How a server that stopped answering is noticed.
+    pub keep_alive: KeepAlive,
     /// Forward the user's SSH agent. Off by default: the server could use the user's keys while
     /// the session is open.
     pub forward_agent: bool,
@@ -131,7 +152,64 @@ pub struct SshSettings {
     pub host_keys: HostKeySettings,
 }
 
-/// How an SSH connection signs in (`editor.png`, "Sign in with").
+/// SSH's own keep-alive (`ServerAliveInterval`, `ServerAliveCountMax`): a question to the server
+/// after so many quiet seconds, and how many may go without an answer before the connection is
+/// shown as lost. 30 seconds and 3 unless set (DESIGN "The editor's Advanced page").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepAlive {
+    interval: u16,
+    missed: u16,
+}
+
+impl KeepAlive {
+    /// The longest interval, in seconds: an hour. A longer one keeps nothing alive.
+    pub const MAX_INTERVAL: u16 = 3600;
+    /// The most unanswered questions.
+    pub const MAX_MISSED: u16 = 100;
+
+    /// A question every `interval` seconds (0 to [`Self::MAX_INTERVAL`]; 0 asks nothing, as in
+    /// OpenSSH), giving up after `missed` without an answer (1 to [`Self::MAX_MISSED`]). An error
+    /// names the field it is about.
+    pub fn new(interval: u16, missed: u16) -> Result<Self, FieldError> {
+        let check = |field, value: u16, min: u16, max: u16| {
+            if (min..=max).contains(&value) {
+                Ok(value)
+            } else {
+                let (min, max) = (min.into(), max.into());
+                Err(FieldError::new(
+                    field,
+                    FieldProblem::NumberOutOfRange { min, max },
+                ))
+            }
+        };
+        Ok(Self {
+            interval: check(Field::KeepAlive, interval, 0, Self::MAX_INTERVAL)?,
+            missed: check(Field::KeepAliveCount, missed, 1, Self::MAX_MISSED)?,
+        })
+    }
+
+    /// The seconds between two questions; 0 when none are asked.
+    pub fn interval(self) -> u16 {
+        self.interval
+    }
+
+    /// How many may go unanswered.
+    pub fn missed(self) -> u16 {
+        self.missed
+    }
+}
+
+impl Default for KeepAlive {
+    fn default() -> Self {
+        Self {
+            interval: 30,
+            missed: 3,
+        }
+    }
+}
+
+/// How an SSH connection signs in (`editor.png`, "Sign in with"); also what a folder says for the
+/// connections in it ([`crate::FolderDefaults`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SshSignIn {
     /// A credential by name: a password or a key in the user's vault, or a HashiCorp Vault
@@ -197,13 +275,14 @@ pub enum TunnelStart {
     ByHand,
 }
 
-/// RDP settings (`editor-rdp.png`).
+/// RDP settings (`editor-rdp.png`, `editor-rdp-advanced.png`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdpSettings {
     /// The Windows domain.
     pub domain: Option<Domain>,
-    /// The credential to sign in with; `None` asks at every connection.
-    pub credential: Option<CredentialName>,
+    /// The credential to sign in with; `Own(None)` asks at every connection, whatever the folder
+    /// has.
+    pub credential: OrFolder<Option<CredentialName>>,
     /// The Remote Desktop Gateway to go through; `None` connects directly.
     pub gateway: Option<RdpGateway>,
     /// The size of the remote screen.
@@ -212,17 +291,30 @@ pub struct RdpSettings {
     pub all_monitors: bool,
     /// What is shared with the remote computer.
     pub share: RdpShare,
+    /// What tells a farm's load balancer where to send the connection, as its `.rdp` file has it.
+    pub load_balance_info: Option<LoadBalanceInfo>,
+    /// Ask for the administrative session (`/admin`), on a server whose sessions are all taken.
+    pub admin_session: bool,
+    /// Connect only to a server that has Network Level Authentication. Off, a server without it
+    /// shows its own sign-in screen. Its certificate is checked either way.
+    pub require_nla: bool,
+    /// The keyboard layout the server uses; `None` is the one of this computer.
+    pub keyboard_layout: Option<KeyboardLayout>,
 }
 
 impl Default for RdpSettings {
     fn default() -> Self {
         Self {
             domain: None,
-            credential: None,
+            credential: OrFolder::Folder,
             gateway: None,
             screen: RdpScreen::FitWindow,
             all_monitors: false,
             share: RdpShare::default(),
+            load_balance_info: None,
+            admin_session: false,
+            require_nla: false,
+            keyboard_layout: None,
         }
     }
 }
@@ -289,8 +381,41 @@ impl ScreenSize {
     }
 }
 
+/// A Windows keyboard layout, by its identifier (the KLID of Windows' "Keyboard Layouts": the
+/// language in the lower half, the variant in the upper): `0000041f` is Turkish Q, `0001041f`
+/// Turkish F. Any identifier but 0 is taken; a server that does not have it uses its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyboardLayout(NonZeroU32);
+
+impl KeyboardLayout {
+    /// The layout with this identifier; `None` for 0, which names none.
+    pub fn new(id: u32) -> Option<Self> {
+        NonZeroU32::new(id).map(Self)
+    }
+
+    /// Reads the identifier as Windows writes it: 8 hexadecimal digits.
+    pub fn parse(text: &str) -> Result<Self, FieldProblem> {
+        let digits = text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        digits
+            .then(|| u32::from_str_radix(text, 16).ok().and_then(Self::new))
+            .flatten()
+            .ok_or(FieldProblem::InvalidKeyboardLayout)
+    }
+
+    /// The identifier, as RDP sends it.
+    pub fn id(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for KeyboardLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:08x}", self.0)
+    }
+}
+
 /// What an RDP session shares with the remote computer. Clipboard and sound are on by default,
-/// as `editor-rdp.png` shows; a folder, printers and smart cards are off.
+/// as `editor-rdp.png` shows; a folder, printers, smart cards and the microphone are off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RdpShare {
     /// The clipboard, text and images, both ways.
@@ -303,6 +428,8 @@ pub struct RdpShare {
     pub printers: bool,
     /// Smart cards.
     pub smart_cards: bool,
+    /// The microphone: the remote computer hears this one.
+    pub microphone: bool,
 }
 
 impl Default for RdpShare {
@@ -313,44 +440,59 @@ impl Default for RdpShare {
             folder: false,
             printers: false,
             smart_cards: false,
+            microphone: false,
         }
     }
 }
 
-/// VNC settings (`vnc.png`).
+/// VNC settings (`editor-vnc.png`, `editor-vnc-advanced.png`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VncSettings {
-    /// The credential to sign in with; `None` asks at every connection.
-    pub credential: Option<CredentialName>,
+    /// The credential to sign in with; `Own(None)` asks at every connection, whatever the folder
+    /// has.
+    pub credential: OrFolder<Option<CredentialName>>,
     /// Scale the remote screen to the window (keeping its aspect ratio).
     pub scale_to_window: bool,
     /// Send no keyboard or mouse input.
     pub view_only: bool,
     /// Share the clipboard. Off by default.
     pub clipboard: bool,
+    /// Let others who are connected stay (RFC 6143's shared flag). Off, the server may send them
+    /// away.
+    pub shared: bool,
+    /// Connect only when the session is encrypted, by VNC itself or by an SSH tunnel: stop
+    /// instead of asking.
+    pub require_encryption: bool,
+    /// The file of the certificate authorities that vouch for the server, in place of the ones
+    /// this system trusts.
+    pub ca_file: Option<CertificateFile>,
 }
 
 impl Default for VncSettings {
     fn default() -> Self {
         Self {
-            credential: None,
+            credential: OrFolder::Folder,
             scale_to_window: true,
             view_only: false,
             clipboard: false,
+            shared: true,
+            require_encryption: false,
+            ca_file: None,
         }
     }
 }
 
 impl Connection {
-    /// A new connection with a fresh id and the protocol's default settings.
+    /// A new connection with a fresh id and the protocol's default settings, which leaves to its
+    /// folder what a folder can say.
     pub fn new(name: Name, host: Host, protocol: Protocol) -> Self {
         Self {
             id: ConnectionId::generate(),
             name,
             host,
             port: None,
-            user: None,
-            jump: None,
+            user: OrFolder::Folder,
+            jump: OrFolder::Folder,
             notes: None,
             settings: protocol.default_settings(),
         }
@@ -376,7 +518,7 @@ impl Connection {
     /// [`crate::jump_chain`] and [`crate::ConnectionIndex::route`].
     pub fn check(&self) -> Result<(), Vec<FieldError>> {
         let mut errors = Vec::new();
-        if self.jump == Some(self.id) {
+        if self.jump.named() == Some(&self.id) {
             errors.push(FieldError::new(Field::Jump, FieldProblem::JumpToSelf));
         }
         if let Settings::Ssh(ssh) = &self.settings {
@@ -410,6 +552,11 @@ impl Connection {
         match (&self.settings, &other.settings) {
             (Settings::Ssh(a), Settings::Ssh(b)) => {
                 push(a.sign_in != b.sign_in, Field::SshSignIn);
+                push(a.terminal_type != b.terminal_type, Field::TerminalType);
+                push(a.start_folder != b.start_folder, Field::StartFolder);
+                let (mine, theirs) = (a.keep_alive, b.keep_alive);
+                push(mine.interval != theirs.interval, Field::KeepAlive);
+                push(mine.missed != theirs.missed, Field::KeepAliveCount);
                 push(a.forward_agent != b.forward_agent, Field::ForwardAgent);
                 push(a.forward_x11 != b.forward_x11, Field::ForwardX11);
                 push(a.tunnels != b.tunnels, Field::Tunnels);
@@ -433,12 +580,28 @@ impl Connection {
                 push(a.screen != b.screen, Field::RdpScreen);
                 push(a.all_monitors != b.all_monitors, Field::RdpAllMonitors);
                 push(a.share != b.share, Field::RdpShare);
+                push(
+                    a.load_balance_info != b.load_balance_info,
+                    Field::RdpLoadBalanceInfo,
+                );
+                push(a.admin_session != b.admin_session, Field::RdpAdminSession);
+                push(a.require_nla != b.require_nla, Field::RdpRequireNla);
+                push(
+                    a.keyboard_layout != b.keyboard_layout,
+                    Field::RdpKeyboardLayout,
+                );
             }
             (Settings::Vnc(a), Settings::Vnc(b)) => {
                 push(a.credential != b.credential, Field::VncCredential);
                 push(a.scale_to_window != b.scale_to_window, Field::VncScale);
                 push(a.view_only != b.view_only, Field::VncViewOnly);
                 push(a.clipboard != b.clipboard, Field::VncClipboard);
+                push(a.shared != b.shared, Field::VncShared);
+                push(
+                    a.require_encryption != b.require_encryption,
+                    Field::VncRequireEncryption,
+                );
+                push(a.ca_file != b.ca_file, Field::VncCaFile);
             }
             _ => {}
         }
@@ -466,6 +629,18 @@ impl Connection {
                 Settings::Ssh(b),
             ) => {
                 a.sign_in = b.sign_in.clone();
+            }
+            (Field::TerminalType, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.terminal_type = b.terminal_type.clone();
+            }
+            (Field::StartFolder, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.start_folder = b.start_folder.clone();
+            }
+            (Field::KeepAlive, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.keep_alive.interval = b.keep_alive.interval;
+            }
+            (Field::KeepAliveCount, Settings::Ssh(a), Settings::Ssh(b)) => {
+                a.keep_alive.missed = b.keep_alive.missed;
             }
             (Field::ForwardAgent, Settings::Ssh(a), Settings::Ssh(b)) => {
                 a.forward_agent = b.forward_agent
@@ -508,6 +683,18 @@ impl Connection {
                 a.all_monitors = b.all_monitors
             }
             (Field::RdpShare, Settings::Rdp(a), Settings::Rdp(b)) => a.share = b.share,
+            (Field::RdpLoadBalanceInfo, Settings::Rdp(a), Settings::Rdp(b)) => {
+                a.load_balance_info = b.load_balance_info.clone();
+            }
+            (Field::RdpAdminSession, Settings::Rdp(a), Settings::Rdp(b)) => {
+                a.admin_session = b.admin_session
+            }
+            (Field::RdpRequireNla, Settings::Rdp(a), Settings::Rdp(b)) => {
+                a.require_nla = b.require_nla
+            }
+            (Field::RdpKeyboardLayout, Settings::Rdp(a), Settings::Rdp(b)) => {
+                a.keyboard_layout = b.keyboard_layout
+            }
             (Field::VncCredential, Settings::Vnc(a), Settings::Vnc(b)) => {
                 a.credential = b.credential.clone();
             }
@@ -516,6 +703,13 @@ impl Connection {
             }
             (Field::VncViewOnly, Settings::Vnc(a), Settings::Vnc(b)) => a.view_only = b.view_only,
             (Field::VncClipboard, Settings::Vnc(a), Settings::Vnc(b)) => a.clipboard = b.clipboard,
+            (Field::VncShared, Settings::Vnc(a), Settings::Vnc(b)) => a.shared = b.shared,
+            (Field::VncRequireEncryption, Settings::Vnc(a), Settings::Vnc(b)) => {
+                a.require_encryption = b.require_encryption
+            }
+            (Field::VncCaFile, Settings::Vnc(a), Settings::Vnc(b)) => {
+                a.ca_file = b.ca_file.clone();
+            }
             _ => {}
         }
     }
@@ -655,13 +849,17 @@ mod tests {
         let Settings::Ssh(s) = &c.settings else {
             unreachable!()
         };
-        assert_eq!(s.sign_in, SshSignIn::Ask);
+        assert_eq!(s.sign_in, OrFolder::Folder);
+        assert_eq!((s.keep_alive.interval(), s.keep_alive.missed()), (30, 3));
+        assert!(s.terminal_type.is_none() && s.start_folder.is_none());
         assert!(!s.forward_agent && !s.forward_x11);
         let rdp = RdpSettings::default();
         assert!(rdp.share.clipboard && rdp.share.sound && !rdp.share.folder);
+        assert!(!rdp.share.microphone && !rdp.admin_session && !rdp.require_nla);
         assert_eq!(rdp.screen, RdpScreen::FitWindow);
         let vnc = VncSettings::default();
         assert!(vnc.scale_to_window && !vnc.clipboard && !vnc.view_only);
+        assert!(vnc.shared && !vnc.require_encryption && vnc.ca_file.is_none());
         assert_eq!(Protocol::Rdp.default_port(), Port::RDP);
         assert_eq!(Protocol::from_name("vnc"), Some(Protocol::Vnc));
         assert_eq!(Protocol::from_name("VNC"), None);
@@ -670,7 +868,7 @@ mod tests {
     #[test]
     fn a_connection_cannot_be_its_own_jump_host() {
         let mut c = ssh("web-01");
-        c.jump = Some(c.id);
+        c.jump = OrFolder::some(c.id);
         assert_eq!(
             c.check(),
             Err(vec![FieldError::new(Field::Jump, FieldProblem::JumpToSelf)])
@@ -787,7 +985,7 @@ mod tests {
         };
         let mut theirs = mine.clone();
         theirs.port = Some(Port::new(2222).unwrap());
-        theirs.jump = Some(ConnectionId::generate());
+        theirs.jump = OrFolder::some(ConnectionId::generate());
         theirs.notes = Some(Notes::new("Moved behind the new bastion").unwrap());
         assert_eq!(
             mine.differences(&theirs),
@@ -830,6 +1028,129 @@ mod tests {
         let errors = merged.check().unwrap_err();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].field, Field::RevokedHostKeys);
+    }
+
+    /// Each edit changes one field: it is listed alone, and taking it takes exactly it.
+    fn one_by_one(mine: &Connection, edits: &[(Field, fn(&mut Connection))]) {
+        let mut theirs = mine.clone();
+        for (_, edit) in edits {
+            edit(&mut theirs);
+        }
+        let fields: Vec<Field> = edits.iter().map(|(field, _)| *field).collect();
+        assert_eq!(mine.differences(&theirs), fields);
+        let mut merged = mine.clone();
+        for (at, field) in fields.iter().enumerate() {
+            merged.take(*field, &theirs);
+            assert_eq!(merged.differences(&theirs), fields[at + 1..]);
+        }
+        assert_eq!(merged, theirs);
+    }
+
+    #[test]
+    fn the_settings_of_the_other_pages_are_compared_and_taken_one_by_one() {
+        fn rdp(c: &mut Connection) -> &mut RdpSettings {
+            match &mut c.settings {
+                Settings::Rdp(rdp) => rdp,
+                _ => unreachable!(),
+            }
+        }
+        fn vnc(c: &mut Connection) -> &mut VncSettings {
+            match &mut c.settings {
+                Settings::Vnc(vnc) => vnc,
+                _ => unreachable!(),
+            }
+        }
+        let mut c = ssh("web-01");
+        one_by_one(
+            &c,
+            &[
+                (Field::User, |c| c.user = OrFolder::Own(None)),
+                (Field::Jump, |c| c.jump = OrFolder::Own(None)),
+                (Field::SshSignIn, |c| {
+                    ssh_settings(c).sign_in = OrFolder::Own(SshSignIn::Ask);
+                }),
+                (Field::TerminalType, |c| {
+                    ssh_settings(c).terminal_type = TerminalType::new("vt100").ok();
+                }),
+                (Field::StartFolder, |c| {
+                    ssh_settings(c).start_folder = ServerFolder::new("/srv/www").ok();
+                }),
+                (Field::KeepAlive, |c| {
+                    ssh_settings(c).keep_alive.interval = 60
+                }),
+                (Field::KeepAliveCount, |c| {
+                    ssh_settings(c).keep_alive.missed = 5;
+                }),
+            ],
+        );
+        c.settings = Protocol::Rdp.default_settings();
+        one_by_one(
+            &c,
+            &[
+                (Field::RdpCredential, |c| {
+                    rdp(c).credential = OrFolder::Own(None);
+                }),
+                (Field::RdpShare, |c| rdp(c).share.microphone = true),
+                (Field::RdpLoadBalanceInfo, |c| {
+                    rdp(c).load_balance_info = LoadBalanceInfo::new("tsv://farm").ok();
+                }),
+                (Field::RdpAdminSession, |c| rdp(c).admin_session = true),
+                (Field::RdpRequireNla, |c| rdp(c).require_nla = true),
+                (Field::RdpKeyboardLayout, |c| {
+                    rdp(c).keyboard_layout = KeyboardLayout::new(0x041f);
+                }),
+            ],
+        );
+        c.settings = Protocol::Vnc.default_settings();
+        one_by_one(
+            &c,
+            &[
+                (Field::VncCredential, |c| {
+                    vnc(c).credential = OrFolder::Own(None);
+                }),
+                (Field::VncShared, |c| vnc(c).shared = false),
+                (Field::VncRequireEncryption, |c| {
+                    vnc(c).require_encryption = true;
+                }),
+                (Field::VncCaFile, |c| {
+                    vnc(c).ca_file = CertificateFile::new("~/ca.pem").ok();
+                }),
+            ],
+        );
+    }
+
+    #[test]
+    fn keep_alives_are_bounded_and_can_be_off() {
+        assert_eq!(KeepAlive::new(30, 3), Ok(KeepAlive::default()));
+        assert_eq!(KeepAlive::new(0, 1).map(KeepAlive::interval), Ok(0));
+        assert!(KeepAlive::new(KeepAlive::MAX_INTERVAL, KeepAlive::MAX_MISSED).is_ok());
+        let problem = |min, max| FieldProblem::NumberOutOfRange { min, max };
+        assert_eq!(
+            KeepAlive::new(3601, 3),
+            Err(FieldError::new(Field::KeepAlive, problem(0, 3600)))
+        );
+        for missed in [0, 101] {
+            assert_eq!(
+                KeepAlive::new(30, missed),
+                Err(FieldError::new(Field::KeepAliveCount, problem(1, 100)))
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_layouts_are_read_as_windows_writes_them() {
+        let turkish_f = KeyboardLayout::parse("0001041F").unwrap();
+        assert_eq!(turkish_f.id(), 0x0001_041f);
+        assert_eq!(turkish_f.to_string(), "0001041f");
+        assert_eq!(KeyboardLayout::parse(&turkish_f.to_string()), Ok(turkish_f));
+        for bad in ["", "41f", "00000000", "0000041g", "+000041f", "000000041f"] {
+            assert_eq!(
+                KeyboardLayout::parse(bad),
+                Err(FieldProblem::InvalidKeyboardLayout),
+                "{bad}"
+            );
+        }
+        assert_eq!(KeyboardLayout::new(0), None);
     }
 
     #[test]

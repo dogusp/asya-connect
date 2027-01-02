@@ -10,12 +10,15 @@
 //! `username`, `domain`, the gateway (`gatewayhostname` with `gatewayusagemethod` 1 or 2), the
 //! screen (`screen mode id`, `desktopwidth` and
 //! `desktopheight`, `dynamic resolution`, `smart sizing`), `use multimon`, `redirectclipboard`,
-//! `audiomode`, `redirectprinters`, `redirectsmartcards`, and drives (`drivestoredirect`,
-//! `redirectdrives`) as a folder chosen when connecting. Reported: a saved password (`password
+//! `audiomode`, `audiocapturemode`, `redirectprinters`, `redirectsmartcards`, drives
+//! (`drivestoredirect`, `redirectdrives`) as a folder chosen when connecting, `loadbalanceinfo`, and
+//! the administrative session (`administrative session`, and `connect to console` of older files,
+//! which FreeRDP reads and lets the first decide over). Reported: a saved password (`password
 //! 51`, encrypted for one Windows account), commands (`alternate shell`, `shell working
 //! directory`, RemoteApp programs), the redirections Asya Connect does not have, a signature, and every
 //! setting it does not know. Display and performance settings (`session bpp`, `compression`…)
-//! are Asya Connect's own and are passed over with one note.
+//! are Asya Connect's own and are passed over with one note. `enablecredsspsupport` says only whether
+//! Network Level Authentication may be used, not that it must be, so it does not insist on it.
 //!
 //! A file that goes through a gateway is never imported as a direct connection: one that says to
 //! use a gateway and names none, or one Asya Connect does not take, or whose
@@ -25,7 +28,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use asya_connect_model::{Domain, Field, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings};
+use asya_connect_model::{
+    Domain, Field, LoadBalanceInfo, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings,
+};
 
 use crate::build::{self, Builder, Draft};
 use crate::error::ImportError;
@@ -128,6 +133,8 @@ const HANDLED: &[&str] = &[
     "kdcproxyname",
     "rdgiskdcproxy",
     "loadbalanceinfo",
+    "administrative session",
+    "connect to console",
     "enablerdsaadauth",
     "targetisaadjoined",
     "gatewayaccesstoken",
@@ -266,7 +273,16 @@ fn import_file(builder: &mut Builder, file: &InputFile<'_>) -> Result<(), SkipRe
         setting: Label::new(name),
     });
     report(&settings, &mut draft);
+    let load_balance_info = settings
+        .get("loadbalanceinfo")
+        .and_then(|info| draft.typed(Field::RdpLoadBalanceInfo, info, LoadBalanceInfo::new));
     if let Settings::Rdp(rdp) = &mut draft.settings {
+        rdp.load_balance_info = load_balance_info;
+        rdp.admin_session = settings
+            .number("administrative session")
+            .or_else(|| settings.number("connect to console"))
+            .is_some_and(|n| n != 0);
+        rdp.share.microphone = settings.on("audiocapturemode").unwrap_or(false);
         rdp.domain = domain;
         rdp.gateway = gateway;
         rdp.screen = screen;
@@ -367,7 +383,6 @@ fn report(settings: &FileSettings<'_>, draft: &mut Draft) {
         "redirectcomports",
         "redirectlocation",
         "redirectwebauthn",
-        "audiocapturemode",
         "encode redirected video capture",
         "enablerdsaadauth",
     ] {
@@ -380,7 +395,6 @@ fn report(settings: &FileSettings<'_>, draft: &mut Draft) {
         "devicestoredirect",
         "usbdevicestoredirect",
         "kdcproxyname",
-        "loadbalanceinfo",
         "gatewayaccesstoken",
     ] {
         if settings.get(key).is_some() {
@@ -449,7 +463,7 @@ mod tests {
         assert_eq!(c.name.as_str(), "Desk 01");
         assert_eq!(c.host, Host::parse("desk.example.com").unwrap());
         assert_eq!(c.port, Some(Port::new(3390).unwrap()));
-        assert_eq!(c.user.as_ref().unwrap().as_str(), "EXAMPLE\\alice");
+        assert_eq!(c.user.named().unwrap().as_str(), "EXAMPLE\\alice");
         let rdp = rdp(&import);
         assert_eq!(rdp.domain.as_ref().unwrap().as_str(), "EXAMPLE");
         assert_eq!(
@@ -463,7 +477,8 @@ mod tests {
                 sound: true,
                 folder: false,
                 printers: true,
-                smart_cards: false
+                smart_cards: false,
+                microphone: false
             }
         );
         let gateway = rdp.gateway.as_ref().unwrap();
@@ -479,6 +494,51 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_farm_an_administrative_session_and_the_microphone_are_read() {
+        let info = "tsv://MS Terminal Services Plugin.1.Farm";
+        let import = one(
+            "x.rdp",
+            format!(
+                "full address:s:192.0.2.1\nloadbalanceinfo:s:{info}\naudiocapturemode:i:1\n\
+                 administrative session:i:1\nconnect to console:i:0\n"
+            )
+            .as_bytes(),
+        );
+        let read = rdp(&import);
+        assert_eq!(read.load_balance_info.as_ref().unwrap().as_str(), info);
+        assert!(read.share.microphone && read.admin_session && !read.require_nla);
+        assert_eq!(
+            import.connections[0].notes,
+            [Note::PowerOn(crate::ImportedPower::ShareMicrophone)],
+            "nothing is said to be missing"
+        );
+        for (text, admin) in [
+            ("connect to console:i:1", true),
+            ("connect to console:i:1\nadministrative session:i:0", false),
+            ("", false),
+        ] {
+            let text = format!("full address:s:192.0.2.1\n{text}\n");
+            let import = one("x.rdp", text.as_bytes());
+            assert_eq!(rdp(&import).admin_session, admin, "{text}");
+            assert!(import.connections[0].notes.is_empty());
+        }
+        // What the first packet cannot carry is left out, and said.
+        let long = format!(
+            "full address:s:192.0.2.1\nloadbalanceinfo:s:{}\n",
+            "x".repeat(201)
+        );
+        let import = one("x.rdp", long.as_bytes());
+        assert!(rdp(&import).load_balance_info.is_none());
+        assert!(matches!(
+            import.connections[0].notes[..],
+            [Note::Dropped {
+                field: Field::RdpLoadBalanceInfo,
+                ..
+            }]
+        ));
     }
 
     #[test]

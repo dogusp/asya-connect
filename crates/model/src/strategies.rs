@@ -10,10 +10,12 @@ use proptest::prelude::*;
 use uuid::Uuid;
 
 use crate::{
-    Connection, ConnectionId, CredentialName, Description, Domain, Endpoint, Folder, FolderId,
-    Forward, Host, HostKeyAlias, HostKeyFile, HostKeySettings, KeyPath, Name, Notes, Port,
-    ProxyCommand, RdpGateway, RdpScreen, RdpSettings, RdpShare, ScreenSize, Settings, SourceId,
-    SshSettings, SshSignIn, Tunnel, TunnelId, TunnelStart, UserName, VaultRole, VncSettings,
+    CertificateFile, Connection, ConnectionId, CredentialName, Description, Domain, Endpoint,
+    Folder, FolderDefaults, FolderId, Forward, Host, HostKeyAlias, HostKeyFile, HostKeySettings,
+    KeepAlive, KeyPath, KeyboardLayout, LoadBalanceInfo, Name, Notes, OrFolder, Port, ProxyCommand,
+    RdpGateway, RdpScreen, RdpSettings, RdpShare, ScreenSize, ServerFolder, Settings, SourceId,
+    SshSettings, SshSignIn, TerminalType, Tunnel, TunnelId, TunnelStart, UserName, VaultRole,
+    VncSettings,
 };
 
 /// Printable text, any script, with the characters TOML must escape or quote.
@@ -58,6 +60,13 @@ pub fn user_name() -> impl Strategy<Value = UserName> {
 /// A credential name.
 pub fn credential_name() -> impl Strategy<Value = CredentialName> {
     TEXT.prop_filter_map("valid credential name", |t| CredentialName::new(t).ok())
+}
+
+/// Left to the folder, or said: nothing said, "none" and a value are three answers.
+fn or_folder<T: std::fmt::Debug + Clone>(
+    value: impl Strategy<Value = T>,
+) -> impl Strategy<Value = OrFolder<T>> {
+    option::of(value).prop_map(|value| value.map_or(OrFolder::Folder, OrFolder::Own))
 }
 
 /// Notes over several lines.
@@ -169,26 +178,46 @@ fn host_key_settings() -> impl Strategy<Value = HostKeySettings> {
     prop_oneof![Just(HostKeySettings::default()), set]
 }
 
+fn keep_alive() -> impl Strategy<Value = KeepAlive> {
+    (0..=KeepAlive::MAX_INTERVAL, 1..=KeepAlive::MAX_MISSED)
+        .prop_filter_map("valid keep-alive", |(every, missed)| {
+            KeepAlive::new(every, missed).ok()
+        })
+}
+
 fn ssh_settings() -> impl Strategy<Value = SshSettings> {
+    let terminal = option::of(
+        "[a-zA-Z0-9][a-zA-Z0-9._+-]{0,20}"
+            .prop_filter_map("valid terminal type", |t| TerminalType::new(t).ok()),
+    );
+    let start = option::of(TEXT.prop_filter_map("valid folder", |t| ServerFolder::new(t).ok()));
     let proxy = option::of(TEXT.prop_filter_map("valid command", |t| ProxyCommand::new(t).ok()));
     (
-        ssh_sign_in(),
-        any::<bool>(),
-        any::<bool>(),
+        or_folder(ssh_sign_in()),
+        (terminal, start, keep_alive()),
+        any::<[bool; 2]>(),
         tunnels(),
         proxy,
         host_key_settings(),
     )
         .prop_map(
-            |(sign_in, forward_agent, forward_x11, tunnels, proxy_command, host_keys)| {
-                SshSettings {
-                    sign_in,
-                    forward_agent,
-                    forward_x11,
-                    tunnels,
-                    proxy_command,
-                    host_keys,
-                }
+            |(
+                sign_in,
+                (terminal_type, start_folder, keep_alive),
+                [forward_agent, forward_x11],
+                tunnels,
+                proxy_command,
+                host_keys,
+            )| SshSettings {
+                sign_in,
+                terminal_type,
+                start_folder,
+                keep_alive,
+                forward_agent,
+                forward_x11,
+                tunnels,
+                proxy_command,
+                host_keys,
             },
         )
 }
@@ -214,45 +243,86 @@ fn rdp_settings() -> impl Strategy<Value = RdpSettings> {
             .prop_filter_map("valid size", |(w, h)| ScreenSize::new(w, h).ok())
             .prop_map(RdpScreen::Fixed),
     ];
-    let share =
-        any::<[bool; 5]>().prop_map(
-            |[clipboard, sound, folder, printers, smart_cards]| RdpShare {
-                clipboard,
-                sound,
-                folder,
-                printers,
-                smart_cards,
-            },
-        );
+    let share = any::<[bool; 6]>().prop_map(
+        |[clipboard, sound, folder, printers, smart_cards, microphone]| RdpShare {
+            clipboard,
+            sound,
+            folder,
+            printers,
+            smart_cards,
+            microphone,
+        },
+    );
+    let balance = option::of(
+        "[!-~]([ -~]{0,40}[!-~])?".prop_filter_map("valid info", |t| LoadBalanceInfo::new(t).ok()),
+    );
+    let layout = option::of(any::<u32>().prop_filter_map("a layout", KeyboardLayout::new));
     (
         domain,
-        option::of(credential_name()),
+        or_folder(option::of(credential_name())),
         gateway,
         screen,
-        any::<bool>(),
+        any::<[bool; 3]>(),
         share,
+        balance,
+        layout,
     )
         .prop_map(
-            |(domain, credential, gateway, screen, all_monitors, share)| RdpSettings {
+            |(
+                domain,
+                credential,
+                gateway,
+                screen,
+                [all_monitors, admin_session, require_nla],
+                share,
+                load_balance_info,
+                keyboard_layout,
+            )| RdpSettings {
                 domain,
                 credential,
                 gateway,
                 screen,
                 all_monitors,
                 share,
+                load_balance_info,
+                admin_session,
+                require_nla,
+                keyboard_layout,
             },
         )
 }
 
 fn vnc_settings() -> impl Strategy<Value = VncSettings> {
-    (option::of(credential_name()), any::<[bool; 3]>()).prop_map(
-        |(credential, [scale_to_window, view_only, clipboard])| VncSettings {
-            credential,
-            scale_to_window,
-            view_only,
-            clipboard,
-        },
+    let ca_file = option::of(
+        "(~/|/)[\\PC\"'\\\\#]{1,30}"
+            .prop_filter_map("valid path", |t| CertificateFile::new(t).ok()),
+    );
+    (
+        or_folder(option::of(credential_name())),
+        any::<[bool; 5]>(),
+        ca_file,
     )
+        .prop_map(
+            |(
+                credential,
+                [
+                    scale_to_window,
+                    view_only,
+                    clipboard,
+                    shared,
+                    require_encryption,
+                ],
+                ca_file,
+            )| VncSettings {
+                credential,
+                scale_to_window,
+                view_only,
+                clipboard,
+                shared,
+                require_encryption,
+                ca_file,
+            },
+        )
 }
 
 /// A connection of any protocol that passes [`Connection::check`].
@@ -267,8 +337,8 @@ pub fn connection() -> impl Strategy<Value = Connection> {
         name(),
         host(),
         option::of(port()),
-        option::of(user_name()),
-        option::of(connection_id()),
+        or_folder(option::of(user_name())),
+        or_folder(option::of(connection_id())),
         option::of(notes()),
         settings,
     )
@@ -280,7 +350,11 @@ pub fn connection() -> impl Strategy<Value = Connection> {
                 port,
                 user,
                 // A connection is never its own jump host.
-                jump: jump.filter(|j| *j != id),
+                jump: if jump.named() == Some(&id) {
+                    OrFolder::Folder
+                } else {
+                    jump
+                },
                 notes,
                 settings,
             },
@@ -289,9 +363,22 @@ pub fn connection() -> impl Strategy<Value = Connection> {
 
 /// A folder.
 pub fn folder() -> impl Strategy<Value = Folder> {
-    (folder_id(), name(), option::of(notes())).prop_map(|(id, name, notes)| Folder {
-        id,
-        name,
-        notes,
+    let defaults = (
+        or_folder(option::of(user_name())),
+        or_folder(ssh_sign_in()),
+        or_folder(option::of(connection_id())),
+    )
+        .prop_map(|(user, sign_in, jump)| FolderDefaults {
+            user,
+            sign_in,
+            jump,
+        });
+    (folder_id(), name(), option::of(notes()), defaults).prop_map(|(id, name, notes, defaults)| {
+        Folder {
+            id,
+            name,
+            notes,
+            defaults,
+        }
     })
 }

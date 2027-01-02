@@ -387,6 +387,50 @@ async fn rename_and_duplicate_save_to_the_source() {
     harness.shutdown().await;
 }
 
+/// Renaming writes a folder's `folder.toml`. One that could not be used may still say something
+/// for the connections in the folder, so it is never replaced by a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_whose_file_cannot_be_used_is_not_renamed() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().to_path_buf();
+    // A copy made in a file manager has the id of its original: neither of the two is used.
+    let text = "format = 1\nid = \"0193b2c4-7d1e-7a3b-9c4d-5e6f7a8b9c12\"\nname = \"Site\"\n\n\
+                [defaults]\nuser = \"deploy\"\n";
+    // And one with a mistake in it.
+    let broken = "format = 1\nname = ";
+    for (folder, text) in [("one", text), ("two", text), ("three", broken)] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("folder.toml"), text).unwrap();
+    }
+    let mut harness = Harness::start(&root, false);
+    let snapshot = harness.snapshot_where(|s| s.folders.len() == 3).await;
+    for folder in snapshot.folders.clone() {
+        assert!(folder.folder.is_none(), "{}", folder.name);
+        harness.client().send(
+            0,
+            Request::Rename(RenameRequest {
+                source: 0,
+                path: folder.path.clone(),
+                name: Name::new("New name").unwrap(),
+                old_name: folder.name.clone(),
+                target: RenameTarget::Folder {
+                    folder: folder.folder.clone(),
+                    revision: folder.revision,
+                },
+            }),
+        );
+        let Outcome::Failed { message } = harness.outcome().await else {
+            panic!("{} was renamed", folder.name);
+        };
+        assert!(message.contains("folder.toml"), "{message}");
+    }
+    for (folder, text) in [("one", text), ("two", text), ("three", broken)] {
+        let now = std::fs::read_to_string(root.join(folder).join("folder.toml")).unwrap();
+        assert_eq!(now, text, "{folder}");
+    }
+    harness.shutdown().await;
+}
+
 /// What the tree sends to delete `connection`.
 fn delete_of(connection: &crate::view::snapshot::ConnectionNode) -> DeleteRequest {
     DeleteRequest {

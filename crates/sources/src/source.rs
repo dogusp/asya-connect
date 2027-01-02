@@ -16,6 +16,13 @@
 //! none of which held it, are all ignored until one gets a new id: a copy never takes the
 //! original's place, nor its local state. A new item is never given an id an ignored file holds.
 //!
+//! **What was not loaded is said** ([`Source::not_loaded`]): the ids of connection files that are
+//! there and could not be used, and whether there is anything whose id is not known. A connection
+//! that names one of them as its jump host then stops, instead of taking a copy in another source
+//! (`asya_connect_model::ConnectionIndex`). In the same way a folder whose `folder.toml` is there
+//! and could not be used ([`FolderItem::unreadable`]) is not one that says nothing: the connections
+//! that leave something to it do not connect until it can be read.
+//!
 //! **Names.** A name is used once per folder, by a connection or a folder alike, compared by the
 //! model's one rule (`asya_connect_model::names`): creating, renaming or moving an item onto a name
 //! its folder has is refused ([`WriteError::NameTaken`]), and names are written in NFC. The check is
@@ -29,14 +36,15 @@
 //! from a blocking thread (`tokio::task::spawn_blocking`), never on an async runtime's own
 //! threads, and do not start a second call on a source whose last one has not returned.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use asya_connect_model::{
-    Connection, ConnectionId, Folder, FolderId, NameSet, name_key, same_name, to_nfc,
+    Connection, ConnectionId, Effective, Folder, FolderAbove, FolderId, Name, NameSet, NotLoaded,
+    SourceConnections, same_name, to_nfc,
 };
 use blake2::{Blake2b256, Digest};
 use rustix::fs::{Access, FileType, StatVfsMountFlags};
@@ -47,12 +55,14 @@ use crate::error::{
     Conflict, FileError, FileWarning, OfflineReason, Problem, ProblemKind, WriteError,
 };
 use crate::format::{
-    check_rewritable, parse_connection, parse_folder, render_connection, render_folder,
+    check_rewritable, connection_id_in, parse_connection, parse_folder, render_connection,
+    render_folder,
 };
 use crate::fsops::{
     self, ReadError, Replace, Signature, file_type, open_dir, open_path, open_root, read_bounded,
     stat_entry,
 };
+use crate::index::{Entries, parent_str};
 use crate::names::{
     CONNECTION_SUFFIX, FOLDER_FILE, ItemPath, MAX_PATH_BYTES, connection_file_names,
     deleted_original, folder_dir_names, is_hidden, is_stale_leftover, is_valid_component,
@@ -153,6 +163,10 @@ pub struct FolderItem {
     /// What its `folder.toml` says; `None` for a folder without one (made by hand), which has
     /// no id until Asya Connect saves its properties.
     pub folder: Option<Folder>,
+    /// Whether it has a `folder.toml` that could not be used (a mistake in it, a link, another
+    /// folder with the same id): `folder` is `None` then, and what it says for its connections is
+    /// not known. The problem says why.
+    pub unreadable: bool,
     /// The version of its `folder.toml` read, `None` when there is none.
     pub revision: Option<Revision>,
     /// Keys of its `folder.toml` this version does not know.
@@ -349,8 +363,8 @@ impl Deleted {
 
 /// The cached state of one item.
 #[derive(Debug, Clone)]
-struct Entry {
-    item: Item,
+pub(crate) struct Entry {
+    pub(crate) item: Item,
     /// The signature of its file (`folder.toml` for a folder) at the last read.
     signature: Option<Signature>,
     /// Whether that signature may be trusted to mean "unchanged" (outside the racy window).
@@ -362,6 +376,8 @@ struct Entry {
 struct Failed {
     signature: Signature,
     error: FileError,
+    /// The id a connection file says it has, when that much can be read.
+    id: Option<ConnectionId>,
 }
 
 /// One source folder.
@@ -371,13 +387,17 @@ pub struct Source {
     limits: Limits,
     state: SourceState,
     filesystem: FsKind,
-    entries: BTreeMap<ItemPath, Entry>,
+    entries: Entries,
     failed: HashMap<ItemPath, Failed>,
     dirs: Vec<ItemPath>,
     problems: Vec<Problem>,
     problems_not_listed: usize,
     /// Items not loaded because another holds their id.
     dropped: HashMap<ItemPath, Dropped>,
+    /// The last refresh came upon something that may hold connections and could not read it.
+    unread: bool,
+    /// What [`Source::not_loaded`] says: made from `failed`, `dropped` and `unread`.
+    not_loaded: NotLoaded,
     /// The device and inode of the source's folder at the last refresh that reached it.
     identity: Option<(u64, u64)>,
 }
@@ -392,6 +412,8 @@ struct Scan {
     problems_not_listed: usize,
     /// Items not loaded because another holds their id.
     dropped: HashMap<ItemPath, Dropped>,
+    /// Something that may hold connections could not be read, and their ids are not known.
+    unread: bool,
     /// Entries the tree does not show, collected when a folder is read before it is deleted.
     unshown: Option<UnshownList>,
     /// Hidden entries that are the caller's own deleted items, still held for Undo: they go
@@ -422,12 +444,14 @@ impl Source {
                 reason: OfflineReason::Missing,
             },
             filesystem: FsKind::Local,
-            entries: BTreeMap::new(),
+            entries: Entries::default(),
             failed: HashMap::new(),
             dirs: Vec::new(),
             problems: Vec::new(),
             problems_not_listed: 0,
             dropped: HashMap::new(),
+            unread: false,
+            not_loaded: NotLoaded::default(),
             identity: None,
         };
         source.refresh();
@@ -456,7 +480,7 @@ impl Source {
 
     /// Every item, folders and connections, in path order.
     pub fn items(&self) -> impl Iterator<Item = &Item> {
-        self.entries.values().map(|e| &e.item)
+        self.entries.iter().map(|(_, e)| &e.item)
     }
 
     /// The item at `path`.
@@ -466,51 +490,133 @@ impl Source {
 
     /// The connection with this id.
     pub fn connection(&self, id: ConnectionId) -> Option<&ConnectionItem> {
-        self.items().find_map(|item| match item {
-            Item::Connection(c) if c.connection.id == id => Some(&**c),
-            _ => None,
-        })
-    }
-
-    /// Every connection, in path order: what the source gives to
-    /// [`asya_connect_model::ConnectionIndex`], which finds jump hosts among all sources.
-    pub fn connections(&self) -> impl Iterator<Item = &Connection> {
-        self.items().filter_map(|item| match item {
-            Item::Connection(c) => Some(&c.connection),
+        match self.item(self.entries.connection(id)?)? {
+            Item::Connection(c) => Some(&**c),
             Item::Folder(_) => None,
-        })
+        }
     }
 
-    /// The items directly in `folder`.
-    fn items_in<'s>(&'s self, folder: &'s ItemPath) -> impl Iterator<Item = &'s Item> {
-        self.items()
-            .filter(|item| parent_str(item.path()) == folder.as_str())
+    /// Every connection with what its folders give it, in path order, and what was not loaded:
+    /// what the source gives to [`asya_connect_model::ConnectionIndex`], which finds jump hosts
+    /// among all sources. A source that is offline gives its last read.
+    pub fn connections(&self) -> SourceConnections<'_> {
+        self.connections_as_if(None)
+    }
+
+    /// [`Source::connections`] as they would be with `edited` saved as the folder at `path`: what
+    /// the folder's page counts with, before it is saved (how many take something from it, how
+    /// many would ask for a new approval).
+    pub fn connections_with<'a>(
+        &'a self,
+        path: &ItemPath,
+        edited: &'a Folder,
+    ) -> SourceConnections<'a> {
+        self.connections_as_if(Some((path, edited)))
+    }
+
+    fn connections_as_if<'a>(
+        &'a self,
+        edited: Option<(&ItemPath, &'a Folder)>,
+    ) -> SourceConnections<'a> {
+        // The folders above are the same for every connection of a folder.
+        let mut above: HashMap<&str, Vec<FolderAbove<'a>>> = HashMap::new();
+        let connections = self
+            .items()
+            .filter_map(|item| match item {
+                Item::Connection(c) => Some(c),
+                Item::Folder(_) => None,
+            })
+            .map(|c| {
+                let above = above
+                    .entry(parent_str(&c.path))
+                    .or_insert_with(|| self.above(c.path.parent(), edited));
+                c.connection.effective(above)
+            })
+            .collect();
+        SourceConnections {
+            connections,
+            not_loaded: self.not_loaded.clone(),
+        }
+    }
+
+    /// What the folders above an item that is (or would be) directly in `folder` say, the nearest
+    /// first: for [`Connection::effective`] of a connection that is being edited, or is not saved
+    /// yet.
+    pub fn folders_above(&self, folder: &ItemPath) -> Vec<FolderAbove<'_>> {
+        self.above(folder.clone(), None)
+    }
+
+    /// The connection with this id, with what its folders give it.
+    pub fn effective(&self, id: ConnectionId) -> Option<Effective<'_>> {
+        let item = self.connection(id)?;
+        let above = self.folders_above(&item.path.parent());
+        Some(item.connection.effective(&above))
+    }
+
+    fn above<'a>(
+        &'a self,
+        folder: ItemPath,
+        edited: Option<(&ItemPath, &'a Folder)>,
+    ) -> Vec<FolderAbove<'a>> {
+        let mut above = Vec::new();
+        let mut at = folder;
+        while !at.is_root() {
+            match (edited, self.item(&at)) {
+                (Some((path, folder)), _) if *path == at => above.push(FolderAbove::Read(folder)),
+                (_, Some(Item::Folder(item))) => match &item.folder {
+                    Some(folder) => above.push(FolderAbove::Read(folder)),
+                    None if item.unreadable => above.push(FolderAbove::NotRead),
+                    // Made by hand, without a file: it says nothing.
+                    None => {}
+                },
+                // Not a folder that was read: nobody knows what it says.
+                _ => above.push(FolderAbove::NotRead),
+            }
+            at = at.parent();
+        }
+        above
+    }
+
+    /// The connections the source has and did not load, as far as they are known (the module's
+    /// documentation).
+    pub fn not_loaded(&self) -> &NotLoaded {
+        &self.not_loaded
+    }
+
+    /// Puts together what was not loaded.
+    fn note_not_loaded(&mut self) {
+        let mut ids: HashSet<ConnectionId> = self
+            .dropped
+            .values()
+            .filter_map(|dropped| match dropped.id {
+                DroppedId::Connection(id) => Some(id),
+                DroppedId::Folder(_) => None,
+            })
+            .collect();
+        let mut unknown = self.unread;
+        for (path, failed) in &self.failed {
+            match failed.id {
+                Some(id) => {
+                    ids.insert(id);
+                }
+                None => unknown |= path.file_name() != FOLDER_FILE,
+            }
+        }
+        self.not_loaded = NotLoaded { ids, unknown };
     }
 
     /// The names of the items directly in `folder`, connections and folders: what the editor
     /// checks a name against before it is saved, and what a copy or an import finds a free name
     /// among ([`asya_connect_model::copy_name`], [`asya_connect_model::unique_name`]).
     pub fn names_in(&self, folder: &ItemPath) -> NameSet {
-        NameSet::from_names(self.items_in(folder).map(Item::name))
+        NameSet::from_names(self.entries.in_folder(folder).map(Item::name))
     }
 
     /// The items that have the same name as another one of their folder: what the tree marks
     /// "same name". Asya Connect writes none, so each was written by someone else, or came back by
     /// an Undo after its name was given to another item.
     pub fn same_names(&self) -> BTreeSet<ItemPath> {
-        let mut by_name: HashMap<(&str, String), Vec<&ItemPath>> = HashMap::new();
-        for item in self.items() {
-            by_name
-                .entry((parent_str(item.path()), name_key(item.name())))
-                .or_default()
-                .push(item.path());
-        }
-        by_name
-            .into_values()
-            .filter(|paths| paths.len() > 1)
-            .flatten()
-            .cloned()
-            .collect()
+        self.entries.same_names()
     }
 
     /// Refuses `name` when an item of `folder` other than `except` has it.
@@ -520,14 +626,12 @@ impl Source {
         name: &str,
         except: Option<&ItemPath>,
     ) -> Result<(), WriteError> {
-        let key = name_key(name);
         match self
-            .items_in(folder)
-            .find(|item| Some(item.path()) != except && name_key(item.name()) == key)
+            .entries
+            .named(folder, name)
+            .find(|path| Some(*path) != except)
         {
-            Some(other) => Err(WriteError::NameTaken {
-                by: other.path().clone(),
-            }),
+            Some(other) => Err(WriteError::NameTaken { by: other.clone() }),
             None => Ok(()),
         }
     }
@@ -584,19 +688,21 @@ impl Source {
             changes.push(Change::SourceReplaced);
         }
         self.identity = Some(identity);
-        changes.extend(diff(&self.entries, &scan.entries));
+        changes.extend(diff(self.entries.by_path(), &scan.entries));
         tracing::debug!(
             items = scan.entries.len(),
             problems = scan.problems.len(),
             changes = changes.len(),
             "source read"
         );
-        self.entries = scan.entries;
+        self.entries = scan.entries.into();
         self.failed = scan.failed;
         self.dirs = scan.dirs;
         self.problems = scan.problems;
         self.problems_not_listed = scan.problems_not_listed;
         self.dropped = scan.dropped;
+        self.unread = scan.unread;
+        self.note_not_loaded();
         changes
     }
 
@@ -617,7 +723,7 @@ impl Source {
         let dir = open_dir(root, ".")?;
         self.scan_dir(dir.as_fd(), &ItemPath::root(), &mut scan)?;
         scan.dirs.sort();
-        remove_duplicate_ids(&mut scan, &self.entries);
+        remove_duplicate_ids(&mut scan, self.entries.by_path());
         Ok(scan)
     }
 
@@ -638,6 +744,7 @@ impl Source {
             Err(error) => {
                 scan.problem(path.as_str(), ProblemKind::Unreadable(error.to_string()));
                 scan.unshown(path.as_str());
+                scan.unread = true;
                 return Ok(());
             }
         };
@@ -651,6 +758,7 @@ impl Source {
                 let shown = path.join(&shown_name(&String::from_utf8_lossy(&raw)));
                 scan.problem(shown.as_str(), ProblemKind::BadName);
                 scan.unshown(shown.as_str());
+                scan.unread = true;
                 continue;
             };
             if is_hidden(name) {
@@ -664,6 +772,7 @@ impl Source {
                 let shown = path.join(&shown_name(name));
                 scan.problem(shown.as_str(), ProblemKind::BadName);
                 scan.unshown(shown.as_str());
+                scan.unread = true;
                 continue;
             }
             let Some(child) = path.child(name) else {
@@ -672,6 +781,7 @@ impl Source {
                     too_long = true;
                 }
                 scan.unshown(path.join(name).as_str());
+                scan.unread = true;
                 continue;
             };
             let stat = match stat_entry(dir, name) {
@@ -682,6 +792,7 @@ impl Source {
                 Err(error) => {
                     scan.problem(child.as_str(), ProblemKind::Unreadable(error.to_string()));
                     scan.unshown(child.as_str());
+                    scan.unread = true;
                     continue;
                 }
             };
@@ -690,15 +801,23 @@ impl Source {
                 && name.ends_with(CONNECTION_SUFFIX)
                 && name != FOLDER_FILE;
             match kind {
+                // In place of a folder's own file: told when the folder was loaded.
+                FileType::Symlink if name == FOLDER_FILE && !path.is_root() => {
+                    scan.unshown(child.as_str());
+                    continue;
+                }
                 FileType::Symlink => {
                     scan.problem(child.as_str(), ProblemKind::SymbolicLink);
                     scan.unshown(child.as_str());
+                    // What it points to may be a connection, or a folder of them.
+                    scan.unread |= name != FOLDER_FILE;
                     continue;
                 }
                 FileType::Directory if child.depth() > self.max_depth() => {
                     let max = self.max_depth();
                     scan.problem(child.as_str(), ProblemKind::TooDeep { max });
                     scan.unshown(child.as_str());
+                    scan.unread = true;
                     continue;
                 }
                 FileType::Directory => {}
@@ -716,6 +835,7 @@ impl Source {
                 let max = self.limits.max_items;
                 scan.problem(path.as_str(), ProblemKind::TooManyItems { max });
                 scan.stopped = true;
+                scan.unread = true;
                 return Ok(());
             }
             if kind == FileType::Directory {
@@ -725,6 +845,7 @@ impl Source {
                     Err(error) => {
                         scan.problem(child.as_str(), ProblemKind::Unreadable(error.to_string()));
                         scan.unshown(child.as_str());
+                        scan.unread = true;
                         continue;
                     }
                 };
@@ -739,12 +860,13 @@ impl Source {
             let max = self.limits.max_entries;
             scan.problem(path.as_str(), ProblemKind::TooManyItems { max });
             scan.stopped = true;
+            scan.unread = true;
         }
         Ok(())
     }
 
-    /// Reads a file unless its cached state says it did not change. `Ok(None)` when it went
-    /// away while we looked.
+    /// Reads a file unless its cached state says it did not change. `Ok(None)` when there is none
+    /// (any more).
     fn read_file(
         &self,
         dir: BorrowedFd<'_>,
@@ -756,10 +878,12 @@ impl Source {
         let current = match stat_entry(dir, name)? {
             Some(stat) if file_type(&stat) == FileType::RegularFile => Signature::of(&stat),
             Some(stat) => {
-                if file_type(&stat) == FileType::Symlink {
-                    scan.problem(key.as_str(), ProblemKind::SymbolicLink);
-                }
-                return Ok(None);
+                let kind = match file_type(&stat) {
+                    FileType::Symlink => ProblemKind::SymbolicLink,
+                    _ => FileError::NotAFile.into(),
+                };
+                scan.problem(key.as_str(), kind);
+                return Ok(Some(FileRead::Failed));
             }
             None => return Ok(None),
         };
@@ -776,12 +900,16 @@ impl Source {
         }
         match read_bounded(dir, name, self.limits.max_file_bytes) {
             Ok((bytes, signature)) => Ok(Some(FileRead::Read(bytes, signature))),
-            Err(ReadError::NotFound | ReadError::NotRegular) => Ok(None),
+            Err(ReadError::NotFound) => Ok(None),
+            Err(ReadError::NotRegular) => {
+                scan.problem(key.as_str(), FileError::NotAFile.into());
+                Ok(Some(FileRead::Failed))
+            }
             Err(ReadError::TooLarge) => {
                 let error = FileError::TooLarge {
                     max: self.limits.max_file_bytes,
                 };
-                scan.fail(key, current, error);
+                scan.fail(key, current, error, None);
                 Ok(Some(FileRead::Failed))
             }
             Err(ReadError::Io(error)) if fsops::is_unreachable(&error) => Err(error),
@@ -802,7 +930,9 @@ impl Source {
         let previous = self.entries.get(path).filter(|e| e.trusted);
         let cached = previous.and_then(|e| e.signature);
         match self.read_file(dir, path.file_name(), path, cached, scan)? {
-            None | Some(FileRead::Failed) => {}
+            None => {}
+            // With an entry in `scan.failed` what is known of its id is there.
+            Some(FileRead::Failed) => scan.unread |= !scan.failed.contains_key(path),
             Some(FileRead::Unchanged(_)) => {
                 if let Some(previous) = previous {
                     scan.entries.insert(path.clone(), previous.clone());
@@ -821,7 +951,7 @@ impl Source {
                         scan.entries
                             .insert(path.clone(), Entry::new(item, signature, now));
                     }
-                    Err(error) => scan.fail(path, signature, error),
+                    Err(error) => scan.fail(path, signature, error, connection_id_in(&bytes)),
                 }
             }
         }
@@ -831,21 +961,51 @@ impl Source {
     fn load_folder(&self, dir: BorrowedFd<'_>, path: &ItemPath, scan: &mut Scan) -> io::Result<()> {
         let now = scan.now;
         let file_key = path.join(FOLDER_FILE);
-        let previous = self.entries.get(path).filter(|e| e.trusted);
+        // A file that could not be used is not "unchanged": its problem has to be told again, and
+        // one left out for its id is good once the other folder is gone.
+        let previous = self
+            .entries
+            .get(path)
+            .filter(|e| e.trusted && !matches!(&e.item, Item::Folder(f) if f.unreadable));
         let cached = previous.and_then(|e| e.signature);
         let bare = |path: &ItemPath| FolderItem {
             path: path.clone(),
             folder: None,
+            unreadable: false,
             revision: None,
             unknown_keys: Vec::new(),
             warnings: Vec::new(),
         };
         let entry = match self.read_file(dir, FOLDER_FILE, &file_key, cached, scan)? {
-            None | Some(FileRead::Failed) => Entry {
+            None => Entry {
                 item: Item::Folder(bare(path)),
                 signature: None,
                 trusted: true,
             },
+            Some(FileRead::Failed) => {
+                // The same file that could not be used before is still the version read then.
+                let signature = |failed: &HashMap<ItemPath, Failed>| {
+                    failed.get(&file_key).map(|failed| failed.signature)
+                };
+                let before = signature(&self.failed);
+                let revision = match self.entries.get(path).map(|e| &e.item) {
+                    Some(Item::Folder(f))
+                        if before.is_some() && before == signature(&scan.failed) =>
+                    {
+                        f.revision
+                    }
+                    _ => None,
+                };
+                Entry {
+                    item: Item::Folder(FolderItem {
+                        unreadable: true,
+                        revision,
+                        ..bare(path)
+                    }),
+                    signature: None,
+                    trusted: true,
+                }
+            }
             Some(FileRead::Unchanged(signature)) => match previous {
                 Some(previous) => previous.clone(),
                 None => Entry::new(Item::Folder(bare(path)), signature, now),
@@ -856,13 +1016,15 @@ impl Source {
                     Ok(parsed) => FolderItem {
                         path: path.clone(),
                         folder: Some(parsed.value),
+                        unreadable: false,
                         revision: Some(Revision::of(&bytes)),
                         unknown_keys: parsed.unknown_keys,
                         warnings: parsed.warnings,
                     },
                     Err(error) => {
-                        scan.fail(&file_key, signature, error);
+                        scan.fail(&file_key, signature, error, None);
                         FolderItem {
+                            unreadable: true,
                             revision: Some(Revision::of(&bytes)),
                             ..bare(path)
                         }
@@ -900,14 +1062,13 @@ impl Source {
         id: ConnectionId,
         except: Option<&ItemPath>,
     ) -> Result<(), WriteError> {
-        let taken = self.items().any(|item| match item {
-            Item::Connection(c) => c.connection.id == id && Some(&c.path) != except,
-            Item::Folder(_) => false,
-        }) || self
-            .dropped
-            .iter()
-            .any(|(path, d)| d.id == DroppedId::Connection(id) && Some(path) != except);
-        if taken {
+        let held = self
+            .entries
+            .connection(id)
+            .is_some_and(|path| Some(path) != except);
+        // A connection that is loaded (`except`) may be saved though another file has its id.
+        let left_out = except.is_none() && self.not_loaded.ids.contains(&id);
+        if held || left_out {
             Err(WriteError::DuplicateId)
         } else {
             Ok(())
@@ -1141,12 +1302,11 @@ impl Source {
         if parent.depth() + 1 > max {
             return Err(WriteError::TooDeep { max });
         }
-        let id_taken = self.items().any(|item| {
-            matches!(item, Item::Folder(FolderItem { folder: Some(f), .. }) if f.id == folder.id)
-        }) || self
-            .dropped
-            .values()
-            .any(|d| d.id == DroppedId::Folder(folder.id));
+        let id_taken = self.entries.folder(folder.id).is_some()
+            || self
+                .dropped
+                .values()
+                .any(|d| d.id == DroppedId::Folder(folder.id));
         if id_taken {
             return Err(WriteError::DuplicateId);
         }
@@ -1191,8 +1351,42 @@ impl Source {
             }
         };
         let path = parent.join(&name);
-        self.refresh();
+        self.remember_folder(parent_dir.as_fd(), &path, &text);
         Ok(path)
+    }
+
+    /// Records a folder just made, as if it had been read.
+    fn remember_folder(&mut self, parent: BorrowedFd<'_>, path: &ItemPath, text: &str) {
+        let Ok(parsed) = parse_folder(
+            text.as_bytes(),
+            self.limits.max_file_bytes,
+            path.file_name(),
+        ) else {
+            return;
+        };
+        let signature = open_dir(parent, path.file_name())
+            .and_then(|dir| stat_entry(dir.as_fd(), FOLDER_FILE))
+            .ok()
+            .flatten()
+            .map(|stat| Signature::of(&stat));
+        let item = Item::Folder(FolderItem {
+            path: path.clone(),
+            folder: Some(parsed.value),
+            unreadable: false,
+            revision: Some(Revision::of(text.as_bytes())),
+            unknown_keys: parsed.unknown_keys,
+            warnings: parsed.warnings,
+        });
+        // As for a connection: the next refresh reads it once more.
+        let entry = Entry {
+            item,
+            signature,
+            trusted: false,
+        };
+        self.entries.insert(path.clone(), entry);
+        if let Err(at) = self.dirs.binary_search(path) {
+            self.dirs.insert(at, path.clone());
+        }
     }
 
     /// Saves a folder's name and notes into its `folder.toml` (made if it has none), over the
@@ -1321,13 +1515,7 @@ impl Source {
             let rest = &p.as_str()[from.as_str().len()..];
             ItemPath::from_trusted(format!("{to}{rest}"))
         };
-        let keys: Vec<ItemPath> = self
-            .entries
-            .keys()
-            .filter(|p| p.starts_with(from))
-            .cloned()
-            .collect();
-        for key in keys {
+        for key in self.entries.under(from) {
             if let Some(mut entry) = self.entries.remove(&key) {
                 let new_key = moved(&key);
                 match &mut entry.item {
@@ -1353,9 +1541,9 @@ impl Source {
     /// The length of the longest path read inside `path` (its own if nothing is in it).
     fn longest_path_under(&self, path: &ItemPath) -> usize {
         self.entries
-            .keys()
-            .filter(|p| p.starts_with(path))
-            .map(|p| p.as_str().len())
+            .iter()
+            .filter(|(p, _)| p.starts_with(path))
+            .map(|(p, _)| p.as_str().len())
             .max()
             .unwrap_or(path.as_str().len())
     }
@@ -1379,64 +1567,205 @@ impl Source {
             return Ok(path.clone());
         }
         self.check_name(new_parent, item.name(), None)?;
-        let candidates: Vec<String> = match item {
-            Item::Connection(c) => std::iter::once(path.file_name().to_owned())
-                .chain(connection_file_names(c.connection.name.as_str()))
-                .take(MAX_NAME_TRIES)
-                .collect(),
-            Item::Folder(f) => {
-                let deepest = self
-                    .entries
-                    .keys()
-                    .filter(|p| p.starts_with(path))
-                    .filter(|p| matches!(self.item(p), Some(Item::Folder(_))))
-                    .map(ItemPath::depth)
-                    .max()
-                    .unwrap_or(path.depth());
-                let max = self.max_depth();
-                if deepest - path.depth() + new_parent.depth() + 1 > max {
-                    return Err(WriteError::TooDeep { max });
-                }
-                std::iter::once(path.file_name().to_owned())
-                    .chain(folder_dir_names(f.name()))
-                    .take(MAX_NAME_TRIES)
-                    .collect()
-            }
-        };
-        // Everything under the item moves with it: the longest of those paths must still fit.
-        let inner = self.longest_path_under(path) - path.as_str().len();
-        let fits_under = |name: &str| {
-            new_parent
-                .child(name)
-                .is_some_and(|p| p.as_str().len() + inner <= MAX_PATH_BYTES)
-        };
+        let derived = derived_names(item, item.name());
+        let names = std::iter::once(path.file_name().to_owned())
+            .chain(derived)
+            .take(MAX_NAME_TRIES)
+            .collect();
+        let names = self.names_that_fit(path, new_parent, names)?;
         let root = self.root_for_write()?;
         let old_dir = open_path(root.as_fd(), &path.parent()).map_err(not_found)?;
         let new_dir = open_path(root.as_fd(), new_parent).map_err(not_found)?;
-        for name in candidates {
-            if !fits_under(&name) {
-                return Err(WriteError::PathTooLong);
+        let (new_path, _) =
+            move_to_free_name(old_dir.as_fd(), path, new_dir.as_fd(), new_parent, &names)?;
+        self.rekey(path, &new_path);
+        self.refresh();
+        Ok(new_path)
+    }
+
+    /// Moves a connection or a folder into `new_parent` in the same source under a new name, over
+    /// the version `base` it was read as (`None`: a folder without a file): one call for what the
+    /// user decided in one place, when `new_parent` has the old name already. A name it has as
+    /// well is refused ([`WriteError::NameTaken`]), and everything else [`Source::move_item`] and a
+    /// save refuse, before anything is written. Into the folder it is in, it is only renamed.
+    ///
+    /// The new name is written first, then the item is moved: a crash in between leaves it where
+    /// it was under its new name, never twice and never half. If the move itself fails, the file
+    /// is put back as it was.
+    pub fn move_item_as(
+        &mut self,
+        path: &ItemPath,
+        base: Option<&Revision>,
+        new_parent: &ItemPath,
+        name: &Name,
+    ) -> Result<Saved, WriteError> {
+        let Some(item) = self.item(path) else {
+            return Err(WriteError::NotFound);
+        };
+        if new_parent.starts_with(path) {
+            return Err(WriteError::IntoItself);
+        }
+        let is_folder = matches!(item, Item::Folder(_));
+        let name = name.to_nfc();
+        let here = parent_str(path) == new_parent.as_str();
+        self.check_name(new_parent, name.as_str(), here.then_some(path))?;
+        let names = derived_names(item, name.as_str());
+        let names = self.names_that_fit(path, new_parent, names)?;
+        let root = self.root_for_write()?;
+        let old_dir = open_path(root.as_fd(), &path.parent()).map_err(not_found)?;
+        let new_dir = open_path(root.as_fd(), new_parent).map_err(not_found)?;
+
+        // The item's own file: the connection's, or the folder's `folder.toml`.
+        let inner = if is_folder {
+            Some(open_dir(old_dir.as_fd(), path.file_name()).map_err(gone_or_io)?)
+        } else {
+            None
+        };
+        let (file_dir, file) = match &inner {
+            Some(dir) => (dir.as_fd(), FOLDER_FILE),
+            None => (old_dir.as_fd(), path.file_name()),
+        };
+        let current = match read_bounded(file_dir, file, self.limits.max_file_bytes) {
+            Ok(read) => Some(read),
+            Err(ReadError::NotFound) if is_folder => None,
+            Err(ReadError::NotRegular) if is_folder => {
+                return Err(WriteError::Unreadable(FileError::NotAFile));
             }
-            if stat_entry(new_dir.as_fd(), &name)?.is_some() {
-                continue;
+            Err(ReadError::NotFound | ReadError::NotRegular) => {
+                return Err(WriteError::Conflict(Conflict::Deleted));
             }
-            match fsops::rename(old_dir.as_fd(), path.file_name(), new_dir.as_fd(), &name) {
-                Ok(_) => {
-                    let new_path = new_parent.join(&name);
-                    self.rekey(path, &new_path);
-                    self.refresh();
-                    return Ok(new_path);
+            Err(ReadError::TooLarge) => {
+                return Err(WriteError::Unreadable(FileError::TooLarge {
+                    max: self.limits.max_file_bytes,
+                }));
+            }
+            Err(ReadError::Io(error)) => return Err(WriteError::Io(error)),
+        };
+        let revision = current.as_ref().map(|(bytes, _)| Revision::of(bytes));
+        let text = match &current {
+            _ if is_folder => {
+                if revision.as_ref() != base {
+                    return Err(WriteError::Conflict(Conflict::FolderChanged { revision }));
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(WriteError::Conflict(Conflict::Deleted));
+                let max = self.limits.max_file_bytes;
+                match &current {
+                    Some((bytes, _)) => {
+                        check_rewritable(bytes, max).map_err(WriteError::Unreadable)?;
+                        let parsed = parse_folder(bytes, max, path.file_name())
+                            .map_err(WriteError::Unreadable)?;
+                        let folder = Folder {
+                            name: name.clone(),
+                            ..parsed.value
+                        };
+                        render_folder(&folder, Some(&String::from_utf8_lossy(bytes)))
+                    }
+                    None => render_folder(&Folder::new(name.clone()), None),
                 }
-                Err(error) => return Err(write_error(error)),
+            }
+            Some((bytes, signature)) => {
+                let max = self.limits.max_file_bytes;
+                let parsed = parse_connection(bytes, max);
+                let now = Revision::of(bytes);
+                if base != Some(&now) {
+                    return Err(WriteError::Conflict(Conflict::Changed {
+                        theirs: Box::new(parsed.map(|p| p.value)),
+                        revision: now,
+                        modified: signature.modified(),
+                    }));
+                }
+                check_rewritable(bytes, max).map_err(WriteError::Unreadable)?;
+                let connection = Connection {
+                    name: name.clone(),
+                    ..parsed.map_err(WriteError::Unreadable)?.value
+                };
+                render_connection(&connection, Some(&String::from_utf8_lossy(bytes)))
+            }
+            // A connection without a file went away above.
+            None => return Err(WriteError::Conflict(Conflict::Deleted)),
+        };
+        self.check_size(&text)?;
+
+        let replace = match &current {
+            Some(_) => Replace::Existing,
+            None => Replace::New,
+        };
+        let written = match fsops::write_atomic(file_dir, file, text.as_bytes(), replace) {
+            Ok(written) => written,
+            // Someone made the folder's file since it was found missing.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let revision = self
+                    .read_folder_file(file_dir)?
+                    .as_deref()
+                    .map(Revision::of);
+                return Err(WriteError::Conflict(Conflict::FolderChanged { revision }));
+            }
+            Err(error) => return Err(write_error(error)),
+        };
+        let moved = if here {
+            Ok(rename_here(old_dir.as_fd(), path, &names))
+        } else {
+            move_to_free_name(old_dir.as_fd(), path, new_dir.as_fd(), new_parent, &names)
+        };
+        let (new_path, move_synced) = match moved {
+            Ok(moved) => moved,
+            Err(error) => {
+                let back = match &current {
+                    Some((bytes, _)) => {
+                        fsops::write_atomic(file_dir, file, bytes, Replace::Existing).map(|_| ())
+                    }
+                    None => fsops::remove(file_dir, file),
+                };
+                if back.is_err() {
+                    // Still whole, and in its old place: only its name is the new one.
+                    tracing::info!("an item that could not be moved kept its new name");
+                }
+                self.refresh();
+                return Err(error);
+            }
+        };
+        self.rekey(path, &new_path);
+        self.refresh();
+        Ok(Saved {
+            path: new_path,
+            revision: Revision::of(text.as_bytes()),
+            synced: written.synced && move_synced,
+        })
+    }
+
+    /// `names` for the item at `path` in `new_parent`, when it fits there with everything in it:
+    /// the depth of its folders, and the longest path.
+    fn names_that_fit(
+        &self,
+        path: &ItemPath,
+        new_parent: &ItemPath,
+        names: Vec<String>,
+    ) -> Result<Vec<String>, WriteError> {
+        if let Some(Item::Folder(_)) = self.item(path) {
+            let deepest = self
+                .entries
+                .iter()
+                .filter(|(p, e)| p.starts_with(path) && matches!(e.item, Item::Folder(_)))
+                .map(|(p, _)| p.depth())
+                .max()
+                .unwrap_or(path.depth());
+            let max = self.max_depth();
+            if deepest - path.depth() + new_parent.depth() + 1 > max {
+                return Err(WriteError::TooDeep { max });
             }
         }
-        Err(WriteError::Io(io::Error::other(
-            "no free name in the target folder",
-        )))
+        let inner = self.longest_path_under(path) - path.as_str().len();
+        let fitting: Vec<String> = names
+            .into_iter()
+            .take_while(|name| {
+                new_parent
+                    .child(name)
+                    .is_some_and(|p| p.as_str().len() + inner <= MAX_PATH_BYTES)
+            })
+            .collect();
+        if fitting.is_empty() {
+            return Err(WriteError::PathTooLong);
+        }
+        Ok(fitting)
     }
 
     /// Deletes a connection over the version `base` it was read as, recoverably: it is renamed to
@@ -1553,6 +1882,7 @@ impl Source {
                 }
                 Item::Folder(f) => {
                     f.folder = None;
+                    f.unreadable = true;
                     left_out.push(p.join(FOLDER_FILE));
                     true
                 }
@@ -1606,10 +1936,13 @@ impl Source {
             io::ErrorKind::NotFound => WriteError::Conflict(Conflict::Deleted),
             _ => write_error(error),
         })?;
-        self.entries.retain(|p, _| !p.starts_with(path));
+        for gone in self.entries.under(path) {
+            self.entries.remove(&gone);
+        }
         self.failed.retain(|p, _| !p.starts_with(path));
         self.dropped.retain(|p, _| !p.starts_with(path));
         self.dirs.retain(|p| !p.starts_with(path));
+        self.note_not_loaded();
         Ok(Deleted {
             parent: path.parent(),
             original: name.to_owned(),
@@ -1930,6 +2263,15 @@ impl Entry {
             trusted: is_trusted(&signature, now),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(item: Item) -> Self {
+        Self {
+            item,
+            signature: None,
+            trusted: false,
+        }
+    }
 }
 
 fn is_trusted(signature: &Signature, now: SystemTime) -> bool {
@@ -1949,6 +2291,7 @@ impl Scan {
             problems: Vec::new(),
             problems_not_listed: 0,
             dropped: HashMap::new(),
+            unread: false,
             unshown: None,
             own: Vec::new(),
             seen: 0,
@@ -1976,9 +2319,21 @@ impl Scan {
         }
     }
 
-    fn fail(&mut self, key: &ItemPath, signature: Signature, error: FileError) {
+    /// Records a file that could not be used; `id` is the one a connection file says it has.
+    fn fail(
+        &mut self,
+        key: &ItemPath,
+        signature: Signature,
+        error: FileError,
+        id: Option<ConnectionId>,
+    ) {
         self.problem(key.as_str(), error.clone().into());
-        self.failed.insert(key.clone(), Failed { signature, error });
+        let failed = Failed {
+            signature,
+            error,
+            id,
+        };
+        self.failed.insert(key.clone(), failed);
     }
 }
 
@@ -2083,6 +2438,7 @@ fn remove_duplicate_ids(scan: &mut Scan, previous: &BTreeMap<ItemPath, Entry>) {
             }) = scan.entries.get_mut(&path)
                 && let Some(folder) = f.folder.take()
             {
+                f.unreadable = true;
                 let dropped = Dropped {
                     signature: *signature,
                     id: DroppedId::Folder(folder.id),
@@ -2120,11 +2476,69 @@ fn dropped_with_reasons(
     }
 }
 
-/// The path of the folder `path` is in, as [`ItemPath::parent`] gives it, without a copy.
-fn parent_str(path: &ItemPath) -> &str {
-    path.as_str()
-        .rsplit_once('/')
-        .map_or("", |(parent, _)| parent)
+/// The file names an item called `name` may get, the first choice first.
+fn derived_names(item: &Item, name: &str) -> Vec<String> {
+    match item {
+        Item::Connection(_) => connection_file_names(name).take(MAX_NAME_TRIES).collect(),
+        Item::Folder(_) => folder_dir_names(name).take(MAX_NAME_TRIES).collect(),
+    }
+}
+
+/// Renames the item at `path` (in `old_dir`) to the first of `names` that is free in `new_dir`,
+/// the folder `new_parent`. Returns where it is, and whether that is on disk.
+fn move_to_free_name(
+    old_dir: BorrowedFd<'_>,
+    path: &ItemPath,
+    new_dir: BorrowedFd<'_>,
+    new_parent: &ItemPath,
+    names: &[String],
+) -> Result<(ItemPath, bool), WriteError> {
+    for name in names {
+        if stat_entry(new_dir, name)?.is_some() {
+            continue;
+        }
+        match fsops::rename(old_dir, path.file_name(), new_dir, name) {
+            Ok(synced) => return Ok((new_parent.join(name), synced)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(WriteError::Conflict(Conflict::Deleted));
+            }
+            Err(error) => return Err(write_error(error)),
+        }
+    }
+    Err(WriteError::Io(io::Error::other(
+        "no free name in the target folder",
+    )))
+}
+
+/// Gives the item at `path` a file name made from its new name, in the folder it is in, when one
+/// is free; otherwise it keeps the one it has, which is only a convenience.
+fn rename_here(dir: BorrowedFd<'_>, path: &ItemPath, names: &[String]) -> (ItemPath, bool) {
+    let parent = path.parent();
+    for name in names {
+        if name == path.file_name() {
+            break;
+        }
+        match stat_entry(dir, name) {
+            Ok(None) => {}
+            Ok(Some(_)) => continue,
+            Err(_) => break,
+        }
+        match fsops::rename(dir, path.file_name(), dir, name) {
+            Ok(synced) => return (parent.join(name), synced),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    (path.clone(), true)
+}
+
+/// An item that is not where it was read was deleted or moved away by someone.
+fn gone_or_io(error: io::Error) -> WriteError {
+    match error.raw_os_error().map(Errno::from_raw_os_error) {
+        Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => WriteError::Conflict(Conflict::Deleted),
+        _ => WriteError::Io(error),
+    }
 }
 
 /// `connection` with its name in NFC, as it is written.

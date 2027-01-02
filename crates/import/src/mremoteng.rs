@@ -32,7 +32,9 @@ use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::U16;
 use aes_gcm::aes::Aes256;
 use aes_gcm::{AeadInOut, AesGcm, KeyInit};
-use asya_connect_model::{Domain, Field, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings};
+use asya_connect_model::{
+    Domain, Field, LoadBalanceInfo, Protocol, RdpGateway, RdpScreen, ScreenSize, Settings,
+};
 use base64ct::{Base64, Encoding};
 use secrecy::{ExposeSecret, SecretString};
 use sha1::Sha1;
@@ -87,6 +89,8 @@ const INHERITED: &[(&str, &str)] = inherited![
     "RedirectDiskDrives",
     "RedirectPorts",
     "RedirectAudioCapture",
+    "UseConsoleSession",
+    "LoadBalanceInfo",
     "VNCViewOnly",
     "VNCSmartSizeMode",
     "VNCProxyType",
@@ -111,6 +115,7 @@ const INHERITED: &[(&str, &str)] = inherited![
 fn attribute_of(setting: &str) -> &str {
     match setting {
         "Description" => "Descr",
+        "UseConsoleSession" => "ConnectToConsole",
         other => other,
     }
 }
@@ -624,12 +629,16 @@ fn rdp(keys: &mut Keys, resolved: &Resolved<'_>, draft: &mut Draft) -> Result<()
     if resolved.is_value("RDPAuthenticationLevel", "NeverAuthenticate") {
         draft.not_carried("RDPAuthenticationLevel", NotCarriedReason::AlwaysChecked);
     }
-    for setting in ["RedirectPorts", "RedirectAudioCapture"] {
-        if resolved.is(setting) {
-            draft.not_carried(setting, NotCarriedReason::NotSupported);
-        }
+    if resolved.is("RedirectPorts") {
+        draft.not_carried("RedirectPorts", NotCarriedReason::NotSupported);
     }
+    let load_balance_info = resolved
+        .get("LoadBalanceInfo")
+        .and_then(|info| draft.typed(Field::RdpLoadBalanceInfo, info, LoadBalanceInfo::new));
     if let Settings::Rdp(rdp) = &mut draft.settings {
+        rdp.load_balance_info = load_balance_info;
+        rdp.admin_session = resolved.is("UseConsoleSession");
+        rdp.share.microphone = resolved.is("RedirectAudioCapture");
         rdp.domain = domain;
         rdp.screen = screen;
         rdp.gateway = gateway;
@@ -757,7 +766,7 @@ fn ssh(resolved: &Resolved<'_>, draft: &mut Draft) -> Result<(), SkipReason> {
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_model::{Host, Port, SshSignIn};
+    use asya_connect_model::{Host, OrFolder, Port, SshSignIn};
     use proptest::prelude::*;
 
     use super::*;
@@ -817,7 +826,7 @@ mod tests {
             panic!("{:?}", import.connections)
         };
         assert_eq!(desk.folder, Some(0));
-        assert_eq!(desk.connection.user.as_ref().unwrap().as_str(), "alice");
+        assert_eq!(desk.connection.user.named().unwrap().as_str(), "alice");
         let Settings::Rdp(rdp) = &desk.connection.settings else {
             panic!()
         };
@@ -851,7 +860,37 @@ mod tests {
         let Settings::Ssh(ssh) = &import.connections[1].connection.settings else {
             panic!()
         };
-        assert_eq!(ssh.sign_in, SshSignIn::Credential(name));
+        assert_eq!(ssh.sign_in, OrFolder::Own(SshSignIn::Credential(name)));
+    }
+
+    #[test]
+    fn a_farm_an_administrative_session_and_the_microphone_are_read() {
+        let nodes = format!(
+            "<Node Name=\"Farm\" Type=\"Container\" ConnectToConsole=\"true\" \
+             LoadBalanceInfo=\"tsv://MS Terminal Services Plugin.1.Farm\">{}</Node>{}",
+            node(
+                "Name=\"a\" Hostname=\"192.0.2.1\" Protocol=\"RDP\" ConnectToConsole=\"false\" \
+                 RedirectAudioCapture=\"true\" InheritUseConsoleSession=\"true\" \
+                 InheritLoadBalanceInfo=\"true\""
+            ),
+            node(
+                "Name=\"b\" Hostname=\"192.0.2.2\" Protocol=\"RDP\" ConnectToConsole=\"false\" \
+                 RedirectAudioCapture=\"false\" LoadBalanceInfo=\"\""
+            ),
+        );
+        let text = file(DEFAULT_PASSWORD, "", &nodes);
+        let import = import(text.as_bytes(), None).unwrap();
+        let rdp = |at: usize| match &import.connections[at].connection.settings {
+            Settings::Rdp(rdp) => rdp,
+            other => panic!("{other:?}"),
+        };
+        assert!(rdp(0).admin_session && rdp(0).share.microphone);
+        assert_eq!(
+            rdp(0).load_balance_info.as_ref().unwrap().as_str(),
+            "tsv://MS Terminal Services Plugin.1.Farm"
+        );
+        assert!(!rdp(1).admin_session && !rdp(1).share.microphone);
+        assert!(rdp(1).load_balance_info.is_none());
     }
 
     #[test]
@@ -1198,7 +1237,7 @@ mod tests {
         assert_eq!(names, ["OK", "B"]);
         assert_eq!(
             import.connections[0].connection.jump,
-            Some(import.connections[1].connection.id)
+            OrFolder::some(import.connections[1].connection.id)
         );
         let reasons: Vec<&SkipReason> = import.skipped.iter().map(|s| &s.reason).collect();
         assert!(matches!(reasons[0], SkipReason::UnsupportedProtocol { .. }));
