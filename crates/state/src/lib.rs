@@ -16,11 +16,15 @@
 //!   question at each use of the SSH agent). They are here and not in the settings, as switching one
 //!   off is a permission, and a settings file may come from elsewhere;
 //! - **approvals of powers** keyed by (source, connection id, digest) ([`Store::approve`],
-//!   ARCHITECTURE section 10.3), with the time, what they were given for, and Withdraw;
-//! - **credentials allowed for a service, host and port**, and the HashiCorp Vault roles that may
-//!   sign a certificate for one ([`Store::allow_credential`],
-//!   [`SentCredential`](asya_connect_model::SentCredential), ARCHITECTURE section 10.3). This is the
-//!   only place that says so: an entry of the vault does not;
+//!   ARCHITECTURE section 10.3), with the time, what they were given for, and Withdraw,
+//!   which stays as a mark ([`Standing`]);
+//! - **credentials allowed for a service, host and port**, each with the place its name led to then, so
+//!   that a name which leads to another secret is asked about again, and the HashiCorp Vault roles that
+//!   may sign a certificate for one ([`Store::allow_credential`],
+//!   [`AllowedCredential`](asya_connect_model::AllowedCredential), ARCHITECTURE section 10.3). This is
+//!   the only place that says so: an entry of the vault does not;
+//! - **HashiCorp Vault servers the user signs in to** ([`Store::allow_vault`]), as the settings that name
+//!   one may come from elsewhere;
 //! - **VNC servers allowed without encryption** ([`Store::allow_unencrypted`]) and what is allowed for
 //!   everything ([`Allowance`]: weaker isolation);
 //! - **the one list** of all that is allowed ([`Store::allowed`]), to look through, withdraw and undo;
@@ -36,7 +40,7 @@
 //!
 //! **No secret is kept here**: no table has a column for a password, key, passphrase or token
 //! (the schema test `no_column_can_hold_a_secret`), a credential is only ever named, and a role by
-//! its Vault's address, namespace and mount.
+//! its Vault's address, namespace and mount. Of a proxy command there is only a digest.
 //!
 //! **Damage** is recovered by itself: a database that is not a regular file, another user's, hard
 //! linked, not a database, corrupt, another program's or holding a schema other than its
@@ -69,13 +73,13 @@ pub use store::{BUSY_TIMEOUT, Journal, MAX_VALUE_BYTES, Opened, Recovery, Store}
 pub use values::{
     Allowance, AllowedItem, Approval, ChosenMonitors, ConnectionKey, CredentialUse, FrameLimit,
     MAX_EXPANDED, MAX_MONITOR_NAME, MAX_MONITORS, MAX_RECENT, MAX_WINDOW_SIDE, Monitors, Once,
-    Overrides, RecentConnection, RemoteOverrides, SharedFolder, Switch, TreeRow, TreeState,
-    UnencryptedServer, VncColors, WindowState,
+    Overrides, RecentConnection, RemoteOverrides, SharedFolder, Standing, Switch, TreeRow,
+    TreeState, UnencryptedServer, VncColors, WindowState,
 };
 // A choice of a connection's own is another value of a setting.
 pub use asya_connect_settings::{
     Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, Picture, SchemeName,
-    Scrollback,
+    Scrollback, VaultServer,
 };
 
 #[cfg(test)]

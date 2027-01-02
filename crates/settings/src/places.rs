@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 
 use asya_connect_model::{
-    CredentialName, FieldProblem, KeyPath, Name, SourceId, UserName, VaultMount, is_plain_line,
+    CredentialKind, CredentialName, FieldName, KeyPath, KvPath, Name, SourceId, UserName,
+    VaultMount,
 };
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
+use toml_edit::{ArrayOfTables, Document, DocumentMut, Item, Table, TableLike, Value};
 
-use crate::error::{Problem, ProblemKind, SettingsError};
-use crate::format::{Reader, set, table_mut};
-use crate::values::{FullPath, Setting, text, text_settings, words};
+use crate::error::{ProblemKind, SettingsError};
+use crate::format::{Reader, Settings, set, table_mut};
+use crate::values::{FullPath, Setting, text};
 
 /// A folder that holds connections (a source, ARCHITECTURE section 3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,81 +21,6 @@ pub struct SourceEntry {
     pub name: Name,
     /// The folder.
     pub folder: FullPath,
-}
-
-text_settings!(Name, KeyPath, KvPath, FieldName);
-
-/// The path of a secret inside its mount (`ops/prod-admin`): 1 to 4,096 characters, in parts between
-/// `/` of which none is empty, `.` or `..`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct KvPath(String);
-
-impl KvPath {
-    /// The most characters.
-    pub const MAX_CHARS: usize = 4096;
-
-    /// A path, checked.
-    pub fn new(path: impl Into<String>) -> Result<Self, FieldProblem> {
-        let path = line(path.into(), Self::MAX_CHARS)?;
-        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            return Err(FieldProblem::InvalidCharacter {
-                allowed: "names with one / between them",
-            });
-        }
-        Ok(Self(path))
-    }
-
-    /// The path.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// The name of a field of a secret (`password`): 1 to 256 characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FieldName(String);
-
-impl FieldName {
-    /// The most characters.
-    pub const MAX_CHARS: usize = 256;
-
-    /// A name, checked.
-    pub fn new(name: impl Into<String>) -> Result<Self, FieldProblem> {
-        line(name.into(), Self::MAX_CHARS).map(Self)
-    }
-
-    /// The name.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-fn line(text: String, max: usize) -> Result<String, FieldProblem> {
-    if text.is_empty() {
-        Err(FieldProblem::Empty)
-    } else if text.chars().nth(max).is_some() {
-        Err(FieldProblem::TooLong { max })
-    } else if !is_plain_line(&text) {
-        Err(FieldProblem::InvalidCharacter {
-            allowed: "visible characters on one line",
-        })
-    } else {
-        Ok(text)
-    }
-}
-
-words! {
-    /// What a credential is.
-    CredentialKind {
-        /// A password.
-        Password = "password",
-        /// An SSH private key.
-        SshKey = "ssh-key",
-        /// The passphrase of a key that is kept elsewhere.
-        KeyPassphrase = "key-passphrase",
-        /// A token.
-        Token = "token",
-    }
 }
 
 /// Where a credential's name leads, when that is not the entry of this name in the user's own vault.
@@ -204,8 +130,14 @@ pub(crate) fn write_sources(
     document: &mut DocumentMut,
     now: &[SourceEntry],
     was: &[SourceEntry],
+    touched: bool,
 ) -> Result<(), SettingsError> {
     if now == was {
+        // What is no list was told as a problem, and is given up with the setting.
+        let odd = |item: &Item| item.clone().into_array_of_tables().is_err();
+        if touched && now.is_empty() && document.get(SOURCE).is_some_and(odd) {
+            document.remove(SOURCE);
+        }
         return Ok(());
     }
     let item = document.entry(SOURCE).or_insert(Item::None);
@@ -256,14 +188,16 @@ pub(crate) fn write_sources(
     Ok(())
 }
 
-/// The `[credentials."name"]` tables.
+/// The `[credentials."name"]` tables. `None` when `credentials` is no table, so that nobody knows which
+/// names it was about.
 pub(crate) fn read_credentials(
     reader: &mut Reader<'_>,
-) -> BTreeMap<CredentialName, CredentialPlace> {
+) -> Option<BTreeMap<CredentialName, CredentialPlace>> {
     let mut places = BTreeMap::new();
-    let Some(table) = reader.table(CREDENTIALS) else {
-        return places;
-    };
+    if !reader.root().contains_key(CREDENTIALS) {
+        return Some(places);
+    }
+    let table = reader.table(CREDENTIALS)?;
     for (key, item) in table.iter() {
         let shown = format!(
             "{CREDENTIALS}.\"{}\"",
@@ -277,7 +211,53 @@ pub(crate) fn read_credentials(
             Err(problem) => reader.problem(shown, item, problem.into()),
         }
     }
-    places
+    Some(places)
+}
+
+/// The names a file that cannot be used says something about, as far as they can be found, and whether
+/// there can be more. Only to tell the user which names were lost; where they led is not looked at.
+pub(crate) fn names_in_damaged(text: &str) -> (Vec<CredentialName>, bool) {
+    let mut found = Vec::new();
+    if let Ok(document) = Document::parse(text) {
+        // Of a newer version, perhaps.
+        let credentials = document.get(CREDENTIALS);
+        let table = credentials.and_then(Item::as_table_like);
+        found.extend(table.into_iter().flat_map(names));
+        return (found, credentials.is_some() && table.is_none());
+    }
+    // Line by line: most are good, as one wrong one is enough to lose the file.
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        let header = line.starts_with('[');
+        if header {
+            inside = false;
+        }
+        if !(inside || line.contains(CREDENTIALS)) {
+            continue;
+        }
+        let Some(line) = parse_line(line) else {
+            continue;
+        };
+        if inside {
+            found.extend(names(line.as_table()));
+        } else if let Some(table) = line.get(CREDENTIALS).and_then(Item::as_table_like) {
+            inside = header && table.is_empty();
+            found.extend(names(table));
+        }
+    }
+    (found, true)
+}
+
+/// One line as a document of its own; when its value is what is wrong, with another one.
+fn parse_line(line: &str) -> Option<DocumentMut> {
+    let parse = |text: &str| Document::parse(text).ok().map(Document::into_mut);
+    parse(line).or_else(|| parse(&format!("{}= 0", line.split_once('=')?.0)))
+}
+
+fn names(table: &dyn TableLike) -> Vec<CredentialName> {
+    let keys = table.iter().map(|(key, _)| key);
+    keys.filter_map(|key| CredentialName::new(key).ok())
+        .collect()
 }
 
 fn read_place(reader: &mut Reader<'_>, name: &str, item: &Item) -> Option<CredentialPlace> {
@@ -340,18 +320,36 @@ fn optional<T: Setting>(
 /// Writes the credentials that are different.
 pub(crate) fn write_credentials(
     document: &mut DocumentMut,
-    now: &BTreeMap<CredentialName, CredentialPlace>,
-    was: &BTreeMap<CredentialName, CredentialPlace>,
+    now: &Settings,
+    was: &Settings,
 ) -> Result<(), SettingsError> {
+    match (was.credentials_unknown, now.credentials_unknown) {
+        // What is there is given up: the user said so.
+        (true, false) if now.credentials.is_empty() => {
+            document.remove(CREDENTIALS);
+        }
+        (false, true) => {
+            return Err(SettingsError::NotWritable {
+                table: CREDENTIALS,
+                key: "from",
+            });
+        }
+        (true, true) if now.credentials != was.credentials => {
+            return Err(SettingsError::CredentialsUnknown);
+        }
+        _ => {}
+    }
+    let (now, was) = (&now.credentials, &was.credentials);
     if now == was {
         return Ok(());
     }
-    let new = !document.contains_key(CREDENTIALS);
-    let credentials = table_mut(document.as_table_mut(), CREDENTIALS);
-    if new {
+    if !document.contains_key(CREDENTIALS) {
         // Only `[credentials."name"]` is written, without a `[credentials]` of its own.
-        credentials.set_implicit(true);
+        let mut table = Table::new();
+        table.set_implicit(true);
+        document.insert(CREDENTIALS, Item::Table(table));
     }
+    let credentials = table_mut(document.as_table_mut(), CREDENTIALS);
     for name in was.keys().filter(|name| !now.contains_key(*name)) {
         credentials.remove(name.as_str());
     }
@@ -390,39 +388,10 @@ pub(crate) fn write_credentials(
             ),
             ("key_file", kv.and_then(|kv| kv.key_file.write())),
         ];
-        let table = table_mut(credentials, name.as_str());
+        let table = table_mut(&mut *credentials, name.as_str());
         for (key, value) in values {
-            set(table, key, value);
+            set(&mut *table, key, value);
         }
     }
     Ok(())
-}
-
-/// Used by the reader to say what is missing in `whole`.
-pub(crate) fn missing(name: &str, line: Option<usize>, key: &'static str) -> Problem {
-    Problem {
-        key: name.to_owned(),
-        line,
-        kind: ProblemKind::Missing { key },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paths_and_fields_are_names_in_one_line() {
-        for good in ["prod-admin", "ops/prod-admin", "a b/ü"] {
-            assert!(KvPath::new(good).is_ok(), "{good}");
-        }
-        for bad in ["", "/ops", "ops/", "ops//x", "../x", "ops/./x", "a\nb"] {
-            assert!(KvPath::new(bad).is_err(), "{bad:?}");
-        }
-        assert!(KvPath::new("a".repeat(4097)).is_err());
-        assert!(FieldName::new("password").is_ok());
-        assert!(FieldName::new("").is_err());
-        assert!(FieldName::new("a\u{202E}b").is_err());
-        assert!(FieldName::new("a".repeat(257)).is_err());
-    }
 }

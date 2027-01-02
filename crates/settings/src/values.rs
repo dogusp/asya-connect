@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use asya_connect_model::{
-    SourceId, UserName, VaultAddress, VaultMount, VaultNamespace, VaultRole, is_plain_line,
+    CredentialKind, FieldName, KeyPath, KvPath, Name, SourceId, UserName, VaultAddress, VaultMount,
+    VaultNamespace, VaultRole, is_plain_line,
 };
 use toml_edit::{Item, Value};
 
-use crate::error::{InvalidValue, ProblemKind};
+use crate::error::{InvalidValue, ProblemKind, ServerNotUnderstood};
 
 /// A value with a form in the file.
 pub(crate) trait Setting: Clone + PartialEq {
@@ -60,6 +61,50 @@ impl<T: Setting> Setting for Option<T> {
     }
 }
 
+/// A setting that may be left out, where its default would be another place than the one somebody wrote
+/// down: what cannot be read is then not taken for what was never said.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Choice<T> {
+    /// Nothing is set.
+    #[default]
+    Default,
+    /// This.
+    Set(T),
+    /// The file says something that cannot be read. Nothing goes to the server then.
+    NotUnderstood,
+}
+
+impl<T> Choice<T> {
+    /// What is set, if anything.
+    ///
+    /// # Errors
+    /// What is there cannot be read.
+    pub fn get(&self) -> Result<Option<&T>, ServerNotUnderstood> {
+        match self {
+            Self::Default => Ok(None),
+            Self::Set(value) => Ok(Some(value)),
+            Self::NotUnderstood => Err(ServerNotUnderstood),
+        }
+    }
+}
+
+impl<T: Setting> Setting for Choice<T> {
+    fn read(item: &Item) -> Result<Self, ProblemKind> {
+        T::read(item).map(Self::Set)
+    }
+
+    fn write(&self) -> Option<Value> {
+        match self {
+            Self::Set(value) => value.write(),
+            Self::Default | Self::NotUnderstood => None,
+        }
+    }
+
+    fn unreadable() -> Option<Self> {
+        Some(Self::NotUnderstood)
+    }
+}
+
 macro_rules! text_settings {
     ($($name:ty),* $(,)?) => {
         $(impl Setting for $name {
@@ -73,7 +118,6 @@ macro_rules! text_settings {
         })*
     };
 }
-pub(crate) use text_settings;
 
 text_settings!(
     UserName,
@@ -81,8 +125,22 @@ text_settings!(
     VaultMount,
     VaultNamespace,
     VaultRole,
-    SchemeName
+    SchemeName,
+    Name,
+    KeyPath,
+    KvPath,
+    FieldName
 );
+
+impl Setting for CredentialKind {
+    fn read(item: &Item) -> Result<Self, ProblemKind> {
+        word(item, Self::ALL, Self::word)
+    }
+
+    fn write(&self) -> Option<Value> {
+        Some(Value::from(self.word()))
+    }
+}
 
 impl Setting for SourceId {
     fn read(item: &Item) -> Result<Self, ProblemKind> {
@@ -123,25 +181,19 @@ macro_rules! words {
             }
         }
 
-        impl $crate::values::Setting for $name {
-            fn read(item: &toml_edit::Item) -> Result<Self, $crate::error::ProblemKind> {
-                $crate::values::word(item, Self::ALL, Self::word)
+        impl Setting for $name {
+            fn read(item: &Item) -> Result<Self, ProblemKind> {
+                word(item, Self::ALL, Self::word)
             }
 
-            fn write(&self) -> Option<toml_edit::Value> {
-                Some(toml_edit::Value::from(self.word()))
+            fn write(&self) -> Option<Value> {
+                Some(Value::from(self.word()))
             }
         }
     )*};
 }
-pub(crate) use words;
-
 /// The one of `all` whose word the item is.
-pub(crate) fn word<T: Copy>(
-    item: &Item,
-    all: &[T],
-    word: fn(T) -> &'static str,
-) -> Result<T, ProblemKind> {
+fn word<T: Copy>(item: &Item, all: &[T], word: fn(T) -> &'static str) -> Result<T, ProblemKind> {
     let found = text(item, "a word in quotes")?;
     all.iter()
         .copied()

@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_model::{
-    AllowedBySaving, Connection, ConnectionId, ConnectionIndex, CredentialName, CredentialService,
-    Host, LimitsDigest, Name, Port, PowerKind, Powers, PowersDigest, Protocol, ProxyCommand,
-    SentCredential, Settings, SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount,
-    VaultNamespace, VaultRole, VaultSigner, WasApproved,
+    AllowedBySaving, AllowedCredential, Connection, ConnectionId, ConnectionIndex, CredentialKind,
+    CredentialName, CredentialService, FieldName, Host, KvPath, LimitsDigest, Name, Port,
+    PowerKind, Powers, PowersDigest, Protocol, ProxyCommand, SecretPlace, SentCredential, Settings,
+    SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultNamespace,
+    VaultRole, VaultSecret, VaultSigner, WasApproved,
 };
-use asya_connect_sources::ItemPath;
+use asya_connect_sources::{ItemPath, StaysApproved};
 
 use crate::*;
 
@@ -97,6 +98,16 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "credential_places",
+        &[
+            ("credential_name", "TEXT"),
+            ("service", "TEXT"),
+            ("host", "TEXT"),
+            ("port", "INTEGER"),
+            ("place", "BLOB"),
+        ],
+    ),
+    (
         "credential_targets",
         &[
             ("credential_name", "TEXT"),
@@ -166,6 +177,15 @@ const SCHEMA: &[(&str, &[(&str, &str)])] = &[
         &[
             ("host", "TEXT"),
             ("port", "INTEGER"),
+            ("allowed_ms", "INTEGER"),
+        ],
+    ),
+    (
+        "vault_servers",
+        &[
+            ("server", "TEXT"),
+            ("namespace", "TEXT"),
+            ("authority", "BLOB"),
             ("allowed_ms", "INTEGER"),
         ],
     ),
@@ -277,6 +297,9 @@ fn bounds_are_checked_by_the_schema_too() {
         "INSERT INTO remote_overrides (source, connection, shared_folder) VALUES (?1, ?1, ?1)",
         "INSERT INTO approved_powers (source, connection, powers) VALUES (?1, ?1, ?1)",
         "INSERT INTO unencrypted_servers (host, port, allowed_ms) VALUES ('a', 0, 0)",
+        "INSERT INTO credential_places (credential_name, service, host, port, place)
+         VALUES ('a', 'ssh', 'a', 22, ?1)",
+        "INSERT INTO vault_servers (server, namespace, authority, allowed_ms) VALUES ('', '', ?1, 0)",
         "INSERT INTO limits_seen (digest, seen_ms) VALUES (?1, 0)",
         "INSERT INTO agent_successes (host, port, fingerprint, used_ms) VALUES ('a', 22, ?1, 0)",
     ] {
@@ -494,11 +517,11 @@ fn an_approval_answers_only_for_its_digest_and_can_be_withdrawn() {
     assert!(!store.is_approved(key, &digest(2)).unwrap());
     assert_eq!(
         store.approval(key).unwrap(),
-        Some(Approval {
+        Some(Standing::Approved(Approval {
             digest: digest(1),
-            what: Some(WasApproved::Powers(Box::new(powers(1)))),
+            what: WasApproved::from_bytes(&powers(1).to_bytes()),
             approved: at(7)
-        })
+        }))
     );
     // Approving other powers replaces the approval: the old digest no longer answers.
     store.approve(key, &powers(2), at(8)).unwrap();
@@ -507,7 +530,50 @@ fn an_approval_answers_only_for_its_digest_and_can_be_withdrawn() {
     assert!(store.withdraw(key).unwrap());
     assert!(!store.withdraw(key).unwrap());
     assert!(!store.is_approved(key, &digest(2)).unwrap());
-    assert_eq!(store.approval(key).unwrap(), None);
+    assert_eq!(store.approval(key).unwrap(), Some(Standing::Withdrawn));
+}
+
+/// After a Withdraw somebody takes the jump host or the list of revoked keys out of the file: what is
+/// left asks for nothing, and is still asked about.
+#[test]
+fn a_withdrawn_approval_is_not_the_same_as_none() {
+    let store = store();
+    let key = key();
+    let mut none = powers(1);
+    none.proxy_command = None;
+    let stored = || {
+        store
+            .approval(key)
+            .unwrap()
+            .map(|standing| standing.digest())
+    };
+    assert!(none.approved_by(stored().as_ref()), "nobody was ever asked");
+    // There is nothing to withdraw.
+    assert!(!store.withdraw(key).unwrap());
+    assert!(none.approved_by(stored().as_ref()));
+
+    store.approve(key, &powers(1), at(1)).unwrap();
+    let all = store.allowed().unwrap();
+    store.withdraw(key).unwrap();
+    assert_eq!(stored(), Some(PowersDigest::WITHDRAWN));
+    assert!(!none.approved_by(stored().as_ref()));
+    assert!(!powers(1).approved_by(stored().as_ref()));
+    assert!(!store.is_approved(key, &none.digest()).unwrap());
+    assert!(!store.is_approved(key, &PowersDigest::WITHDRAWN).unwrap());
+    assert!(store.allowed().unwrap().is_empty(), "it allows nothing");
+    assert_eq!(count(&store, "approved_powers"), 0);
+
+    // Undo brings the approval back, with its time.
+    store.allow_again(&all).unwrap();
+    assert_eq!(store.allowed().unwrap(), all);
+    // An approval takes the mark's place, one of no powers too.
+    store.withdraw(key).unwrap();
+    store.approve(key, &none, at(2)).unwrap();
+    assert!(none.approved_by(stored().as_ref()));
+    // And it goes with the connection.
+    store.withdraw(key).unwrap();
+    store.forget_connection(key).unwrap();
+    assert_eq!(stored(), None);
 }
 
 /// `credential` sent to a service of a host.
@@ -523,6 +589,19 @@ fn sent(
         host: Host::parse(host).unwrap(),
         port: Port::new(port).unwrap(),
     }
+}
+
+/// An entry of the own vault.
+fn entry(n: u8) -> SecretPlace {
+    SecretPlace::Own {
+        entry: [n; 16],
+        kind: CredentialKind::Password,
+    }
+}
+
+/// What is asked and allowed: a name leads to the first entry.
+fn known(sent: &SentCredential) -> AllowedCredential {
+    AllowedCredential::new(sent.clone(), Some(entry(1))).unwrap()
 }
 
 fn named(name: &str) -> UsedCredential {
@@ -552,9 +631,9 @@ fn the_longest_vault_is_remembered() {
     );
     let sent = sent(&used, CredentialService::Ssh, "db.example.org", 22);
     let store = store();
-    assert!(!store.is_credential_allowed(&sent).unwrap());
-    store.allow_credential(&sent, at(1)).unwrap();
-    assert!(store.is_credential_allowed(&sent).unwrap());
+    assert!(!store.is_credential_allowed(&known(&sent)).unwrap());
+    store.allow_credential(&known(&sent), at(1)).unwrap();
+    assert!(store.is_credential_allowed(&known(&sent)).unwrap());
 }
 
 #[test]
@@ -590,11 +669,11 @@ fn credentials_are_allowed_per_service_host_and_port() {
     ] {
         let store = store();
         let allowed = sent(&used, ssh, "DB.example.org", 22);
-        assert!(!store.is_credential_allowed(&allowed).unwrap());
-        store.allow_credential(&allowed, at(1)).unwrap();
+        assert!(!store.is_credential_allowed(&known(&allowed)).unwrap());
+        store.allow_credential(&known(&allowed), at(1)).unwrap();
         // The same target, its name in another case.
         let lower = sent(&used, ssh, "db.example.org", 22);
-        assert!(store.is_credential_allowed(&lower).unwrap());
+        assert!(store.is_credential_allowed(&known(&lower)).unwrap());
         // Anything else asks again: another port of the same host (a server someone else runs
         // there), another service, another name (`db.` is not `db` under search domains), another
         // credential.
@@ -606,16 +685,20 @@ fn credentials_are_allowed_per_service_host_and_port() {
         ];
         asked.extend(others.iter().map(|o| sent(o, ssh, "db.example.org", 22)));
         for other in &asked {
-            assert!(!store.is_credential_allowed(other).unwrap(), "{other:?}");
+            assert!(
+                !store.is_credential_allowed(&known(other)).unwrap(),
+                "{other:?}"
+            );
         }
         let address = sent(&used, CredentialService::Vnc, "2001:DB8::1", 5901);
-        store.allow_credential(&address, at(2)).unwrap();
+        store.allow_credential(&known(&address), at(2)).unwrap();
         let other_port = sent(&used, ssh, "db.example.org", 2200);
-        store.allow_credential(&other_port, at(3)).unwrap();
+        store.allow_credential(&known(&other_port), at(3)).unwrap();
         // Another credential's use is not in the list.
         let elsewhere = sent(&others[0], ssh, "db.example.org", 22);
-        store.allow_credential(&elsewhere, at(4)).unwrap();
+        store.allow_credential(&known(&elsewhere), at(4)).unwrap();
         let of = |sent: SentCredential, second| CredentialUse {
+            secret: known(&sent).secret().cloned(),
             sent,
             allowed: at(second),
         };
@@ -628,19 +711,178 @@ fn credentials_are_allowed_per_service_host_and_port() {
             ]
         );
         // Allowed again: one row, with the later time.
-        store.allow_credential(&other_port, at(5)).unwrap();
+        store.allow_credential(&known(&other_port), at(5)).unwrap();
         let uses = store.credential_uses(&used).unwrap();
         assert_eq!(uses.len(), 3);
         assert_eq!(uses[2], of(other_port.clone(), 5));
 
         assert!(store.withdraw_credential(&lower).unwrap());
-        assert!(!store.is_credential_allowed(&allowed).unwrap());
+        assert!(!store.is_credential_allowed(&known(&allowed)).unwrap());
         assert!(!store.withdraw_credential(&lower).unwrap());
         // The other port is still allowed, and so is the other credential: withdrawing is as narrow
         // as allowing.
-        assert!(store.is_credential_allowed(&other_port).unwrap());
-        assert!(store.is_credential_allowed(&elsewhere).unwrap());
+        assert!(store.is_credential_allowed(&known(&other_port)).unwrap());
+        assert!(store.is_credential_allowed(&known(&elsewhere)).unwrap());
     }
+}
+
+/// The name `bank` was allowed for a server, and then leads to another secret.
+#[test]
+fn a_permission_is_gone_when_the_name_leads_elsewhere() {
+    let store = store();
+    let bank = sent(&named("bank"), CredentialService::Ssh, "db.example.org", 22);
+    let text = |max: usize| "\u{1F511}".repeat(max);
+    let place = |address: &str, kind| {
+        SecretPlace::HashiCorpVault(Box::new(VaultSecret {
+            server: VaultAddress::new(address).unwrap(),
+            namespace: Some(VaultNamespace::new("a".repeat(4097)).unwrap()),
+            mount: VaultMount::new("a".repeat(4096)).unwrap(),
+            path: KvPath::new("a".repeat(4096)).unwrap(),
+            field: FieldName::new("a".repeat(256)).unwrap(),
+            kind,
+        }))
+    };
+    let longest = VaultAddress::MAX_CHARS;
+    let places = [
+        entry(1),
+        entry(2),
+        SecretPlace::Own {
+            entry: [1; 16],
+            kind: CredentialKind::SshKey,
+        },
+        place("https://vault.example.org", CredentialKind::Password),
+        place(&text(longest), CredentialKind::Password),
+        place(&text(longest), CredentialKind::SshKey),
+    ];
+    let of =
+        |place: &SecretPlace| AllowedCredential::new(bank.clone(), Some(place.clone())).unwrap();
+    assert_eq!(store.credential_permission(&bank).unwrap(), None);
+    for (at_second, allowed) in (1..).zip(&places) {
+        store.allow_credential(&of(allowed), at(at_second)).unwrap();
+        for asked in &places {
+            let counts = store.is_credential_allowed(&of(asked)).unwrap();
+            assert_eq!(counts, asked == allowed);
+        }
+        // The question can say that it was allowed for another one, and for which.
+        let kept = CredentialUse {
+            sent: bank.clone(),
+            secret: Some(allowed.clone()),
+            allowed: at(at_second),
+        };
+        let permission = store.credential_permission(&bank).unwrap();
+        assert_eq!(permission, Some(kept.clone()));
+        let uses = store.credential_uses(&named("bank")).unwrap();
+        assert_eq!(uses, [kept]);
+        assert_eq!(count(&store, "credential_places"), 1);
+    }
+    // Undo brings it back for the secret it was for.
+    let all = store.allowed().unwrap();
+    store.withdraw_credential(&bank).unwrap();
+    assert_eq!(count(&store, "credential_places"), 0);
+    store.allow_again(&all).unwrap();
+    assert_eq!(store.allowed().unwrap(), all);
+
+    // One without a place, or with one nobody can read, allows nothing.
+    for broken in [
+        "UPDATE credential_places SET place = x'00'",
+        "DELETE FROM credential_places",
+    ] {
+        raw(&store).execute(broken, []).unwrap();
+        for place in &places {
+            assert!(!store.is_credential_allowed(&of(place)).unwrap());
+        }
+        let kept = store.credential_permission(&bank).unwrap().unwrap();
+        assert_eq!(kept.secret, None);
+    }
+}
+
+#[test]
+fn a_vault_is_allowed_by_its_address_namespace_and_authority() {
+    let store = store();
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let server = |address: &str, namespace: Option<&str>, file: Option<&str>| VaultServer {
+        address: VaultAddress::new(address).unwrap(),
+        namespace: namespace.map(|text| VaultNamespace::new(text).unwrap()),
+        authority: file.map(|file| FullPath::new(format!("{root}{file}")).unwrap()),
+    };
+    let servers = [
+        server("https://vault.example.org", None, None),
+        server("https://vault.example.org", None, Some("ca.pem")),
+        server("https://vault.example.org", Some("team"), None),
+        server("https://vault.example.net", None, None),
+    ];
+    for allowed in &servers {
+        store.allow_vault(allowed, at(1)).unwrap();
+        for asked in &servers {
+            let counts = store.is_vault_allowed(asked).unwrap();
+            assert_eq!(counts, asked == allowed);
+        }
+        let all = store.allowed().unwrap();
+        let item = AllowedItem::Vault {
+            server: allowed.clone(),
+            allowed: at(1),
+        };
+        assert_eq!(all, [item]);
+        store.withdraw_all(&all).unwrap();
+        assert!(!store.is_vault_allowed(allowed).unwrap());
+        store.allow_again(&all).unwrap();
+        assert_eq!(store.allowed().unwrap(), all);
+        assert!(store.withdraw_vault(allowed).unwrap());
+        assert!(!store.withdraw_vault(allowed).unwrap());
+    }
+}
+
+/// A question that is switched off is a permission like the others.
+#[test]
+fn questions_that_are_off_are_listed_and_can_be_asked_again() {
+    let store = store();
+    let (quiet, other) = (key(), key());
+    store.save_overrides(other, &full_overrides()).unwrap();
+    let own = Overrides {
+        paste_line_break_question: Some(false),
+        font_size: Some(FontSize::new(12).unwrap()),
+        ..Overrides::default()
+    };
+    store.save_overrides(quiet, &own).unwrap();
+    let asks = Overrides {
+        paste_line_break_question: Some(true),
+        ..own.clone()
+    };
+    store.save_overrides(other, &asks).unwrap();
+    store.set_switch(Switch::AgentUseQuestion, false).unwrap();
+    store
+        .set_switch(Switch::PasteLineBreakQuestion, false)
+        .unwrap();
+    let off = |switch, connection| AllowedItem::QuestionOff { switch, connection };
+    let all = store.allowed().unwrap();
+    assert_eq!(
+        all,
+        [
+            off(Switch::PasteLineBreakQuestion, None),
+            off(Switch::AgentUseQuestion, None),
+            off(Switch::PasteLineBreakQuestion, Some(quiet)),
+        ]
+    );
+    durabilities(&store);
+    store.withdraw_all(&all).unwrap();
+    assert_eq!(durabilities(&store), [crate::store::Durability::OnDisk]);
+    assert!(store.allowed().unwrap().is_empty());
+    assert!(
+        Switch::ALL
+            .iter()
+            .all(|switch| store.switch(*switch).unwrap())
+    );
+    assert!(store.asks_before_line_break_paste(quiet).unwrap());
+    // Only the question: the rest of the connection's own choices stay, and Undo brings it all back.
+    assert_eq!(store.overrides(quiet).unwrap(), asks);
+    store.allow_again(&all).unwrap();
+    assert_eq!(store.allowed().unwrap(), all);
+    assert_eq!(store.overrides(quiet).unwrap(), own);
+    // Also when the connection has no choices of its own any more.
+    store.withdraw_all(&all).unwrap();
+    store.forget_connection(quiet).unwrap();
+    store.allow_again(&all).unwrap();
+    assert_eq!(store.allowed().unwrap(), all);
 }
 
 #[test]
@@ -653,8 +895,8 @@ fn what_a_credential_is_called_is_never_sql() {
         "ops",
     );
     let allowed = sent(&used, CredentialService::Ssh, "db.example.org", 22);
-    store.allow_credential(&allowed, at(1)).unwrap();
-    assert!(store.is_credential_allowed(&allowed).unwrap());
+    store.allow_credential(&known(&allowed), at(1)).unwrap();
+    assert!(store.is_credential_allowed(&known(&allowed)).unwrap());
     assert_eq!(count(&store, "certificate_targets"), 1);
 }
 
@@ -837,7 +1079,7 @@ fn writes_that_make_a_check_stricter_wait_for_the_disk() {
     store.save_overrides(key, &Overrides::default()).unwrap();
     assert_eq!(durabilities(&store), [Committed, OnDisk, OnDisk, OnDisk]);
 
-    store.allow_credential(&allowed, at(3)).unwrap();
+    store.allow_credential(&known(&allowed), at(3)).unwrap();
     store.withdraw_credential(&allowed).unwrap();
     store.record_opened(key, at(4)).unwrap();
     store.forget_connection(key).unwrap();
@@ -863,19 +1105,25 @@ fn what_is_allowed_and_taken_away_waits_for_the_disk_as_it_should() {
     let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
     let mut allowed = AllowedBySaving {
         powers: None,
-        credentials: vec![sent],
+        credentials: vec![known(&sent)],
     };
-    store.keep_allowed(key(), &allowed, at(1)).unwrap();
+    store.keep_allowed(key(), None, &allowed, at(1)).unwrap();
     allowed.powers = Some(powers(1));
-    store.keep_allowed(key(), &allowed, at(1)).unwrap();
-    store.approve_all(&[(key(), powers(1))], at(1)).unwrap();
+    let typed = key();
+    store.keep_allowed(typed, None, &allowed, at(1)).unwrap();
+    let stays = StaysApproved {
+        connection: typed.connection,
+        was: digest(1),
+        powers: powers(2),
+    };
+    store.approve_all(typed.source, &[stays], at(1)).unwrap();
     store.save_remote_overrides(key(), &full_remote()).unwrap();
     assert_eq!(durabilities(&store), [Committed, OnDisk, OnDisk, OnDisk]);
     // Nothing to keep is no write.
     store
-        .keep_allowed(key(), &AllowedBySaving::default(), at(1))
+        .keep_allowed(key(), None, &AllowedBySaving::default(), at(1))
         .unwrap();
-    store.approve_all(&[], at(1)).unwrap();
+    store.approve_all(typed.source, &[], at(1)).unwrap();
     assert!(durabilities(&store).is_empty());
 
     let all = store.allowed().unwrap();
@@ -952,17 +1200,36 @@ fn an_approval_says_what_it_was_for() {
     let store = store();
     let key = key();
     store.approve(key, &powers(1), at(1)).unwrap();
-    let was = store.approval(key).unwrap().unwrap().what.unwrap();
+    let approval = || {
+        store
+            .approval(key)
+            .unwrap()
+            .unwrap()
+            .into_approval()
+            .unwrap()
+    };
+    let was = approval().what.unwrap();
     let change = powers(2).changes_since(&was);
     assert_eq!(change.powers.len(), 1);
     assert_eq!(change.powers[0].0, PowerKind::ProxyCommand);
 
-    // A command with a password in it is not written down again; the approval holds.
+    // A command can have a password in it, and is not written down again: only whether it is another one
+    // is known.
     let secret = with_command("sshpass -p hunter2 ssh relay -W %h:%p");
     store.approve(key, &secret, at(2)).unwrap();
     assert!(store.is_approved(key, &secret.digest()).unwrap());
-    assert_eq!(store.approval(key).unwrap().unwrap().what, None);
-    assert_eq!(count(&store, "approved_powers"), 0);
+    let kept: Vec<u8> = raw(&store)
+        .query_row("SELECT powers FROM approved_powers", [], |row| row.get(0))
+        .unwrap();
+    assert!(!kept.windows(7).any(|part| part == b"hunter2"));
+    assert!(!kept.windows(5).any(|part| part == b"relay"));
+    let was = approval().what.unwrap();
+    assert!(secret.changes_since(&was).is_empty());
+    assert_eq!(powers(1).changes_since(&was).powers.len(), 1);
+    let WasApproved::Powers(was) = was else {
+        panic!("there was a command");
+    };
+    assert!(was.had_proxy_command());
 
     // What does not have the digest was written by somebody else.
     store.approve(key, &powers(1), at(4)).unwrap();
@@ -972,7 +1239,7 @@ fn an_approval_says_what_it_was_for() {
             [powers(2).to_bytes()],
         )
         .unwrap();
-    let approval = store.approval(key).unwrap().unwrap();
+    let approval = approval();
     assert_eq!((approval.digest, approval.what), (digest(1), None));
 }
 
@@ -992,14 +1259,15 @@ fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
     let role = sent(&role, ssh, "db.example.org", 22);
     let connection = key();
     store.approve(connection, &powers(1), at(1)).unwrap();
-    store.allow_credential(&credential, at(2)).unwrap();
-    store.allow_credential(&role, at(3)).unwrap();
+    store.allow_credential(&known(&credential), at(2)).unwrap();
+    store.allow_credential(&known(&role), at(3)).unwrap();
     store.allow_unencrypted(&host, port, at(4)).unwrap();
     store.allow(Allowance::WeakerIsolation, at(5)).unwrap();
 
     let all = store.allowed().unwrap();
-    let used = |sent, second| {
+    let used = |sent: SentCredential, second| {
         AllowedItem::Credential(CredentialUse {
+            secret: known(&sent).secret().cloned(),
             sent,
             allowed: at(second),
         })
@@ -1009,7 +1277,11 @@ fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
         [
             AllowedItem::Connection {
                 key: connection,
-                approval: store.approval(connection).unwrap().unwrap(),
+                approval: store
+                    .approval(connection)
+                    .unwrap()
+                    .and_then(Standing::into_approval)
+                    .unwrap(),
             },
             used(credential.clone(), 2),
             used(role.clone(), 3),
@@ -1027,7 +1299,7 @@ fn everything_allowed_is_listed_withdrawn_and_allowed_again() {
 
     store.withdraw_all(&all).unwrap();
     assert!(store.allowed().unwrap().is_empty());
-    assert!(!store.is_credential_allowed(&role).unwrap());
+    assert!(!store.is_credential_allowed(&known(&role)).unwrap());
     assert!(!store.is_unencrypted_allowed(&host, port).unwrap());
     // Allowed anew for other powers before the Undo: that is newer and stays.
     store.approve(connection, &powers(2), at(9)).unwrap();
@@ -1051,7 +1323,8 @@ fn an_approval_of_no_powers_is_undone_too() {
     let all = store.allowed().unwrap();
     store.withdraw_all(&all).unwrap();
     store.allow_again(&all).unwrap();
-    let what = store.approval(key).unwrap().unwrap().what;
+    let standing = store.approval(key).unwrap().unwrap();
+    let what = standing.into_approval().unwrap().what;
     assert_eq!(what, Some(WasApproved::Nothing));
 }
 
@@ -1062,18 +1335,50 @@ fn what_saving_allowed_is_kept_together() {
     let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
     let allowed = AllowedBySaving {
         powers: Some(powers(1)),
-        credentials: vec![sent.clone()],
+        credentials: vec![known(&sent)],
     };
-    store.keep_allowed(key, &allowed, at(1)).unwrap();
+    assert!(store.keep_allowed(key, None, &allowed, at(1)).unwrap());
     assert!(store.is_approved(key, &digest(1)).unwrap());
-    assert!(store.is_credential_allowed(&sent).unwrap());
-    let others = [self::key(), self::key()].map(|key| (key, powers(2)));
-    store.approve_all(&others, at(2)).unwrap();
-    assert!(
-        others
-            .iter()
-            .all(|(key, _)| store.is_approved(*key, &digest(2)).unwrap())
-    );
+    assert!(store.is_credential_allowed(&known(&sent)).unwrap());
+}
+
+/// Another window withdrew the approval, or gave one, between the save and the writing down of what it
+/// allowed.
+#[test]
+fn what_went_on_from_an_approval_that_is_gone_is_not_kept() {
+    let store = store();
+    let key = key();
+    let sent = sent(&named("a"), CredentialService::Ssh, "db.example.org", 22);
+    let allowed = AllowedBySaving {
+        powers: Some(powers(2)),
+        credentials: vec![known(&sent)],
+    };
+    store.approve(key, &powers(1), at(1)).unwrap();
+    store.withdraw(key).unwrap();
+    for read in [None, Some(digest(1))] {
+        let kept = store.keep_allowed(key, read.as_ref(), &allowed, at(2));
+        assert!(!kept.unwrap());
+        assert_eq!(store.approval(key).unwrap(), Some(Standing::Withdrawn));
+        assert!(!store.is_credential_allowed(&known(&sent)).unwrap());
+    }
+
+    // The same for the connections below a typed folder: each by itself.
+    let source = key.source;
+    let same = ConnectionKey::new(source, ConnectionId::generate());
+    let another = ConnectionKey::new(source, ConnectionId::generate());
+    let never = ConnectionKey::new(source, ConnectionId::generate());
+    store.approve(same, &powers(1), at(1)).unwrap();
+    store.approve(another, &powers(3), at(1)).unwrap();
+    let stays = [key, same, another, never].map(|key| StaysApproved {
+        connection: key.connection,
+        was: digest(1),
+        powers: powers(2),
+    });
+    let left = store.approve_all(source, &stays, at(3)).unwrap();
+    assert_eq!(left, [key.connection, another.connection, never.connection]);
+    assert!(store.is_approved(same, &digest(2)).unwrap());
+    assert!(store.is_approved(another, &digest(3)).unwrap());
+    assert_eq!(store.approval(never).unwrap(), None);
 }
 
 fn limits(command: &str) -> LimitsDigest {

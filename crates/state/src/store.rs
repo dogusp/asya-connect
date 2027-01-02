@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asya_connect_fs::FileId;
 use asya_connect_model::{
-    ConnectionId, CredentialService, Host, Port, SentCredential, SourceId, UsedCredential,
-    canonical_host,
+    AllowedCredential, ConnectionId, CredentialService, Host, Port, SecretPlace, SentCredential,
+    SourceId, UsedCredential, canonical_host,
 };
 use asya_connect_settings::{
     Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, SchemeName, Scrollback,
@@ -925,10 +925,7 @@ impl Store {
             Durability::Committed
         };
         self.write_with(durability, |tx| {
-            tx.execute(
-                "INSERT OR REPLACE INTO switches (name, value) VALUES (?1, ?2)",
-                params![switch.name(), on],
-            )?;
+            set_switch(tx, switch, on)?;
             Ok(())
         })
     }
@@ -955,35 +952,54 @@ impl Store {
 
     // Credentials allowed for a service, host and port.
 
-    /// Records that the user allowed `sent`: a credential or a certificate, for a service, host and
-    /// port.
+    /// Records that the user allowed a credential or a certificate for a service, host and port, with the
+    /// secret the credential's name leads to now. It takes the place of a permission for another secret.
     pub fn allow_credential(
         &self,
-        sent: &SentCredential,
+        allowed: &AllowedCredential,
         at: SystemTime,
     ) -> Result<(), StateError> {
         self.write(|tx| {
-            insert_credential(tx, sent, at, OnConflict::Replace)?;
+            let (sent, secret) = (allowed.sent(), allowed.secret());
+            insert_credential(tx, sent, secret, at, OnConflict::Replace)?;
             Ok(())
         })
     }
 
-    /// Whether the user allowed `sent`: the same credential (or the same role of the same Vault,
-    /// namespace and mount), service, host and port. Host names are compared without regard to ASCII
-    /// case.
-    pub fn is_credential_allowed(&self, sent: &SentCredential) -> Result<bool, StateError> {
+    /// Whether the user allowed it: the same credential (or the same role of the same Vault, namespace
+    /// and mount), service, host and port, **and the same secret behind the name**. Host names are
+    /// compared without regard to ASCII case.
+    pub fn is_credential_allowed(&self, asked: &AllowedCredential) -> Result<bool, StateError> {
+        let kept = self.credential_permission(asked.sent())?;
+        Ok(kept.is_some_and(|kept| kept.secret.as_ref() == asked.secret()))
+    }
+
+    /// What is kept of `sent`, whatever secret it was allowed for. It says nothing about whether it may be
+    /// sent ([`Store::is_credential_allowed`]); it is for the question's words: when there is one and it
+    /// does not count, the name leads elsewhere now than it did when the user allowed it.
+    pub fn credential_permission(
+        &self,
+        sent: &SentCredential,
+    ) -> Result<Option<CredentialUse>, StateError> {
         let kept = Kept::of(&sent.credential);
         let sql = format!(
-            "SELECT 1 FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
-            kept.table,
+            "SELECT allowed_ms, {} FROM {} WHERE {} AND service = ? AND host = ? AND port = ?",
+            kept.place(),
+            kept.tables(),
             kept.condition()
         );
         let values = kept.values_with(sent);
         self.read(|tx| {
-            let found = tx
-                .query_row(&sql, params_from_iter(values.iter()), |_| Ok(()))
+            let found: Option<(i64, Option<Vec<u8>>)> = tx
+                .query_row(&sql, params_from_iter(values.iter()), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?;
-            Ok(found.is_some())
+            Ok(found.map(|(allowed, place)| CredentialUse {
+                sent: sent.clone(),
+                secret: place_from(place),
+                allowed: time(allowed),
+            }))
         })
     }
 
@@ -994,8 +1010,10 @@ impl Store {
     ) -> Result<Vec<CredentialUse>, StateError> {
         let kept = Kept::of(credential);
         let sql = format!(
-            "SELECT service, host, port, allowed_ms FROM {} WHERE {} ORDER BY host, service, port",
-            kept.table,
+            "SELECT service, host, port, allowed_ms, {} FROM {} WHERE {}
+             ORDER BY host, service, port",
+            kept.place(),
+            kept.tables(),
             kept.condition()
         );
         self.read(|tx| {
@@ -1006,15 +1024,17 @@ impl Store {
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
                 ))
             })?;
             let mut uses = Vec::new();
             for row in rows {
-                let (service, host, port, allowed) = row?;
+                let (service, host, port, allowed, place) = row?;
                 let sent = sent_from(credential.clone(), &service, &host, port);
                 if let Some(sent) = sent {
                     uses.push(CredentialUse {
                         sent,
+                        secret: place_from(place),
                         allowed: time(allowed),
                     });
                 }
@@ -1066,7 +1086,15 @@ impl Store {
     }
 }
 
-fn switch_value(tx: &Transaction<'_>, switch: Switch) -> rusqlite::Result<bool> {
+pub(crate) fn set_switch(tx: &Transaction<'_>, switch: Switch, on: bool) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO switches (name, value) VALUES (?1, ?2)",
+        params![switch.name(), on],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn switch_value(tx: &Transaction<'_>, switch: Switch) -> rusqlite::Result<bool> {
     let value: Option<bool> = tx
         .query_row(
             "SELECT value FROM switches WHERE name = ?1",
@@ -1214,6 +1242,11 @@ pub(crate) fn port_from(port: i64) -> Option<Port> {
     Port::new(u16::try_from(port).ok()?).ok()
 }
 
+/// The secret a name led to, as it was kept. What cannot be read is none, which allows nothing.
+pub(crate) fn place_from(place: Option<Vec<u8>>) -> Option<SecretPlace> {
+    SecretPlace::from_bytes(&place?)
+}
+
 /// What an insert does with what is there already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnConflict {
@@ -1235,9 +1268,14 @@ impl OnConflict {
 pub(crate) fn insert_credential(
     tx: &Transaction<'_>,
     sent: &SentCredential,
+    secret: Option<&SecretPlace>,
     at: SystemTime,
     conflict: OnConflict,
 ) -> rusqlite::Result<bool> {
+    if conflict == OnConflict::Replace {
+        // With the secret it was for (`ON DELETE CASCADE`).
+        delete_credential(tx, sent)?;
+    }
     let kept = Kept::of(&sent.credential);
     let places = vec!["?"; kept.columns.len()].join(", ");
     let sql = format!(
@@ -1248,7 +1286,22 @@ pub(crate) fn insert_credential(
     );
     let mut values = kept.values_with(sent);
     values.push(millis(at).into());
-    Ok(tx.execute(&sql, params_from_iter(values.iter()))? > 0)
+    let inserted = tx.execute(&sql, params_from_iter(values.iter()))? > 0;
+    if let (true, UsedCredential::Named(name), Some(secret)) = (inserted, &sent.credential, secret)
+    {
+        tx.execute(
+            "INSERT INTO credential_places (credential_name, service, host, port, place)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                name.as_str(),
+                sent.service.as_str(),
+                canonical_host(&sent.host),
+                sent.port.get(),
+                secret.to_bytes()
+            ],
+        )?;
+    }
+    Ok(inserted)
 }
 
 pub(crate) fn delete_credential(
@@ -1296,6 +1349,25 @@ impl Kept {
                     ],
                 }
             }
+        }
+    }
+
+    /// The table with the one of the secrets beside it, where it has one.
+    fn tables(&self) -> String {
+        match self.table {
+            "credential_targets" => format!(
+                "{} LEFT JOIN credential_places USING (credential_name, service, host, port)",
+                self.table
+            ),
+            table => table.to_owned(),
+        }
+    }
+
+    /// The column with the secret's place: a certificate has none.
+    fn place(&self) -> &'static str {
+        match self.table {
+            "credential_targets" => "place",
+            _ => "NULL",
         }
     }
 

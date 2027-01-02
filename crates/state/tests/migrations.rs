@@ -19,13 +19,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use asya_connect_model::{
-    ConnectionId, CredentialName, CredentialService, Host, Port, PowersDigest, SentCredential,
-    SourceId, UsedCredential, VaultAddress, VaultCertificate, VaultMount, VaultRole, VaultSigner,
+    AllowedCredential, ConnectionId, CredentialKind, CredentialName, CredentialService, Host, Port,
+    PowersDigest, SecretPlace, SentCredential, SourceId, UsedCredential, VaultAddress,
+    VaultCertificate, VaultMount, VaultRole, VaultSigner,
 };
 use asya_connect_sources::ItemPath;
 use asya_connect_state::{
     Allowance, Bell, ConnectionKey, CursorShape, DownloadFolder, FrameLimit, Monitors, NameClash,
-    Once, Picture, SCHEMA_VERSION, Store, Switch, TreeRow, VncColors, WindowState,
+    Once, Picture, SCHEMA_VERSION, Store, Switch, TreeRow, VaultServer, VncColors, WindowState,
 };
 use common::folder;
 
@@ -157,7 +158,8 @@ INSERT INTO certificate_targets VALUES
      1767312000000);
 ";
 
-/// What version 3 added, frozen on 2027-01-02. Never edited.
+/// What version 3 added, frozen on 2027-01-02. Never edited. (`credential_places` and `vault_servers`
+/// were added here on that same day, before anything was released.)
 const V3_FROZEN: &str = r"
 CREATE TABLE remote_overrides (
     source BLOB NOT NULL CHECK (length(source) = 16),
@@ -184,6 +186,23 @@ CREATE TABLE approved_powers (
     powers BLOB NOT NULL CHECK (length(powers) BETWEEN 1 AND 32768),
     PRIMARY KEY (source, connection),
     FOREIGN KEY (source, connection) REFERENCES approvals (source, connection) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE TABLE credential_places (
+    credential_name TEXT NOT NULL,
+    service TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    place BLOB NOT NULL CHECK (length(place) BETWEEN 1 AND 60000),
+    PRIMARY KEY (credential_name, service, host, port),
+    FOREIGN KEY (credential_name, service, host, port)
+        REFERENCES credential_targets (credential_name, service, host, port) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE TABLE vault_servers (
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 2064),
+    namespace TEXT NOT NULL CHECK (length(namespace) <= 4097),
+    authority BLOB NOT NULL CHECK (length(authority) <= 4096),
+    allowed_ms INTEGER NOT NULL,
+    PRIMARY KEY (server, namespace, authority)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE unencrypted_servers (
     host TEXT NOT NULL CHECK (length(CAST(host AS BLOB)) BETWEEN 1 AND 300),
@@ -220,6 +239,9 @@ INSERT INTO remote_overrides VALUES
     (x'0193b2c47d1e7a3b9c4d5e6f7a8b9c01', x'0193b2c47d1e7a3b9c4d5e6f7a8b9c02',
      'least-data', 15, 0, 1, 0, NULL, 'chosen', 'DP-1' || char(10) || 'HDMI-A-1',
      CAST('/home/u/Transfers' AS BLOB), 1, '256', 1);
+INSERT INTO credential_places VALUES
+    ('team-deploy', 'ssh', 'db.example.org', 22, x'016f0707070707070707070707070707070770');
+INSERT INTO vault_servers VALUES ('https://vault.example.org:8200', '', x'', 1767312000000);
 INSERT INTO unencrypted_servers VALUES ('kiosk.example.org', 5901, 1767312000000);
 INSERT INTO allowances VALUES ('weaker-isolation', 1767312000000);
 INSERT INTO limits_seen VALUES
@@ -334,7 +356,17 @@ fn check(version: u32, store: &Store) {
     };
     let named = UsedCredential::Named(CredentialName::new("team-deploy").unwrap());
     let named = to_the_database(named);
-    assert!(store.is_credential_allowed(&named).unwrap());
+    // With the secret it was allowed for, which an older version did not keep: that asks again.
+    let of = |entry| {
+        let kind = CredentialKind::Password;
+        let secret = Some(SecretPlace::Own { entry, kind });
+        AllowedCredential::new(named.clone(), secret).unwrap()
+    };
+    let allowed = store.is_credential_allowed(&of([7; 16])).unwrap();
+    assert_eq!(allowed, version >= 3);
+    assert!(!store.is_credential_allowed(&of([8; 16])).unwrap());
+    let kept = store.credential_permission(&named).unwrap().unwrap();
+    assert_eq!(kept.secret.is_some(), version >= 3);
     let certificate = to_the_database(UsedCredential::Certificate(VaultCertificate {
         signer: VaultSigner {
             server: VaultAddress::new("https://vault.example.org:8200").unwrap(),
@@ -343,6 +375,7 @@ fn check(version: u32, store: &Store) {
         },
         role: VaultRole::new("ops").unwrap(),
     }));
+    let certificate = AllowedCredential::new(certificate, None).unwrap();
     let allowed = store.is_credential_allowed(&certificate).unwrap();
     assert_eq!(
         allowed,
@@ -350,14 +383,20 @@ fn check(version: u32, store: &Store) {
         "what an older version never asked is not allowed"
     );
     // An approval of an older version goes on; what it was for is not known.
-    let approval = store.approval(key).unwrap().unwrap();
-    assert_eq!(approval.what, None);
+    let standing = store.approval(key).unwrap().unwrap();
+    assert_eq!(standing.into_approval().unwrap().what, None);
 
     let kiosk = Host::parse("kiosk.example.org").unwrap();
     let port = Port::new(5901).unwrap();
     let remote = store.remote_overrides(key).unwrap();
     let fingerprint = store.agent_key_that_worked(&named.host, Port::SSH).unwrap();
     let weaker = store.allowance(Allowance::WeakerIsolation).unwrap();
+    let vault = VaultServer {
+        address: VaultAddress::new("https://vault.example.org:8200").unwrap(),
+        namespace: None,
+        authority: None,
+    };
+    assert_eq!(store.is_vault_allowed(&vault).unwrap(), version >= 3);
     if version < 3 {
         assert!(remote.is_empty());
         assert!(!store.is_unencrypted_allowed(&kiosk, port).unwrap());
@@ -386,7 +425,9 @@ fn check(version: u32, store: &Store) {
     assert!(store.is_first_time(Once::KeyboardMessage).unwrap());
     assert_eq!(fingerprint, Some([9; 32]));
     assert_eq!(weaker, Some(at(1_767_312_000_000)));
-    assert_eq!(store.allowed().unwrap().len(), 5);
+    // The connection, the credential, the certificate, the two servers, the allowance, and the question
+    // that is switched off for everything and for this connection.
+    assert_eq!(store.allowed().unwrap().len(), 8);
 }
 
 /// The schema's statements, as SQLite keeps them, in order.

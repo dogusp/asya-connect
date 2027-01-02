@@ -2357,9 +2357,14 @@ fn approved_by_saving(
 ) -> Option<PowersDigest> {
     let index = ConnectionIndex::new([(this_source(), source.connections())]);
     change
-        .allowed(this_source(), &index, stored.as_ref(), None, |_| {
-            Ok::<_, std::convert::Infallible>(false)
-        })
+        .allowed(
+            this_source(),
+            &index,
+            stored.as_ref(),
+            None,
+            |_| Ok::<_, std::convert::Infallible>(false),
+            |_| None,
+        )
         .unwrap()
         .powers
         .map(|powers| powers.digest())
@@ -2490,14 +2495,17 @@ fn typing_a_folder_keeps_the_approved_connections_below_it_approved() {
         .by_typed_folder(&placed.path, &change, this_source(), &index, stored)
         .unwrap();
     assert_eq!(allowed.asks, asks);
-    let [(id, powers)] = allowed.approved.as_slice() else {
+    let [stays] = allowed.approved.as_slice() else {
         panic!("one connection was approved before");
     };
-    assert_eq!(*id, known.id);
-    let at = ConnectionRef {
-        source: this_source(),
-        id: *id,
-    };
+    assert_eq!((stays.connection, stays.was), (known.id, kept));
+    let (powers, at) = (
+        &stays.powers,
+        ConnectionRef {
+            source: this_source(),
+            id: known.id,
+        },
+    );
     // It opens without a question; the others do not.
     assert!(not_approved(&source, &known, &[(at, powers.digest())]).is_empty());
     assert!(!not_approved(&source, &known, &[(at, kept)]).is_empty());

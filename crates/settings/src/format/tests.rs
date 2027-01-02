@@ -1,6 +1,6 @@
 //! Reading a file somebody wrote, and writing one value without touching the rest.
 
-use asya_connect_model::{FieldProblem, KeyPath, Name};
+use asya_connect_model::{CredentialKind, FieldName, FieldProblem, KeyPath, KvPath, Name};
 use proptest::collection::{btree_map, vec};
 use proptest::option;
 use proptest::prelude::*;
@@ -8,8 +8,8 @@ use proptest::sample::select;
 
 use super::*;
 use crate::error::InvalidValue;
-use crate::places::{CredentialKind, FieldName, KvPath, KvPlace};
-use crate::values::{FullPath, LockAfter};
+use crate::places::KvPlace;
+use crate::values::LockAfter;
 
 const ROOT: &str = if cfg!(windows) { "C:/" } else { "/" };
 
@@ -22,7 +22,7 @@ fn changed(text: &str, change: impl FnOnce(&mut Settings)) -> String {
     let (was, _) = read(text);
     let mut now = was.clone();
     change(&mut now);
-    let new = render(text, &was, &now).unwrap().unwrap();
+    let new = render(text, &was, &now, &[]).unwrap().unwrap();
     assert_eq!(read(&new).0, now, "{new}");
     new
 }
@@ -54,7 +54,8 @@ fn nothing_written_is_the_defaults() {
     assert!(settings.sessions.share_jump_hosts);
     assert_eq!(settings.terminal.scrollback.lines(), 10_000);
     assert_eq!(settings.hashicorp_vault.certificate_minutes.minutes(), 10);
-    assert_eq!(settings.hashicorp_vault.kv_mount(), "kv");
+    assert_eq!(settings.hashicorp_vault.kv_mount(), Ok("kv"));
+    assert_eq!(settings.hashicorp_vault.server(), Ok(None));
     assert_eq!(settings.source_for_new(), None);
 }
 
@@ -163,6 +164,33 @@ fn tables_written_another_way_are_changed_too() {
         });
         assert!(new.contains("later = 1"), "{new}");
     }
+    // One in one line stays in one line, also one within another.
+    let text = "format = 1\nsessions = { reconnect = false, later = 1 }\n\
+                credentials = { guest = { from = \"ask\" } } # mine\n";
+    let new = changed(text, |settings| {
+        settings.sessions.ask_before_closing = false;
+        settings
+            .credentials
+            .insert(credential("other"), CredentialPlace::Ask);
+    });
+    assert_eq!(
+        new,
+        "format = 1\nsessions = { reconnect = false, later = 1, ask_before_closing = false }\n\
+         credentials = { guest = { from = \"ask\" }, other = { from = \"ask\" } } # mine\n"
+    );
+    let new = changed(&new, |settings| {
+        settings.sessions.ask_before_closing = true;
+        settings
+            .credentials
+            .insert(credential("guest"), kv("ops/x"));
+    });
+    assert!(new.contains("guest = { from = \"hashicorp-vault\", path = \"ops/x\","));
+    // But for the sources: once one is written they are [[source]].
+    let text = format!("source = [{{ id = \"{FIRST}\", name = \"A\", folder = \"{ROOT}a\" }}]\n");
+    let new = changed(&text, |settings| {
+        settings.sources[0].name = Name::new("B").unwrap();
+    });
+    assert!(new.contains("[[source]]"), "{new}");
     // What is no table was told as a problem; setting something takes its place.
     changed("sessions = 5\n", |settings| {
         settings.sessions.reconnect = false
@@ -172,7 +200,7 @@ fn tables_written_another_way_are_changed_too() {
 #[test]
 fn nothing_different_writes_nothing() {
     let (settings, _) = read("[sessions]\nconnect_timeout = 15\n");
-    assert_eq!(render("", &settings, &settings).unwrap(), None);
+    assert_eq!(render("", &settings, &settings, &[]).unwrap(), None);
 }
 
 fn source(id: &str, name: &str, folder: &str) -> SourceEntry {
@@ -290,9 +318,148 @@ fn credentials_lead_where_the_file_says_or_nowhere() {
     now.credentials
         .insert(credential("new"), CredentialPlace::NotUnderstood);
     assert!(matches!(
-        render(text, &was, &now),
+        render(text, &was, &now, &[]),
         Err(SettingsError::NotWritable { .. })
     ));
+}
+
+/// A `credentials` that is no table may be about any name.
+#[test]
+fn credentials_that_are_no_table_leave_every_name_unknown() {
+    for text in [
+        "credentials = []",
+        "credentials = 5",
+        "[[credentials]]\nfrom = \"ask\"",
+    ] {
+        let (settings, problems) = read(text);
+        assert!(settings.credentials_unknown, "{text}");
+        assert_eq!(problems.len(), 1, "{text}");
+        // Another setting is written beside it.
+        let new = changed(text, |settings| settings.sessions.reconnect = false);
+        assert!(read(&new).0.credentials_unknown);
+        // A name is not, until what is there is given up.
+        let mut now = settings.clone();
+        now.credentials
+            .insert(credential("guest"), CredentialPlace::Ask);
+        assert!(matches!(
+            render(text, &settings, &now, &[]),
+            Err(SettingsError::CredentialsUnknown)
+        ));
+        let given_up = changed(text, |settings| settings.credentials_unknown = false);
+        assert_eq!(given_up.trim(), "format = 1");
+        changed(text, |settings| {
+            settings.credentials_unknown = false;
+            settings
+                .credentials
+                .insert(credential("guest"), CredentialPlace::Ask);
+        });
+    }
+    for known in ["", "[credentials]\n", "credentials = {}\n"] {
+        assert!(!read(known).0.credentials_unknown, "{known}");
+    }
+    let (was, _) = read("");
+    let mut now = was.clone();
+    now.credentials_unknown = true;
+    assert!(render("", &was, &now, &[]).is_err());
+}
+
+#[test]
+fn the_names_in_a_damaged_file_are_found_where_they_can_be() {
+    use crate::places::names_in_damaged;
+    let text = "[sessions]\nreconnect = \n[credentials.\"prod admin\"]\nfrom = \"ask\"\n\
+                [credentials]\nguest = { from = \"ask\" }\nhalf = { from = \n\
+                other.from = \"ask\"\n[later]\nno = 1\n\
+                [credentials.'web']  # mine\n";
+    let (names, more) = names_in_damaged(text);
+    let names: Vec<_> = names.iter().map(CredentialName::as_str).collect();
+    assert_eq!(names, ["prod admin", "guest", "half", "other", "web"]);
+    assert!(more);
+    // One that can be read and is of a newer format, or has nothing of the kind.
+    let (names, more) = names_in_damaged("format = 2\n[credentials.a]\nfrom = \"new\"\n");
+    assert_eq!((names, more), (vec![credential("a")], false));
+    assert_eq!(
+        names_in_damaged("format = 2\ncredentials = 1"),
+        (vec![], true)
+    );
+    assert_eq!(names_in_damaged("format = 2"), (vec![], false));
+}
+
+#[test]
+fn a_server_with_a_setting_that_cannot_be_read_is_not_used() {
+    let text = "[hashicorp_vault]\naddress = \"https://vault.example.org\"\nnamespace = \"team\"\n";
+    let (settings, _) = read(text);
+    let server = settings.hashicorp_vault.server().unwrap().unwrap();
+    assert_eq!(server.address.as_str(), "https://vault.example.org");
+    assert_eq!(server.namespace.unwrap().as_str(), "team");
+    assert_eq!(server.authority, None);
+    for key in ["namespace", "kv_mount", "ssh_mount", "sign_in_mount"] {
+        let text =
+            format!("[hashicorp_vault]\naddress = \"https://vault.example.org\"\n{key} = 5\n");
+        let (settings, problems) = read(&text);
+        assert_eq!(problems.len(), 1, "{key}");
+        let vault = &settings.hashicorp_vault;
+        assert_eq!(vault.server(), Err(ServerNotUnderstood), "{key}");
+        assert_eq!(vault.kv_mount().is_err(), key == "kv_mount");
+        assert_eq!(vault.ssh_mount().is_err(), key == "ssh_mount");
+        // Written anew it has no server, rather than one in another place.
+        let kept = settings.writable();
+        assert_eq!(kept.hashicorp_vault, HashiCorpVault::default());
+        // The user chooses the usual place.
+        let mended = render(
+            &text,
+            &settings,
+            &{
+                let mut now = settings.clone();
+                let vault = &mut now.hashicorp_vault;
+                vault.namespace = Choice::Default;
+                vault.kv_mount = Choice::Default;
+                vault.ssh_mount = Choice::Default;
+                vault.sign_in_mount = Choice::Default;
+                now
+            },
+            &[],
+        );
+        assert!(!mended.unwrap().unwrap().contains(key));
+    }
+}
+
+/// A bad value counts as the default, so choosing the default is no difference, and still has to
+/// take it out.
+#[test]
+fn a_touched_setting_is_written_also_for_its_default() {
+    let text = "format = 1\n[sessions]\nconnect_timeout = 3\npicture = \"sharp\"\n";
+    let (settings, _) = read(text);
+    let touch = |text: &str, keys: &[&str]| {
+        let (settings, _) = read(text);
+        render(text, &settings, &settings, keys).unwrap()
+    };
+    let new = touch(text, &["sessions.connect_timeout"]).unwrap();
+    assert_eq!(new, text.replace("connect_timeout = 3\n", ""));
+    // With another value it is replaced.
+    let mut now = settings.clone();
+    now.sessions.picture = Picture::Best;
+    let new = render(text, &settings, &now, &["sessions.picture"]);
+    assert!(new.unwrap().unwrap().contains("picture = \"best\""));
+    // A section that is none, and a list of sources that is none.
+    let odd = "format = 1\nsessions = 5\nsource = 1\n";
+    let new = touch(odd, &["sessions.reconnect", "source"]).unwrap();
+    assert_eq!(new, "format = 1\n");
+    // Nothing was there: nothing is written.
+    for text in ["", "format = 1\n[sessions]\n"] {
+        assert_eq!(touch(text, &["sessions.reconnect", "source"]), None);
+    }
+}
+
+#[test]
+fn at_most_so_many_problems_are_told_each_with_its_line() {
+    let text = "[[source]]\nname = 1\n".repeat(5_000);
+    let (_, problems) = read(&text);
+    assert_eq!(problems.len(), MAX_PROBLEMS);
+    // Three for each source: no id, no folder, and the name.
+    assert_eq!(problems[5].line, Some(4));
+    let lines = Lines::of("a\nb\n\nc");
+    let at: Vec<_> = (0..7).map(|offset| lines.at(offset)).collect();
+    assert_eq!(at, [1, 1, 2, 2, 3, 4, 4]);
 }
 
 #[test]
@@ -360,6 +527,7 @@ prop_compose! {
             (asya_connect_model::strategies::source_id(), asya_connect_model::strategies::name(), path()),
             0..4
         ),
+        namespace in option::of(Just(VaultNamespace::new("team").unwrap())),
         credentials in btree_map(asya_connect_model::strategies::credential_name(), place(), 0..5),
     ) -> Settings {
         let mut settings = Settings::default();
@@ -380,6 +548,7 @@ prop_compose! {
         if let Some(file) = ca_file {
             settings.hashicorp_vault.server_certificate = ServerCertificate::File(file);
         }
+        settings.hashicorp_vault.namespace = namespace.map_or(Choice::Default, Choice::Set);
         for (id, name, folder) in sources {
             if settings.sources.iter().all(|source| source.id != id) {
                 settings.sources.push(SourceEntry { id, name, folder });
@@ -420,9 +589,9 @@ proptest! {
     /// Settings written into an empty file, or over others, are read as they were.
     #[test]
     fn what_is_written_is_read(one in settings(), other in settings()) {
-        let first = render("", &Settings::default(), &one).unwrap().unwrap_or_default();
+        let first = render("", &Settings::default(), &one, &[]).unwrap().unwrap_or_default();
         prop_assert_eq!(&parse(first.as_bytes()).unwrap(), &(one.clone(), vec![]));
-        let second = render(&first, &one, &other).unwrap().unwrap_or(first);
+        let second = render(&first, &one, &other, &[]).unwrap().unwrap_or(first);
         let (read, problems) = parse(second.as_bytes()).unwrap();
         prop_assert_eq!(problems, vec![]);
         // The sources keep their order in the file.
@@ -441,11 +610,11 @@ proptest! {
         };
         let mut one = was.clone();
         one.appearance.theme = Theme::Dark;
-        let text = render(&text, &was, &one).unwrap().unwrap();
+        let text = render(&text, &was, &one, &[]).unwrap().unwrap();
         let (then, _) = parse(text.as_bytes()).unwrap();
         let mut two = then.clone();
         two.terminal.font_size = FontSize::new(pixels).unwrap();
-        let text = render(&text, &then, &two).unwrap().unwrap_or(text);
+        let text = render(&text, &then, &two, &[]).unwrap().unwrap_or(text);
         let (read, _) = parse(text.as_bytes()).unwrap();
         one.terminal.font_size = two.terminal.font_size;
         prop_assert_eq!(read, one);
@@ -458,8 +627,9 @@ proptest! {
         if let Ok((was, _)) = parse(text.as_bytes()) {
             let mut now = was.clone();
             now.sessions.ask_before_closing = false;
+            now.credentials_unknown = false;
             now.credentials.insert(credential("new"), CredentialPlace::Ask);
-            let new = render(&text, &was, &now).unwrap().unwrap();
+            let new = render(&text, &was, &now, &[]).unwrap().unwrap();
             prop_assert_eq!(parse(new.as_bytes()).unwrap().0, now);
             prop_assert_eq!(new.matches("later = {").count(), text.matches("later = {").count());
             prop_assert_eq!(new.matches("# a comment").count(), text.matches("# a comment").count());

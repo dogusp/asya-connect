@@ -198,7 +198,7 @@ proptest! {
         store.approve(key, &powers, when).unwrap();
         prop_assert!(store.is_approved(key, &approved).unwrap());
         prop_assert!(!store.is_approved(key, &asked).unwrap());
-        let approval = store.approval(key).unwrap().unwrap();
+        let approval = store.approval(key).unwrap().unwrap().into_approval().unwrap();
         prop_assert_eq!(approval.digest, approved);
         prop_assert_eq!(approval.approved, when);
         // What was approved is known, unless it is not kept.

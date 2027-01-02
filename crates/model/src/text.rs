@@ -153,24 +153,28 @@ pub fn sanitize_line(text: &str) -> String {
 }
 
 /// Whether free text looks like it holds a secret: a PEM block (`-----BEGIN … KEY-----`), a
-/// password given to a command (`sshpass -p`, PuTTY's `-pw`, `--password`) or written as
-/// `password=…`, `passwd=…`, `token=…`, `secret=…`, `apikey=…`. Used to warn, never to refuse:
-/// notes and commands are the user's, and the words can be innocent; but whoever reads a shared
-/// source reads them too.
+/// password given to a command (`sshpass -p`, also in one word, PuTTY's `-pw`, `--password`,
+/// `--proxy-auth user:password`), one in an address (`http://user:password@proxy`), or written as
+/// `password=…`, `passwd=…`, `sshpass=…`, `proxyauth=…`, `token=…`, `secret=…`, `apikey=…`. Used to
+/// warn, never to refuse: notes and commands are the user's, and the words can be innocent; but
+/// whoever reads a shared source reads them too. Nothing that must not leak rests on it.
 pub fn looks_like_secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("-----begin ") {
         return true;
     }
     let words: Vec<&str> = lower.split_whitespace().collect();
-    let option_with_value = words.windows(2).enumerate().any(|(at, pair)| match pair {
-        [option, _] => {
-            matches!(*option, "-pw" | "--password" | "--passwd")
-                || (*option == "-p" && words.iter().take(at).any(|w| w.ends_with("sshpass")))
-        }
+    let option_with_value = words.windows(2).any(|pair| match pair {
+        ["-pw" | "--password" | "--passwd" | "--pass", _] => true,
+        // ncat and curl: a user name with its password.
+        ["--proxy-auth" | "--proxy-user", value] => value.contains(':'),
         _ => false,
     });
-    if option_with_value {
+    // As it was written: `-P` of sshpass is another option than `-p`.
+    if option_with_value
+        || sshpass_has_password(text)
+        || lower.split("://").skip(1).any(has_password)
+    {
         return true;
     }
     let squashed: String = lower
@@ -181,12 +185,50 @@ pub fn looks_like_secret(text: &str) -> bool {
         "password=",
         "passwd=",
         "passphrase=",
+        "sshpass=",
+        "proxyauth=",
         "token=",
         "secret=",
         "apikey=",
     ]
     .iter()
     .any(|pattern| squashed.contains(pattern))
+}
+
+/// Whether an `sshpass` in `text` is given its password (`-p secret`, `-psecret`, `-vpsecret`), and not
+/// a program it runs: `sshpass -e ssh -p 22` has none.
+fn sshpass_has_password(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        let program = word.trim_matches(['"', '\'']).to_lowercase();
+        if !(program.ends_with("sshpass") || program.ends_with("sshpass.exe")) {
+            continue;
+        }
+        while let Some(options) = words.clone().next().and_then(|word| word.strip_prefix('-')) {
+            words.next();
+            match options.trim_start_matches(['e', 'v']).chars().next() {
+                Some('p') => return true,
+                // Its value is the next word, when it is not in this one.
+                Some('f' | 'd' | 'P') if options.len() == 1 => {
+                    words.next();
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether what follows `://` begins with a user name and a password.
+fn has_password(address: &str) -> bool {
+    let authority = address
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+        .next()
+        .unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .and_then(|(user, _)| user.split_once(':'))
+        .is_some_and(|(_, password)| !password.is_empty())
 }
 
 /// How a field's text is checked.
@@ -232,6 +274,15 @@ fn check(text: &str, rule: Rule) -> Result<(), FieldProblem> {
 
 macro_rules! text_type {
     ($(#[$doc:meta])* $name:ident, $rule:expr $(, extra = $extra:path)?) => {
+        text_type!(@type $(#[$doc])* $name, $rule $(, extra = $extra)?);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&self.0, f)
+            }
+        }
+    };
+    (@type $(#[$doc:meta])* $name:ident, $rule:expr $(, extra = $extra:path)?) => {
         $(#[$doc])*
         #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(String);
@@ -268,12 +319,6 @@ macro_rules! text_type {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(&self.0)
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&self.0, f)
             }
         }
     };
@@ -390,6 +435,7 @@ text_type!(
 );
 
 text_type!(
+    @type
     /// An SSH `ProxyCommand` kept from an import: 1 to 1,024 characters on one line.
     ///
     /// It never runs because a file says so: whoever writes a shared source could put any command
@@ -407,6 +453,13 @@ text_type!(
     ProxyCommand,
     Rule::line(1024)
 );
+
+impl fmt::Debug for ProxyCommand {
+    /// Without the command, which can have a password in it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProxyCommand(..)")
+    }
+}
 
 text_type!(
     /// The name an SSH host key is looked up and saved under instead of the host's own
@@ -748,6 +801,15 @@ mod tests {
             "Password=hunter2",
             "api-key=abc",
             "TOKEN=abc",
+            "sshpass -phunter2 ssh example.org",
+            "'/usr/bin/sshpass' -v -phunter2 ssh example.org",
+            "sshpass -evphunter2 ssh example.org",
+            "SSHPASS=hunter2 sshpass -e ssh example.org",
+            "ncat --proxy proxy.example.org --proxy-auth user:hunter2 %h %p",
+            "ncat --proxy-auth=user:hunter2 %h %p",
+            "socat - PROXY:proxy.example.org:%h:%p,proxyauth=user:hunter2",
+            "relay http://user:hunter2@proxy.example.org:3128 %h",
+            "relay --via='socks5://user:hun@ter2@proxy.example.org/x'",
         ] {
             assert!(looks_like_secret(text), "{text:?}");
         }
@@ -756,9 +818,23 @@ mod tests {
             "The password is in the team vault, entry team-deploy.",
             "nc -p 22 example.org 22",
             "Nginx front end",
+            "sshpass -e ssh -p 22 example.org",
+            "sshpass -f /run/user/1000/x ssh -p22 example.org",
+            "sshpass -P prompt -e ssh example.org",
+            "ncat --proxy-auth user %h %p",
+            "ssh://deploy@example.org:22/",
+            "https://example.org/a:b@c",
         ] {
             assert!(!looks_like_secret(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_proxy_command_is_not_printed_in_logs() {
+        let command = ProxyCommand::new("sshpass -phunter2 ssh %h").unwrap();
+        assert_eq!(format!("{command:?}"), "ProxyCommand(..)");
+        assert_eq!(command.as_str(), "sshpass -phunter2 ssh %h");
+        assert_eq!(format!("{:?}", Name::new("web").unwrap()), "\"web\"");
     }
 
     #[test]

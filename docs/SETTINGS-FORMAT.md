@@ -14,6 +14,17 @@ it can be copied from another computer or kept with other dotfiles. What the use
 connection's powers, a credential for a server, sessions with weaker isolation, a question that is no
 longer asked) is kept in the local state of each computer and has no key here.
 
+- **Two exceptions**: `lock_after` and `lock_with_screen` can keep the vault open for longer. They are
+  habits a user expects to take along, and they send nothing anywhere: what an open vault gives out is
+  still asked about. While the file cannot be used, the more careful of the default and of what was read
+  before holds.
+- **What leads to a secret or a server is asked about when it is another one.** A credential allowed
+  for a server was allowed with the secret its name led to. When this file (or the vault) makes the name
+  lead to another one, Asya Connect asks again. And before the first sign-in to a HashiCorp Vault server
+  whose `address`, `namespace` and `server_certificate` together were not allowed on this computer, it
+  asks once and shows the address. Both are written as they are here: the same address written in another
+  way asks too.
+
 **No secret.** Passwords, private keys, passphrases and tokens have no key in this format. A
 credential is a place to look.
 
@@ -69,18 +80,26 @@ from = "ask"
 - **Every key may be left out**; the default then holds. Asya Connect writes no key for a value that
   is its default.
 - **A value that cannot be used** (another type, out of its bounds, a word that is not known) is
-  named in the Settings window with its line. Its default holds, and the file keeps it until the
-  setting is changed. Two values are stricter than that, because the default would be less careful: a
-  `server_certificate` that cannot be read trusts nobody, and a credential that cannot be read leads
-  nowhere.
+  named in the Settings window with its line, 64 of them at most. Its default holds, and the file keeps
+  it until the user sets that setting, also to its default. Some values are stricter than that, because
+  the default would be less careful or another place than the one written here:
+  - a `server_certificate`, `namespace`, `sign_in_mount`, `kv_mount` or `ssh_mount` that cannot be read
+    makes the HashiCorp Vault server unusable until it is set again;
+  - a credential that cannot be read leads nowhere;
+  - when `credentials` is no table, or the whole file cannot be used, no name without a table that was
+    read leads anywhere, and not to the own vault either.
 - **Unknown keys and tables are kept.** They are what a newer version wrote, or a mistake in
   spelling: nothing is said about them.
-- **Comments, the order of keys and the way tables are written stay** when a value is changed. A
-  comment on the line above a key goes with the key when the value is set back to its default.
+- **Comments, the order of keys and the way tables are written stay** when a value is changed: a table
+  in one line (`sessions = { … }`) stays in one line. Only sources in one line (`source = [{ … }]`) are
+  written as `[[source]]` once one of them changes. A comment on the line above a key goes with the key
+  when the value is set back to its default.
 - **A file that cannot be used at all** (not TOML, not UTF-8, too large, of a newer format, a link or
   a folder in its place) is left as it is. Asya Connect goes on with what it read before, or with the
   defaults, and changes nothing until the file is mended or the user says to start afresh. Then it is
-  renamed to `settings.toml.damaged-<seconds since 1970>` and never deleted.
+  renamed to `settings.toml.damaged-<seconds since 1970>` and never deleted, and the user is told the
+  names of the credentials it said something about that are not in the new file. If the new file cannot be
+  written, the old one gets its name back.
 - The folder may be a link, the file may not: a change replaces the file, and would replace the link.
   Link the folder to keep the settings elsewhere.
 
@@ -89,8 +108,13 @@ from = "ask"
 A change is made under an exclusive lock on `settings.lock` beside the file: the file is read,
 changed, written beside it, flushed and renamed in its place. A program that writes this file should
 take the same lock (`flock` on Linux and macOS, `LockFileEx` on Windows). An editor does not: Asya
-Connect looks once more just before it replaces the file and begins anew when it is another one. It
-notices a change by others within a few seconds.
+Connect reads the file once more just before it replaces it and begins anew when it says something else.
+It notices a change by others within a few seconds.
+
+Some editors empty or remove a file before they write it. So a file that is gone, empty or shorter than
+before is read again after a third of a second, until two readings are the same, before it is believed. A
+file that was changed less than two seconds before it was read is read again at the next look, as the
+disk's clock may not tell two changes apart.
 
 ## Keys
 
@@ -158,7 +182,7 @@ The server of HashiCorp Vault or OpenBao. Without `address` there is none.
 | Key | Value | Default |
 | --- | --- | --- |
 | `address` | `https://…`; `http://` to this computer only | |
-| `namespace` | | |
+| `namespace` | | none |
 | `server_certificate` | `"system"`, or the full path of the authority's file | `"system"` |
 | `sign_in` | `"oidc"`, `"ldap"`, `"userpass"`, `"token"` | `"oidc"` |
 | `sign_in_mount` | where that is mounted | its usual place |
@@ -188,7 +212,7 @@ One for each folder of connections, in the order of the list. All three keys are
 ### `[credentials."name"]`
 
 Where the name of a credential leads. A name without a table here is the entry of that name in the
-user's own vault. A table here goes before such an entry.
+user's own vault, as long as this file can be read. A table here goes before such an entry.
 
 | Key | Value |
 | --- | --- |

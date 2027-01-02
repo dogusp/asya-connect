@@ -136,9 +136,12 @@ CREATE TABLE certificate_targets (
 ";
 
 /// Version 3 (2027-01-02): each user's choices for remote screens; what an approval was given for,
-/// gone with the approval; VNC servers allowed without encryption and what is allowed for everything;
-/// the limits of certificates that were told and what is asked only once; the key of the SSH agent
-/// that a server took last, by the SHA-256 of its public half. Hosts are as in `credential_targets`.
+/// gone with the approval; where the secret was that a credential's name stood for when it was
+/// allowed, gone with the permission; the HashiCorp Vault servers the user signs in to, with their
+/// namespace (empty for none) and the file with their authority (empty for the system's); VNC
+/// servers allowed without encryption and what is allowed for everything; the limits of
+/// certificates that were told and what is asked only once; the key of the SSH agent that a server
+/// took last, by the SHA-256 of its public half. Hosts are as in `credential_targets`.
 const V3: &str = r"
 CREATE TABLE remote_overrides (
     source BLOB NOT NULL CHECK (length(source) = 16),
@@ -166,6 +169,25 @@ CREATE TABLE approved_powers (
     powers BLOB NOT NULL CHECK (length(powers) BETWEEN 1 AND 32768),
     PRIMARY KEY (source, connection),
     FOREIGN KEY (source, connection) REFERENCES approvals (source, connection) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE credential_places (
+    credential_name TEXT NOT NULL,
+    service TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    place BLOB NOT NULL CHECK (length(place) BETWEEN 1 AND 60000),
+    PRIMARY KEY (credential_name, service, host, port),
+    FOREIGN KEY (credential_name, service, host, port)
+        REFERENCES credential_targets (credential_name, service, host, port) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE vault_servers (
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 2064),
+    namespace TEXT NOT NULL CHECK (length(namespace) <= 4097),
+    authority BLOB NOT NULL CHECK (length(authority) <= 4096),
+    allowed_ms INTEGER NOT NULL,
+    PRIMARY KEY (server, namespace, authority)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE unencrypted_servers (

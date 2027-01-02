@@ -8,13 +8,17 @@
 )]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use asya_connect_fs::Folders;
+use asya_connect_fs::{FileName, Folder, Folders};
+use asya_connect_model::{CredentialKind, CredentialName};
 use asya_connect_settings::{
-    Bell, ConnectTimeout, FontSize, SETTINGS_FILE, SettingsError, SettingsStore, Theme, Unusable,
+    Bell, ConnectTimeout, CredentialPlace, FieldName, FontSize, KvPath, KvPlace, SETTINGS_FILE,
+    Settings, SettingsError, SettingsStore, Theme, Unusable,
 };
 
 struct Place {
@@ -181,13 +185,22 @@ fn a_damaged_file_is_left_until_the_user_says_so() {
         loaded.unusable,
         Some(Unusable::Syntax { line: 3, .. })
     ));
-    assert_eq!(*loaded.settings, Default::default());
+    assert_eq!(
+        *loaded.settings,
+        Settings {
+            credentials_unknown: true,
+            ..Settings::default()
+        }
+    );
     let refused = store.change(|settings| settings.sessions.reconnect = false);
     assert!(matches!(refused, Err(SettingsError::Unusable(_))));
     assert_eq!(place.text(), damaged);
 
     let aside = store.start_afresh().unwrap().unwrap();
-    let aside = place.folders.settings.join(aside.as_os_str());
+    assert!(aside.dropped.is_empty());
+    assert!(aside.perhaps_more, "nobody can read all of it");
+    assert!(!store.current().settings.credentials_unknown);
+    let aside = place.folders.settings.join(aside.aside.as_os_str());
     assert_eq!(fs::read_to_string(aside).unwrap(), damaged);
     assert_eq!(store.current().unusable, None);
     assert!(!place.file().exists(), "the defaults need no file");
@@ -276,4 +289,159 @@ fn a_link_is_not_replaced() {
             .is_err()
     );
     assert!(place.file().is_symlink());
+}
+
+fn credential(name: &str) -> CredentialName {
+    CredentialName::new(name).unwrap()
+}
+
+#[test]
+fn a_damaged_file_leaves_the_names_it_may_be_about_unknown() {
+    let place = Place::with("[credentials.known]\nfrom = \"ask\"\n");
+    let store = place.open();
+    assert!(!store.current().settings.credentials_unknown);
+    let damaged = "[credentials.known]\nfrom = \"ask\"\n[credentials.bank]\nfrom = \"ask\"\nx =\n";
+    fs::write(place.file(), damaged).unwrap();
+    assert!(store.look_again().unwrap());
+    let settings = store.current().settings;
+    assert!(settings.credentials_unknown);
+    let known = settings.credentials.get(&credential("known"));
+    assert_eq!(known, Some(&CredentialPlace::Ask));
+
+    let afresh = store.start_afresh().unwrap().unwrap();
+    assert_eq!(afresh.dropped, [credential("bank")]);
+    let now = place.open_again(store).settings;
+    assert!(!now.credentials_unknown);
+    assert_eq!(now.credentials.len(), 1);
+}
+
+/// What could not be read is not written anew, and the user is told its name.
+#[test]
+fn starting_afresh_names_what_had_no_place_either() {
+    let place = Place::with("[credentials.later]\nfrom = \"keychain\"\n");
+    let store = place.open();
+    fs::write(
+        place.file(),
+        "format = 2\n[credentials.new]\nfrom = \"x\"\n",
+    )
+    .unwrap();
+    store.look_again().unwrap();
+    let afresh = store.start_afresh().unwrap().unwrap();
+    assert_eq!(afresh.dropped, [credential("later"), credential("new")]);
+    assert!(!afresh.perhaps_more);
+}
+
+#[test]
+fn starting_afresh_changes_nothing_when_the_settings_have_no_room() {
+    // Written in one line each they are small enough, and as tables of their own they are not.
+    let path = KvPath::new("a").unwrap();
+    let field = FieldName::new("f").unwrap();
+    let kv = KvPlace::new(path, CredentialKind::Password, field);
+    let mut text = String::from("credentials = {");
+    for n in 0..14_000 {
+        let one =
+            format!("n{n}={{from=\"hashicorp-vault\",path=\"a\",kind=\"password\",field=\"f\"}},");
+        text.push_str(&one);
+    }
+    text.pop();
+    text.push_str("}\n");
+    assert!(text.len() < 1024 * 1024);
+    let place = Place::with(&text);
+    let store = place.open();
+    let first = credential("n0");
+    assert_eq!(
+        store.current().settings.credentials[&first],
+        CredentialPlace::HashiCorpVault(Box::new(kv))
+    );
+    let damaged = format!("{text}x =\n");
+    fs::write(place.file(), &damaged).unwrap();
+    store.look_again().unwrap();
+    let before = store.current();
+    let refused = store.start_afresh();
+    assert!(matches!(refused, Err(SettingsError::TooLarge)));
+    assert_eq!(place.text(), damaged);
+    assert!(place.put_aside().is_empty());
+    assert_eq!(store.current().settings, before.settings);
+    assert_eq!(store.current().unusable, before.unusable);
+}
+
+/// An editor empties the file and writes it a moment later.
+#[test]
+fn a_file_that_is_being_saved_is_not_believed_empty() {
+    let text = "[security]\nlock_after = 5\n";
+    let place = Place::with(text);
+    let store = place.open();
+    let before = store.current();
+    let file = place.file();
+    fs::write(&file, "").unwrap();
+    let editor = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        fs::write(file, text).unwrap();
+    });
+    assert!(!store.look_again().unwrap(), "nothing is different");
+    editor.join().unwrap();
+    assert_eq!(store.current().settings, before.settings);
+}
+
+const CHILD: &str = "ASYA_CONNECT_SETTINGS_CHILD";
+
+/// Another process has the lock: a change waits for it, and gives up after a while.
+#[test]
+fn another_process_that_changes_the_settings_is_waited_for() {
+    if let Ok(folder) = std::env::var(CHILD) {
+        return hold_the_lock(Path::new(&folder));
+    }
+    let place = Place::with("[sessions]\nconnect_timeout = 30\n");
+    let store = place.open();
+    let settings = place.folders.settings.clone();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "another_process_that_changes_the_settings_is_waited_for",
+            "--test-threads=1",
+            "--quiet",
+        ])
+        .env(CHILD, &settings)
+        .spawn()
+        .unwrap();
+    wait_for(&settings.join("held"));
+    let refused = store.change(|settings| settings.sessions.reconnect = false);
+    assert!(matches!(refused, Err(SettingsError::Busy)));
+    assert!(matches!(store.start_afresh(), Err(SettingsError::Busy)));
+    // Reading needs no lock.
+    assert!(!store.look_again().unwrap());
+    assert_eq!(
+        store.current().settings.sessions.connect_timeout,
+        timeout(30)
+    );
+
+    fs::write(settings.join("enough"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    let now = store
+        .change(|settings| settings.sessions.reconnect = false)
+        .unwrap();
+    // What the other one wrote while it had the lock is there too.
+    assert!(!now.settings.sessions.reconnect);
+    assert_eq!(now.settings.terminal.bell, Bell::Off);
+}
+
+fn hold_the_lock(folder: &Path) {
+    let settings = Folder::claim(folder).unwrap();
+    let lock = settings
+        .lock(&FileName::new("settings.lock").unwrap())
+        .unwrap();
+    assert!(lock.try_exclusive().unwrap());
+    fs::write(folder.join("held"), "").unwrap();
+    wait_for(&folder.join("enough"));
+    let text = "[sessions]\nconnect_timeout = 30\n[terminal]\nbell = \"off\"\n";
+    fs::write(folder.join(SETTINGS_FILE), text).unwrap();
+    lock.release().unwrap();
+}
+
+fn wait_for(file: &Path) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !file.exists() {
+        assert!(Instant::now() < until, "no {}", file.display());
+        thread::sleep(Duration::from_millis(5));
+    }
 }

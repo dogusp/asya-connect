@@ -789,7 +789,7 @@ pub struct ResolvedConnection {
     pub start_folder: Option<ServerFolder>,
     pub forward_agent: bool, pub x11: Option<X11Access>,      // Untrusted, Full
     pub tunnels: Vec<Tunnel>,
-    pub powers: Vec<ConnectionPowers>, pub sends: Vec<SentCredential>,      // what has to be allowed (`Effective::approvals`), owned
+    pub powers: Vec<ConnectionPowers>, pub sends: Vec<AllowedCredential>,      // what has to be allowed (`Effective::approvals`), owned
     pub config_powers: Vec<ssh_config::Power>,       // quick connect: what ~/.ssh/config does on this computer
     pub notes: Vec<NotUsed>,              // settings of ~/.ssh/config that are not followed, for the log and the card
 }

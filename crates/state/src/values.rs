@@ -9,11 +9,12 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use asya_connect_model::{
-    ConnectionId, Host, Port, PowersDigest, SentCredential, SourceId, WasApproved, is_plain_line,
+    ConnectionId, Host, Port, PowersDigest, SecretPlace, SentCredential, SourceId, WasApproved,
+    is_plain_line,
 };
 use asya_connect_settings::{
     Bell, CursorShape, DownloadFolder, FontSize, FullPath, NameClash, Picture, SchemeName,
-    Scrollback,
+    Scrollback, VaultServer,
 };
 use asya_connect_sources::ItemPath;
 
@@ -341,11 +342,40 @@ pub struct Approval {
     /// The digest of the powers approved. It alone says whether the connection's powers are approved.
     pub digest: PowersDigest,
     /// What they were, to show what changed since ([`asya_connect_model::Powers::changes_since`]).
-    /// `None` when that was not kept: an approval of an older Asya Connect, powers too long to keep, or
-    /// a proxy command that looks like it holds a password.
+    /// `None` when that was not kept: an approval of an older Asya Connect, or powers too long to keep.
+    /// Of a proxy command it says only whether there was one.
     pub what: Option<WasApproved>,
     /// When ("Allowed on this computer on 22 December").
     pub approved: SystemTime,
+}
+
+/// What this computer knows of a connection's powers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// The user approved some.
+    Approved(Approval),
+    /// The user took their approval back. Whatever the connection asks for now is asked about, also
+    /// when it asks for nothing: what made it safer may be what was taken out since.
+    Withdrawn,
+}
+
+impl Standing {
+    /// What [`asya_connect_model::Powers::approved_by`] and everything else that is asked whether a
+    /// connection is approved gets as its `stored`.
+    pub fn digest(&self) -> PowersDigest {
+        match self {
+            Self::Approved(approval) => approval.digest,
+            Self::Withdrawn => PowersDigest::WITHDRAWN,
+        }
+    }
+
+    /// The approval, if it stands.
+    pub fn into_approval(self) -> Option<Approval> {
+        match self {
+            Self::Approved(approval) => Some(approval),
+            Self::Withdrawn => None,
+        }
+    }
 }
 
 /// A connection opened recently.
@@ -367,6 +397,10 @@ pub struct RecentConnection {
 pub struct CredentialUse {
     /// What may be sent where; its host as [`asya_connect_model::canonical_host`] writes it.
     pub sent: SentCredential,
+    /// The secret its name led to when it was allowed. It is allowed only while the name leads there.
+    /// `None` for a certificate, and for a name that an Asya Connect allowed which did not keep it: that
+    /// one is asked about again.
+    pub secret: Option<SecretPlace>,
     /// When it was allowed.
     pub allowed: SystemTime,
 }
@@ -436,6 +470,13 @@ pub enum AllowedItem {
     },
     /// A credential or a certificate for a service, host and port.
     Credential(CredentialUse),
+    /// A server of HashiCorp Vault or OpenBao the user signs in to.
+    Vault {
+        /// Which.
+        server: VaultServer,
+        /// When it was allowed.
+        allowed: SystemTime,
+    },
     /// A VNC server without encryption.
     Unencrypted(UnencryptedServer),
     /// Something for everything.
@@ -444,6 +485,13 @@ pub enum AllowedItem {
         what: Allowance,
         /// When it was allowed.
         allowed: SystemTime,
+    },
+    /// A question that is not asked any more. When it was switched off is not kept.
+    QuestionOff {
+        /// Which.
+        switch: Switch,
+        /// The connection it is switched off for; `None` for all that have no choice of their own.
+        connection: Option<ConnectionKey>,
     },
 }
 

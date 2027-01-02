@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use asya_connect_fs::{FsError, NameProblem};
+use asya_connect_fs::{FileName, FsError, NameProblem};
 use asya_connect_model::FieldProblem;
 
 /// A value out of its bounds.
@@ -42,6 +42,11 @@ pub enum InvalidValue {
     #[error("Choose 1 to {} minutes.", crate::CertificateLife::MAX_MINUTES)]
     CertificateLife,
 }
+
+/// A setting of the HashiCorp Vault server cannot be read, so the server is not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a setting of the HashiCorp Vault server can't be read")]
+pub struct ServerNotUnderstood;
 
 /// Why a value in the file is not used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -153,6 +158,19 @@ pub enum SettingsError {
         table: &'static str,
         /// The key in it.
         key: &'static str,
+    },
+    /// Where the names of credentials lead cannot be read from the file, and one was to be set. The user
+    /// mends it there, or gives up what it says ([`crate::Settings::credentials_unknown`]).
+    #[error("\"credentials\" in the settings is not a table: mend it, or clear it first")]
+    CredentialsUnknown,
+    /// The damaged file was put aside and the new one could not be written; nor could the damaged one be
+    /// given its name back. It is whole, under this name.
+    #[error("the damaged settings are in \"{}\", and new ones can't be written: {error}", .aside.as_os_str().display())]
+    LeftAside {
+        /// What the damaged file is called now.
+        aside: FileName,
+        /// Why nothing could be written.
+        error: FsError,
     },
     /// The settings would be larger than [`crate::MAX_FILE_BYTES`].
     #[error("the settings would be too large")]

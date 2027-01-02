@@ -65,9 +65,9 @@
 //! or an error where there is no usable route, or a certificate nobody could sign. The core opens a
 //! connection only when [`ConnectApprovals::missing`] finds nothing. Local state keeps the approvals
 //! by (source, connection id) with their [`PowersDigest`], and the allowed credentials and
-//! certificates by [`SentCredential`], never in a source. Until then the connection's tunnels start
-//! by hand only. [`Effective::powers`] alone is for showing what one connection may do, in its
-//! editor.
+//! certificates by [`crate::AllowedCredential`], never in a source. Until then the connection's
+//! tunnels start by hand only. [`Effective::powers`] alone is for showing what one connection may do,
+//! in its editor.
 //!
 //! # The digest
 //!
@@ -75,9 +75,9 @@
 //! *mean* and on nothing else: not the order of keys or tunnels in the file, its comments, the
 //! case of a host name, a tunnel's id or description, or any setting that is neither a power nor
 //! says whom the powers go to. Any change to a power, or to whom they go, changes it. The
-//! encoding, version 3:
+//! encoding, version 4:
 //!
-//! - the 22 bytes `asya-connect-powers-v3`;
+//! - the 22 bytes `asya-connect-powers-v4`;
 //! - if there is at least one power, the recipient, in this order: `0x10` and the protocol (one
 //!   byte: `s` SSH, `r` RDP, `v` VNC); `0x11` and the host; `0x12` and the effective port (the
 //!   protocol's default when none is set); `0x13` and the user as text, or `0x14` alone when the
@@ -91,7 +91,9 @@
 //!     bytes of the id the connection names; or `0x17` alone, when it is not known whether it goes
 //!     through one (its folder's file could not be read);
 //!   - `0x02` agent forwarding on; `0x03` X11 forwarding on (no value);
-//!   - `0x04` key file and `0x05` proxy command: the text, as below;
+//!   - `0x04` key file: the text, as below;
+//!   - `0x05` proxy command: the 32 bytes of BLAKE2b-256 over its UTF-8 bytes. Local state keeps this
+//!     encoding, and a command can have a password in it, which is so never written there;
 //!   - `0x0B` host-key alias: text, in ASCII lower case, as OpenSSH looks it up;
 //!   - `0x0C` user known hosts, `0x0D` global known hosts, `0x0E` revoked host keys: how many
 //!     files (4 bytes, big-endian), then each as text, in order; the first two are written when
@@ -128,7 +130,7 @@ use crate::text::{
 use crate::unread::NotCurrent;
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
-pub(crate) const DOMAIN: &[u8] = b"asya-connect-powers-v3";
+pub(crate) const DOMAIN: &[u8] = b"asya-connect-powers-v4";
 
 /// The power-bearing settings of one connection (the module's table).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,11 +337,13 @@ impl Powers {
 
     /// Whether these powers are approved, where `stored` is the digest the connection's approval on
     /// this computer was given for, if it has one: exactly these powers, or none at all and never
-    /// any before.
+    /// any before. An approval that was withdrawn ([`PowersDigest::WITHDRAWN`]) approves nothing,
+    /// not even no powers at all: whoever writes the file could otherwise take the jump host or the
+    /// list of revoked keys out after the Withdraw, and nobody would be asked.
     #[must_use]
     pub fn approved_by(&self, stored: Option<&PowersDigest>) -> bool {
         match stored {
-            Some(stored) => *stored == self.digest(),
+            Some(stored) => !stored.is_withdrawn() && *stored == self.digest(),
             None => self.is_empty(),
         }
     }
@@ -353,8 +357,13 @@ impl Powers {
     /// The encoding the digest is taken over (the module's documentation), for local state to keep
     /// beside an approval: [`crate::WasApproved::from_bytes`] reads it again.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.encode(self.proxy_command.as_ref().map(command_digest).as_ref())
+    }
+
+    /// The encoding with `command` as the digest of the proxy command, whatever these powers say of it.
+    pub(crate) fn encode(&self, command: Option<&[u8; 32]>) -> Vec<u8> {
         let mut out = DOMAIN.to_vec();
-        if !self.is_empty() {
+        if !self.is_empty() || command.is_some() {
             self.recipient.encode(&mut out);
         }
         match &self.jump {
@@ -385,9 +394,9 @@ impl Powers {
             out.push(0x04);
             push_text(&mut out, key_file.as_str());
         }
-        if let Some(command) = &self.proxy_command {
+        if let Some(command) = command {
             out.push(0x05);
-            push_text(&mut out, command.as_str());
+            out.extend_from_slice(command);
         }
         push_host_keys(&mut out, &self.host_keys);
         let mut tunnels: Vec<Vec<u8>> = self.tunnels.iter().map(TunnelPower::encode).collect();
@@ -414,6 +423,11 @@ impl Powers {
         }
         out
     }
+}
+
+/// What is kept of a proxy command.
+pub(crate) fn command_digest(command: &ProxyCommand) -> [u8; 32] {
+    Blake2b256::digest(command.as_str()).into()
 }
 
 /// The host-key settings that are set, as the module's documentation says.
@@ -473,6 +487,16 @@ pub fn canonical_host(host: &Host) -> String {
 pub struct PowersDigest([u8; 32]);
 
 impl PowersDigest {
+    /// Kept in place of an approval that the user withdrew: it approves nothing, not even no powers
+    /// at all ([`Powers::approved_by`]). No powers have this digest, as nobody can find a text
+    /// whose BLAKE2b is a given value.
+    pub const WITHDRAWN: Self = Self([0; 32]);
+
+    /// Whether it stands for an approval that was withdrawn.
+    pub fn is_withdrawn(&self) -> bool {
+        *self == Self::WITHDRAWN
+    }
+
     /// The digest of an encoding.
     pub(crate) fn of(encoded: &[u8]) -> Self {
         Self(Blake2b256::digest(encoded).into())
@@ -683,8 +707,10 @@ impl<'a> ConnectApprovals<'a> {
     }
 
     /// What is not allowed yet. `stored` gives the digest a connection's approval was given for,
-    /// whatever its powers are now, and `None` only when there is no approval of it; `allowed` says
-    /// whether the user allowed this credential for this service, host and port.
+    /// whatever its powers are now, [`PowersDigest::WITHDRAWN`] when the user took it back, and `None`
+    /// only when there never was one; `allowed` says whether the user allowed this credential for this
+    /// service, host and port, and its name still leads to the secret it was allowed for
+    /// ([`crate::AllowedCredential`]).
     ///
     /// # Errors
     /// What `stored` or `allowed` could not find out. It is never taken for "no": an approval
@@ -1921,17 +1947,17 @@ mod tests {
         assert_eq!(hex(powers.digest()), EXPECTED_VNC);
     }
 
-    /// `asya-connect-powers-v3`; 0x10 `r`, 0x11 and `192.0.2.10`, 0x12 and port 3389, 0x14; 0x09;
+    /// `asya-connect-powers-v4`; 0x10 `r`, 0x11 and `192.0.2.10`, 0x12 and port 3389, 0x14; 0x09;
     /// 0x15. Computed as [`EXPECTED`] was.
-    const EXPECTED_RDP: &str = "ebc28e9ac24637262a7d3cadd925656feee20b0bdc314679c5b777d12a2eb25d";
+    const EXPECTED_RDP: &str = "7cf11e6b02d82cc2c97f65c9663283c91f6b05447054b76964a4644c1e294957";
     /// The same with `v` and port 5900; 0x17; 0x0A; 0x16 and `~/ca.pem`.
-    const EXPECTED_VNC: &str = "afb3b8d4b857e4243cef997cd0232efa1c8bc47f77f6e7d083bf4d414fe022f7";
+    const EXPECTED_VNC: &str = "199c3b91a981fa7801cf8adf6979a792ccf50e992a4ca054ed341d3046e57519";
 
-    /// BLAKE2b-256 of: `asya-connect-powers-v3`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
+    /// BLAKE2b-256 of: `asya-connect-powers-v4`; 0x10 `s`; 0x11, the length 18 in 4 bytes and
     /// `web-01.example.org`; 0x12 and port 22 in 2 bytes; 0x14 (no user); 0x01, the length 80 of
     /// the hop in 4 bytes, the source's and the connection's 16 bytes, 0x10 `s`, 0x11 and
     /// `192.0.2.1`, 0x12 and port 2222, 0x13 and `ops`, 0x0D, one file, `/etc/hosts_a`; 0x02;
     /// 0x0B and `alias`; 0x0C and no file; 0x0E, one file, `~/.ssh/revoked`. Computed with
     /// Python's `hashlib.blake2b(digest_size=32)`, independently of this code.
-    const EXPECTED: &str = "58984157064b1e6b18d7702b3fc665e92cbd3452c826c109afa791a372a6dd18";
+    const EXPECTED: &str = "a3932cfa90ba629474bbd50a244563cc0fcc8d57af9b61c78b1ec98a2016960d";
 }

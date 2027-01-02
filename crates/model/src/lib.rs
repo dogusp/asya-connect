@@ -25,6 +25,8 @@
 //!   connection uses only after the user approved them, their digest ([`PowersDigest`]), what is
 //!   different since they were approved ([`Powers::changes_since`]), and all the approvals one
 //!   connect needs ([`Effective::approvals`]);
+//! - which secret a credential's name stood for when it was allowed ([`AllowedCredential`]), by its
+//!   place ([`SecretPlace`]);
 //! - what saving in Asya Connect's own editor allows ([`TypedChange`], [`TypedFolder`]).
 //!
 //! **No secret lives here.** A connection names its credential ([`CredentialName`]) or a key
@@ -47,6 +49,7 @@ pub mod names;
 mod order;
 mod path;
 mod powers;
+mod secret_place;
 // For our own tests too, which have it as a development dependency.
 #[cfg(any(test, feature = "proptest"))]
 pub mod strategies;
@@ -55,7 +58,9 @@ mod typed;
 mod unicode_tables;
 mod unread;
 
-pub use approved::{Difference, PowerKind, PowersChange, TunnelDifference, WasApproved};
+pub use approved::{
+    ApprovedPowers, Difference, PowerKind, PowersChange, TunnelDifference, WasApproved,
+};
 pub use connection::{
     Connection, Forward, KeepAlive, KeyboardLayout, MAX_TUNNELS, Protocol, RdpGateway, RdpScreen,
     RdpSettings, RdpShare, ScreenSize, Settings, SshSettings, SshSignIn, Tunnel, TunnelStart,
@@ -79,6 +84,9 @@ pub use powers::{
     HopPower, JumpPower, MissingApprovals, NoSigner, Powers, PowersDigest, Recipient,
     SentCredential, TunnelPower, TunnelReach, UsedCredential, VaultCertificate, VaultSigner,
     canonical_host,
+};
+pub use secret_place::{
+    AllowedCredential, CredentialKind, FieldName, KvPath, SecretPlace, VaultSecret,
 };
 pub use text::{
     AgentPath, CertificateFile, CredentialName, Description, Domain, HostKeyAlias, HostKeyFile,

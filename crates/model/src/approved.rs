@@ -5,8 +5,9 @@
 //! The digest alone says *that* something changed. To say what, local state keeps the encoding
 //! beside it. It holds no more than the digest covers, so what is read from it is for showing only:
 //! hosts and aliases are in lower case, a tunnel has neither its description nor its id, and why a
-//! jump host could not be used is not in it. Whether something is approved is the digest's answer
-//! alone ([`Powers::approved_by`]).
+//! jump host could not be used is not in it. Of a proxy command there is only a digest, as the command
+//! can have a password in it: the card says "Changed" and not what it was. Whether something is
+//! approved is the digest's answer alone ([`Powers::approved_by`]).
 
 use std::mem;
 
@@ -18,9 +19,10 @@ use crate::host_keys::{HostKeySettings, MAX_HOST_KEY_FILES};
 use crate::id::{ConnectionId, SourceId, TunnelId};
 use crate::jump::{ConnectionRef, JumpError};
 use crate::powers::{
-    DOMAIN, HopPower, JumpPower, Powers, PowersDigest, Recipient, TunnelPower, push_host_keys,
+    DOMAIN, HopPower, JumpPower, Powers, PowersDigest, Recipient, TunnelPower, command_digest,
+    push_host_keys,
 };
-use crate::text::{CertificateFile, HostKeyAlias, HostKeyFile, KeyPath, ProxyCommand, UserName};
+use crate::text::{CertificateFile, HostKeyAlias, HostKeyFile, KeyPath, UserName};
 
 /// What an approval was given for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +31,41 @@ pub enum WasApproved {
     Nothing,
     /// These. Each tunnel has an id made while reading, as its own is not kept; an unusable jump
     /// host is said to be missing, whatever it was.
-    Powers(Box<Powers>),
+    Powers(Box<ApprovedPowers>),
+}
+
+/// The powers an approval was given for, as far as they are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPowers {
+    /// Everything but the proxy command.
+    powers: Powers,
+    /// BLAKE2b-256 of the proxy command.
+    command: Option<[u8; 32]>,
+}
+
+impl ApprovedPowers {
+    /// The powers, to show. The proxy command is always missing: see
+    /// [`ApprovedPowers::had_proxy_command`].
+    pub fn powers(&self) -> &Powers {
+        &self.powers
+    }
+
+    /// Whether there was a proxy command. What it said is not kept.
+    pub fn had_proxy_command(&self) -> bool {
+        self.command.is_some()
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        self.powers.encode(self.command.as_ref())
+    }
+
+    /// As [`Powers::part`].
+    fn part(&self, kind: PowerKind) -> Option<Vec<u8>> {
+        match kind {
+            PowerKind::ProxyCommand => self.command.map(Vec::from),
+            kind => self.powers.part(kind),
+        }
+    }
 }
 
 impl WasApproved {
@@ -40,7 +76,10 @@ impl WasApproved {
         if read.0.is_empty() {
             return Some(Self::Nothing);
         }
-        let mut powers = none(read.recipient()?);
+        let mut powers = ApprovedPowers {
+            powers: none(read.recipient()?),
+            command: None,
+        };
         while let Some(tag) = read.byte() {
             read.power(tag, &mut powers)?;
         }
@@ -160,7 +199,7 @@ impl Powers {
         let mut change = PowersChange {
             // Whom no powers go to says nothing.
             recipient: was.is_some_and(|was| {
-                !self.is_empty() && recipient_bytes(self) != recipient_bytes(was)
+                !self.is_empty() && recipient_bytes(self) != recipient_bytes(&was.powers)
             }),
             ..PowersChange::default()
         };
@@ -174,8 +213,10 @@ impl Powers {
             };
             change.powers.push((kind, difference));
         }
-        change.tunnels =
-            tunnel_differences(&self.tunnels, was.map_or(&[], |was| was.tunnels.as_slice()));
+        change.tunnels = tunnel_differences(
+            &self.tunnels,
+            was.map_or(&[], |was| was.powers.tunnels.as_slice()),
+        );
         change
     }
 
@@ -194,7 +235,10 @@ impl Powers {
             PowerKind::ForwardAgent => on(self.forward_agent),
             PowerKind::ForwardX11 => on(self.forward_x11),
             PowerKind::KeyFile => text(self.key_file.as_ref().map(KeyPath::as_str)),
-            PowerKind::ProxyCommand => text(self.proxy_command.as_ref().map(ProxyCommand::as_str)),
+            PowerKind::ProxyCommand => self
+                .proxy_command
+                .as_ref()
+                .map(|command| command_digest(command).to_vec()),
             PowerKind::HostKeys => (!self.host_keys.is_default()).then(|| {
                 let mut out = Vec::new();
                 push_host_keys(&mut out, &self.host_keys);
@@ -275,10 +319,10 @@ fn none(recipient: Recipient) -> Powers {
 }
 
 /// What is left to read. Nothing is allocated for a length before that many bytes are there.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn byte(&mut self) -> Option<u8> {
+    pub(crate) fn byte(&mut self) -> Option<u8> {
         let (&first, rest) = self.0.split_first()?;
         self.0 = rest;
         Some(first)
@@ -288,7 +332,7 @@ impl<'a> Reader<'a> {
         (self.byte()? == tag).then_some(())
     }
 
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
         Some(taken)
@@ -305,7 +349,7 @@ impl<'a> Reader<'a> {
         self.take(len).map(Reader)
     }
 
-    fn text(&mut self) -> Option<&'a str> {
+    pub(crate) fn text(&mut self) -> Option<&'a str> {
         std::str::from_utf8(self.block()?.0).ok()
     }
 
@@ -416,7 +460,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads the power `tag` into `powers`.
-    fn power(&mut self, tag: u8, powers: &mut Powers) -> Option<()> {
+    fn power(&mut self, tag: u8, approved: &mut ApprovedPowers) -> Option<()> {
+        let powers = &mut approved.powers;
         match tag {
             0x01 => {
                 let hop = self.block()?.hop()?;
@@ -435,7 +480,7 @@ impl<'a> Reader<'a> {
             0x02 => powers.forward_agent = true,
             0x03 => powers.forward_x11 = true,
             0x04 => powers.key_file = Some(KeyPath::new(self.text()?).ok()?),
-            0x05 => powers.proxy_command = Some(ProxyCommand::new(self.text()?).ok()?),
+            0x05 => approved.command = Some(self.take(32)?.try_into().ok()?),
             0x06 => powers.tunnels.push(self.block()?.tunnel()?),
             0x07 => powers.share_folder = true,
             0x08 => powers.share_printers = true,
@@ -459,7 +504,7 @@ mod tests {
     use crate::connection::{Connection, Settings, Tunnel};
     use crate::effective::OrFolder;
     use crate::jump::{ConnectionIndex, SourceConnections};
-    use crate::text::Name;
+    use crate::text::{Name, ProxyCommand};
 
     fn source() -> SourceId {
         SourceId::parse("0193b2c4-0000-7000-8000-000000000001").unwrap()
@@ -535,7 +580,36 @@ mod tests {
         let WasApproved::Powers(before) = before else {
             panic!("there were powers");
         };
-        assert_eq!(before.recipient.port, Port::SSH);
+        assert_eq!(before.powers().recipient.port, Port::SSH);
+    }
+
+    #[test]
+    fn a_proxy_command_is_known_to_be_another_and_never_kept() {
+        let with = |command: &str| {
+            let mut connection = ssh();
+            if let Settings::Ssh(ssh) = &mut connection.settings {
+                ssh.proxy_command = Some(ProxyCommand::new(command).unwrap());
+            }
+            powers(&connection)
+        };
+        let first = with("relay --proxy-auth user:hunter2 %h");
+        let kept = first.to_bytes();
+        assert!(!kept.windows(7).any(|part| part == b"hunter2"));
+        let before = was(&first);
+        assert!(!format!("{before:?}").contains("hunter2"));
+        assert!(first.changes_since(&before).is_empty());
+        let changed = with("relay %h").changes_since(&before);
+        assert_eq!(
+            changed.powers,
+            [(PowerKind::ProxyCommand, Difference::Changed)]
+        );
+        let gone = powers(&ssh()).changes_since(&before);
+        assert_eq!(gone.powers, [(PowerKind::ProxyCommand, Difference::Lost)]);
+        let WasApproved::Powers(before) = before else {
+            panic!("there was a command");
+        };
+        assert!(before.had_proxy_command());
+        assert_eq!(before.powers().proxy_command, None);
     }
 
     #[test]
@@ -603,7 +677,7 @@ mod tests {
             other.extend_from_slice(&tail);
             assert_eq!(WasApproved::from_bytes(&other), None);
         }
-        assert_eq!(WasApproved::from_bytes(b"asya-connect-powers-v2"), None);
+        assert_eq!(WasApproved::from_bytes(b"asya-connect-powers-v3"), None);
         assert_eq!(WasApproved::from_bytes(b""), None);
     }
 
@@ -628,7 +702,7 @@ mod tests {
             prop_assert_eq!(before.digest(), powers.digest());
             match &before {
                 WasApproved::Nothing => prop_assert!(powers.is_empty()),
-                WasApproved::Powers(read) => prop_assert_eq!(read.digest(), powers.digest()),
+                WasApproved::Powers(read) => prop_assert_eq!(read.to_bytes(), powers.to_bytes()),
             }
             // Nothing is different exactly when the digest is the same.
             let others = other.effective(&[]).powers(source(), &index);

@@ -2,8 +2,8 @@
 //! (`docs/SETTINGS-FORMAT.md`).
 //!
 //! Reading never fails for one value: what cannot be used is a [`Problem`] and its default holds.
-//! Writing touches only the keys whose value is different, and a value that is its default has no key,
-//! so that a comment, an unknown key and another program's change stay where they are.
+//! Writing touches only the keys whose value is different and those the user touched, and a value that
+//! is its default has no key, so that a comment, an unknown key and another program's change stay where they are.
 
 use std::collections::BTreeMap;
 
@@ -13,16 +13,15 @@ use asya_connect_model::{
 };
 use toml_edit::{Document, DocumentMut, Item, Table, TableLike, Value};
 
-use crate::error::{Problem, ProblemKind, SettingsError, Unusable};
+use crate::error::{Problem, ProblemKind, ServerNotUnderstood, SettingsError, Unusable};
 use crate::keys::ReleaseKey;
 use crate::places::{
-    CredentialPlace, SourceEntry, missing, read_credentials, read_sources, write_credentials,
-    write_sources,
+    CredentialPlace, SourceEntry, read_credentials, read_sources, write_credentials, write_sources,
 };
 use crate::values::{
-    Bell, CertificateLife, ConnectTimeout, Contrast, CursorShape, DownloadFolder, FontSize,
-    LockAfter, Movement, NameClash, Picture, SchemeName, Scrollback, ServerCertificate, Setting,
-    Theme, UiSize, VaultSignIn,
+    Bell, CertificateLife, Choice, ConnectTimeout, Contrast, CursorShape, DownloadFolder, FontSize,
+    FullPath, LockAfter, Movement, NameClash, Picture, SchemeName, Scrollback, ServerCertificate,
+    Setting, Theme, UiSize, VaultSignIn,
 };
 
 /// The format this version reads and writes. It changes only when a key that is there gets another
@@ -30,6 +29,8 @@ use crate::values::{
 pub const FORMAT: i64 = 1;
 /// The largest settings file, in bytes.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// The most problems told of one file. Who has more mends these first.
+pub const MAX_PROBLEMS: usize = 64;
 /// The longest parser message kept, in characters.
 const MAX_MESSAGE_CHARS: usize = 200;
 
@@ -69,10 +70,17 @@ macro_rules! sections {
                 section
             }
 
-            /// Adds what is different from `was`.
-            fn edits(&self, was: &Self, edits: &mut Vec<Edit>) -> Result<(), SettingsError> {
+            /// Adds what is different from `was`, and what was `touched`.
+            fn edits(
+                &self,
+                was: &Self,
+                touched: &[&str],
+                edits: &mut Vec<Edit>,
+            ) -> Result<(), SettingsError> {
                 let default = Self::default();
-                $(if self.$field != was.$field {
+                $(if self.$field != was.$field
+                    || touched.contains(&concat!($table, ".", stringify!($field)))
+                {
                     let key = stringify!($field);
                     let value = if self.$field == default.$field {
                         None
@@ -172,7 +180,8 @@ sections! {
         option_is_alt: bool = false,
     }
 
-    /// When the vault locks (Settings, "Security"). What was allowed is not here but in local state.
+    /// When the vault locks (Settings, "Security"). The two values here that make something less careful
+    /// (the specification says why they may); what was allowed is not here but in local state.
     Security in "security" {
         /// After how long without use.
         lock_after: LockAfter = LockAfter::default(),
@@ -186,21 +195,21 @@ sections! {
         /// Its address; `None` when there is none.
         address: Option<VaultAddress> = None,
         /// The namespace there.
-        namespace: Option<VaultNamespace> = None,
+        namespace: Choice<VaultNamespace> = Choice::Default,
         /// Who vouches for its certificate.
         server_certificate: ServerCertificate = ServerCertificate::default(),
         /// How the user signs in. The password or token has no key: it is asked for.
         sign_in: VaultSignIn = VaultSignIn::default(),
-        /// Where that way is mounted there; `None` for its usual place.
-        sign_in_mount: Option<VaultMount> = None,
+        /// Where that way is mounted there; its usual place when nothing is set.
+        sign_in_mount: Choice<VaultMount> = Choice::Default,
         /// The role of an OIDC sign-in; `None` for the server's own.
         oidc_role: Option<VaultRole> = None,
         /// The user name of an LDAP or user name sign-in.
         user: Option<UserName> = None,
-        /// The mount of the secrets; `None` for `kv`.
-        kv_mount: Option<VaultMount> = None,
-        /// The mount that signs SSH certificates; `None` for `ssh-client-signer`.
-        ssh_mount: Option<VaultMount> = None,
+        /// The mount of the secrets; `kv` when nothing is set.
+        kv_mount: Choice<VaultMount> = Choice::Default,
+        /// The mount that signs SSH certificates; `ssh-client-signer` when nothing is set.
+        ssh_mount: Choice<VaultMount> = Choice::Default,
         /// The role a new connection is offered for its certificate.
         ssh_role: Option<VaultRole> = None,
         /// How long a certificate is asked to live.
@@ -220,19 +229,59 @@ impl HashiCorpVault {
     /// The mount that signs when none is set.
     pub const SSH_MOUNT: &'static str = "ssh-client-signer";
 
+    /// The server, as the user is asked about it before the first sign-in; `None` when none is set.
+    ///
+    /// # Errors
+    /// Its namespace, its certificate setting or one of its mounts cannot be read. Nothing goes to it
+    /// then: the default would be another place, or trust more, than the user wrote down.
+    pub fn server(&self) -> Result<Option<VaultServer>, ServerNotUnderstood> {
+        let Some(address) = self.address.clone() else {
+            return Ok(None);
+        };
+        for mount in [&self.sign_in_mount, &self.kv_mount, &self.ssh_mount] {
+            mount.get()?;
+        }
+        Ok(Some(VaultServer {
+            address,
+            namespace: self.namespace.get()?.cloned(),
+            authority: match &self.server_certificate {
+                ServerCertificate::System => None,
+                ServerCertificate::File(file) => Some(file.clone()),
+                ServerCertificate::NotUnderstood => return Err(ServerNotUnderstood),
+            },
+        }))
+    }
+
     /// The mount of the secrets.
-    pub fn kv_mount(&self) -> &str {
-        self.kv_mount
-            .as_ref()
-            .map_or(Self::KV_MOUNT, VaultMount::as_str)
+    ///
+    /// # Errors
+    /// The one that is set cannot be read.
+    pub fn kv_mount(&self) -> Result<&str, ServerNotUnderstood> {
+        let set = self.kv_mount.get()?;
+        Ok(set.map_or(Self::KV_MOUNT, VaultMount::as_str))
     }
 
     /// The mount that signs SSH certificates.
-    pub fn ssh_mount(&self) -> &str {
-        self.ssh_mount
-            .as_ref()
-            .map_or(Self::SSH_MOUNT, VaultMount::as_str)
+    ///
+    /// # Errors
+    /// The one that is set cannot be read.
+    pub fn ssh_mount(&self) -> Result<&str, ServerNotUnderstood> {
+        let set = self.ssh_mount.get()?;
+        Ok(set.map_or(Self::SSH_MOUNT, VaultMount::as_str))
     }
+}
+
+/// A server of HashiCorp Vault or OpenBao, with all that says who gets what the user signs in with. The
+/// settings can be edited and copied, so before the first sign-in to one that is another in any of these
+/// the user is asked once, with the address shown; the answer is in local state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultServer {
+    /// Its address, as the settings write it.
+    pub address: VaultAddress,
+    /// The namespace there.
+    pub namespace: Option<VaultNamespace>,
+    /// The file with the authority that vouches for it; `None` for those this system trusts.
+    pub authority: Option<FullPath>,
 }
 
 /// Everything the user prefers.
@@ -258,6 +307,11 @@ pub struct Settings {
     pub sources: Vec<SourceEntry>,
     /// Where the names of credentials lead that are not simply in the own vault.
     pub credentials: BTreeMap<CredentialName, CredentialPlace>,
+    /// Whether the file can say more about names than is in `credentials`: it cannot be used, or its
+    /// `credentials` is no table. A name that is not there then leads nowhere, and never to the own
+    /// vault, where another credential than the user chose may have it. Setting this to `false` gives up
+    /// what the file says there.
+    pub credentials_unknown: bool,
 }
 
 impl Settings {
@@ -271,31 +325,48 @@ impl Settings {
     }
 
     /// The same without what was in a file and could not be read, which cannot be written either. A
-    /// Vault server whose certificate setting is such goes with it: it is set up again rather than
-    /// believed by another authority.
+    /// Vault server with such a setting goes with it: it is set up again rather than another one used.
     pub(crate) fn writable(&self) -> Self {
         let mut settings = self.clone();
         settings
             .credentials
             .retain(|_, place| *place != CredentialPlace::NotUnderstood);
-        if settings.hashicorp_vault.server_certificate == ServerCertificate::NotUnderstood {
-            settings.hashicorp_vault.server_certificate = ServerCertificate::default();
-            settings.hashicorp_vault.address = None;
+        settings.credentials_unknown = false;
+        let vault = &mut settings.hashicorp_vault;
+        if vault.server().is_err() {
+            vault.address = None;
+        }
+        if vault.server_certificate == ServerCertificate::NotUnderstood {
+            vault.server_certificate = ServerCertificate::default();
+        }
+        if vault.namespace == Choice::NotUnderstood {
+            vault.namespace = Choice::Default;
+        }
+        for mount in [
+            &mut vault.sign_in_mount,
+            &mut vault.kv_mount,
+            &mut vault.ssh_mount,
+        ] {
+            if *mount == Choice::NotUnderstood {
+                *mount = Choice::Default;
+            }
         }
         settings
     }
 
-    fn edits(&self, was: &Self) -> Result<Vec<Edit>, SettingsError> {
+    fn edits(&self, was: &Self, touched: &[&str]) -> Result<Vec<Edit>, SettingsError> {
         let mut edits = Vec::new();
-        self.sessions.edits(&was.sessions, &mut edits)?;
-        self.files.edits(&was.files, &mut edits)?;
-        self.terminal.edits(&was.terminal, &mut edits)?;
-        self.appearance.edits(&was.appearance, &mut edits)?;
-        self.keyboard.edits(&was.keyboard, &mut edits)?;
-        self.security.edits(&was.security, &mut edits)?;
+        self.sessions.edits(&was.sessions, touched, &mut edits)?;
+        self.files.edits(&was.files, touched, &mut edits)?;
+        self.terminal.edits(&was.terminal, touched, &mut edits)?;
+        self.appearance
+            .edits(&was.appearance, touched, &mut edits)?;
+        self.keyboard.edits(&was.keyboard, touched, &mut edits)?;
+        self.security.edits(&was.security, touched, &mut edits)?;
         self.hashicorp_vault
-            .edits(&was.hashicorp_vault, &mut edits)?;
-        self.connections.edits(&was.connections, &mut edits)?;
+            .edits(&was.hashicorp_vault, touched, &mut edits)?;
+        self.connections
+            .edits(&was.connections, touched, &mut edits)?;
         Ok(edits)
     }
 }
@@ -307,7 +378,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Settings, Vec<Problem>), Unusable> 
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Unusable::NotText)?;
     let document = Document::parse(text).map_err(|error| Unusable::Syntax {
-        line: error.span().map_or(1, |span| line_of(text, span.start)),
+        line: error
+            .span()
+            .map_or(1, |span| Lines::of(text).at(span.start)),
         message: sanitize_line(
             &error
                 .message()
@@ -324,11 +397,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Settings, Vec<Problem>), Unusable> 
         Some(_) => return Err(Unusable::Format),
     }
     let mut reader = Reader {
-        text,
+        lines: Lines::of(text),
         root: document.as_table(),
         problems: Vec::new(),
     };
-    let settings = Settings {
+    let mut settings = Settings {
         sessions: Sessions::read(&mut reader),
         files: Files::read(&mut reader),
         terminal: Terminal::read(&mut reader),
@@ -338,22 +411,29 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Settings, Vec<Problem>), Unusable> 
         hashicorp_vault: HashiCorpVault::read(&mut reader),
         connections: Connections::read(&mut reader),
         sources: read_sources(&mut reader),
-        credentials: read_credentials(&mut reader),
+        ..Settings::default()
     };
+    match read_credentials(&mut reader) {
+        Some(places) => settings.credentials = places,
+        None => settings.credentials_unknown = true,
+    }
     Ok((settings, reader.problems))
 }
 
 /// The file's text with `now` in place of `was`, which is what `text` says. `None` when nothing is
-/// different.
+/// different. `touched` are keys (`terminal.font_size`) that are written, or taken out for their
+/// default, also when they are as they were: the file can have something there that could not be
+/// read.
 pub(crate) fn render(
     text: &str,
     was: &Settings,
     now: &Settings,
+    touched: &[&str],
 ) -> Result<Option<String>, SettingsError> {
-    if now == was {
+    if now == was && touched.is_empty() {
         return Ok(None);
     }
-    let edits = now.edits(was)?;
+    let edits = now.edits(was, touched)?;
     let mut document: DocumentMut = Document::parse(text)
         .map_err(|_| SettingsError::Unusable(Unusable::NotText))?
         .into_mut();
@@ -361,21 +441,29 @@ pub(crate) fn render(
     if !root.contains_key("format") {
         root.insert("format", toml_edit::value(FORMAT));
     }
+    let before = document.to_string();
+    let root = document.as_table_mut();
     for Edit { table, key, value } in edits {
-        // Nothing to take out of a table that is not there.
-        if value.is_some() || root.contains_key(table) {
-            let table = table_mut(root, table);
-            set(table, key, value);
+        match (value, root.get(table).map(Item::is_table_like)) {
+            // Nothing to take out of a table that is not there.
+            (None, None) => {}
+            // It was told as a problem, and is given up with the setting.
+            (None, Some(false)) => {
+                root.remove(table);
+            }
+            (value, _) => set(table_mut(root, table), key, value),
         }
     }
-    write_sources(&mut document, &now.sources, &was.sources)?;
-    write_credentials(&mut document, &now.credentials, &was.credentials)?;
-    Ok(Some(document.to_string()))
+    let sources_touched = touched.contains(&"source");
+    write_sources(&mut document, &now.sources, &was.sources, sources_touched)?;
+    write_credentials(&mut document, now, was)?;
+    let after = document.to_string();
+    Ok((after != before).then_some(after))
 }
 
 /// What is read, and what was wrong with it.
 pub(crate) struct Reader<'a> {
-    text: &'a str,
+    lines: Lines,
     root: &'a Table,
     problems: Vec<Problem>,
 }
@@ -413,30 +501,36 @@ impl<'a> Reader<'a> {
     ) -> Option<&'t Item> {
         let found = table.get(key);
         if found.is_none() {
-            let line = self.line(whole);
-            self.problems.push(missing(name, line, key));
+            self.problem(name.to_owned(), whole, ProblemKind::Missing { key });
         }
         found
     }
 
     pub(crate) fn problem(&mut self, key: String, item: &Item, kind: ProblemKind) {
-        let line = self.line(item);
-        self.problems.push(Problem { key, line, kind });
-    }
-
-    fn line(&self, item: &Item) -> Option<usize> {
-        item.span().map(|span| line_of(self.text, span.start))
+        if self.problems.len() < MAX_PROBLEMS {
+            let line = item.span().map(|span| self.lines.at(span.start));
+            self.problems.push(Problem { key, line, kind });
+        }
     }
 }
 
-/// The line, from 1, that the byte at `offset` is on.
-fn line_of(text: &str, offset: usize) -> usize {
-    let before = text.as_bytes().iter().take(offset);
-    before.filter(|byte| **byte == b'\n').count() + 1
+/// Where the lines of a text begin, so that finding one does not count them all again.
+struct Lines(Vec<usize>);
+
+impl Lines {
+    fn of(text: &str) -> Self {
+        let ends = text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n');
+        Self(ends.map(|(at, _)| at + 1).collect())
+    }
+
+    /// The line, from 1, that the byte at `offset` is on.
+    fn at(&self, offset: usize) -> usize {
+        self.0.partition_point(|start| *start <= offset) + 1
+    }
 }
 
 /// Sets `key`, keeping the comment beside it; `None` takes it out.
-pub(crate) fn set(table: &mut Table, key: &str, value: Option<Value>) {
+pub(crate) fn set(table: &mut dyn TableLike, key: &str, value: Option<Value>) {
     let Some(mut value) = value else {
         table.remove(key);
         return;
@@ -448,26 +542,56 @@ pub(crate) fn set(table: &mut Table, key: &str, value: Option<Value>) {
             }
             *item = Item::Value(value);
         }
-        None => {
-            table.insert(key, Item::Value(value));
-        }
+        None => insert(table, key, Item::Value(value)),
     }
 }
 
-/// The table under `key`. An inline one is written out, and what is no table is replaced: it was told
-/// as a problem, and the user is setting something in its place.
+/// Puts a new `item` at the end. The space before the `}` of a table in one line stays there.
+fn insert(table: &mut dyn TableLike, key: &str, item: Item) {
+    let last = table.iter_mut().last();
+    let space = last.and_then(|(_, last)| {
+        let decor = last.as_value_mut()?.decor_mut();
+        let space = decor.suffix()?.as_str()?.to_owned();
+        if space.is_empty() || !space.trim().is_empty() {
+            return None;
+        }
+        decor.set_suffix("");
+        Some(space)
+    });
+    table.insert(key, item);
+    let new = table.get_mut(key).and_then(Item::as_value_mut);
+    if let (Some(space), Some(new)) = (space, new) {
+        new.decor_mut().set_suffix(space);
+    }
+}
+
+/// The table under `key`, in the form it has. What is no table is replaced: it was told as a
+/// problem, and the user is setting something in its place.
 #[allow(
     clippy::expect_used,
-    reason = "the item is a table: it was set to one just before"
+    reason = "the item is a table: if it was not, one was put there just before"
 )]
-pub(crate) fn table_mut<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
-    let item = parent.entry(key).or_insert(Item::None);
-    let table = std::mem::take(item)
-        .into_table()
-        .unwrap_or_else(|_| Table::new());
-    *item = Item::Table(table);
-    item.as_table_mut()
-        .expect("the item was just set to a table")
+pub(crate) fn table_mut<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike {
+    if !parent.get(key).is_some_and(Item::is_table_like) {
+        let mut table = Table::new();
+        // The comment above it stays.
+        let comment = parent
+            .key(key)
+            .and_then(|key| key.leaf_decor().prefix()?.as_str())
+            .filter(|text| !text.trim().is_empty());
+        if let Some(comment) = comment {
+            table.decor_mut().set_prefix(comment);
+        }
+        if parent.contains_key(key) {
+            parent.insert(key, Item::Table(table));
+        } else {
+            insert(parent, key, Item::Table(table));
+        }
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .expect("there is a table")
 }
 
 #[cfg(test)]

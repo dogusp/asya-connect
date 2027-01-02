@@ -289,11 +289,23 @@ pub struct Placed {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use]
 pub struct AllowedByFolder {
-    /// The connections that stay approved, each with the powers to keep for it in local state.
-    pub approved: Vec<(ConnectionId, Powers)>,
+    /// The connections that stay approved.
+    pub approved: Vec<StaysApproved>,
     /// The connections that will ask when they are opened: "4 connections will ask before they use
     /// your computer".
     pub asks: Vec<ConnectionId>,
+}
+
+/// A connection that a typed folder leaves approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaysApproved {
+    /// Which.
+    pub connection: ConnectionId,
+    /// The approval it has. Only in place of this one may local state keep the new one: the user can
+    /// have taken it back meanwhile.
+    pub was: PowersDigest,
+    /// The powers to keep for it.
+    pub powers: Powers,
 }
 
 /// What [`Source::restore_kept`] did.
@@ -2179,10 +2191,20 @@ impl Source {
             let before = connection.effective(&with(change.before()));
             let after = connection.effective(&with(Some(change.after())));
             let stored = stored(connection.id)?;
-            match change.on(&before, &after, id, index, stored.as_ref()) {
-                ByFolder::Same => {}
-                ByFolder::Approved(powers) => allowed.approved.push((connection.id, *powers)),
-                ByFolder::Asks => allowed.asks.push(connection.id),
+            match (
+                change.on(&before, &after, id, index, stored.as_ref()),
+                stored,
+            ) {
+                (ByFolder::Same, _) => {}
+                (ByFolder::Approved(powers), Some(was)) => allowed.approved.push(StaysApproved {
+                    connection: connection.id,
+                    was,
+                    powers: *powers,
+                }),
+                // Without an approval there is none to go on.
+                (ByFolder::Approved(_), None) | (ByFolder::Asks, _) => {
+                    allowed.asks.push(connection.id);
+                }
             }
         }
         Ok(allowed)
