@@ -424,20 +424,31 @@ fn tag_of(file: &OwnedHandle) -> Result<u32> {
 }
 
 /// What the product leaves as it is when it finds it (`became` in crates/broker/src/folder/listing.rs):
-/// everything that is not a name for another place.
+/// everything that is not a name for another place, and may hold content.
 fn is_left(tag: u32) -> bool {
     const NAME_SURROGATE: u32 = 0x2000_0000;
-    tag & NAME_SURROGATE == 0
+    const EMPTY: [u32; 5] = [
+        0x8000_001B,
+        0x8000_0023,
+        0x8000_0024,
+        0x8000_0025,
+        0x8000_0026,
+    ];
+    tag & NAME_SURROGATE == 0 && !EMPTY.contains(&tag)
 }
 
 fn tags(report: &mut Report, programs: &Programs, here: &Here) -> Result<()> {
-    const KINDS: [&str; 7] = [
+    const KINDS: [&str; 11] = [
         "symbolic link",
         "junction",
         "cloud",
         "deduplication",
         "compressed file",
         "program's alias",
+        "socket",
+        "Linux pipe",
+        "Linux character device",
+        "Linux block device",
         "unknown",
     ];
     let (mut locked, mut free) = (programs.locked()?, programs.free()?);

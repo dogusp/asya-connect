@@ -64,7 +64,9 @@
 //!
 //! If the kernel cannot wall off the file system and the network (Landlock ABI 4), the helper
 //! refuses to run and the lookup fails as [`ResolveFailure::HelperFailed`]: names do not resolve,
-//! literal addresses still connect. The executable calls [`run_resolver_helper`] as soon as it
+//! literal addresses still connect. The same where the user's own limit on a program's address space
+//! (`ulimit -v`) is lower than what the helper may need: it exits with a code of its own, and the log
+//! of the main process names that limit. The executable calls [`run_resolver_helper`] as soon as it
 //! knows its role, before it reads anything else.
 
 use std::ffi::OsString;
@@ -339,6 +341,11 @@ impl Resolve for SystemResolver {
 /// An honest helper exits right after it sends its answer.
 const EXIT_GRACE: Duration = Duration::from_millis(100);
 
+/// The exit code of a helper that could not lock itself in.
+const EXIT_NOT_LOCKED_IN: u8 = 3;
+/// The exit code of one that could not because of the user's own limit on address space.
+const EXIT_MEMORY_LIMIT: u8 = 5;
+
 /// A running helper with the permit it was started under. The permit is released only once the
 /// process is reaped, never before, so at most [`MAX_CONCURRENT_LOOKUPS`] helper processes exist
 /// at any moment, the dying and the not yet reaped included.
@@ -501,7 +508,9 @@ async fn lookup_in_helper(
     // file description, until the `AsyncFd` is dropped; its `as_raw_fd` always returns it.
     let channel =
         unsafe { AsyncFd::register(ours) }.map_err(|_| ResolveFailure::HelperUnavailable)?;
-    let (running, answer) = match says_ready(&channel).await {
+    let ready = says_ready(&channel).await;
+    let was_ready = ready.is_ok();
+    let (running, answer) = match ready {
         Ok(()) => {
             let (running, locked) = running.inspect().await?;
             match locked {
@@ -519,11 +528,9 @@ async fn lookup_in_helper(
     let exit = running.finish().await;
     let (buffer, len) = match answer {
         Ok((buffer, len)) if len > 0 => (buffer, len),
-        // It closed its end (or sent an empty packet), or the channel failed. How it ended says
-        // why (a confinement it could not apply is exit code 3; `None`: it did not end within
-        // its grace and was killed). Never the name: logs stay free of what the user connects to.
+        // It closed its end (or sent an empty packet), or the channel failed.
         failed => {
-            tracing::warn!(exit = ?exit, "the name resolver helper ended without an answer");
+            log_end(exit, was_ready);
             return Err(failed.err().unwrap_or(ResolveFailure::HelperFailed));
         }
     };
@@ -531,6 +538,29 @@ async fn lookup_in_helper(
         .get(..len)
         .ok_or(ResolveFailure::HelperInvalidAnswer)?;
     decode_answer(answer, family).ok_or(ResolveFailure::HelperInvalidAnswer)
+}
+
+/// Logs the end of a helper that gave no answer. How it ended says why ([`EXIT_NOT_LOCKED_IN`]; `None`:
+/// it did not end within its grace and was killed). Never the name: logs stay free of what the user
+/// connects to.
+fn log_end(exit: Option<WorkerExit>, was_ready: bool) {
+    use rustix::process::{Resource, getrlimit};
+    if was_ready {
+        tracing::warn!(exit = ?exit, "the name resolver helper ended without an answer");
+    } else if exit == Some(WorkerExit::Exited(i32::from(EXIT_MEMORY_LIMIT))) {
+        // The helper has the limit from this process.
+        let allowed_mib = getrlimit(Resource::As).maximum.map(|bytes| bytes >> 20);
+        tracing::warn!(
+            allowed_mib = ?allowed_mib,
+            "names cannot be looked up: the limit on a program's address space (`ulimit -v`) is lower \
+             than what the name resolver helper may need; set a higher limit, or none"
+        );
+    } else {
+        tracing::warn!(
+            exit = ?exit,
+            "the name resolver helper was never ready, so it was told no name"
+        );
+    }
 }
 
 /// Waits until the helper says that it locked itself in. Whether it did is asked elsewhere.
@@ -589,8 +619,15 @@ async fn receive(
 /// request from it, resolves it with `getaddrinfo`, answers and returns the exit code. The executable's resolver
 /// role calls it with the descriptor [`RESOLVER_HELPER_FD`] and exits with what it returns.
 pub fn run_resolver_helper(channel: OwnedFd) -> ExitCode {
-    if harden().is_err() || confine(channel.as_fd()).is_err() {
-        return ExitCode::from(3);
+    if harden().is_err() {
+        return ExitCode::from(EXIT_NOT_LOCKED_IN);
+    }
+    match confine(channel.as_fd()) {
+        Ok(()) => {}
+        Err(asya_connect_sandbox::linux::Error::MemoryLimitTooLow { .. }) => {
+            return ExitCode::from(EXIT_MEMORY_LIMIT);
+        }
+        Err(_) => return ExitCode::from(EXIT_NOT_LOCKED_IN),
     }
     if rustix::net::send(channel.as_fd(), &READY, SendFlags::NOSIGNAL).is_err() {
         return ExitCode::from(4);
@@ -670,6 +707,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::captured::{Captured, Recorded};
 
     fn v6(s: &str) -> SocketAddr {
         SocketAddr::new(s.parse().unwrap(), 0)
@@ -851,52 +889,13 @@ mod tests {
         assert!(!exists(pid));
     }
 
-    /// One recorded event: its level and its fields as text.
-    type Recorded = (tracing::Level, Vec<(String, String)>);
-
-    /// Records every event.
-    #[derive(Clone, Default)]
-    struct Capture(Arc<std::sync::Mutex<Vec<Recorded>>>);
-
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Fields(Vec<(String, String)>);
-            impl tracing::field::Visit for Fields {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.0.push((field.name().to_owned(), format!("{value:?}")));
-                }
-            }
-            let mut fields = Fields(Vec::new());
-            event.record(&mut fields);
-            self.0
-                .lock()
-                .unwrap()
-                .push((*event.metadata().level(), fields.0));
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    #[test]
-    fn a_helper_that_ends_without_an_answer_is_logged_with_its_exit() {
-        // `true` exits at once without reading or answering.
-        let program = WorkerProgram::open("/usr/bin/true").unwrap();
+    /// What the log says after a lookup, in a helper that is `program`.
+    fn log_of_a_lookup(program: &str) -> Vec<Recorded> {
+        let program = WorkerProgram::open(program).unwrap();
         let resolver = SystemResolver::new(ResolverHelper::new(program, ["--resolver"]));
         let name = HostName::new("private-host.example").unwrap();
-        let capture = Capture::default();
-        let result = tracing::subscriber::with_default(capture.clone(), || {
+        let captured = Captured::default();
+        let result = tracing::subscriber::with_default(captured.clone(), || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -907,23 +906,11 @@ mod tests {
             result,
             Err(LookupError::Failed(ResolveFailure::HelperFailed))
         );
-        let events = capture.0.lock().unwrap();
-        let warnings: Vec<&Vec<(String, String)>> = events
-            .iter()
-            .filter(|(level, _)| *level == tracing::Level::WARN)
-            .map(|(_, fields)| fields)
-            .collect();
-        assert_eq!(
-            warnings,
-            vec![&vec![
-                (
-                    "message".to_owned(),
-                    "the name resolver helper ended without an answer".to_owned()
-                ),
-                ("exit".to_owned(), "Some(Exited(0))".to_owned()),
-            ]]
-        );
-        // No event names what was looked up.
+        captured.events()
+    }
+
+    /// The warnings among them. No line, of any level, names what was looked up.
+    fn warnings(events: &[Recorded]) -> Vec<Vec<(String, String)>> {
         assert!(
             events
                 .iter()
@@ -931,6 +918,68 @@ mod tests {
                 .all(|(_, value)| !value.contains("private-host")),
             "{events:?}"
         );
+        events
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, fields)| fields.clone())
+            .collect()
+    }
+
+    fn line(message: &str, field: &str, value: &str) -> Vec<(String, String)> {
+        vec![
+            ("message".to_owned(), message.to_owned()),
+            (field.to_owned(), value.to_owned()),
+        ]
+    }
+
+    #[test]
+    fn a_helper_that_ends_before_it_is_ready_is_logged_as_that() {
+        // `true` exits at once without a word.
+        assert_eq!(
+            warnings(&log_of_a_lookup("/usr/bin/true")),
+            [line(
+                "the name resolver helper was never ready, so it was told no name",
+                "exit",
+                "Some(Exited(0))"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_log_says_how_far_the_helper_came_and_whose_limit_stopped_it() {
+        let of = |exit, was_ready| {
+            let captured = Captured::default();
+            tracing::subscriber::with_default(captured.clone(), || log_end(exit, was_ready));
+            warnings(&captured.events())
+        };
+        assert_eq!(
+            of(Some(WorkerExit::Exited(4)), true),
+            [line(
+                "the name resolver helper ended without an answer",
+                "exit",
+                "Some(Exited(4))"
+            )]
+        );
+        assert_eq!(
+            of(Some(WorkerExit::Exited(3)), false),
+            [line(
+                "the name resolver helper was never ready, so it was told no name",
+                "exit",
+                "Some(Exited(3))"
+            )]
+        );
+        let limited = of(
+            Some(WorkerExit::Exited(i32::from(EXIT_MEMORY_LIMIT))),
+            false,
+        );
+        let [fields] = &limited[..] else {
+            panic!("{limited:?}");
+        };
+        assert!(fields[0].1.contains("`ulimit -v`"), "{fields:?}");
+        assert_eq!(fields[1].0, "allowed_mib");
+        // What a helper says with that number after it was locked in means nothing.
+        let later = of(Some(WorkerExit::Exited(i32::from(EXIT_MEMORY_LIMIT))), true);
+        assert!(later[0][0].1.contains("without an answer"), "{later:?}");
     }
 
     #[test]

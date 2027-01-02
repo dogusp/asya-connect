@@ -41,7 +41,11 @@ What a worker can make of the file it may write:
 | cloud | | | left, by design; can it be read, and removed? |
 | deduplication | | | left, by design; can it be read, and removed? |
 | compressed file (WOF) | | | left, by design; can it be read, and removed? |
-| a program's alias | | | left, by design; can it be read, and removed? |
+| a program's alias | | | |
+| a socket (`AF_UNIX`) | | | |
+| a pipe of Linux programs (`LX_FIFO`) | | | |
+| a character device of theirs (`LX_CHR`) | | | |
+| a block device of theirs (`LX_BLK`) | | | |
 | a tag nobody has | | | left, by design; can it be read, and removed? |
 
 | Question about the cloud | Ours | OneDrive |
@@ -63,7 +67,7 @@ What the answers mean for the product:
 - **The locked worker can write over the mark** → it must be written again when the worker is done with the file.
 - **The time does not change after a mapping** → to be known, and written in PORT.md 10: a file can be new inside
   and old by its time. Nothing in the product rests on the time.
-- **A link or a junction can be made, and is an ordinary file again afterwards** → as designed. **It cannot be taken
+- **A link, a junction, a program's alias, a socket, a pipe or a device can be made, and is an ordinary file again afterwards** → as designed. **It cannot be taken
   back** → the file is removed instead, or the session ends at once.
 - **Another tag can be made** → as designed the file stays so, no session opens it, and PORT.md 10 says as a fact that
   a worker can do that to a file it may write. **It cannot be removed either** → the user would be left with it: then

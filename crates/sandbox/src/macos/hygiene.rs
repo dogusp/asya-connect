@@ -56,6 +56,10 @@ pub(crate) fn m1_limit_memory(room: u64) -> io::Result<()> {
         )
         .is_ok()
     };
+    // The size itself can be more than the user lets programs have; then no limit below that is taken.
+    if top < TOP && !taken(top) {
+        return Err(no_room_at_all(top));
+    }
     let size = smallest(top, taken).map_err(io::Error::other)?;
     limit(Resource::As, with_room(size, room, top)?)
 }
@@ -68,6 +72,15 @@ fn only_thread(count: i32) -> io::Result<()> {
             "the process has {count} threads, and its size can only be found while it has one"
         )))
     }
+}
+
+/// The user's own limit is lower than what the process has already.
+fn no_room_at_all(top: u64) -> io::Error {
+    io::Error::other(format!(
+        "programs may take {} MiB of address space here (`ulimit -v`), and this one has more than that \
+         before it does anything; set a higher limit, or none",
+        top >> 20
+    ))
 }
 
 /// `size` and `room`, if the user's own limit, or [`TOP`], lets a program have that much.
@@ -166,5 +179,10 @@ mod tests {
             "{error}"
         );
         assert!(with_room(u64::MAX, 1, TOP).is_err());
+        let error = no_room_at_all(300 << 20).to_string();
+        assert!(
+            error.contains("300 MiB") && error.contains("`ulimit -v`"),
+            "{error}"
+        );
     }
 }

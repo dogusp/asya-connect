@@ -26,6 +26,13 @@ pub const MAX_PENDING_REPLY_BYTES: usize = 64 * 1024;
 /// session has 4 GiB for all it does (`asya-connect-sandbox`, `memory.rs`).
 pub const MAX_SCROLLBACK_CELLS: usize = 24_000_000;
 
+/// The most cells [`crate::Terminal::resize`] reads and writes before it returns; what is more is left to
+/// [`crate::Terminal::feed`]. Nearly all of an ordinary screen's resizes are below it: 80 columns with
+/// 2,000 lines of scrollback, a quarter narrower, are 0.5 million. Above it a resize would hold up
+/// everything else the worker does: a step over [`MAX_SCROLLBACK_CELLS`] takes an estimated 0.3 to 1 s,
+/// and from 2,048 columns to 80 there are 24 of them. `examples/step_costs.rs` measures both.
+pub const RESIZE_NOW_CELLS: usize = 1_000_000;
+
 /// Bytes handed to the emulator in one step. Replies are collected after every step, so the
 /// queue of replies a single step can produce stays small.
 pub const FEED_STEP_BYTES: usize = 4096;

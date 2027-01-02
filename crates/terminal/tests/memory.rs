@@ -100,6 +100,8 @@ fn the_longest_scrollback_stays_within_the_estimate() {
         for next in [columns - 1, columns / 3, MAX_COLUMNS, columns] {
             begin();
             terminal.resize(size(next, ROWS));
+            // All the steps of it.
+            terminal.feed_all(b"");
             let most = MOST.load(Ordering::Relaxed) - before;
             assert!(
                 most <= estimate.resizing,

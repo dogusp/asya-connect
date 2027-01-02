@@ -236,6 +236,8 @@ fuzz_target!(|data: &[u8]| {
     if let Some(deadline) = t.sync_deadline() {
         t.expire_sync(deadline);
     }
+    // A change of size may not be finished.
+    feed(&mut t, b"", false);
     let mut out = Vec::new();
     t.take_frame(&mut out);
     apply(&mut session, out, &mut t);

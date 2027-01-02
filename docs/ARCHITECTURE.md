@@ -1122,7 +1122,11 @@ before `vte` does:
   100,000 lines up to 240 columns, 50,000 at 480, 25,000 at 960 and 11,718 at 2,048.
   `alacritty_terminal` 0.26.0 bounds lines only, and its reflow leaves buffers longer than their
   lines. So a change of width goes in steps of a quarter at most when it gets narrower, and every line
-  gets a buffer of its own length after each. A terminal takes 1,975 MiB at most, for a moment while
+  gets a buffer of its own length after each. The rows change first, at the old width, so that what a
+  lower screen pushes up is kept. Each change of width and each pass over the buffers is a step of its
+  own. What is more than 1,000,000 cells of work is left to `Terminal::feed`, which does one step
+  between two answers to the window and goes to the newest size only; no output is parsed and no frame
+  made until it is finished **[measure: `crates/terminal/examples/step_costs.rs`]**. A terminal takes 1,975 MiB at most, for a moment while
   its width changes **[measure: `crates/terminal/tests/memory.rs`]**.
 - **Work per step is bounded**: `ESC # 8`, erases, scrolls and `CSI n b` (REP) touch many cells
   for few bytes, in insert mode (`CSI 4 h`) every printed character shifts the rest of its
@@ -2046,10 +2050,11 @@ nothing in `crates/` depends on the interface toolkit).
 - On Linux a click on a notification does nothing after Asya Connect has quit, nor, outside a Flatpak
   with a portal older than 1.20, when it was not started from the desktop's menu.
 - **Files of a session, Windows.** When a worker is done with a file, the main process looks whether it
-  became a name for another place, and takes that off. If the main process dies first, nobody looks
+  became a name for another place, or stands for a program, a socket, a pipe or a device, and takes that
+  off. If the main process dies first, nobody looks
   again: such a file stays as it is until the user removes it. A session refuses to open it; other
   programs may follow it.
-- A tag that is no name for another place is left, as the file's only content can hang on it. So a worker
+- A tag of any other kind is left, as the file's only content can hang on it. So a worker
   that was taken over can leave a file that it could write with a tag it made up. No session opens it,
   and it may be unreadable.
 - **Files of a session, macOS.** What a session makes or may write gets the mark of a download

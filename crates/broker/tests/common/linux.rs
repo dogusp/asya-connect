@@ -50,7 +50,10 @@ fn helper_role(role: &str) -> ExitCode {
     // nothing else in this process owns that descriptor.
     let channel = unsafe { OwnedFd::from_raw_fd(RESOLVER_HELPER_FD) };
     // All but these lock themselves in as the real one does, or they would be asked nothing.
-    if !matches!(role, "honest" | "unlocked" | "never-ready" | "silent-exit") {
+    if !matches!(
+        role,
+        "honest" | "little-memory" | "unlocked" | "never-ready" | "silent-exit"
+    ) {
         let policy = Policy::new()
             .for_name_resolution()
             .keep_fd(channel.as_fd())
@@ -73,6 +76,19 @@ fn helper_role(role: &str) -> ExitCode {
     };
     match role {
         "honest" => run_resolver_helper(channel),
+        // The same where the user lets every program have half a gibibyte of address space.
+        "little-memory" => {
+            use rustix::process::{Resource, Rlimit, setrlimit};
+            let most = Some(512 << 20);
+            let limit = Rlimit {
+                current: most,
+                maximum: most,
+            };
+            match setrlimit(Resource::As, limit) {
+                Ok(()) => run_resolver_helper(channel),
+                Err(_) => ExitCode::from(9),
+            }
+        }
         // Bytes that are no answer.
         "garbage" => {
             send(b"\x00\x05junk");

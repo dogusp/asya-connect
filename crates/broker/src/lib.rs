@@ -77,6 +77,9 @@
 //! - Internationalised host names are refused until written in their `xn--` form.
 
 mod broker;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "../tests/common/captured.rs"]
+mod captured;
 mod config;
 mod error;
 mod eyeballs;

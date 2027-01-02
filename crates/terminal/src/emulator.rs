@@ -25,9 +25,10 @@ use crate::limits::{
     MAX_FRAMES_IN_FLIGHT, MAX_HYPERLINK_ID_BYTES, MAX_HYPERLINK_URI_BYTES, MAX_OSC_BYTES,
     MAX_PENDING_REPLY_BYTES, MAX_ROWS, MAX_SCROLL_LINES, MAX_SCROLLBACK_CELLS,
     MAX_SCROLLBACK_LINES, MAX_SURFACE_PIXELS, MAX_TEXT_CHUNK_BYTES, MAX_TITLE_BYTES,
+    RESIZE_NOW_CELLS,
 };
 use crate::palette::Palette;
-use crate::scrollback::{self, history_lines};
+use crate::scrollback::{Resizing, history_lines};
 use crate::search::{self, ActiveSearch, Step};
 use crate::snapshot::{Chunker, encode_row, hides_text, table_color};
 use crate::text::plain;
@@ -262,7 +263,7 @@ pub fn memory_estimate(size: GridSize, scrollback_lines: u32) -> MemoryEstimate 
     /// Lines that `alacritty_terminal` makes before they are needed (`MAX_CACHE_SIZE`).
     const SPARE_LINES: u64 = 1000;
     /// How many times its cells the primary screen and its scrollback take while the width changes
-    /// ([`crate::scrollback::resize`]). Wider, a buffer that grows takes twice what it needs. Narrower
+    /// ([`crate::scrollback`]). Wider, a buffer that grows takes twice what it needs. Narrower
     /// by a quarter at most, a line of `n` cells takes 2.7 `n` at most, all its parts together: that
     /// is with characters two columns wide, for each of which a part grows by one cell more.
     const RESIZING: u64 = 3;
@@ -309,7 +310,8 @@ pub fn memory_estimate(size: GridSize, scrollback_lines: u32) -> MemoryEstimate 
 /// It runs in the session worker, which treats every byte from the server as hostile. Nothing
 /// here blocks. Parsing is CPU work, bounded per step ([`crate::limits::MIN_STEP_CELLS`]):
 /// [`Terminal::feed`] parses until a deadline and returns how much it took, and the worker
-/// handles the window's commands and sends a frame before it feeds the rest.
+/// handles the window's commands and sends a frame before it feeds the rest. A change of size that
+/// would take long is carried out by [`Terminal::feed`] too, in steps ([`Terminal::resize`]).
 pub struct Terminal {
     term: Term<Listener>,
     processor: Processor<NeverBuffer>,
@@ -331,8 +333,10 @@ pub struct Terminal {
     search: Option<ActiveSearch>,
     sent: Sent,
     dirty: bool,
-    /// Resize commands applied, reported in every frame.
+    /// Resize commands applied, reported in every frame: none is taken while `resizing`.
     resizes: u64,
+    /// A change of size that is not finished.
+    resizing: Option<Resizing>,
     /// A synchronised update (mode 2026) is open: frames wait for its end, at most until
     /// [`SYNC_HOLD`] after `held_since`.
     sync: bool,
@@ -398,18 +402,31 @@ impl Terminal {
             sent: Sent::default(),
             dirty: true,
             resizes: 0,
+            resizing: None,
             sync: false,
             held_since: None,
         }
     }
 
-    /// The grid size.
+    /// The grid size. While a change of it is not finished, one on the way
+    /// ([`Terminal::resizing_to`]).
     pub fn size(&self) -> GridSize {
         // `Term`'s size only ever comes from `GridSize::clamped`, so it fits.
         GridSize {
             columns: self.term.columns() as u16,
             rows: self.term.screen_lines() as u16,
         }
+    }
+
+    /// The size the terminal is on its way to, until [`Terminal::feed`] has finished that
+    /// ([`Terminal::resize`]).
+    pub fn resizing_to(&self) -> Option<GridSize> {
+        let (columns, rows) = self.resizing?.target();
+        // It only ever comes from `GridSize::clamped`, so it fits.
+        Some(GridSize {
+            columns: columns as u16,
+            rows: rows as u16,
+        })
     }
 
     /// The current modes.
@@ -457,7 +474,20 @@ impl Terminal {
     /// the rest always makes progress. The worker passes a deadline a few milliseconds ahead,
     /// answers the window, and feeds the rest; it feeds (with no bytes, if none came) for as
     /// long as [`Terminal::output_pending`] says.
+    ///
+    /// A change of size that is not finished comes before any output, as the output may have been
+    /// written for the new size. One step of it goes over the whole scrollback, whatever the
+    /// deadline is ([`crate::limits::MAX_SCROLLBACK_CELLS`]).
     pub fn feed(&mut self, bytes: &[u8], deadline: Instant) -> usize {
+        if bytes.is_empty() && !self.output_pending() {
+            return 0;
+        }
+        while self.resizing.is_some() {
+            self.resize_step();
+            if Instant::now() >= deadline {
+                return 0;
+            }
+        }
         if bytes.is_empty() && !self.output_pending() {
             return 0;
         }
@@ -517,10 +547,11 @@ impl Terminal {
         }
     }
 
-    /// Whether a repeat (`CSI n b`) too large for one step still has characters to print: the
-    /// output is not complete until [`Terminal::feed`] ran again, with the next bytes or none.
+    /// Whether work is left from before: a repeat (`CSI n b`) too large for one step still has
+    /// characters to print, or a change of size is not finished. The screen is not complete until
+    /// [`Terminal::feed`] ran again, with the next bytes or none.
     pub fn output_pending(&self) -> bool {
-        self.filter.repeat_pending()
+        self.resizing.is_some() || self.filter.repeat_pending()
     }
 
     /// Opens or closes a synchronised update, as the last step asked. The hold is counted from
@@ -731,26 +762,69 @@ impl Terminal {
     /// the surface within [`MAX_SURFACE_PIXELS`]. A terminal that becomes wider than 240 columns may
     /// lose its oldest lines ([`MAX_SCROLLBACK_CELLS`]). Every call counts as one resize in the
     /// frames ([`crate::wire::FrameEnd::resizes`]), whether the size changed or not.
+    ///
+    /// What takes no more than [`RESIZE_NOW_CELLS`] is done here. With more scrollback, where a change
+    /// of width can take seconds, the rest is left to [`Terminal::feed`], and
+    /// [`Terminal::output_pending`] says so. Until it is finished:
+    ///
+    /// - another call only changes the size it goes to, so of many sizes only the newest is
+    ///   carried out;
+    /// - no output is parsed, and no frame is made: the window keeps the last one. The next frame has
+    ///   the newest size, and counts every resize;
+    /// - a search goes through the text as it is then, which is all there at every width; the match it
+    ///   found is let go by the next step, as by every change of width;
+    /// - there is no selection and no link: what the window points at is not where it was. A copy
+    ///   is refused, as without a selection;
+    /// - keys, text, pastes, the mouse and the view work as always.
     pub fn resize(&mut self, size: TerminalSize) {
         let grid = GridSize::clamped(size.columns, size.rows);
         (self.cell_width, self.cell_height) = clamp_cells(grid, &size);
         self.resizes += 1;
         self.dirty = true;
-        if grid != self.size() {
-            self.max_history = scrollback::resize(
-                &mut self.term,
-                usize::from(grid.columns),
-                usize::from(grid.rows),
-                self.scrollback_lines,
-            );
-            self.filter
-                .set_screen(usize::from(grid.columns), usize::from(grid.rows));
-            // Reflow moves text: the focused match no longer marks the same cells.
-            if let Some(search) = self.search.as_mut() {
-                search.focused = None;
-            }
-            self.dirty = true;
+        let (columns, rows) = (usize::from(grid.columns), usize::from(grid.rows));
+        if let Some(resizing) = self.resizing.as_mut() {
+            resizing.change(columns, rows);
+            return;
         }
+        if grid == self.size() {
+            return;
+        }
+        self.resizing = Some(Resizing::to(columns, rows));
+        let mut cells = 0;
+        while let Some(resizing) = self.resizing {
+            cells += resizing.next_cells(&mut self.term, self.scrollback_lines);
+            if cells > RESIZE_NOW_CELLS {
+                self.term.selection = None;
+                return;
+            }
+            self.resize_step();
+        }
+    }
+
+    /// Carries out one step of the change of size, if there is one.
+    fn resize_step(&mut self) {
+        let Some(mut resizing) = self.resizing.take() else {
+            return;
+        };
+        if !resizing.is_done(&self.term) {
+            let before = self.size();
+            resizing.step(&mut self.term, self.scrollback_lines);
+            let size = self.size();
+            if size != before {
+                // Only then, as this also ends the scroll region, which `Term` did too.
+                self.filter
+                    .set_screen(usize::from(size.columns), usize::from(size.rows));
+                self.max_history = history_lines(self.scrollback_lines, usize::from(size.columns));
+                // Reflow moves text: the focused match no longer marks the same cells.
+                if let Some(search) = self.search.as_mut() {
+                    search.focused = None;
+                }
+            }
+        }
+        if !resizing.is_done(&self.term) {
+            self.resizing = Some(resizing);
+        }
+        self.dirty = true;
     }
 
     /// Changes the colours (the theme changed).
@@ -798,8 +872,11 @@ impl Terminal {
         Point::new(Line(line), Column(column))
     }
 
-    /// Changes the selection.
+    /// Changes the selection. Nothing is selected while the size changes ([`Terminal::resize`]).
     pub fn select(&mut self, command: SelectionCommand) {
+        if self.resizing.is_some() {
+            return;
+        }
         let side = |s: Side| match s {
             Side::Left => GridSide::Left,
             Side::Right => GridSide::Right,
@@ -901,7 +978,8 @@ impl Terminal {
         }
     }
 
-    /// The hyperlink under a viewport cell and its visible cells.
+    /// The hyperlink under a viewport cell and its visible cells. None while the size changes
+    /// ([`Terminal::resize`]).
     pub fn hyperlink_at(&self, position: CellPosition) -> HyperlinkInfo {
         let empty = HyperlinkInfo {
             position,
@@ -909,7 +987,8 @@ impl Terminal {
             segments: BoundedVec::default(),
         };
         let size = self.size();
-        if position.line >= size.rows || position.column >= size.columns {
+        if self.resizing.is_some() || position.line >= size.rows || position.column >= size.columns
+        {
             return empty;
         }
         let grid = self.term.grid();
@@ -1165,7 +1244,8 @@ impl Terminal {
 
     /// Takes what the window should hear about now: the bell and a refused clipboard access
     /// (each at most once per [`EVENT_INTERVAL`]), and a frame if anything visible changed, no
-    /// synchronised update holds it back, and the window is not more than
+    /// synchronised update holds it back, no change of size is under way
+    /// ([`Terminal::resize`]), and the window is not more than
     /// [`MAX_FRAMES_IN_FLIGHT`] frames behind. A new title goes only with a frame, just before
     /// it: at most one title per frame, which the window holds the worker to. Call it at the
     /// display's refresh rate at most.
@@ -1181,7 +1261,10 @@ impl Terminal {
         {
             out.push(TerminalOutput::ClipboardRefused);
         }
-        if self.sync || self.sent.frame - self.sent.shown >= MAX_FRAMES_IN_FLIGHT {
+        if self.sync
+            || self.resizing.is_some()
+            || self.sent.frame - self.sent.shown >= MAX_FRAMES_IN_FLIGHT
+        {
             return;
         }
         // Nothing holds frames back any more: the window gets everything up to now, or has it.

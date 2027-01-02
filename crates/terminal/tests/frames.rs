@@ -10,10 +10,16 @@
 
 mod common;
 
+use std::time::Instant;
+
+use asya_connect_ipc::BoundedString;
 use asya_connect_terminal::limits::{
     MAX_COMBINING_MARKS, MAX_FRAMES_IN_FLIGHT, MAX_PENDING_REPLY_BYTES, ROWS_CHUNK_BUDGET,
 };
-use asya_connect_terminal::wire::{ScrollRequest, TerminalCommand, TerminalOutput, TerminalSize};
+use asya_connect_terminal::wire::{
+    CaseMode, CellPosition, CopyRefusal, GridSize, ScrollRequest, SearchCommand, SearchQuery,
+    SearchStatus, SelectionCommand, TerminalCommand, TerminalOutput, TerminalSize,
+};
 use asya_connect_terminal::{Palette, Terminal};
 use common::{FeedAll, Window, run, terminal};
 use proptest::prelude::*;
@@ -97,6 +103,137 @@ fn frames_count_the_resizes_they_follow() {
     assert_eq!(w.frame().resizes, 2);
     assert_eq!(w.model().pending_resizes(), 0);
     w.assert_matches(&t);
+}
+
+/// A terminal of 200 by 50 with 5,000 lines of scrollback, which is too much to change its width at
+/// once, and its window.
+fn long_terminal() -> (Terminal, Window) {
+    let mut t = terminal(200, 50);
+    for number in 0..5000 {
+        t.feed_all(format!("line {number}\r\n").as_bytes());
+    }
+    let mut w = Window::new(&t);
+    w.sync(&mut t);
+    (t, w)
+}
+
+#[test]
+fn a_large_change_of_width_goes_in_steps_and_only_to_the_newest_size() {
+    let (mut t, mut w) = long_terminal();
+    let shown = w.frame().frame;
+    w.resize(&mut t, 60, 20);
+    assert!(t.output_pending());
+    assert_eq!(
+        t.resizing_to(),
+        Some(GridSize {
+            columns: 60,
+            rows: 20
+        })
+    );
+    // One step, and no output before it is finished, nor a frame.
+    assert_eq!(t.feed(b"late", Instant::now()), 0);
+    assert_eq!(t.size().columns, 150);
+    w.sync(&mut t);
+    assert_eq!(w.frame().frame, shown);
+    assert_eq!(w.model().size().columns, 200);
+    // Two more sizes: the first of them is never gone to.
+    w.resize(&mut t, 20, 30);
+    w.resize(&mut t, 120, 40);
+    assert_eq!(t.size().columns, 150, "nothing is done by asking again");
+    let mut steps = 0;
+    while t.output_pending() {
+        assert_eq!(t.feed(b"late", Instant::now()), 0);
+        assert!(t.size().columns >= 120);
+        steps += 1;
+    }
+    // The buffers of the step before, the new width, and its buffers.
+    assert_eq!(steps, 3);
+    assert_eq!(t.resizing_to(), None);
+    t.feed_all(b"late");
+    w.sync(&mut t);
+    assert_eq!(w.frame().resizes, 3);
+    assert_eq!(w.model().pending_resizes(), 0);
+    assert_eq!(w.frame().viewport.history, 5001 - 40);
+    assert_eq!(t.row_text(39).trim_end(), "late");
+    assert_eq!(t.row_text(38).trim_end(), "line 4999");
+    w.assert_matches(&t);
+}
+
+#[test]
+fn a_change_of_the_rows_alone_is_done_at_once() {
+    let (mut t, mut w) = long_terminal();
+    w.resize(&mut t, 200, 20);
+    assert!(!t.output_pending());
+    w.sync(&mut t);
+    assert_eq!(w.frame().size.rows, 20);
+    w.assert_matches(&t);
+}
+
+#[test]
+fn back_to_the_size_it_has_is_nothing_to_do() {
+    let (mut t, mut w) = long_terminal();
+    w.resize(&mut t, 60, 20);
+    w.resize(&mut t, 200, 50);
+    assert!(t.output_pending());
+    // With time for one step only: there is none, and the size is as it was.
+    assert_eq!(t.feed(b"", Instant::now()), 0);
+    assert!(!t.output_pending());
+    w.sync(&mut t);
+    assert_eq!(w.frame().resizes, 2);
+    w.assert_matches(&t);
+}
+
+#[test]
+fn what_the_window_asks_during_a_change_of_width_is_answered() {
+    let (mut t, mut w) = long_terminal();
+    t.feed_all(b"a needle");
+    run(&mut t, TerminalCommand::Select(SelectionCommand::All));
+    w.resize(&mut t, 60, 20);
+    t.feed(b"", Instant::now());
+    assert!(t.output_pending());
+
+    // No selection, not even a new one, and no link.
+    run(&mut t, TerminalCommand::Select(SelectionCommand::All));
+    let copied = run(&mut t, TerminalCommand::Copy).messages;
+    assert!(matches!(
+        &copied[..],
+        [TerminalOutput::CopyRefused(CopyRefusal::NoSelection)]
+    ));
+    let link = run(
+        &mut t,
+        TerminalCommand::HyperlinkAt(CellPosition::default()),
+    )
+    .messages;
+    assert!(matches!(&link[..], [TerminalOutput::Hyperlink(info)] if info.uri.is_none()));
+
+    // What is typed goes out.
+    let typed = TerminalCommand::Text(BoundedString::new("ls").unwrap());
+    assert_eq!(run(&mut t, typed).to_remote, b"ls");
+
+    // All the text is there for a search.
+    let query = SearchQuery {
+        pattern: BoundedString::new("needle").unwrap(),
+        regex: false,
+        case: CaseMode::Sensitive,
+    };
+    let start = TerminalCommand::Search(SearchCommand::Start(query));
+    let found = |messages: &[TerminalOutput]| {
+        matches!(
+            messages,
+            [TerminalOutput::Search(report)]
+                if report.status == SearchStatus::Found
+        )
+    };
+    assert!(found(&run(&mut t, start).messages));
+
+    // It goes on afterwards: the match is marked, and found again.
+    t.feed_all(b"");
+    w.sync(&mut t);
+    assert!(w.frame().search.active);
+    assert!(!w.frame().search.highlights.is_empty());
+    assert!(!w.frame().selection.active);
+    let next = TerminalCommand::Search(SearchCommand::Next);
+    assert!(found(&run(&mut t, next).messages));
 }
 
 #[test]

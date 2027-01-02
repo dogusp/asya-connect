@@ -19,6 +19,15 @@ const CLOUD: u32 = 0x9000_001A;
 const CLOUD_NUMBER: u32 = 0x0000_F000;
 /// `IO_REPARSE_TAG_DEDUP`.
 const DEDUP: u32 = 0x8000_0013;
+/// Tags that are no names, and whose file holds no content all the same ([MS-FSCC] 2.1.2.1 and the
+/// numbers in `winnt.h` and `ntifs.h`).
+const EMPTY: [u32; 5] = [
+    0x8000_001B, // APPEXECLINK: which packaged program to start
+    0x8000_0023, // AF_UNIX: a socket
+    0x8000_0024, // LX_FIFO: a pipe of Linux programs
+    0x8000_0025, // LX_CHR: a device of theirs
+    0x8000_0026, // LX_BLK: another
+];
 /// What `IsReparseTagNameSurrogate` asks for: the entry stands for another name, as a link does.
 const NAME_SURROGATE: u32 = 0x2000_0000;
 
@@ -43,8 +52,9 @@ pub(crate) enum Became {
     /// It names pieces in the disk's store, which belong to other files too. Nothing may be read
     /// through it. Not taken away: if it was Windows' own job after all, the content would be lost.
     Distrusted,
-    /// It is a name for another place, and only that: a link, a junction, a mounted disk. It is taken
-    /// away, and nothing but that name is lost.
+    /// It is a name for another place, and only that: a link, a junction, a mounted disk. Or it stands for
+    /// a program, a socket, a pipe or a device ([`EMPTY`]). It is taken away, and nothing but that is
+    /// lost: content the file has besides stays.
     Removed,
     /// Any other. It can be what some program of this computer made of the file, which keeps in it the
     /// only way to the content (Azure File Sync, an archive, single instances, a compressed file), so
@@ -58,7 +68,7 @@ pub(crate) fn became(tag: u32) -> Became {
         Became::Kept
     } else if tag == DEDUP {
         Became::Distrusted
-    } else if tag & NAME_SURROGATE != 0 {
+    } else if tag & NAME_SURROGATE != 0 || EMPTY.contains(&tag) {
         Became::Removed
     } else {
         Became::LeftAlone
@@ -240,7 +250,7 @@ mod tests {
     ];
 
     /// ...and the others, whose content may be kept in them alone.
-    const CONTENTS: [u32; 23] = [
+    const CONTENTS: [u32; 20] = [
         0xC000_0004, // HSM
         0x8000_0006, // HSM2
         0x8000_0007, // SIS
@@ -253,13 +263,10 @@ mod tests {
         0x8000_0017, // WOF
         0x8000_0018, // WCI
         0x9000_1018, // WCI_1
-        0x8000_001B, // APPEXECLINK
         0x9000_001C, // PROJFS
         0x8000_001E, // STORAGE_SYNC
         0x8000_0020, // UNHANDLED
         0x8000_0021, // ONEDRIVE: not the cloud's, and not used any more
-        0x8000_0023, // AF_UNIX
-        0x8000_0024, // LX_FIFO
         0,
         0x0000_1234,
         // Close to the cloud's: bits that are not its number.
@@ -269,7 +276,7 @@ mod tests {
 
     /// What is neither a cloud's nor deduplicated. A session opens none of them.
     fn others() -> impl Iterator<Item = u32> {
-        NAMES.into_iter().chain(CONTENTS)
+        NAMES.into_iter().chain(EMPTY).chain(CONTENTS)
     }
 
     fn utf16(name: &str) -> Vec<u16> {
@@ -282,7 +289,7 @@ mod tests {
             assert_eq!(became(tag), Became::Kept, "{tag:#x}");
         }
         assert_eq!(became(DEDUP), Became::Distrusted);
-        for tag in NAMES {
+        for tag in NAMES.into_iter().chain(EMPTY) {
             assert_eq!(became(tag), Became::Removed, "{tag:#x}");
         }
         for tag in CONTENTS {

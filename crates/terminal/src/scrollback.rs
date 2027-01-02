@@ -12,8 +12,10 @@
 //! - narrower: a line is split again and again, and each part keeps the buffer of everything that
 //!   came after it. From 2,048 columns to 80, one full line of 48 KiB becomes 13 times as much.
 //!
-//! None of that is ever given back. So [`resize`] narrows by a quarter of the width at most at a
-//! time, and gives every line a buffer of its own length after each step.
+//! None of that is ever given back. So a terminal gets narrower by a quarter of its width at most at a
+//! time, and every line gets a buffer of its own length after each change ([`Resizing`]). That also
+//! makes it work that can be left and taken up again: a full scrollback takes seconds, and the worker
+//! has to answer the window meanwhile.
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
@@ -30,44 +32,98 @@ pub(crate) fn history_lines(lines: u32, columns: usize) -> usize {
     (lines.min(MAX_SCROLLBACK_LINES) as usize).min(MAX_SCROLLBACK_CELLS / columns.max(1))
 }
 
-/// Changes the size. `lines` is what the scrollback is set to. Gives how many lines of it are kept
-/// at the new width.
+/// A change of size that is carried out in steps, each at most a few passes over the screen and the
+/// scrollback. Between two steps the terminal is whole, at a width on the way.
 ///
 /// While it goes on, the screen and the scrollback take three times their cells at most
 /// ([`crate::memory_estimate`]).
-pub(crate) fn resize<T: EventListener>(
-    term: &mut Term<T>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Resizing {
     columns: usize,
     rows: usize,
-    lines: u32,
-) -> usize {
-    loop {
-        let from = term.columns();
-        let next = columns.max(from - (from / 4).max(1));
-        let most = history_lines(lines, next);
-        if next != from {
-            with_primary(term, |grid| {
-                let keep = if next > from {
-                    lines_that_fit(grid, next, most)
-                } else {
-                    most
-                };
-                grid.update_history(keep);
-            });
+    /// The last step left lines with buffers longer than they are.
+    is_loose: bool,
+}
+
+impl Resizing {
+    /// A change to this size.
+    pub(crate) fn to(columns: usize, rows: usize) -> Self {
+        Self {
+            columns,
+            rows,
+            is_loose: false,
         }
+    }
+
+    /// Goes to this size instead, from wherever it is now.
+    pub(crate) fn change(&mut self, columns: usize, rows: usize) {
+        (self.columns, self.rows) = (columns, rows);
+    }
+
+    /// The columns and rows it goes to.
+    pub(crate) fn target(&self) -> (usize, usize) {
+        (self.columns, self.rows)
+    }
+
+    /// Whether nothing is left to do.
+    pub(crate) fn is_done<T: EventListener>(&self, term: &Term<T>) -> bool {
+        !self.is_loose && term.columns() == self.columns && term.screen_lines() == self.rows
+    }
+
+    /// The next width on the way. A terminal becomes wider at once.
+    fn next_width(&self, from: usize) -> usize {
+        self.columns.max(from - (from / 4).max(1))
+    }
+
+    /// About how many cells the next step reads and writes. A change of the rows alone moves lines
+    /// and no cells, and counts as none.
+    pub(crate) fn next_cells<T: EventListener>(&self, term: &mut Term<T>, lines: u32) -> usize {
+        let from = term.columns();
+        if !self.is_loose && from == self.columns {
+            return 0;
+        }
+        let (next, screen) = (self.next_width(from), self.rows.max(term.screen_lines()));
+        // Both screens.
+        let now = with_primary(term, |grid| grid.history_size()) + 2 * screen;
+        if self.is_loose {
+            return now * from;
+        }
+        let then = now.min(history_lines(lines, next) + 2 * screen);
+        now * from + then * next
+    }
+
+    /// Carries out the next step. `lines` is what the scrollback is set to.
+    pub(crate) fn step<T: EventListener>(&mut self, term: &mut Term<T>, lines: u32) {
+        if std::mem::take(&mut self.is_loose) {
+            with_primary(term, shrink_buffers);
+            return;
+        }
+        let from = term.columns();
+        // The rows first, while the scrollback may still have all the lines of this width: what a
+        // lower screen pushes up goes there.
+        term.resize(Dims {
+            columns: from,
+            rows: self.rows,
+        });
+        let next = self.next_width(from);
+        if next == from {
+            return;
+        }
+        let most = history_lines(lines, next);
+        with_primary(term, |grid| {
+            let keep = if next > from {
+                lines_that_fit(grid, next, most)
+            } else {
+                most
+            };
+            grid.update_history(keep);
+        });
         term.resize(Dims {
             columns: next,
-            rows,
+            rows: self.rows,
         });
-        if next != from {
-            with_primary(term, |grid| {
-                grid.update_history(most);
-                shrink_buffers(grid);
-            });
-        }
-        if next == columns {
-            return most;
-        }
+        with_primary(term, |grid| grid.update_history(most));
+        self.is_loose = true;
     }
 }
 
@@ -118,16 +174,20 @@ fn shrink_buffers(grid: &mut Grid<Cell>) {
 /// for a moment, with an empty one in the alternate's place, as going back to it clears it. What the
 /// swap changes beside: the selection ends, which a change of width does anyway, and the primary
 /// screen's saved cursor is its cursor, which it became when the alternate screen was entered.
-fn with_primary<T: EventListener>(term: &mut Term<T>, work: impl FnOnce(&mut Grid<Cell>)) {
+fn with_primary<T: EventListener, R>(
+    term: &mut Term<T>,
+    work: impl FnOnce(&mut Grid<Cell>) -> R,
+) -> R {
     if !term.mode().contains(TermMode::ALT_SCREEN) {
         return work(term.grid_mut());
     }
     let empty = Grid::new(term.screen_lines(), term.columns(), 0);
     let alternate = std::mem::replace(term.grid_mut(), empty);
     term.swap_alt();
-    work(term.grid_mut());
+    let result = work(term.grid_mut());
     term.swap_alt();
     *term.grid_mut() = alternate;
+    result
 }
 
 #[cfg(test)]
@@ -145,6 +205,19 @@ mod tests {
             ..Config::default()
         };
         Term::new(config, &Dims { columns, rows }, VoidListener)
+    }
+
+    /// Changes the size, all steps of it, and gives how many lines of scrollback there may be.
+    fn resize(term: &mut Term<VoidListener>, columns: usize, rows: usize, lines: u32) -> usize {
+        let mut resizing = Resizing::to(columns, rows);
+        let mut steps = 0;
+        while !resizing.is_done(term) {
+            resizing.step(term, lines);
+            steps += 1;
+            assert!(steps < 100, "to {columns} by {rows}");
+        }
+        assert_eq!((term.columns(), term.screen_lines()), (columns, rows));
+        history_lines(lines, columns)
     }
 
     fn feed(term: &mut Term<VoidListener>, text: &str) {
@@ -202,7 +275,6 @@ mod tests {
         assert!(before.starts_with("0\n1 ab漢ab漢ab漢\n2 "));
         for columns in [150, 149, 80, 20, 7, 200, 333, 50, 200] {
             resize(&mut term, columns, 5, 100_000);
-            assert_eq!(term.columns(), columns);
             assert_eq!(text(term.grid()), before, "{columns}");
         }
     }
@@ -227,6 +299,89 @@ mod tests {
     }
 
     #[test]
+    fn a_lower_and_wider_screen_loses_no_line() {
+        for alternate in [false, true] {
+            let mut term = term(80, 50, 10_000);
+            let written: Vec<String> = (0..50).map(|number| format!("line {number}")).collect();
+            feed(&mut term, &written.join("\r\n"));
+            assert_eq!(term.grid().history_size(), 0);
+            if alternate {
+                feed(&mut term, "\x1b[?1049h");
+            }
+            resize(&mut term, 100, 30, 10_000);
+            if alternate {
+                feed(&mut term, "\x1b[?1049l");
+            }
+            assert_eq!(term.grid().history_size(), 20, "{alternate}");
+            assert_eq!(text(term.grid()), written.join("\n"), "{alternate}");
+        }
+    }
+
+    #[test]
+    fn a_step_narrows_by_a_quarter_at_most_and_every_other_one_shortens_the_buffers() {
+        let mut term = term(2048, 4, 100);
+        feed(&mut term, &"x".repeat(9000));
+        let before = text(term.grid());
+        let mut resizing = Resizing::to(80, 4);
+        let mut widths = Vec::new();
+        while !resizing.is_done(&term) {
+            let from = term.columns();
+            assert!(resizing.next_cells(&mut term, 1000) >= from * term.grid().total_lines());
+            resizing.step(&mut term, 1000);
+            // Between two steps everything is there, at the width on the way.
+            assert_eq!(text(term.grid()), before);
+            if resizing.is_loose {
+                assert!(term.columns() >= from - from / 4);
+                widths.push(term.columns());
+            } else {
+                assert_eq!(term.columns(), from);
+            }
+        }
+        assert_eq!(
+            widths,
+            [1536, 1152, 864, 648, 486, 365, 274, 206, 155, 117, 88, 80]
+        );
+    }
+
+    #[test]
+    fn another_size_is_gone_to_from_the_width_on_the_way() {
+        let mut term = term(200, 4, 1000);
+        feed(&mut term, &"ab漢 ".repeat(300));
+        let before = text(term.grid());
+        let mut resizing = Resizing::to(20, 4);
+        resizing.step(&mut term, 1000);
+        assert_eq!(term.columns(), 150);
+        resizing.change(170, 6);
+        // The buffers come first: nothing is ever reflowed twice without it.
+        resizing.step(&mut term, 1000);
+        assert_eq!((term.columns(), term.screen_lines()), (150, 4));
+        assert!(!resizing.is_done(&term));
+        resizing.step(&mut term, 1000);
+        assert_eq!((term.columns(), term.screen_lines()), (170, 6));
+        resizing.step(&mut term, 1000);
+        assert!(resizing.is_done(&term));
+        assert_eq!(text(term.grid()), before);
+        // Back to the size it has, before anything was done: nothing is.
+        let mut resizing = Resizing::to(20, 4);
+        resizing.change(170, 6);
+        assert!(resizing.is_done(&term));
+    }
+
+    #[test]
+    fn a_change_of_the_rows_alone_counts_as_no_work() {
+        let mut term = term(40, 10, 1000);
+        feed(&mut term, &"x\r\n".repeat(300));
+        let mut resizing = Resizing::to(40, 5);
+        assert_eq!(resizing.next_cells(&mut term, 1000), 0);
+        resizing.step(&mut term, 1000);
+        assert!(resizing.is_done(&term));
+        assert_eq!(term.grid().total_lines(), 301);
+        // Wider: as many lines, each of them longer.
+        let resizing = Resizing::to(400, 5);
+        assert!(resizing.next_cells(&mut term, 1000) >= 301 * 440);
+    }
+
+    #[test]
     fn what_will_be_joined_is_counted_as_joined() {
         // Twelve lines of 10, of which each four are one of 40; the cursor is below them.
         let mut term = term(10, 3, 100);
@@ -247,40 +402,67 @@ mod tests {
         assert_eq!(lines_that_fit(term.grid(), 20, 0), 3);
     }
 
+    /// Lines of one letter each, and `end` where the cursor is.
+    fn lines_of_letters(lengths: &[usize]) -> String {
+        let mut lines = String::new();
+        for (number, length) in lengths.iter().enumerate() {
+            let letter = char::from(b'a' + (number % 26) as u8);
+            lines.push_str(&format!("{}\r\n", letter.to_string().repeat(*length)));
+        }
+        lines + "end"
+    }
+
     proptest! {
         #[test]
         fn the_newest_text_is_kept_within_the_limit(
             lengths in prop::collection::vec(0usize..90, 1..60),
-            widths in prop::collection::vec(2usize..120, 1..6),
+            sizes in prop::collection::vec((2usize..120, 1usize..12), 1..6),
             limit in 0u32..40,
             alternate: bool,
         ) {
             let mut term = term(30, 4, limit);
-            for (number, length) in lengths.iter().enumerate() {
-                let letter = char::from(b'a' + (number % 26) as u8);
-                feed(&mut term, &format!("{}\r\n", letter.to_string().repeat(*length)));
-            }
-            feed(&mut term, "end");
+            feed(&mut term, &lines_of_letters(&lengths));
             let before = text(term.grid());
             if alternate {
                 feed(&mut term, "\x1b[?1049h");
             }
-            for columns in widths {
-                prop_assert_eq!(resize(&mut term, columns, 4, limit), limit as usize);
-                prop_assert_eq!(term.columns(), columns);
+            for (columns, rows) in sizes {
+                prop_assert_eq!(resize(&mut term, columns, rows, limit), limit as usize);
             }
             if alternate {
                 feed(&mut term, "\x1b[?1049l");
             }
             let grid = term.grid();
             prop_assert!(grid.history_size() <= limit as usize);
-            for line in grid.topmost_line().0..4 {
+            for line in grid.topmost_line().0..grid.screen_lines() as i32 {
                 prop_assert_eq!(grid[Line(line)].len(), grid.columns());
             }
             // What is left is the end of what was there.
             let after = text(grid);
             prop_assert!(after.ends_with("end"));
             prop_assert!(before.ends_with(&after), "{after:?}");
+        }
+
+        #[test]
+        fn no_text_is_lost_while_there_is_room(
+            lengths in prop::collection::vec(0usize..90, 1..60),
+            sizes in prop::collection::vec((4usize..120, 1usize..12), 1..6),
+            alternate: bool,
+        ) {
+            // 60 lines of 90 in a terminal of four columns are 1,380.
+            let mut term = term(30, 4, 2000);
+            feed(&mut term, &lines_of_letters(&lengths));
+            let before = text(term.grid());
+            if alternate {
+                feed(&mut term, "\x1b[?1049h");
+            }
+            for (columns, rows) in sizes {
+                resize(&mut term, columns, rows, 2000);
+            }
+            if alternate {
+                feed(&mut term, "\x1b[?1049l");
+            }
+            prop_assert_eq!(text(term.grid()), before);
         }
     }
 }

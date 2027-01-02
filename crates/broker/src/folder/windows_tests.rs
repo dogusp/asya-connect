@@ -21,6 +21,7 @@ use windows_sys::Win32::Storage::CloudFilters::{
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use super::*;
+use crate::captured::Captured;
 use crate::folder::check::tests::{REFUSED, path, request};
 use crate::folder::{FolderReply, SessionFolders};
 
@@ -846,9 +847,62 @@ fn a_file_that_cannot_be_looked_at_again_counts_as_a_deduplicated_one() {
     folders.plain.push(id);
     let file = kept(Some(id));
     assert!(what_it_became(file.handle.as_handle()).is_err());
-    folders.let_go(file);
+    assert!(!is_removed(file.handle.as_handle()));
+    let captured = Captured::default();
+    tracing::subscriber::with_default(captured.clone(), || folders.let_go(file));
     assert!(folders.no_deduplicated);
     assert!(folders.plain.is_empty());
+    let events = captured.events();
+    assert!(
+        matches!(&events[..], [(tracing::Level::WARN, _)]),
+        "{events:?}"
+    );
+}
+
+/// The user may delete a file while a session has it. That is no reason to read no deduplicated file any
+/// more; but under another name it is still the one the worker had.
+#[test]
+fn a_file_that_was_removed_meanwhile_is_no_reason_to_distrust_the_others() {
+    let shared = shared();
+    let root = Root {
+        handle: open_root(&shared.inside).unwrap(),
+        read_only: false,
+    };
+    let mut folders = Folders::new(vec![root]);
+    let path = shared.inside.join("file");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let found = facts(file.as_handle()).unwrap();
+    assert!(!is_removed(file.as_handle()));
+    folders.plain.push(found.id);
+    let kept = Kept {
+        handle: file.into(),
+        plain: Some(found.id),
+    };
+    fs::remove_file(&path).unwrap();
+    assert!(is_removed(kept.handle.as_handle()));
+    let captured = Captured::default();
+    tracing::subscriber::with_default(captured.clone(), || folders.let_go(kept));
+    assert!(!folders.no_deduplicated);
+    // Nothing that is known of the file is in the log, and nothing of it is a warning.
+    let events = captured.events();
+    assert!(
+        matches!(&events[..], [(tracing::Level::DEBUG, _)]),
+        "{events:?}"
+    );
+
+    let deduplicated = |id| Facts {
+        id,
+        attributes: REPARSE_POINT,
+        tag: 0x8000_0013,
+        ..found
+    };
+    let (disk, number) = found.id;
+    assert!(folders.is_trusted(&deduplicated((disk, number ^ 1))));
+    assert!(!folders.is_trusted(&deduplicated(found.id)));
 }
 
 /// Its pieces can be those of files outside. Nothing is read through it, now or later in the session.

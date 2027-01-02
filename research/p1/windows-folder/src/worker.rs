@@ -206,6 +206,11 @@ fn reparse_point(kind: &str) -> Option<Vec<u8>> {
         "deduplication" => (0x8000_0013, b"made up!".to_vec()),
         "compressed file" => (0x8000_0017, b"made up!".to_vec()),
         "program's alias" => (0x8000_001B, b"made up!".to_vec()),
+        // These have no data of their own, and the system may look at that.
+        "socket" => (0x8000_0023, Vec::new()),
+        "Linux pipe" => (0x8000_0024, Vec::new()),
+        "Linux character device" => (0x8000_0025, Vec::new()),
+        "Linux block device" => (0x8000_0026, Vec::new()),
         "unknown" => (0x0000_1234, b"made up!".to_vec()),
         _ => return None,
     };

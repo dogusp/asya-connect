@@ -11,12 +11,18 @@
 //! step at a time (the deadline has always passed) on three screen sizes. The numbers depend on the
 //! machine and its load: write both down with them. On a loaded machine the longest step is
 //! mostly the scheduler's doing; the mean says more.
+//!
+//! Last, a change of width with the scrollback as large as it gets
+//! ([`asya_connect_terminal::limits::MAX_SCROLLBACK_CELLS`]), step by step: the longest step has to stay far
+//! below the 10 s in which a worker must answer. This takes about 2 GiB.
 
 #![allow(clippy::print_stdout, reason = "a measurement that prints its results")]
 
 use std::time::{Duration, Instant};
 
-use asya_connect_terminal::limits::{DEFAULT_SCROLLBACK_LINES, MAX_TITLE_BYTES};
+use asya_connect_terminal::limits::{
+    DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_CELLS, MAX_SCROLLBACK_LINES, MAX_TITLE_BYTES,
+};
 use asya_connect_terminal::wire::TerminalSize;
 use asya_connect_terminal::{Terminal, TerminalConfig};
 
@@ -94,6 +100,43 @@ fn unit_cost(columns: u16, rows: u16, setup: &[u8], work: &[u8], units: usize) -
         best = best.min(start.elapsed());
     }
     best.as_nanos() as f64 / units as f64
+}
+
+/// Fills the longest scrollback at the first width with lines of `text`, and prints how long it takes to
+/// change to each of the next ones, and the longest step of it.
+fn measure_resizes(widths: &[u16], name: &str, text: &str) {
+    let size = |columns| TerminalSize {
+        columns,
+        rows: 50,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let Some((&first, next)) = widths.split_first() else {
+        return;
+    };
+    let mut t = Terminal::new(TerminalConfig {
+        size: size(first),
+        scrollback_lines: MAX_SCROLLBACK_LINES,
+        ..TerminalConfig::default()
+    });
+    // Without a line break, so every line is full and goes on in the next.
+    let line = text.repeat(usize::from(first));
+    for _ in 0..MAX_SCROLLBACK_CELLS / usize::from(first) + 100 {
+        let _ = measure(&mut t, line.as_bytes());
+    }
+    let mut from = first;
+    for &columns in next {
+        let start = Instant::now();
+        t.resize(size(columns));
+        let asked = start.elapsed();
+        let (steps, longest, total, stopped) = measure(&mut t, b"");
+        println!(
+            "resize {from} to {columns}, {name}: asked in {asked:.1?}, {steps} steps, \
+             longest {longest:.1?}, total {total:.1?}{}",
+            if stopped { " (stopped)" } else { "" }
+        );
+        from = columns;
+    }
 }
 
 fn main() {
@@ -216,5 +259,9 @@ fn main() {
                 if stopped { " (stopped)" } else { "" }
             );
         }
+    }
+    for (name, text) in [("narrow characters", "x"), ("wide characters", "漢")] {
+        measure_resizes(&[2048, 80, 2048], name, text);
+        measure_resizes(&[240, 2048, 239], name, text);
     }
 }

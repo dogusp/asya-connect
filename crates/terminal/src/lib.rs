@@ -24,8 +24,9 @@
 //!   or bridge (`tracing-log`) for them; this crate's own logs carry no session content.
 //!
 //! The worker owns one [`Terminal`] per session: [`Terminal::feed`] with the server's bytes until
-//! a deadline (feeding the rest after it has handled the window's commands, and feeding again
-//! while [`Terminal::output_pending`] says a split repeat is not finished),
+//! a deadline (feeding the rest after it has handled the window's commands, and feeding again,
+//! with no bytes if there are none, while [`Terminal::output_pending`] says that a split repeat or a
+//! change of size is not finished),
 //! [`Terminal::take_replies`] for what goes back, [`Terminal::handle`] for each
 //! [`wire::TerminalCommand`] from the window, and [`Terminal::take_frame`] at the display's
 //! refresh rate at most. The [`wire`] types (`asya-connect-terminal-wire`) travel through

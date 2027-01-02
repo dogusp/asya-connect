@@ -55,7 +55,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL,
     ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DELETE_PENDING,
-    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_DELETED, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_FILE_LOCK_CONFLICT, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_MEDIA_WRITE_PROTECTED,
     STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
     STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
@@ -174,10 +174,15 @@ struct Root {
 /// Which file of which disk.
 type Id = (u32, u64);
 
+/// How many numbers of files are kept in [`Folders::plain`]. A session has far fewer files at a time;
+/// the rest is for those that were removed while the worker had them.
+const MAX_NUMBERS: usize = 1024;
+
 /// The folders of a session.
 struct Folders {
     roots: Vec<Root>,
-    /// The ordinary files the worker has to write, once for each opening.
+    /// The ordinary files the worker has to write, once for each opening, and those it had that were
+    /// removed meanwhile: such a file can have another name (a hard link) under which it lives on.
     plain: Vec<Id>,
     /// One of them turned into a deduplicated one, or may have. None is opened any more in this session.
     no_deduplicated: bool,
@@ -430,11 +435,18 @@ impl Disk for Folders {
         let Some(id) = file.plain else {
             return;
         };
+        // Before anything else is done with it: what it is now.
+        let became = what_it_became(file.handle.as_handle());
+        if became.is_err() && self.plain.len() <= MAX_NUMBERS && is_removed(file.handle.as_handle())
+        {
+            // Nearly always that is all there is to it, and its number stays in `plain`.
+            tracing::debug!("a session's file was removed while it was in use");
+            return;
+        }
         if let Some(at) = self.plain.iter().position(|plain| *plain == id) {
             self.plain.swap_remove(at);
         }
-        // Before anything else is done with it: what it is now.
-        match what_it_became(file.handle.as_handle()) {
+        match became {
             Ok(None | Some(Became::Kept)) => {}
             Ok(Some(Became::Distrusted)) => {
                 self.no_deduplicated = true;
@@ -448,12 +460,14 @@ impl Disk for Folders {
                     "a session's file turned into something that is not known here: left as it is"
                 );
             }
-            // It can have been removed meanwhile, and that is nearly always all there is to it. But it
-            // can also be still there, as a deduplicated one or as a name for another place. The
-            // second is refused here as every such file; the first would not be.
+            // It is still there, perhaps as a deduplicated one or as a name for another place. The second
+            // is refused here as every such file; the first would not be.
             Err(error) => {
                 self.no_deduplicated = true;
-                tracing::debug!(%error, "a session's file was not looked at again");
+                tracing::warn!(
+                    %error,
+                    "a session's file could not be looked at again: no deduplicated one is read now"
+                );
             }
         }
     }
@@ -588,6 +602,15 @@ fn what_it_became(file: BorrowedHandle<'_>) -> io::Result<Option<Became>> {
         files::remove_reparse_point(itself.as_handle())?;
     }
     Ok(Some(became))
+}
+
+/// Whether a file that cannot be opened again is one that was removed. Asked of `ntdll`, as Win32 says
+/// "access denied" for that too (`RtlNtStatusToDosError`).
+fn is_removed(file: BorrowedHandle<'_>) -> bool {
+    matches!(
+        files::open_at(file, "", LOOK, FILE_OPEN, FILE_OPEN_REPARSE_POINT),
+        Err(NtStatus(STATUS_FILE_DELETED | STATUS_DELETE_PENDING))
+    )
 }
 
 /// Removes a file that was just made and never handed over.

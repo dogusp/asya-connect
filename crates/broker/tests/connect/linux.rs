@@ -14,6 +14,11 @@ use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 use rustix::net::sockopt;
 
+#[path = "../common/captured.rs"]
+mod captured;
+
+use captured::Captured;
+
 use crate::common::system::{children, children_after_grace, helper, helper_from};
 use crate::common::{Scenario, TestResult, block_on, open_handles};
 use crate::{broker, check_connection, ensure, unreachable};
@@ -53,6 +58,10 @@ pub(crate) const SCENARIOS: &[Scenario] = &[
     (
         "a_helper_that_is_not_locked_in_is_told_no_name",
         a_helper_that_is_not_locked_in_is_told_no_name,
+    ),
+    (
+        "a_helper_with_too_little_memory_names_the_limit",
+        a_helper_with_too_little_memory_names_the_limit,
     ),
     (
         "a_helper_that_cannot_start_is_a_typed_error",
@@ -429,6 +438,29 @@ fn a_helper_that_is_not_locked_in_is_told_no_name() -> TestResult {
         }) => {}
         other => return Err(format!("{other:?}").into()),
     }
+    check_nothing_is_left()
+}
+
+/// The user's own limit is why no name is found, so the log has to say it.
+fn a_helper_with_too_little_memory_names_the_limit() -> TestResult {
+    let target = Target::parse("server.example", 22)?;
+    let broker = broker_with("little-memory", |_| {})?;
+    let captured = Captured::default();
+    let result = tracing::subscriber::with_default(captured.clone(), || {
+        block_on(broker.open(SessionId(19), &target))
+    })?;
+    match result {
+        Err(ConnectError::ResolverFailed {
+            failure: ResolveFailure::HelperFailed,
+            ..
+        }) => {}
+        other => return Err(format!("{other:?}").into()),
+    }
+    let lines = format!("{:?}", captured.events());
+    ensure(
+        lines.contains("`ulimit -v`") && !lines.contains("server.example"),
+        lines,
+    )?;
     check_nothing_is_left()
 }
 

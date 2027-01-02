@@ -663,9 +663,15 @@ keys, paste, mouse ─► TerminalCommand ─► Terminal::handle ─► Outbox.
 Nothing new is decided about `crates/terminal` and `crates/terminal-wire` (ARCHITECTURE 4.4): the grid and the scrollback are in the worker, the window holds one checked screen, at most two frames are on their way, the scrollback is bound by cells. The
 worker's part is the loop in `crates/ssh/src/terminal.rs`:
 
-- feed while there are bytes and `output_pending`; send `take_replies` before the next input; a frame when the window has shown the last but one, at most every 8 ms;
+- feed while there are bytes **or** `output_pending` says so, with no bytes if there are none; between two calls the channel is answered, always, also when `feed` took nothing; send `take_replies` before the next input; a frame when the window has shown the last but one, at most every 8 ms;
 - **Ctrl+C stays quick under `yes`**: input is looked at between steps, and what is queued is at most the channel's window (2 MiB) and the 1 MiB queue, under 100 ms of work at the 41 to 100 MB/s of M0. **[measure: S7]**
-- a resize: `Terminal::resize`, then `window-change` (RFC 4254 section 6.7), the last size only, at most every 50 ms while the window is dragged.
+- a resize: `Terminal::resize` at once, then `window-change` (RFC 4254 section 6.7), the last size only, at most every 50 ms while the window is dragged. `window-change` does not wait for the terminal. With little scrollback the resize is finished when the call returns. With more (`RESIZE_NOW_CELLS`, 1,000,000 cells read and written) it is carried out by `Terminal::feed`, one step for each call whose deadline has passed, and `output_pending` stays true until it is finished. A step goes over the whole scrollback, an estimated 1 s at most **[measure: `step_costs`]**, so the worker answers its liveness check between two. Another `resize` meanwhile only changes the size it goes to. Until it is finished:
+  - `feed` takes no output (it returns 0), so the queue fills and the server waits;
+  - no frame and no title is made, and the window keeps the last picture. The next frame has the newest size and counts every resize;
+  - a search is answered from the whole text; its match is let go by the next step, and the marks come with the next frame;
+  - there is no selection and no link: a copy is answered with `NoSelection`, a link with none;
+  - keys, text, pastes, the mouse and scrolling work.
+- The window may have 64 resizes without a frame (`MAX_PENDING_RESIZES`), which is 3.2 s at one every 50 ms. When `TooManyResizes` comes, it keeps the newest size and sends it after the next frame.
 
 ### 8.2 The surface
 
