@@ -705,8 +705,7 @@ again at the next refresh, which comes after 10 seconds, as no system says when 
 All waiting for such files takes at most about a second per refresh. Nothing is kept when the source's
 folder was replaced.
 
-What cannot be read now although its source is there (somebody holds the file, its rights changed) keeps
-its place with what was read last, and is one of two things:
+What is kept this way is one of two things:
 
 - **Only unreadable**: nothing says that it changed. Connections that use it are made, and the mark is
   shown.
