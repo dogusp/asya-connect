@@ -1,7 +1,8 @@
 //! The Secret Service client against a fake Secret Service on a private bus: storing, reading,
 //! replacing and deleting a token; locked keyrings, prompts accepted, dismissed and never
-//! answered; a keyring without a default collection; no keyring at all; and answers the
-//! specification does not allow.
+//! answered; work in the background, which never shows one; a keyring without a default
+//! collection; no keyring at all; answers the specification does not allow; and what a program
+//! that watches the bus sees of a token, in an encrypted session and in a `plain` one.
 
 mod common;
 
@@ -9,14 +10,86 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use aes::Aes128;
 use asya_connect_platform::secret_service::{
-    SERVICE_NAME, SecretKey, SecretService, SecretServiceError, VAULT_TOKEN_SCHEMA,
+    Prompting, SERVICE_NAME, SecretKey, SecretService, SecretServiceError, VAULT_TOKEN_SCHEMA,
 };
 use asya_connect_platform::{BusAddress, SessionBus};
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use common::{PrivateBus, TestResult};
+use crypto_bigint::modular::{FixedMontyForm, FixedMontyParams};
+use crypto_bigint::{Odd, U1024};
+use futures_util::StreamExt as _;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/login";
+
+const DH: &str = "dh-ietf1024-sha256-aes128-cbc-pkcs7";
+
+/// The service's side of the key agreement, as a service would write it: its public number and
+/// the session's AES key. Its private number is the first from 1000 on whose shared number starts
+/// with a zero byte, or with another, as asked.
+fn agree(client: &[u8], zero_first: bool) -> (Vec<u8>, [u8; 16]) {
+    let prime = Odd::<U1024>::from_be_hex(concat!(
+        "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74",
+        "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437",
+        "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
+        "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF",
+    ));
+    let params = FixedMontyParams::new_vartime(prime);
+    let (generator, client) = (
+        FixedMontyForm::new(&U1024::from_u8(2), &params),
+        FixedMontyForm::new(&U1024::from_be_slice(client), &params),
+    );
+    let start = U1024::from_u32(1000);
+    let (mut public, mut shared) = (generator.pow_vartime(&start), client.pow_vartime(&start));
+    loop {
+        let secret = shared.retrieve().to_be_bytes();
+        if (secret.as_slice()[0] == 0) == zero_first {
+            let mut key = [0u8; 16];
+            Hkdf::<Sha256>::new(None, secret.as_slice())
+                .expand(&[], &mut key)
+                .unwrap_or_default();
+            return (public.retrieve().to_be_bytes().as_slice().to_vec(), key);
+        }
+        public = &public * &generator;
+        shared = &shared * &client;
+    }
+}
+
+fn encrypt(key: &[u8; 16], vector: &[u8; 16], plain: &[u8]) -> Option<Vec<u8>> {
+    let mut buffer = plain.to_vec();
+    buffer.resize((plain.len() / 16 + 1) * 16, 0);
+    let cipher = cbc::Encryptor::<Aes128>::new_from_slices(key, vector).ok()?;
+    cipher
+        .encrypt_padded::<Pkcs7>(&mut buffer, plain.len())
+        .ok()?;
+    Some(buffer)
+}
+
+fn decrypt(key: &[u8; 16], vector: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+    let mut buffer = value.to_vec();
+    let cipher = cbc::Decryptor::<Aes128>::new_from_slices(key, vector).ok()?;
+    let plain = cipher.decrypt_padded::<Pkcs7>(&mut buffer).ok()?;
+    Some(plain.to_vec())
+}
+
+/// What a service answers to the encrypted algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encryption {
+    Supported,
+    /// `NotSupported`: an old or a small service.
+    NotSupported,
+    /// Another error.
+    Fails,
+    /// A public number that gives the key away.
+    WeakNumber,
+    /// Its number as text.
+    NotANumber,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptAnswer {
@@ -42,6 +115,22 @@ struct State {
     default_alias: bool,
     prompt: PromptAnswer,
     prompts_shown: u32,
+    prompts_dismissed: u32,
+    unlocks: u32,
+    /// Items ask before they are deleted.
+    ask_to_delete: bool,
+    /// `GetSecret` says the item is locked although the search did not.
+    locked_on_read: bool,
+    encryption: Encryption,
+    /// How many of the next key agreements give a shared number that starts with a zero byte.
+    zero_first: u32,
+    /// The client's public numbers.
+    client_numbers: Vec<Vec<u8>>,
+    /// The key of each session, by its path; `None` for a `plain` one.
+    sessions: HashMap<String, Option<[u8; 16]>>,
+    closed: Vec<String>,
+    /// Each ciphertext read back is one byte short.
+    damage: bool,
     algorithms: Vec<String>,
     /// The session the fake names in its secrets; empty: the caller's.
     answer_session: Option<String>,
@@ -63,6 +152,21 @@ fn locked_error() -> zbus::fdo::Error {
     zbus::fdo::Error::AccessDenied("org.freedesktop.Secret.Error.IsLocked".to_owned())
 }
 
+/// The Secret Service's own errors, by their names on the bus.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.Secret.Error")]
+enum SecretError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    IsLocked(String),
+}
+
+impl From<zbus::fdo::Error> for SecretError {
+    fn from(error: zbus::fdo::Error) -> Self {
+        Self::ZBus(error.into())
+    }
+}
+
 struct FakeService(Shared);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
@@ -70,24 +174,48 @@ impl FakeService {
     async fn open_session(
         &self,
         algorithm: &str,
-        _input: OwnedVariant,
+        input: OwnedVariant,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::fdo::Result<(OwnedVariant, OwnedObjectPath)> {
-        let number = {
+        let (session, output) = {
             let mut state = lock(&self.0);
             state.algorithms.push(algorithm.to_owned());
             state.next += 1;
-            state.next
+            let session = format!("/org/freedesktop/secrets/session/s{}", state.next);
+            let (output, key) = match (algorithm, state.encryption) {
+                ("plain", _) => (Variant::from(""), None),
+                (DH, Encryption::NotSupported) => {
+                    return Err(zbus::fdo::Error::NotSupported(algorithm.to_owned()));
+                }
+                (DH, Encryption::Fails) => {
+                    return Err(zbus::fdo::Error::Failed("no crypto today".to_owned()));
+                }
+                (DH, Encryption::WeakNumber) => (Variant::from(vec![1u8]), None),
+                (DH, Encryption::NotANumber) => (Variant::from("number"), None),
+                (DH, Encryption::Supported) => {
+                    let number = Vec::<u8>::try_from(input)
+                        .ok()
+                        .filter(|number| number.len() == 128)
+                        .ok_or_else(|| zbus::fdo::Error::InvalidArgs("128 bytes".to_owned()))?;
+                    let zero_first = state.zero_first > 0;
+                    state.zero_first = state.zero_first.saturating_sub(1);
+                    let (public, key) = agree(&number, zero_first);
+                    state.client_numbers.push(number);
+                    (Variant::from(public), Some(key))
+                }
+                _ => return Err(zbus::fdo::Error::NotSupported(algorithm.to_owned())),
+            };
+            state.sessions.insert(session.clone(), key);
+            let output = OwnedVariant::try_from(output)
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            (session, output)
         };
-        if algorithm != "plain" {
-            return Err(zbus::fdo::Error::NotSupported(algorithm.to_owned()));
-        }
-        let session = format!("/org/freedesktop/secrets/session/s{number}");
         server
-            .at(session.as_str(), FakeSession)
+            .at(
+                session.as_str(),
+                FakeSession(Arc::clone(&self.0), session.clone()),
+            )
             .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let output = OwnedVariant::try_from(Variant::from(""))
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         Ok((output, path(&session)?))
     }
@@ -121,6 +249,7 @@ impl FakeService {
     ) -> zbus::fdo::Result<(Vec<OwnedObjectPath>, OwnedObjectPath)> {
         let number = {
             let mut state = lock(&self.0);
+            state.unlocks += 1;
             if !state.locked {
                 return Ok((objects, path("/")?));
             }
@@ -148,11 +277,13 @@ impl FakeService {
     }
 }
 
-struct FakeSession;
+struct FakeSession(Shared, String);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Session")]
 impl FakeSession {
-    fn close(&self) {}
+    fn close(&self) {
+        lock(&self.0).closed.push(self.1.clone());
+    }
 }
 
 struct FakePrompt(Shared, String);
@@ -190,7 +321,9 @@ impl FakePrompt {
         });
     }
 
-    fn dismiss(&self) {}
+    fn dismiss(&self) {
+        lock(&self.0).prompts_dismissed += 1;
+    }
 }
 
 struct FakeCollection(Shared);
@@ -219,6 +352,13 @@ impl FakeCollection {
             if state.locked {
                 return Err(locked_error());
             }
+            let session = state.sessions.get(secret.0.as_str()).copied();
+            let value = match session {
+                Some(None) => secret.2,
+                Some(Some(key)) => decrypt(&key, &secret.1, &secret.2)
+                    .ok_or_else(|| zbus::fdo::Error::InvalidArgs("the secret".to_owned()))?,
+                None => return Err(zbus::fdo::Error::InvalidArgs("the session".to_owned())),
+            };
             if replace {
                 state.items.retain(|item| item.attributes != attributes);
             }
@@ -228,7 +368,7 @@ impl FakeCollection {
                 path: item_path.clone(),
                 label,
                 attributes,
-                secret: secret.2,
+                secret: value,
                 content_type: secret.3,
             });
             item_path
@@ -248,10 +388,10 @@ struct FakeItem(Shared, String);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Item")]
 impl FakeItem {
-    fn get_secret(&self, session: OwnedObjectPath) -> zbus::fdo::Result<WireSecret> {
+    fn get_secret(&self, session: OwnedObjectPath) -> Result<WireSecret, SecretError> {
         let state = lock(&self.0);
-        if state.locked {
-            return Err(locked_error());
+        if state.locked || state.locked_on_read {
+            return Err(SecretError::IsLocked(self.1.clone()));
         }
         let item = state
             .items
@@ -260,20 +400,50 @@ impl FakeItem {
             .ok_or_else(|| zbus::fdo::Error::UnknownObject(self.1.clone()))?;
         let mut secret = item.secret.clone();
         secret.extend(std::iter::repeat_n(b'x', state.pad_secret));
+        let key = state.sessions.get(session.as_str()).copied().flatten();
+        let (parameters, secret) = match key {
+            None => (Vec::new(), secret),
+            Some(key) => {
+                let vector = [9u8; 16];
+                let mut value = encrypt(&key, &vector, &secret)
+                    .ok_or_else(|| zbus::fdo::Error::Failed("encryption".to_owned()))?;
+                if state.damage {
+                    value.pop();
+                }
+                (vector.to_vec(), value)
+            }
+        };
         let session = match &state.answer_session {
             Some(other) => path(other)?,
             None => session,
         };
-        Ok((session, Vec::new(), secret, item.content_type.clone()))
+        Ok((session, parameters, secret, item.content_type.clone()))
     }
 
-    fn delete(&self) -> zbus::fdo::Result<OwnedObjectPath> {
-        let mut state = lock(&self.0);
-        if state.locked {
-            return Err(locked_error());
-        }
-        state.items.retain(|item| item.path != self.1);
-        path("/")
+    async fn delete(
+        &self,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        let prompt = {
+            let mut state = lock(&self.0);
+            if state.locked {
+                return Err(locked_error());
+            }
+            if !state.ask_to_delete {
+                state.items.retain(|item| item.path != self.1);
+                return path("/");
+            }
+            state.next += 1;
+            format!("/org/freedesktop/secrets/prompt/p{}", state.next)
+        };
+        server
+            .at(
+                prompt.as_str(),
+                FakePrompt(Arc::clone(&self.0), prompt.clone()),
+            )
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        path(&prompt)
     }
 }
 
@@ -288,6 +458,16 @@ async fn fake_service(
         default_alias: true,
         prompt: PromptAnswer::Accept,
         prompts_shown: 0,
+        prompts_dismissed: 0,
+        unlocks: 0,
+        ask_to_delete: false,
+        locked_on_read: false,
+        encryption: Encryption::Supported,
+        zero_first: 0,
+        client_numbers: Vec::new(),
+        sessions: HashMap::new(),
+        closed: Vec::new(),
+        damage: false,
         algorithms: Vec::new(),
         answer_session: None,
         pad_secret: 0,
@@ -315,15 +495,26 @@ async fn a_token_is_stored_read_replaced_and_deleted() -> TestResult {
     let (_service, state) = fake_service(&bus).await?;
     let secrets = SecretService::open(&client_bus(&bus).await?).await?;
 
-    assert!(secrets.load(&key()).await?.is_none());
+    assert!(secrets.load(&key(), Prompting::Allowed).await?.is_none());
     secrets.store(&key(), "Vault token", b"hvs.first").await?;
     assert_eq!(
-        secrets.load(&key()).await?.as_deref().map(Vec::as_slice),
+        secrets
+            .load(&key(), Prompting::Allowed)
+            .await?
+            .as_deref()
+            .map(Vec::as_slice),
         Some(&b"hvs.first"[..])
     );
     {
         let state = lock(&state);
-        assert_eq!(state.algorithms, ["plain"]);
+        assert_eq!(state.algorithms, [DH]);
+        // Always 128 bytes, and the same number whether it is read signed or unsigned.
+        assert!(
+            state
+                .client_numbers
+                .iter()
+                .all(|number| number.len() == 128 && number[0] < 0x80)
+        );
         assert_eq!(state.items.len(), 1);
         let item = &state.items[0];
         assert_eq!(item.label, "Vault token");
@@ -350,15 +541,23 @@ async fn a_token_is_stored_read_replaced_and_deleted() -> TestResult {
     secrets.store(&other, "Vault token", b"hvs.root").await?;
     assert_eq!(lock(&state).items.len(), 2);
     assert_eq!(
-        secrets.load(&key()).await?.as_deref().map(Vec::as_slice),
+        secrets
+            .load(&key(), Prompting::Allowed)
+            .await?
+            .as_deref()
+            .map(Vec::as_slice),
         Some(&b"hvs.second"[..])
     );
 
-    assert!(secrets.delete(&key()).await?);
-    assert!(!secrets.delete(&key()).await?);
-    assert!(secrets.load(&key()).await?.is_none());
+    assert!(secrets.delete(&key(), Prompting::Allowed).await?);
+    assert!(!secrets.delete(&key(), Prompting::Allowed).await?);
+    assert!(secrets.load(&key(), Prompting::Allowed).await?.is_none());
     assert_eq!(
-        secrets.load(&other).await?.as_deref().map(Vec::as_slice),
+        secrets
+            .load(&other, Prompting::Allowed)
+            .await?
+            .as_deref()
+            .map(Vec::as_slice),
         Some(&b"hvs.root"[..])
     );
     Ok(())
@@ -380,11 +579,11 @@ async fn a_locked_keyring_is_unlocked_through_its_prompt() -> TestResult {
         state.prompt = PromptAnswer::Dismiss;
     }
     assert!(matches!(
-        secrets.load(&key()).await,
+        secrets.load(&key(), Prompting::Allowed).await,
         Err(SecretServiceError::Dismissed)
     ));
     assert!(matches!(
-        secrets.delete(&key()).await,
+        secrets.delete(&key(), Prompting::Allowed).await,
         Err(SecretServiceError::Dismissed)
     ));
     assert!(matches!(
@@ -393,7 +592,11 @@ async fn a_locked_keyring_is_unlocked_through_its_prompt() -> TestResult {
     ));
     lock(&state).prompt = PromptAnswer::Accept;
     assert_eq!(
-        secrets.load(&key()).await?.as_deref().map(Vec::as_slice),
+        secrets
+            .load(&key(), Prompting::Allowed)
+            .await?
+            .as_deref()
+            .map(Vec::as_slice),
         Some(&b"hvs.token"[..])
     );
     Ok(())
@@ -454,7 +657,7 @@ async fn answers_the_specification_does_not_allow_are_refused() -> TestResult {
     // A secret larger than any token, and one in another session's name.
     lock(&state).pad_secret = asya_connect_platform::secret_service::MAX_SECRET_BYTES;
     assert!(matches!(
-        secrets.load(&key()).await,
+        secrets.load(&key(), Prompting::Allowed).await,
         Err(SecretServiceError::TooLarge)
     ));
     {
@@ -463,15 +666,227 @@ async fn answers_the_specification_does_not_allow_are_refused() -> TestResult {
         state.answer_session = Some("/org/freedesktop/secrets/session/other".to_owned());
     }
     assert!(matches!(
-        secrets.load(&key()).await,
+        secrets.load(&key(), Prompting::Allowed).await,
+        Err(SecretServiceError::InvalidAnswer)
+    ));
+    // A ciphertext that was cut.
+    {
+        let mut state = lock(&state);
+        state.answer_session = None;
+        state.damage = true;
+    }
+    assert!(matches!(
+        secrets.load(&key(), Prompting::Allowed).await,
         Err(SecretServiceError::InvalidAnswer)
     ));
     // Errors never carry the secret.
     let text = format!(
         "{:?} {}",
-        secrets.load(&key()).await.err(),
+        secrets.load(&key(), Prompting::Allowed).await.err(),
         SecretServiceError::InvalidAnswer
     );
     assert!(!text.contains("hvs.token"));
+    Ok(())
+}
+
+/// A token stored and read back in a session of its own.
+async fn round_trip(bus: &SessionBus, token: &[u8]) -> Result<bool, Box<dyn std::error::Error>> {
+    let secrets = SecretService::open(bus).await?;
+    secrets.store(&key(), "Vault token", token).await?;
+    let read = secrets.load(&key(), Prompting::Allowed).await?;
+    assert_eq!(read.as_deref().map(Vec::as_slice), Some(token));
+    Ok(secrets.is_encrypted())
+}
+
+#[tokio::test]
+async fn only_a_service_that_does_not_support_encryption_gets_a_plain_session() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (_service, state) = fake_service(&bus).await?;
+    let client = client_bus(&bus).await?;
+    assert!(round_trip(&client, b"hvs.token").await?);
+
+    lock(&state).encryption = Encryption::NotSupported;
+    lock(&state).algorithms.clear();
+    assert!(!round_trip(&client, b"hvs.token").await?);
+    assert_eq!(lock(&state).algorithms, [DH, "plain"]);
+
+    // Anything else is an error, never a reason to go on without encryption.
+    for broken in [
+        Encryption::Fails,
+        Encryption::WeakNumber,
+        Encryption::NotANumber,
+    ] {
+        {
+            let mut state = lock(&state);
+            state.encryption = broken;
+            state.algorithms.clear();
+        }
+        let error = SecretService::open(&client).await.err();
+        match broken {
+            Encryption::Fails => assert!(
+                matches!(error, Some(SecretServiceError::Failed { .. })),
+                "{error:?}"
+            ),
+            _ => assert!(
+                matches!(error, Some(SecretServiceError::InvalidAnswer)),
+                "{broken:?}: {error:?}"
+            ),
+        }
+        assert_eq!(lock(&state).algorithms, [DH], "{broken:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_that_services_derive_differently_is_not_used() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (_service, state) = fake_service(&bus).await?;
+    let client = client_bus(&bus).await?;
+    // The first agreement gives a shared number that starts with a zero byte: another session is
+    // opened, with new numbers, and the first is closed.
+    lock(&state).zero_first = 1;
+    assert!(round_trip(&client, b"hvs.token").await?);
+    {
+        let state = lock(&state);
+        assert_eq!(state.algorithms, [DH, DH]);
+        assert_ne!(state.client_numbers[0], state.client_numbers[1]);
+    }
+    let first = "/org/freedesktop/secrets/session/s1".to_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !lock(&state).closed.contains(&first) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    // A service that never gives another is not asked for ever.
+    {
+        let mut state = lock(&state);
+        state.zero_first = u32::MAX;
+        state.algorithms.clear();
+    }
+    assert!(matches!(
+        SecretService::open(&client).await,
+        Err(SecretServiceError::InvalidAnswer)
+    ));
+    assert_eq!(lock(&state).algorithms.len(), 4);
+    Ok(())
+}
+
+/// Every message on the bus until the one named `Done`, as a program that watches it sees them.
+async fn watch(
+    bus: &PrivateBus,
+) -> Result<tokio::task::JoinHandle<Vec<Vec<u8>>>, Box<dyn std::error::Error>> {
+    let connection = zbus::connection::Builder::address(bus.address())
+        .build()
+        .await?;
+    zbus::fdo::MonitoringProxy::new(&connection)
+        .await?
+        .become_monitor(&[], 0)
+        .await?;
+    let mut messages = zbus::MessageStream::from(&connection);
+    Ok(tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(Ok(message)) = messages.next().await {
+            let done = message
+                .header()
+                .member()
+                .is_some_and(|member| member.as_str() == "Done");
+            seen.push(message.data().bytes().to_vec());
+            if done {
+                break;
+            }
+        }
+        seen
+    }))
+}
+
+#[tokio::test]
+async fn a_program_that_watches_the_bus_does_not_see_the_token() -> TestResult {
+    const TOKEN: &[u8] = b"hvs.a-token-nobody-else-may-read";
+    for (encryption, visible) in [
+        (Encryption::Supported, false),
+        // What the encrypted session is for, and that this test would notice.
+        (Encryption::NotSupported, true),
+    ] {
+        let bus = PrivateBus::start()?;
+        let (service, state) = fake_service(&bus).await?;
+        lock(&state).encryption = encryption;
+        let watching = watch(&bus).await?;
+        assert_eq!(round_trip(&client_bus(&bus).await?, TOKEN).await?, !visible);
+        service
+            .emit_signal(None::<&str>, "/test", "test.Watch", "Done", &())
+            .await?;
+        let seen = tokio::time::timeout(Duration::from_secs(10), watching).await??;
+        let holds = |text: &[u8]| {
+            seen.iter()
+                .filter(|message| message.windows(text.len()).any(|part| part == text))
+                .count()
+        };
+        assert!(holds(b"CreateItem") > 0, "the watcher saw the calls");
+        assert_eq!(holds(TOKEN) > 0, visible, "{encryption:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_in_the_background_never_shows_a_prompt() -> TestResult {
+    let bus = PrivateBus::start()?;
+    let (_service, state) = fake_service(&bus).await?;
+    let secrets = SecretService::open(&client_bus(&bus).await?).await?;
+    // Nothing stored is no reason to ask, locked or not.
+    lock(&state).locked = true;
+    assert!(secrets.load(&key(), Prompting::Never).await?.is_none());
+    assert!(!secrets.delete(&key(), Prompting::Never).await?);
+    lock(&state).locked = false;
+    secrets.store(&key(), "Vault token", b"hvs.token").await?;
+    assert_eq!(
+        secrets
+            .load(&key(), Prompting::Never)
+            .await?
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(&b"hvs.token"[..])
+    );
+
+    {
+        let mut state = lock(&state);
+        state.locked = true;
+        state.unlocks = 0;
+    }
+    assert!(matches!(
+        secrets.load(&key(), Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+    assert!(matches!(
+        secrets.delete(&key(), Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+    {
+        let mut state = lock(&state);
+        assert_eq!((state.unlocks, state.prompts_shown), (0, 0));
+        assert_eq!(state.items.len(), 1);
+        // Locked between the search and the read.
+        state.locked = false;
+        state.locked_on_read = true;
+    }
+    assert!(matches!(
+        secrets.load(&key(), Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+
+    // A service that asks before it deletes: its prompt is withdrawn, not shown.
+    {
+        let mut state = lock(&state);
+        state.locked_on_read = false;
+        state.ask_to_delete = true;
+    }
+    assert!(matches!(
+        secrets.delete(&key(), Prompting::Never).await,
+        Err(SecretServiceError::Locked)
+    ));
+    let state = lock(&state);
+    assert_eq!((state.prompts_shown, state.prompts_dismissed), (0, 1));
+    assert_eq!(state.items.len(), 1);
     Ok(())
 }

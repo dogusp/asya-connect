@@ -7,6 +7,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::str::FromStr;
 
 use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
@@ -81,11 +82,18 @@ impl<const MAX: usize> TryFrom<String> for BoundedString<MAX> {
     }
 }
 
-impl<const MAX: usize> TryFrom<&str> for BoundedString<MAX> {
-    type Error = LengthError;
+impl<const MAX: usize> FromStr for BoundedString<MAX> {
+    type Err = LengthError;
 
-    fn try_from(value: &str) -> Result<Self, LengthError> {
-        Self::new(value)
+    fn from_str(value: &str) -> Result<Self, LengthError> {
+        // The check comes before the copy.
+        if value.len() > MAX {
+            return Err(LengthError {
+                len: value.len(),
+                max: MAX,
+            });
+        }
+        Ok(Self(value.to_owned()))
     }
 }
 
@@ -238,6 +246,15 @@ mod tests {
     #[test]
     fn string_over_bound_is_refused() {
         assert_eq!(Short::new("abcde"), Err(LengthError { len: 5, max: 4 }));
+    }
+
+    #[test]
+    fn parsing_and_converting_keep_the_bound() {
+        assert_eq!("abcd".parse::<Short>(), Short::new("abcd"));
+        assert_eq!("".parse::<Short>(), Ok(Short::default()));
+        let refused = Err(LengthError { len: 5, max: 4 });
+        assert_eq!("abcde".parse::<Short>(), refused);
+        assert_eq!(Short::try_from("abcde".to_owned()), refused);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime};
 
 use asya_connect_broker::{Broker, BrokerConfig};
 use asya_connect_core::{
-    OpenLinkFailed, ServerTrust, TokenStore, TokenStoreError, UrlOpener, VaultAccount,
+    OpenLinkFailed, Prompting, ServerTrust, TokenStore, TokenStoreError, UrlOpener, VaultAccount,
     VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
 };
 use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri};
@@ -345,7 +345,11 @@ async fn userpass_policies_renewal_and_revocation() {
 struct MemoryStore(Arc<Mutex<Option<String>>>);
 
 impl TokenStore for MemoryStore {
-    async fn load(&self, _server: &VaultServer) -> Result<Option<VaultToken>, TokenStoreError> {
+    async fn load(
+        &self,
+        _server: &VaultServer,
+        _prompting: Prompting,
+    ) -> Result<Option<VaultToken>, TokenStoreError> {
         Ok(self.0.lock().unwrap().as_deref().map(token))
     }
     async fn store(
@@ -356,7 +360,11 @@ impl TokenStore for MemoryStore {
         *self.0.lock().unwrap() = Some(token.expose_secret().to_owned());
         Ok(())
     }
-    async fn delete(&self, _server: &VaultServer) -> Result<(), TokenStoreError> {
+    async fn delete(
+        &self,
+        _server: &VaultServer,
+        _prompting: Prompting,
+    ) -> Result<(), TokenStoreError> {
         *self.0.lock().unwrap() = None;
         Ok(())
     }

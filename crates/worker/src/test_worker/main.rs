@@ -331,8 +331,12 @@ impl worker::Hooks for Misbehave {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
                     .unwrap_or_default();
-                if let Ok(fd) = SecretFd::create(&answer) {
-                    let _ = endpoint.send_with_fds(&FromVaultClient::Done, &[fd.as_fd()]);
+                if let Ok(fd) = SecretFd::create(&answer)
+                    && endpoint
+                        .send_with_fds(&FromVaultClient::Done, &[fd.as_fd()])
+                        .is_ok()
+                {
+                    fd.handed_over();
                 }
                 finish(endpoint)
             }

@@ -8,10 +8,12 @@
 //! own Diffie-Hellman and AES stacks and a file-keyring path for Flatpak that the main process
 //! does not need (decision 2026-12-22, ARCHITECTURE section 6).
 //!
-//! - **Session**: `OpenSession("plain")`. The specification requires every service to offer
-//!   it; the secret crosses the bus unencrypted, which only programs of the same user can see
-//!   (a bus monitor of the same user, out of scope as ARCHITECTURE section 10.4 says: such a
-//!   program can read the keyring's files and the user's memory anyway).
+//! - **Session**: `dh-ietf1024-sha256-aes128-cbc-pkcs7`, a key of its own for each session, so
+//!   that a secret crosses the bus encrypted; `plain` only when the service answers
+//!   that it does not support it (`org.freedesktop.DBus.Error.NotSupported`), as libsecret does.
+//!   Any other failure is an error, never a reason to send the secret in the clear. This keeps a
+//!   token from whoever records the bus: a program that may watch the bus is not one that may
+//!   read the keyring, which can be locked or ask before it answers a program.
 //! - **Items** are found by attributes only ([`SecretKey`]): `xdg:schema` names the kind of
 //!   secret (as libsecret does, so a keyring manager groups them), then the kind's own
 //!   attributes. Attributes are stored unencrypted by every service: they hold names, never
@@ -21,13 +23,16 @@
 //!   unlocked first; when the service needs the user's word it returns a prompt, which is shown
 //!   (`Prompt("")`) and waited for (`Completed`), for at most [`PROMPT_TIMEOUT`].
 //! - **Reads and deletes** search the attributes in every collection.
+//! - **Prompts** are for what the user just asked for. Work in the background passes
+//!   [`Prompting::Never`]: a locked item is then [`SecretServiceError::Locked`], nothing is asked
+//!   to be unlocked and no prompt is shown.
 //! - **Bounds and text**: a secret read back is at most [`MAX_SECRET_BYTES`]; errors keep D-Bus's
 //!   text only escaped and cut ([`DbusFailure`]); nothing here logs a secret or an attribute
 //!   value.
 //!
 //! What it cannot do: wipe the bytes zbus serialised into a message buffer, or the reply buffer
-//! a secret was read from; they are freed when the message is dropped, right after the call.
-//! The secret itself is handed in and out only as wiped memory ([`Zeroizing`]).
+//! a secret was read from; they are freed when the message is dropped, right after the call, and
+//! in an encrypted session hold only the ciphertext. The secret itself is handed in and out only as wiped memory ([`Zeroizing`]).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -39,6 +44,10 @@ use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 use zeroize::Zeroizing;
 
 use crate::bus::{DbusFailure, SessionBus};
+
+mod transfer;
+
+use transfer::{Exchange, SessionKey, TransferError};
 
 /// The bus name of the Secret Service.
 pub const SERVICE_NAME: &str = "org.freedesktop.secrets";
@@ -59,9 +68,22 @@ pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// The most items a search may find before it is refused.
 const MAX_ITEMS: usize = 256;
+/// How many encrypted sessions are opened for one whose key every service derives alike
+/// ([`Exchange::finish`] refuses one in 256).
+const MAX_EXCHANGES: usize = 4;
 
 /// The `xdg:schema` of a Vault or OpenBao token.
 pub const VAULT_TOKEN_SCHEMA: &str = "io.github.dogusp.AsyaConnect.VaultToken";
+
+/// Whether the keyring may ask the user something, such as its password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompting {
+    /// The user is waiting for this: a prompt is shown and waited for.
+    Allowed,
+    /// Work in the background: no prompt is shown, and what would need one is
+    /// [`SecretServiceError::Locked`].
+    Never,
+}
 
 /// Which stored secret: its schema and attributes.
 #[derive(Clone, PartialEq, Eq)]
@@ -118,6 +140,10 @@ pub enum SecretServiceError {
     /// The service has no default collection to store into.
     #[error("the keyring has no default collection: create or choose one in the keyring manager")]
     NoDefaultCollection,
+    /// The keyring is locked, or asks before it gives the secret, and no prompt was allowed
+    /// ([`Prompting::Never`]); or it was locked just before the secret was read.
+    #[error("the keyring is locked")]
+    Locked,
     /// The user dismissed the keyring's prompt.
     #[error("the keyring was not unlocked")]
     Dismissed,
@@ -130,6 +156,9 @@ pub enum SecretServiceError {
     /// The secret read back is larger than [`MAX_SECRET_BYTES`].
     #[error("the stored secret is larger than Asya Connect accepts")]
     TooLarge,
+    /// The kernel's random number generator could not be read.
+    #[error("this computer's random number generator could not be read")]
+    RandomUnavailable,
     /// The service refused the call.
     #[error("the keyring refused the request: {source}")]
     Failed {
@@ -141,20 +170,34 @@ pub enum SecretServiceError {
 
 impl SecretServiceError {
     fn from_zbus(error: zbus::Error) -> Self {
-        let name = match &error {
-            zbus::Error::MethodError(name, _, _) => Some(name.as_str().to_owned()),
-            zbus::Error::FDO(fdo) => Some(zbus::DBusError::name(&**fdo).as_str().to_owned()),
-            _ => None,
-        };
-        match name.as_deref() {
+        match error_name(&error).as_deref() {
             Some(
                 "org.freedesktop.DBus.Error.ServiceUnknown"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner",
             ) => Self::Unavailable,
             Some("org.freedesktop.Secret.Error.NoSuchObject") => Self::NoDefaultCollection,
+            Some("org.freedesktop.Secret.Error.IsLocked") => Self::Locked,
             _ => Self::Failed {
                 source: DbusFailure::zbus(error),
             },
+        }
+    }
+}
+
+/// The D-Bus name of an error another program answered with.
+fn error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.as_str().to_owned()),
+        zbus::Error::FDO(fdo) => Some(zbus::DBusError::name(&**fdo).as_str().to_owned()),
+        _ => None,
+    }
+}
+
+impl From<TransferError> for SecretServiceError {
+    fn from(error: TransferError) -> Self {
+        match error {
+            TransferError::Random => Self::RandomUnavailable,
+            TransferError::Invalid => Self::InvalidAnswer,
         }
     }
 }
@@ -163,6 +206,8 @@ impl SecretServiceError {
 pub struct SecretService {
     connection: zbus::Connection,
     session: OwnedObjectPath,
+    /// The key secrets cross the bus under; `None` in a `plain` session.
+    key: Option<SessionKey>,
     prompt_timeout: Duration,
 }
 
@@ -170,6 +215,7 @@ impl fmt::Debug for SecretService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretService")
             .field("session", &self.session.as_str())
+            .field("encrypted", &self.is_encrypted())
             .finish_non_exhaustive()
     }
 }
@@ -178,6 +224,22 @@ impl fmt::Debug for SecretService {
 async fn timed<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, SecretServiceError> {
     match tokio::time::timeout(CALL_TIMEOUT, call).await {
         Ok(result) => result.map_err(SecretServiceError::from_zbus),
+        Err(_) => Err(SecretServiceError::TimedOut),
+    }
+}
+
+/// As [`timed`]; `None` when the service answered that it does not support what was asked.
+async fn supported<T>(
+    call: impl Future<Output = zbus::Result<T>>,
+) -> Result<Option<T>, SecretServiceError> {
+    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+        Ok(Ok(reply)) => Ok(Some(reply)),
+        Ok(Err(error))
+            if error_name(&error).as_deref() == Some("org.freedesktop.DBus.Error.NotSupported") =>
+        {
+            Ok(None)
+        }
+        Ok(Err(error)) => Err(SecretServiceError::from_zbus(error)),
         Err(_) => Err(SecretServiceError::TimedOut),
     }
 }
@@ -193,11 +255,12 @@ where
         .map_err(|_| SecretServiceError::InvalidAnswer)
 }
 
-/// The `(oayays)` secret structure, with the value in wiped memory.
+/// The `(oayays)` secret structure: session, parameters, value, content type.
 type WireSecret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
 impl SecretService {
-    /// Opens a session with the service on `bus`.
+    /// Opens a session with the service on `bus`: an encrypted one, or a `plain` one when the
+    /// service says that it does not support the other.
     ///
     /// # Errors
     ///
@@ -217,21 +280,60 @@ impl SecretService {
     ) -> Result<Self, SecretServiceError> {
         let connection = bus.connection().clone();
         let service = proxy(&connection, SERVICE_PATH, SERVICE).await?;
-        let reply =
-            timed(service.call_method("OpenSession", &("plain", Variant::from("")))).await?;
-        let (_output, session): (OwnedVariant, OwnedObjectPath) = body(&reply)?;
+        for _ in 0..MAX_EXCHANGES {
+            let exchange = Exchange::new()?;
+            let input = (
+                transfer::ALGORITHM,
+                Variant::from(exchange.public().as_slice()),
+            );
+            let Some(reply) = supported(service.call_method("OpenSession", &input)).await? else {
+                let input = ("plain", Variant::from(""));
+                let reply = timed(service.call_method("OpenSession", &input)).await?;
+                let (_, session) = Self::opened(&connection, &reply, prompt_timeout)?;
+                return Ok(session);
+            };
+            // Dropping `session`, here or on an error, closes it.
+            let (output, mut session) = Self::opened(&connection, &reply, prompt_timeout)?;
+            let output =
+                Vec::<u8>::try_from(output).map_err(|_| SecretServiceError::InvalidAnswer)?;
+            if let Some(key) = exchange.finish(&output)? {
+                session.key = Some(key);
+                return Ok(session);
+            }
+        }
+        // One chance in 2^32 with a service that draws its numbers at random.
+        Err(SecretServiceError::InvalidAnswer)
+    }
+
+    /// The session an `OpenSession` reply names, without its key, and the service's output.
+    fn opened(
+        connection: &zbus::Connection,
+        reply: &zbus::message::Message,
+        prompt_timeout: Duration,
+    ) -> Result<(OwnedVariant, Self), SecretServiceError> {
+        let (output, session): (OwnedVariant, OwnedObjectPath) = body(reply)?;
         if session.as_str() == NONE {
             return Err(SecretServiceError::InvalidAnswer);
         }
-        Ok(Self {
-            connection,
+        let session = Self {
+            connection: connection.clone(),
             session,
+            key: None,
             prompt_timeout,
-        })
+        };
+        Ok((output, session))
+    }
+
+    /// Whether secrets cross the bus encrypted in this session. False only with a service that
+    /// does not support it.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.key.is_some()
     }
 
     /// Stores `secret` under `key` in the default collection, replacing what was stored under
-    /// the same key; `label` is what keyring managers show.
+    /// the same key; `label` is what keyring managers show. The user is waiting for it: a locked
+    /// keyring shows its prompt.
     ///
     /// # Errors
     ///
@@ -249,7 +351,8 @@ impl SecretService {
         if collection.as_str() == NONE {
             return Err(SecretServiceError::NoDefaultCollection);
         }
-        self.unlock(std::slice::from_ref(&collection)).await?;
+        self.unlock(std::slice::from_ref(&collection), Prompting::Allowed)
+            .await?;
         let collection = proxy(&self.connection, collection.as_str(), COLLECTION).await?;
         let mut properties: HashMap<&str, Variant<'_>> = HashMap::new();
         properties.insert("org.freedesktop.Secret.Item.Label", Variant::from(label));
@@ -257,45 +360,61 @@ impl SecretService {
             "org.freedesktop.Secret.Item.Attributes",
             Variant::from(key.to_map()),
         );
-        let wire = (
-            self.session.as_ref(),
-            Vec::<u8>::new(),
-            Zeroizing::new(secret.to_vec()),
-            "text/plain",
-        );
-        let reply = timed(collection.call_method(
-            "CreateItem",
-            &(
-                properties,
-                (wire.0, &wire.1, wire.2.as_slice(), wire.3),
-                true,
-            ),
-        ))
-        .await?;
+        let sealed = self.key.as_ref().map(|key| key.seal(secret)).transpose()?;
+        let (parameters, value): (&[u8], &[u8]) = match &sealed {
+            Some(sealed) => (&sealed.parameters, &sealed.value),
+            None => (&[], secret),
+        };
+        let wire = (self.session.as_ref(), parameters, value, "text/plain");
+        let reply = timed(collection.call_method("CreateItem", &(properties, wire, true))).await?;
         let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) = body(&reply)?;
-        self.prompt(&prompt).await
+        self.prompt(&prompt, Prompting::Allowed).await
     }
 
-    /// The secret stored under `key`, if any (the first found when several are).
+    /// The secret stored under `key`, if any (the first found when several are, one that is not
+    /// locked before one that is).
     ///
     /// # Errors
     ///
     /// [`SecretServiceError::Dismissed`] when the user did not unlock it,
-    /// [`SecretServiceError::TooLarge`]; others as their names say.
+    /// [`SecretServiceError::Locked`] when it is locked and `prompting` is
+    /// [`Prompting::Never`], [`SecretServiceError::TooLarge`]; others as their names say.
     pub async fn load(
         &self,
         key: &SecretKey,
+        prompting: Prompting,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, SecretServiceError> {
-        let Some(item) = self.find(key).await?.into_iter().next() else {
-            return Ok(None);
+        let (unlocked, locked) = self.search(key).await?;
+        let item = match unlocked.into_iter().next() {
+            Some(item) => item,
+            None => {
+                let Some(item) = locked.into_iter().next() else {
+                    return Ok(None);
+                };
+                self.unlock(std::slice::from_ref(&item), prompting).await?;
+                item
+            }
         };
         let item = proxy(&self.connection, item.as_str(), ITEM).await?;
         let reply = timed(item.call_method("GetSecret", &(self.session.as_ref(),))).await?;
-        let (session, _parameters, value, _content_type): WireSecret = body(&reply)?;
+        let (session, parameters, value, _content_type): WireSecret = body(&reply)?;
         let value = Zeroizing::new(value);
         if session != self.session {
             return Err(SecretServiceError::InvalidAnswer);
         }
+        // Checked before anything is decrypted: a ciphertext is at most one block longer.
+        let padding = if self.is_encrypted() {
+            transfer::BLOCK
+        } else {
+            0
+        };
+        if value.len() > MAX_SECRET_BYTES + padding {
+            return Err(SecretServiceError::TooLarge);
+        }
+        let value = match &self.key {
+            Some(key) => key.open(&parameters, value)?,
+            None => value,
+        };
         if value.len() > MAX_SECRET_BYTES {
             return Err(SecretServiceError::TooLarge);
         }
@@ -306,50 +425,74 @@ impl SecretService {
     ///
     /// # Errors
     ///
-    /// [`SecretServiceError::Dismissed`] when the user did not unlock it; others as their
-    /// names say.
-    pub async fn delete(&self, key: &SecretKey) -> Result<bool, SecretServiceError> {
-        let items = self.find(key).await?;
+    /// [`SecretServiceError::Dismissed`] when the user did not unlock it;
+    /// [`SecretServiceError::Locked`] when one is locked, or the service asks before it deletes,
+    /// and `prompting` is [`Prompting::Never`]; others as their names say.
+    pub async fn delete(
+        &self,
+        key: &SecretKey,
+        prompting: Prompting,
+    ) -> Result<bool, SecretServiceError> {
+        let (mut items, locked) = self.search(key).await?;
+        if !locked.is_empty() {
+            self.unlock(&locked, prompting).await?;
+            items.extend(locked);
+        }
         for item in &items {
             let proxy = proxy(&self.connection, item.as_str(), ITEM).await?;
             let reply = timed(proxy.call_method("Delete", &())).await?;
             let prompt: OwnedObjectPath = body(&reply)?;
-            self.prompt(&prompt).await?;
+            self.prompt(&prompt, prompting).await?;
         }
         Ok(!items.is_empty())
     }
 
-    /// The items stored under `key`, unlocked.
-    async fn find(&self, key: &SecretKey) -> Result<Vec<OwnedObjectPath>, SecretServiceError> {
+    /// The items stored under `key`: the unlocked ones and the locked ones.
+    async fn search(
+        &self,
+        key: &SecretKey,
+    ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretServiceError> {
         let service = proxy(&self.connection, SERVICE_PATH, SERVICE).await?;
         let reply = timed(service.call_method("SearchItems", &(key.to_map(),))).await?;
-        let (mut unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = body(&reply)?;
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = body(&reply)?;
         if unlocked.len().saturating_add(locked.len()) > MAX_ITEMS {
             return Err(SecretServiceError::InvalidAnswer);
         }
-        if !locked.is_empty() {
-            self.unlock(&locked).await?;
-            unlocked.extend(locked);
-        }
-        Ok(unlocked)
+        Ok((unlocked, locked))
     }
 
-    /// Unlocks `objects`, prompting the user if the service asks to.
-    async fn unlock(&self, objects: &[OwnedObjectPath]) -> Result<(), SecretServiceError> {
+    /// Unlocks `objects`, prompting the user if the service asks to. Without prompting the
+    /// service is not even asked: whatever it would do for it, the user did not ask for.
+    async fn unlock(
+        &self,
+        objects: &[OwnedObjectPath],
+        prompting: Prompting,
+    ) -> Result<(), SecretServiceError> {
+        if prompting == Prompting::Never {
+            return Err(SecretServiceError::Locked);
+        }
         let service = proxy(&self.connection, SERVICE_PATH, SERVICE).await?;
         let paths: Vec<&OwnedObjectPath> = objects.iter().collect();
         let reply = timed(service.call_method("Unlock", &(paths,))).await?;
         let (_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = body(&reply)?;
-        self.prompt(&prompt).await
+        self.prompt(&prompt, prompting).await
     }
 
     /// Shows a prompt the service returned and waits for its `Completed` signal; nothing to do
-    /// for the path `/`.
-    async fn prompt(&self, prompt: &OwnedObjectPath) -> Result<(), SecretServiceError> {
+    /// for the path `/`. Without prompting it is withdrawn instead, never shown.
+    async fn prompt(
+        &self,
+        prompt: &OwnedObjectPath,
+        prompting: Prompting,
+    ) -> Result<(), SecretServiceError> {
         if prompt.as_str() == NONE {
             return Ok(());
         }
         let proxy = proxy(&self.connection, prompt.as_str(), PROMPT).await?;
+        if prompting == Prompting::Never {
+            let _ = tokio::time::timeout(CALL_TIMEOUT, proxy.call_method("Dismiss", &())).await;
+            return Err(SecretServiceError::Locked);
+        }
         // Subscribed before the prompt is shown, so its answer cannot be missed.
         let mut completed = timed(proxy.receive_signal("Completed")).await?;
         timed(proxy.call_method("Prompt", &("",))).await?;

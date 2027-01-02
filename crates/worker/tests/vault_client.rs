@@ -15,15 +15,15 @@ mod common;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asya_connect_broker::{AttemptFailure, Broker, BrokerConfig, ConnectError, ListenError};
 use asya_connect_core::{
-    AccountEvent, OpenLinkFailed, ServerTrust, TokenStore, TokenStoreError, UrlOpener,
-    VaultAccount, VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
-    VaultTimeouts, WorkerExit,
+    AccountEvent, OpenLinkFailed, Prompting, RenewalPace, ServerTrust, TokenStore, TokenStoreError,
+    UrlOpener, VAULT_RENEWAL_RETRY, VaultAccount, VaultAccountError, VaultClient,
+    VaultClientConfig, VaultClientError, VaultServer, VaultTimeouts, WorkerExit,
 };
 use asya_connect_hashivault::oidc::{CallbackHost, RedirectUri};
 use asya_connect_hashivault::{
@@ -37,6 +37,7 @@ use asya_connect_ipc::vault::{
 };
 use asya_connect_ipc::{BoundedString, BoundedVec, WipedText};
 use asya_connect_platform::portal::WebLink;
+use asya_connect_platform::secret_service::SecretServiceError;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use http_body_util::{BodyExt, Full};
@@ -840,10 +841,64 @@ async fn a_sign_in_whose_port_is_taken_fails_before_any_helper() {
 
 /// Tokens kept in memory, as the Secret Service keeps them.
 #[derive(Default, Clone)]
-struct MemoryStore(Arc<Mutex<Option<String>>>);
+struct MemoryStore(Arc<Mutex<Option<String>>>, Arc<Keyring>);
+
+/// What can be wrong with the keyring, and what it saw.
+#[derive(Default)]
+struct Keyring {
+    /// Locked: in the background an error, otherwise a prompt that the user dismisses.
+    locked: AtomicBool,
+    /// Nothing can be deleted.
+    stuck: AtomicBool,
+    /// Loads in the background never answer.
+    hanging: AtomicBool,
+    /// A load is hanging now.
+    hangs_now: AtomicBool,
+    /// Whether one was when each token was stored.
+    hung_at_store: Mutex<Vec<bool>>,
+    /// Every load and delete, with what it was allowed to ask.
+    calls: Mutex<Vec<(&'static str, Prompting)>>,
+}
+
+impl Keyring {
+    fn set(flag: &AtomicBool, value: bool) {
+        flag.store(value, Ordering::SeqCst);
+    }
+
+    fn call(&self, name: &'static str, prompting: Prompting) -> Result<(), TokenStoreError> {
+        self.calls.lock().unwrap().push((name, prompting));
+        if !self.locked.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(match prompting {
+            Prompting::Never => SecretServiceError::Locked,
+            Prompting::Allowed => SecretServiceError::Dismissed,
+        }
+        .into())
+    }
+}
+
+/// Says that a hanging load is over when it is dropped.
+struct Hanging<'a>(&'a AtomicBool);
+
+impl Drop for Hanging<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 impl TokenStore for MemoryStore {
-    async fn load(&self, _server: &VaultServer) -> Result<Option<VaultToken>, TokenStoreError> {
+    async fn load(
+        &self,
+        _server: &VaultServer,
+        prompting: Prompting,
+    ) -> Result<Option<VaultToken>, TokenStoreError> {
+        self.1.call("load", prompting)?;
+        if prompting == Prompting::Never && self.1.hanging.load(Ordering::SeqCst) {
+            self.1.hangs_now.store(true, Ordering::SeqCst);
+            let _hanging = Hanging(&self.1.hangs_now);
+            std::future::pending::<()>().await;
+        }
         Ok(self.0.lock().unwrap().as_deref().map(token))
     }
     async fn store(
@@ -851,12 +906,107 @@ impl TokenStore for MemoryStore {
         _server: &VaultServer,
         token: &VaultToken,
     ) -> Result<(), TokenStoreError> {
+        let hung = self.1.hangs_now.load(Ordering::SeqCst);
+        self.1.hung_at_store.lock().unwrap().push(hung);
+        self.1.call("store", Prompting::Allowed)?;
         *self.0.lock().unwrap() = Some(token.expose_secret().to_owned());
         Ok(())
     }
-    async fn delete(&self, _server: &VaultServer) -> Result<(), TokenStoreError> {
+    async fn delete(
+        &self,
+        _server: &VaultServer,
+        prompting: Prompting,
+    ) -> Result<(), TokenStoreError> {
+        self.1.call("delete", prompting)?;
+        if self.1.stuck.load(Ordering::SeqCst) {
+            return Err(SecretServiceError::InvalidAnswer.into());
+        }
         *self.0.lock().unwrap() = None;
         Ok(())
+    }
+}
+
+/// The pace of these tests, whose tokens live for seconds.
+fn quick() -> RenewalPace {
+    RenewalPace {
+        floor: Duration::from_millis(100),
+        retry: VAULT_RENEWAL_RETRY,
+    }
+}
+
+fn account(
+    fake: &FakeVault,
+    store: &MemoryStore,
+    pace: RenewalPace,
+) -> (
+    VaultAccount<MemoryStore>,
+    tokio::sync::mpsc::Receiver<AccountEvent>,
+) {
+    VaultAccount::with_pace(Arc::new(client()), http_server(fake), store.clone(), pace)
+}
+
+const LOOKUP: &str = "/v1/auth/token/lookup-self";
+const RENEW: &str = "/v1/auth/token/renew-self";
+const REVOKE: &str = "/v1/auth/token/revoke-self";
+
+/// A fake Vault that gives the nth request to each path its nth answer, and the last one to
+/// those after it.
+async fn token_vault(lookup: Vec<Reply>, renew: Vec<Reply>, revoke: Vec<Reply>) -> FakeVault {
+    let counts = [const { AtomicUsize::new(0) }; 3];
+    fake_vault(
+        Arc::new(move |seen| {
+            let (replies, count) = match seen.target.as_str() {
+                LOOKUP => (&lookup, &counts[0]),
+                RENEW => (&renew, &counts[1]),
+                REVOKE => (&revoke, &counts[2]),
+                _ => return json(404, serde_json::json!({"errors": []})),
+            };
+            let nth = count.fetch_add(1, Ordering::SeqCst);
+            replies.get(nth).or(replies.last()).unwrap().clone()
+        }),
+        None,
+    )
+    .await
+}
+
+/// How often `target` was asked for.
+fn count(fake: &FakeVault, target: &str) -> usize {
+    let requests = fake.requests();
+    requests.iter().filter(|seen| seen.target == target).count()
+}
+
+fn alive(ttl: u64) -> Reply {
+    json(
+        200,
+        serde_json::json!({"data": {"ttl": ttl, "renewable": true, "type": "service"}}),
+    )
+}
+
+fn renewed(ttl: u64) -> Reply {
+    json(
+        200,
+        serde_json::json!({"auth": {"client_token": "hvs.given", "lease_duration": ttl,
+                                    "renewable": true}}),
+    )
+}
+
+fn denied() -> Reply {
+    json(403, serde_json::json!({"errors": ["permission denied"]}))
+}
+
+fn sealed() -> Reply {
+    json(503, serde_json::json!({"errors": ["Vault is sealed"]}))
+}
+
+fn kept(store: &MemoryStore) -> Option<String> {
+    store.0.lock().unwrap().clone()
+}
+
+/// The HTTP status of a server's refusal.
+fn status(error: &VaultClientError) -> Option<u16> {
+    match error {
+        VaultClientError::Vault(VaultFailure::Server { status, .. }) => Some(*status),
+        _ => None,
     }
 }
 
@@ -899,8 +1049,7 @@ async fn an_account_keeps_its_token_renews_it_while_used_and_revokes_it_at_sign_
     )
     .await;
     let store = MemoryStore::default();
-    let (account, mut events) =
-        VaultAccount::new(Arc::new(client()), http_server(&fake), store.clone());
+    let (account, mut events) = account(&fake, &store, quick());
     assert!(matches!(
         account
             .with_token(async |client, server, token| {
@@ -970,20 +1119,10 @@ async fn an_account_keeps_its_token_renews_it_while_used_and_revokes_it_at_sign_
 
 #[tokio::test]
 async fn a_token_revoked_elsewhere_ends_the_sign_in() {
-    let fake = fake_vault(
-        Arc::new(|seen| match seen.target.as_str() {
-            "/v1/auth/token/lookup-self" => json(
-                200,
-                serde_json::json!({"data": {"ttl": 3, "renewable": true, "type": "service"}}),
-            ),
-            _ => json(403, serde_json::json!({"errors": ["permission denied"]})),
-        }),
-        None,
-    )
-    .await;
+    // Known at the sign-in, then refused for its renewal and its lookup alike.
+    let fake = token_vault(vec![alive(3), denied()], vec![denied()], vec![denied()]).await;
     let store = MemoryStore::default();
-    let (account, mut events) =
-        VaultAccount::new(Arc::new(client()), http_server(&fake), store.clone());
+    let (account, mut events) = account(&fake, &store, quick());
     account.sign_in_token(token("hvs.given")).await.unwrap();
     assert_eq!(store.0.lock().unwrap().as_deref(), Some("hvs.given"));
     assert!(matches!(
@@ -992,8 +1131,284 @@ async fn a_token_revoked_elsewhere_ends_the_sign_in() {
     ));
     assert_eq!(store.0.lock().unwrap().as_deref(), None);
     assert!(account.lease().is_none());
+    // The timer asked the keyring for nothing that the user would have had to answer.
+    assert_eq!(
+        *store.1.calls.lock().unwrap(),
+        [
+            ("store", Prompting::Allowed),
+            ("load", Prompting::Never),
+            ("delete", Prompting::Never),
+        ]
+    );
     // Signing out after that has nothing left to revoke.
     account.sign_out().await.unwrap();
+    assert_eq!(count(&fake, REVOKE), 0);
+}
+
+#[tokio::test]
+async fn a_token_that_may_not_renew_itself_is_kept_until_it_expires() {
+    let fake = token_vault(vec![alive(3), alive(2)], vec![denied()], vec![]).await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+    match next_event(&mut events).await {
+        AccountEvent::RenewalNotPermitted { expires_at } => assert!(expires_at.is_some()),
+        other => panic!("{other:?}"),
+    }
+    // Still signed in, with the time Vault says is left.
+    assert_eq!(kept(&store).as_deref(), Some("hvs.given"));
+    let lease = account.lease().unwrap();
+    assert_eq!(lease.ttl(), Duration::from_secs(2));
+    assert!(!lease.renewable());
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Expired
+    ));
+    assert!(account.lease().is_none());
+    // Asked once: another try would be refused as well.
+    assert_eq!(count(&fake, RENEW), 1);
+    assert_eq!(count(&fake, LOOKUP), 2);
+}
+
+#[tokio::test]
+async fn a_refused_renewal_that_cannot_be_looked_up_is_tried_again() {
+    let fake = token_vault(
+        vec![alive(6), sealed()],
+        vec![denied(), renewed(600)],
+        vec![],
+    )
+    .await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+    match next_event(&mut events).await {
+        AccountEvent::RenewalFailed {
+            error: VaultAccountError::Client(error),
+        } => assert_eq!(status(&error), Some(503)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(kept(&store).as_deref(), Some("hvs.given"));
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Renewed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_renewal_without_any_time_left_is_the_end_of_the_token() {
+    let fake = token_vault(vec![alive(2)], vec![renewed(0)], vec![]).await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+    // Not a token that never expires, as 0 means in a lookup.
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Expired
+    ));
+    assert!(account.lease().is_none());
+}
+
+#[tokio::test]
+async fn renewals_keep_their_distance() {
+    // Each renewal gives one second; without a floor the next would follow after 0.7 s, for ever.
+    let fake = token_vault(vec![alive(3)], vec![renewed(1)], vec![]).await;
+    let store = MemoryStore::default();
+    let pace = RenewalPace {
+        floor: Duration::from_millis(1500),
+        ..quick()
+    };
+    let (account, mut events) = account(&fake, &store, pace);
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Renewed { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::RenewalCapped { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Expired
+    ));
+    assert_eq!(count(&fake, RENEW), 1);
+}
+
+#[tokio::test]
+async fn a_locked_keyring_is_not_opened_for_a_renewal() {
+    let fake = token_vault(vec![alive(6)], vec![renewed(600)], vec![]).await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+    Keyring::set(&store.1.locked, true);
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::RenewalFailed {
+            error: VaultAccountError::Store(TokenStoreError::SecretService(
+                SecretServiceError::Locked
+            )),
+        }
+    ));
+    assert!(account.lease().is_some());
+    assert_eq!(count(&fake, RENEW), 0);
+    // The user unlocks it for something else: the next try goes through.
+    Keyring::set(&store.1.locked, false);
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Renewed { .. }
+    ));
+    let calls = store.1.calls.lock().unwrap();
+    assert_eq!(calls[0], ("store", Prompting::Allowed));
+    assert!(calls.len() >= 3);
+    assert!(
+        calls[1..]
+            .iter()
+            .all(|call| *call == ("load", Prompting::Never)),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_new_sign_in_ends_the_old_renewal_before_it_stores() {
+    let fake = token_vault(vec![alive(2), alive(600)], vec![renewed(600)], vec![]).await;
+    let store = MemoryStore::default();
+    let (account, _events) = account(&fake, &store, quick());
+    Keyring::set(&store.1.hanging, true);
+    account.sign_in_token(token("hvs.old")).await.unwrap();
+    // The old token's renewal is at work when the new sign-in comes.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !store.1.hangs_now.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    account.sign_in_token(token("hvs.new")).await.unwrap();
+    assert_eq!(*store.1.hung_at_store.lock().unwrap(), [false, false]);
+    assert_eq!(kept(&store).as_deref(), Some("hvs.new"));
+    assert_eq!(account.lease().unwrap().ttl(), Duration::from_secs(600));
+    assert_eq!(count(&fake, RENEW), 0);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_cannot_be_kept_leaves_the_old_one_as_it_was() {
+    let fake = token_vault(vec![alive(6), alive(600)], vec![renewed(500)], vec![]).await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.old")).await.unwrap();
+    Keyring::set(&store.1.locked, true);
+    let error = account.sign_in_token(token("hvs.new")).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            VaultAccountError::Store(TokenStoreError::SecretService(
+                SecretServiceError::Dismissed
+            ))
+        ),
+        "{error:?}"
+    );
+    Keyring::set(&store.1.locked, false);
+    assert_eq!(account.lease().unwrap().ttl(), Duration::from_secs(6));
+    assert_eq!(kept(&store).as_deref(), Some("hvs.old"));
+    // And it is still renewed.
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Renewed { .. }
+    ));
+    let renewal = fake
+        .requests()
+        .into_iter()
+        .find(|seen| seen.target == RENEW)
+        .unwrap();
+    assert_eq!(header(&renewal, "x-vault-token"), Some("hvs.old"));
+}
+
+#[tokio::test]
+async fn a_refused_revocation_is_settled_by_a_lookup() {
+    for (looked_up, revoked) in [(alive(600), false), (sealed(), false), (denied(), true)] {
+        let fake = token_vault(vec![alive(600), looked_up], vec![], vec![denied()]).await;
+        let store = MemoryStore::default();
+        let (account, _events) = account(&fake, &store, quick());
+        account.sign_in_token(token("hvs.given")).await.unwrap();
+        match account.sign_out().await {
+            Ok(()) => assert!(revoked),
+            Err(VaultAccountError::NotRevoked { source }) => {
+                assert!(!revoked);
+                // Why the revocation failed, not what the lookup said.
+                assert_eq!(status(&source), Some(403));
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+        // Forgotten here either way.
+        assert_eq!(kept(&store), None);
+        assert!(account.lease().is_none());
+        assert_eq!(count(&fake, LOOKUP), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_token_that_stays_in_the_keyring_is_reported() {
+    let fake = token_vault(vec![alive(600)], vec![], vec![(204, Vec::new())]).await;
+    let store = MemoryStore::default();
+    let (account, _events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+    Keyring::set(&store.1.stuck, true);
+    let error = account.sign_out().await.unwrap_err();
+    assert!(
+        matches!(error, VaultAccountError::NotForgotten { .. }),
+        "{error:?}"
+    );
+    assert!(account.lease().is_none());
+}
+
+#[tokio::test]
+async fn a_sign_out_that_did_nothing_says_both_reasons_and_stays_signed_in() {
+    let fake = token_vault(
+        vec![alive(6)],
+        vec![renewed(600)],
+        vec![sealed(), (204, Vec::new())],
+    )
+    .await;
+    let store = MemoryStore::default();
+    let (account, mut events) = account(&fake, &store, quick());
+    account.sign_in_token(token("hvs.given")).await.unwrap();
+
+    // The keyring is not even read: nothing was tried at the server.
+    Keyring::set(&store.1.locked, true);
+    assert!(matches!(
+        account.sign_out().await,
+        Err(VaultAccountError::Store(_))
+    ));
+    Keyring::set(&store.1.locked, false);
+    assert_eq!(count(&fake, REVOKE), 0);
+    assert!(account.lease().is_some());
+
+    // Neither revoked nor forgotten.
+    Keyring::set(&store.1.stuck, true);
+    let error = account.sign_out().await.unwrap_err();
+    match &error {
+        VaultAccountError::SignOutFailed { revoke, forget } => {
+            assert_eq!(status(revoke), Some(503));
+            let shown = error.to_string();
+            assert!(shown.contains(&revoke.to_string()), "{shown}");
+            assert!(shown.contains(&forget.to_string()), "{shown}");
+            assert!(!shown.contains("hvs.given"), "{shown}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(kept(&store).as_deref(), Some("hvs.given"));
+    assert!(account.lease().is_some());
+    // The token is in use, so it is renewed.
+    assert!(matches!(
+        next_event(&mut events).await,
+        AccountEvent::Renewed { .. }
+    ));
+
+    // The next try works.
+    Keyring::set(&store.1.stuck, false);
+    account.sign_out().await.unwrap();
+    assert_eq!(kept(&store), None);
+    assert!(account.lease().is_none());
 }
 
 #[tokio::test]
@@ -1010,8 +1425,7 @@ async fn renewals_that_fail_are_tried_again_until_the_token_expires() {
     )
     .await;
     let store = MemoryStore::default();
-    let (account, mut events) =
-        VaultAccount::new(Arc::new(client()), http_server(&fake), store.clone());
+    let (account, mut events) = account(&fake, &store, quick());
     account.sign_in_token(token("hvs.given")).await.unwrap();
     let mut failures = 0;
     loop {

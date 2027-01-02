@@ -200,7 +200,10 @@ async fn send_answer(
         Ok(fd) => {
             endpoint
                 .send_with_fds(&FromVaultClient::Done, &[fd.as_fd()])
-                .await
+                .await?;
+            // The main process reads the same file: not wiped here.
+            fd.handed_over();
+            Ok(())
         }
         Err(_) => {
             endpoint

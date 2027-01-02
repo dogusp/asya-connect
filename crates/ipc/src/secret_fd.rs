@@ -7,7 +7,8 @@
 //!
 //! 1. the sender writes the secret into a new `memfd` (close-on-exec, no execute permission
 //!    where the kernel knows `MFD_NOEXEC_SEAL`), seals it against shrinking, growing and further
-//!    sealing ([`SecretFd::create`]), sends it and drops its own copy;
+//!    sealing ([`SecretFd::create`]), sends it and closes its own copy
+//!    ([`SecretFd::handed_over`]);
 //! 2. the receiver checks it on arrival ([`SecretFd::from_fd`]): a regular file in shared memory
 //!    (not huge page backed), open for reading, with the three seals, no larger than the
 //!    receiver's limit for that message, the size read after the seals so that it cannot
@@ -17,6 +18,13 @@
 //!    kernel's page cache until the pages are reused. It is not sealed against writing for that
 //!    reason: the receiver reads it with `pread` into its own buffer and parses only that copy,
 //!    so a sender that kept a copy and changed it meanwhile changes nothing the receiver uses.
+//!
+//! A secret that is not handed over, or is received and not read, is overwritten with zeros when
+//! its [`SecretFd`] is dropped: a helper that did not start, a send that failed, a request that
+//! was cancelled. Only [`SecretFd::handed_over`] closes a descriptor without wiping it, because
+//! the two processes share the file and wiping it then would take the secret from the receiver.
+//! A receiver that dies before it reads leaves the wiping to the kernel, which frees the pages
+//! with the last descriptor and never gives them to anyone without clearing them.
 //!
 //! Nothing maps the file, so a sender cannot raise `SIGBUS` in the receiver.
 
@@ -37,16 +45,19 @@ pub const MAX_SECRET_FD_BYTES: usize = 8 << 20;
 /// The pages written with zeros at a time when a secret is wiped.
 const WIPE_CHUNK: usize = 64 * 1024;
 
-/// A sealed `memfd` holding one secret, to be read once.
+/// A sealed `memfd` holding one secret, to be read once. Dropping it overwrites the secret with
+/// zeros, unless it was [handed over](SecretFd::handed_over).
 #[derive(Debug)]
 pub struct SecretFd {
     fd: OwnedFd,
     len: usize,
+    /// Nothing is left to wipe: it was read and wiped, or the receiver has it now.
+    settled: bool,
 }
 
 impl SecretFd {
     /// Writes `bytes` into a new sealed `memfd`. The caller wipes its own copy of the bytes, sends
-    /// the descriptor, and drops this value.
+    /// the descriptor, and once it is sent calls [`handed_over`](Self::handed_over).
     ///
     /// # Errors
     ///
@@ -60,22 +71,30 @@ impl SecretFd {
             }
             .into());
         }
-        let fd = create_memfd()?;
+        // From here on an error drops this, which wipes what was written.
+        let secret = Self {
+            fd: create_memfd()?,
+            len: bytes.len(),
+            settled: false,
+        };
         let mut written = 0;
         while written < bytes.len() {
             let rest = bytes.get(written..).unwrap_or_default();
-            match rustix::io::pwrite(&fd, rest, written as u64) {
+            match rustix::io::pwrite(&secret.fd, rest, written as u64) {
                 Ok(0) => return Err(Error::Io(std::io::ErrorKind::WriteZero.into())),
                 Ok(count) => written += count,
                 Err(Errno::INTR) => {}
                 Err(errno) => return Err(errno.into()),
             }
         }
-        rustix::fs::fcntl_add_seals(&fd, REQUIRED_SEALS)?;
-        Ok(Self {
-            fd,
-            len: bytes.len(),
-        })
+        rustix::fs::fcntl_add_seals(&secret.fd, REQUIRED_SEALS)?;
+        Ok(secret)
+    }
+
+    /// Closes the sender's copy of a secret that was sent, without wiping it: the receiver reads
+    /// the same file, and wipes it. Call it only when the send succeeded.
+    pub fn handed_over(mut self) {
+        self.settled = true;
     }
 
     /// Checks a received descriptor and takes it: a regular file in shared memory (`memfd`, not
@@ -125,7 +144,11 @@ impl SecretFd {
                 max: limit as u64,
                 actual,
             })?;
-        Ok(Self { fd, len })
+        Ok(Self {
+            fd,
+            len,
+            settled: false,
+        })
     }
 
     /// The secret's length in bytes.
@@ -141,13 +164,13 @@ impl SecretFd {
     /// Reads the secret into wiped memory of its exact size, then overwrites the file with
     /// zeros and closes it. The overwrite is best effort: a file the sender passed read-only
     /// stays as it is (its pages go when the sender's copy closes too); the secret is returned
-    /// either way.
+    /// either way. It is overwritten also when reading it fails.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when it cannot be read, or ends before its sealed size (which the seals
     /// rule out).
-    pub fn read_and_wipe(self) -> Result<Zeroizing<Vec<u8>>, Error> {
+    pub fn read_and_wipe(mut self) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut secret = Zeroizing::new(vec![0u8; self.len]);
         let mut read = 0;
         while read < self.len {
@@ -160,6 +183,7 @@ impl SecretFd {
             }
         }
         self.wipe();
+        self.settled = true;
         Ok(secret)
     }
 
@@ -176,6 +200,14 @@ impl SecretFd {
                 Err(Errno::INTR) => {}
                 Err(_) => return,
             }
+        }
+    }
+}
+
+impl Drop for SecretFd {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.wipe();
         }
     }
 }
@@ -215,6 +247,48 @@ mod tests {
         bytes
     }
 
+    /// The descriptor as the receiver gets it, the sender's copy closed after the send.
+    fn send(secret: SecretFd) -> std::io::Result<OwnedFd> {
+        let received = secret.fd.try_clone()?;
+        secret.handed_over();
+        Ok(received)
+    }
+
+    #[test]
+    fn a_secret_that_is_never_sent_is_wiped_when_dropped() -> TestResult {
+        let large = vec![7u8; 2 * WIPE_CHUNK + 3];
+        for bytes in [b"hvs.a-token".as_slice(), large.as_slice()] {
+            let secret = SecretFd::create(bytes)?;
+            let observer = secret.fd.try_clone()?;
+            assert_eq!(contents(observer.as_fd(), bytes.len()), bytes);
+            drop(secret);
+            assert_eq!(
+                contents(observer.as_fd(), bytes.len()),
+                vec![0u8; bytes.len()]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_handed_over_is_left_for_its_receiver() -> TestResult {
+        let secret = SecretFd::create(b"hvs.a-token")?;
+        let received = send(secret)?;
+        // The sender's copy is gone and the secret is still there to be read.
+        let secret = SecretFd::from_fd(received, 64)?.read_and_wipe()?;
+        assert_eq!(secret.as_slice(), b"hvs.a-token");
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_received_and_never_read_is_wiped_when_dropped() -> TestResult {
+        let received = send(SecretFd::create(b"hvs.a-token")?)?;
+        let observer = received.try_clone()?;
+        drop(SecretFd::from_fd(received, 64)?);
+        assert_eq!(contents(observer.as_fd(), 11), vec![0u8; 11]);
+        Ok(())
+    }
+
     #[test]
     fn a_secret_crosses_once_and_is_wiped_behind() -> TestResult {
         let sent = SecretFd::create(b"hvs.a-token")?;
@@ -233,12 +307,15 @@ mod tests {
     fn an_empty_secret_and_the_largest_one() -> TestResult {
         let empty = SecretFd::create(b"")?;
         assert!(empty.is_empty());
-        let fd = empty.fd;
-        assert!(SecretFd::from_fd(fd, 0)?.read_and_wipe()?.is_empty());
+        assert!(
+            SecretFd::from_fd(send(empty)?, 0)?
+                .read_and_wipe()?
+                .is_empty()
+        );
         let large = vec![7u8; 3 * WIPE_CHUNK + 5];
         let sent = SecretFd::create(&large)?;
         let observer = sent.fd.try_clone()?;
-        let secret = SecretFd::from_fd(sent.fd, large.len())?.read_and_wipe()?;
+        let secret = SecretFd::from_fd(send(sent)?, large.len())?.read_and_wipe()?;
         assert_eq!(secret.as_slice(), large.as_slice());
         assert!(
             contents(observer.as_fd(), large.len())
@@ -253,7 +330,7 @@ mod tests {
     fn the_receiver_s_limit_holds() -> TestResult {
         let sent = SecretFd::create(&[1u8; 100])?;
         assert!(matches!(
-            SecretFd::from_fd(sent.fd, 99),
+            SecretFd::from_fd(send(sent)?, 99),
             Err(Error::FdRejected(FdRejection::TooLarge {
                 max: 99,
                 actual: 100
@@ -327,7 +404,8 @@ mod tests {
         #[test]
         fn any_secret_round_trips(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
             let sent = SecretFd::create(&bytes).map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let received = SecretFd::from_fd(sent.fd, bytes.len())
+            let fd = send(sent).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let received = SecretFd::from_fd(fd, bytes.len())
                 .and_then(SecretFd::read_and_wipe)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             prop_assert_eq!(received.as_slice(), bytes.as_slice());

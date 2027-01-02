@@ -1,6 +1,6 @@
-//! The token store against a real Secret Service: GNOME Keyring on a private bus, with its
-//! keyrings and control socket in a private folder, so the desktop's own keyring is never
-//! touched. The test runs only when `ASYA_CONNECT_KEYRING_BUS` names that private bus:
+//! The token store against a real Secret Service on a private bus, with its keyrings and control
+//! socket in a private folder, so the desktop's own keyring is never touched. The test runs only
+//! when `ASYA_CONNECT_KEYRING_BUS` names that private bus. With GNOME Keyring:
 //!
 //! ```text
 //! tmp=$(mktemp -d); mkdir -m 700 "$tmp/run" "$tmp/data"
@@ -9,6 +9,10 @@
 //!    ASYA_CONNECT_KEYRING_BUS="$DBUS_SESSION_BUS_ADDRESS" \
 //!    cargo test -p asya-connect-core --test secret_service_live -- --ignored'
 //! ```
+//!
+//! The same test runs against KWallet's `ksecretd` and KeePassXC: start the one under test on the
+//! private bus with a private `HOME` and `XDG_*` folders and a throwaway, unlocked wallet or
+//! database, and set the same variable. Each call opens a session of its own, with new keys.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,8 +22,9 @@
 )]
 #![allow(clippy::print_stderr, reason = "a skipped live test says why")]
 
-use asya_connect_core::{SecretServiceStore, ServerTrust, TokenStore, VaultServer};
+use asya_connect_core::{Prompting, SecretServiceStore, ServerTrust, TokenStore, VaultServer};
 use asya_connect_hashivault::{Namespace, SecretText, VaultAddress, VaultToken};
+use asya_connect_platform::secret_service::SecretService;
 use asya_connect_platform::{BusAddress, SessionBus};
 
 fn server(address: &str, namespace: Option<&str>) -> VaultServer {
@@ -36,7 +41,7 @@ fn token(text: &str) -> VaultToken {
 
 async fn kept(store: &SecretServiceStore, server: &VaultServer) -> Option<String> {
     store
-        .load(server)
+        .load(server, Prompting::Allowed)
         .await
         .unwrap()
         .map(|token| token.expose_secret().to_owned())
@@ -55,6 +60,10 @@ async fn tokens_are_kept_replaced_kept_apart_and_forgotten() {
     let bus = SessionBus::connect(&BusAddress::Address(address))
         .await
         .unwrap();
+    // GNOME Keyring, `ksecretd` and KeePassXC all support the encrypted session.
+    let session = SecretService::open(&bus).await.unwrap();
+    assert!(session.is_encrypted());
+    drop(session);
     let store = SecretServiceStore::new(bus);
     let (vault, team) = (
         server("https://vault.example:8200", None),
@@ -73,11 +82,11 @@ async fn tokens_are_kept_replaced_kept_apart_and_forgotten() {
     assert_eq!(kept(&store, &team).await.as_deref(), Some("hvs.team"));
     assert_eq!(kept(&store, &vault).await.as_deref(), Some("hvs.second"));
 
-    store.delete(&vault).await.unwrap();
+    store.delete(&vault, Prompting::Allowed).await.unwrap();
     assert_eq!(kept(&store, &vault).await, None);
     assert_eq!(kept(&store, &team).await.as_deref(), Some("hvs.team"));
     // Forgetting what is not there is no error.
-    store.delete(&vault).await.unwrap();
-    store.delete(&team).await.unwrap();
+    store.delete(&vault, Prompting::Allowed).await.unwrap();
+    store.delete(&team, Prompting::Never).await.unwrap();
     assert_eq!(kept(&store, &team).await, None);
 }

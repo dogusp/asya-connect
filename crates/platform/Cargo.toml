@@ -41,6 +41,15 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net"] }
 # The session bus: the single-instance name and the `org.freedesktop.Application` interface.
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
+# The Secret Service's encrypted session (`dh-ietf1024-sha256-aes128-cbc-pkcs7`, section 6): the
+# key agreement's arithmetic in constant time, HKDF-SHA256, AES-128-CBC, and the kernel's random
+# numbers. The algorithms are the specification's.
+aes = { workspace = true, features = ["zeroize"] }
+cbc = { workspace = true, features = ["block-padding", "zeroize"] }
+crypto-bigint = { workspace = true, features = ["zeroize"] }
+getrandom.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
 # Secrets read from or written to the Secret Service, wiped when dropped.
 zeroize = { workspace = true, features = ["alloc"] }
 

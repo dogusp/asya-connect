@@ -49,8 +49,8 @@ pub use session::{
     Timeouts,
 };
 pub use vault::{
-    AccountEvent, OpenLinkFailed, RETRY_EVERY as VAULT_RENEWAL_RETRY, SecretServiceStore,
-    ServerTrust, TokenStatus, TokenStore, TokenStoreError, UrlOpener, VaultAccount,
-    VaultAccountError, VaultClient, VaultClientConfig, VaultClientError, VaultServer,
-    VaultTimeouts,
+    AccountEvent, OpenLinkFailed, Prompting, RENEWAL_FLOOR as VAULT_RENEWAL_FLOOR,
+    RETRY_EVERY as VAULT_RENEWAL_RETRY, RenewalPace, SecretServiceStore, ServerTrust, TokenStatus,
+    TokenStore, TokenStoreError, UrlOpener, VaultAccount, VaultAccountError, VaultClient,
+    VaultClientConfig, VaultClientError, VaultServer, VaultTimeouts,
 };

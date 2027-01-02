@@ -124,7 +124,8 @@ pub struct TokenInfo {
 /// A renewal's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Renewed {
-    /// The new lease.
+    /// The new lease. A time to live of zero here is not a token that never expires (such a
+    /// token is never renewed): the server gave it no more time, and it has expired.
     pub lease: TokenLease,
     /// The server gave less than the increment asked for: the token is reaching its maximum
     /// time to live and a new sign-in will be needed soon.
@@ -360,6 +361,9 @@ struct LookupBody {
 struct LookupData {
     #[serde(default)]
     ttl: u64,
+    /// When the token expires; absent or `null` for one that never does.
+    #[serde(default)]
+    expire_time: Option<IgnoredAny>,
     #[serde(default)]
     renewable: bool,
     #[serde(default, rename = "type")]
@@ -374,8 +378,15 @@ pub(crate) fn parse_lookup(status: u16, body: &[u8], now: Instant) -> Result<Tok
     check_status(status, body)?;
     let parsed: LookupBody = json::parse(body, LOOKUP)?;
     let data = parsed.data.ok_or(json::Malformed { what: LOOKUP })?;
+    // Whole seconds, rounded down: a token in its last second says 0 as one that never expires
+    // does, but it has an expiry time.
+    let ttl = if data.ttl == 0 && data.expire_time.is_some() {
+        1
+    } else {
+        data.ttl
+    };
     Ok(TokenInfo {
-        lease: TokenLease::new(Duration::from_secs(data.ttl), data.renewable, now),
+        lease: TokenLease::new(Duration::from_secs(ttl), data.renewable, now),
         token_type: TokenType::from_text(data.token_type.as_deref()),
         display_name: data
             .display_name
@@ -451,6 +462,21 @@ mod tests {
         assert_eq!(info.lease.ttl(), Duration::from_secs(120));
         assert_eq!(info.display_name.messages(), ["userpass-\\u{1b}me"]);
         assert!(!format!("{info:?}").contains("hvs.secret"));
+    }
+
+    #[test]
+    fn a_lookup_in_the_last_second_is_not_a_token_that_never_expires() {
+        let now = Instant::now();
+        let lease = |body: &[u8]| parse_lookup(200, body, now).unwrap().lease;
+        let last =
+            lease(br#"{"data":{"ttl":0,"expire_time":"2026-12-22T10:00:00.5Z","renewable":true}}"#);
+        assert_eq!(last.expires_at(), Some(now + Duration::from_secs(1)));
+        for root in [
+            br#"{"data":{"ttl":0,"expire_time":null,"renewable":false}}"#.as_slice(),
+            br#"{"data":{"ttl":0,"renewable":false}}"#,
+        ] {
+            assert_eq!(lease(root).expires_at(), None);
+        }
     }
 
     #[test]

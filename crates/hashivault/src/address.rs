@@ -178,6 +178,13 @@ impl VaultAddress {
         self.scheme
     }
 
+    /// Whether requests to this address are encrypted (`https`). A plain `http` address is
+    /// accepted only to this computer, and nothing proves who answers there.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.scheme == Scheme::Https
+    }
+
     /// The host, as written in the address (and as TLS verifies it). To connect, use
     /// [`VaultAddress::connect_target`], never this: it is not resolved the same way.
     #[must_use]

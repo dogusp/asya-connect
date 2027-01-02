@@ -68,9 +68,10 @@ use crate::isolation::{Isolation, IsolationLevel};
 use crate::session::{Process, kernel_view};
 
 pub use account::{
-    AccountEvent, RETRY_EVERY, SecretServiceStore, TokenStore, TokenStoreError, VaultAccount,
-    VaultAccountError,
+    AccountEvent, RENEWAL_FLOOR, RETRY_EVERY, RenewalPace, SecretServiceStore, TokenStore,
+    TokenStoreError, VaultAccount, VaultAccountError,
 };
+pub use asya_connect_platform::secret_service::Prompting;
 
 /// The main process's end of the helper's channel.
 type HelperClient = AsyncHelperClient<ToVaultClient, FromVaultClient>;
@@ -84,6 +85,17 @@ pub struct VaultServer {
     pub namespace: Option<Namespace>,
     /// Whom the server's certificate must chain to.
     pub trust: ServerTrust,
+}
+
+impl VaultServer {
+    /// Whether what goes to this server is encrypted. False for a plain `http://` address, which
+    /// is accepted only to this computer: the password and the token then reach whatever program
+    /// answers on that port in the clear, without proof that it is Vault (ARCHITECTURE section
+    /// 10.5). The sign-in screen says so before it asks for a credential.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.address.is_encrypted()
+    }
 }
 
 /// Whom a server's certificate must chain to.
@@ -313,6 +325,18 @@ struct Handover {
     listeners: Option<LoopbackListeners>,
     credential: Option<SecretFd>,
     ca_file: Option<SecretFd>,
+}
+
+impl Handover {
+    /// Closes the main process's copies once the helper has them: the listeners above all, which
+    /// only the helper may accept on. The secrets are not wiped here, as the helper reads the
+    /// same files; a handover dropped without this, because the request never reached a helper,
+    /// wipes them ([`SecretFd`]).
+    fn sent(self) {
+        for secret in [self.credential, self.ca_file].into_iter().flatten() {
+            secret.handed_over();
+        }
+    }
 }
 
 /// An OIDC sign-in's part of a request.
@@ -901,9 +925,7 @@ impl VaultClient {
                 .send_with_fds(&message, &fds)
                 .map_err(channel_error)?;
         }
-        // Sent: the main process's copies close now, the listeners above all, which only the
-        // helper may accept on.
-        drop(handover);
+        handover.sent();
         let mut opened = false;
         let mut second_socket = false;
         loop {
@@ -1302,6 +1324,30 @@ mod tests {
             "{shown}"
         );
         assert!(shown.starts_with("permission denied (HTTP 403): denied"));
+    }
+
+    #[test]
+    fn the_interface_learns_which_servers_are_not_encrypted() {
+        for (address, encrypted) in [
+            ("https://vault.example:8200", true),
+            ("https://localhost:8200", true),
+            ("http://localhost:8200", false),
+            ("http://127.0.0.1:8200", false),
+            ("http://[::1]:8200", false),
+        ] {
+            let server = VaultAddress::parse(address)
+                .ok()
+                .map(|address| VaultServer {
+                    address,
+                    namespace: None,
+                    trust: ServerTrust::System,
+                });
+            assert_eq!(
+                server.as_ref().map(VaultServer::is_encrypted),
+                Some(encrypted),
+                "{address}"
+            );
+        }
     }
 
     #[test]

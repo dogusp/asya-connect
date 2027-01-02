@@ -1102,7 +1102,8 @@ parses nothing the server sent:
   operation and its names) with its descriptors in a fixed order (`VaultRequest::fd_layout`):
   the broker's connected socket, the OIDC listeners, the token or password in a sealed one-shot
   `memfd` (`SecretFd`: `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, read once into wiped memory
-  and zero-filled behind the reader), the chosen CA file in another; `Socket` with the second
+  and zero-filled behind the reader; one that was never sent, or was received and never read, is
+  zero-filled when it is dropped), the chosen CA file in another; `Socket` with the second
   connection of an OIDC sign-in. Helper → main: `Ready`, `Fatal`, `OpenUrl`, `NeedSocket`,
   `Failed` (the library's error kinds, server messages escaped and cut) and `Done` with the
   answer in a sealed `memfd` of at most 8 MiB: KV fields as wiped text, a listing, metadata, a
@@ -1137,11 +1138,34 @@ parses nothing the server sent:
   server address and namespace; it is read from there at each use and dropped, wiped, right
   after. While the account exists and is signed in, a timer renews the token at two thirds of
   its time to live, asking for the first lease again; Vault giving less is reported as capped,
-  a failed renewal is tried again (at most every 30 s, at least every second) until the token
-  expires, and a token Vault refuses (403) has been revoked elsewhere and is forgotten. At start
-  a kept token is taken up only if Vault still takes it. Sign-out stops the timer, revokes the
-  token, and forgets it here also when the server cannot be reached (the error says the token
-  stays valid there until it expires).
+  and a failed renewal is tried again until the token expires (after half the time left, at least
+  1 s and at most 30 s). Two renewals are at least 5 s apart (`RENEWAL_FLOOR`), so a server that
+  gives a few seconds at a time does not have a helper started for it ever faster; a token that
+  would expire before then is left to. A renewal that gives no time (`lease_duration` 0) means
+  that the token has expired: only a lookup or a sign-in says 0 for a token that never expires,
+  and a lookup that says 0 together with an `expire_time` is a token in its last second.
+  - **A 403 is no proof that a token is dead.** Vault answers it for a dead token and for a live
+    one whose policies do not allow the request. After a 403 to `renew-self` or `revoke-self` the
+    token is looked up (`lookup-self`). Vault knows it: a renewal keeps the token, reports
+    "renewal not permitted" with the time it has left, and is not tried again; a sign-out reports
+    that the token was not revoked. Refused there too: it is dead and forgotten. No answer: a
+    renewal is tried again, a sign-out reports that the token was not revoked. What the lookup
+    cannot tell apart is in 10.5.
+  - **Nothing in the background asks the user.** The timer reads and deletes the token without
+    letting the keyring prompt (`Prompting::Never`); a locked keyring is a failed renewal, tried
+    again like the others.
+  - **Order.** Sign-ins, sign-outs and taking up a kept token run one after the other, and each
+    ends the timer, and waits for its end, before it touches the keyring, so an old renewal can
+    neither renew nor forget a new token. If the change fails or is cancelled, the timer goes on
+    with what the account still holds.
+  - **At start** a kept token is taken up only if Vault still takes it.
+  - **Sign-out** revokes the token, then deletes it from the keyring, also when the server did not
+    revoke it. The account counts as signed out only once the outcome is known: both done; not
+    revoked (it stays valid at the server until it expires); revoked, but still in the keyring;
+    or neither, which reports both reasons and leaves the account signed in.
+  - **An unencrypted server** (`http://`, 10.5) is told to the interface by
+    `VaultServer::is_encrypted`, so that the sign-in screen can warn before it asks for a
+    credential.
 - **Tests**: unit and property tests of every message (round trips, the descriptor layout,
   arbitrary bytes, every bound) and the `ipc_vault_client` fuzz target; the role through
   `VaultClient` against a fake Vault on the loopback address (`crates/worker/tests/vault_client.rs`:
@@ -1149,13 +1173,15 @@ parses nothing the server sent:
   `127.0.0.1` and `localhost` from start to end, TLS by name and by IP with a chosen CA and
   refused by the system store, by another CA and for another name, typed server errors, a
   closed port, a port already taken, the account's renewal, capping, failed renewals, revocation
-  elsewhere, resume and sign-out); the test worker for helpers that claim confinement they do
+  elsewhere, resume and sign-out, a token that may not renew or revoke itself, a renewal without
+  time left, the floor between renewals, a locked keyring, a new sign-in while the old renewal is
+  at work, and every way a sign-out can fail); the test worker for helpers that claim confinement they do
   not have, make a forbidden system call (killed by `SIGSYS`), try to open or create files
   (every one `EACCES`), send garbage, a second `Ready`, an answer to another operation, an
   unsealed, oversized or undecodable answer, hostile text, duplicate names, a certificate whose
   fields lie or that fails a check, a page that is not the sign-in's, a page or a connection out
   of turn, or never answer; the platform crate's Secret Service client against a fake service on
-  a private bus; and the live tests through the real helper (`crates/worker/tests/vault_live.rs`,
+  a private bus (section 6); and the live tests through the real helper (`crates/worker/tests/vault_live.rs`,
   the same servers as above): KV, userpass with renewal and revocation, the account's sign-in
   and sign-out, SSH signing, OpenBao namespaces, LDAP, OIDC through Dex and TLS with a chosen CA.
 
@@ -1303,14 +1329,36 @@ logind) stay in the main process: the bus authenticates them by `SO_PEERCRED`, w
 
 The Secret Service client (`asya_connect_platform::secret_service`, 2026-12-22) is the smallest one
 the specification (Secret Service API 0.2) allows, on the session bus connection the crate already
-has: a `plain` session (every service must offer it; the secret crosses the bus unencrypted,
-visible only to programs of the same user, which can read the keyring anyway, 10.4), items
+has: an encrypted session (below), items
 found by attributes only (`xdg:schema` first, as libsecret does; attributes hold names, never
 secrets), writes to the `default` collection replacing an item with the same attributes,
 unlocking and the service's prompts waited for at most 5 minutes, secrets read back bounded to
 64 KiB and handed in and out only as wiped memory. Inside a Flatpak it needs
 `--talk-name=org.freedesktop.secrets`, which packaging will grant (the packaging decision is
 still open).
+
+- **The session** is `dh-ietf1024-sha256-aes128-cbc-pkcs7` (2027-01-02; `plain` before): a key of
+  its own for each session, agreed by Diffie-Hellman in the 1024-bit group of RFC 2409 section
+  6.2, HKDF-SHA256, and each secret in AES-128-CBC under a random vector. `plain` is used only
+  when the service answers `org.freedesktop.DBus.Error.NotSupported`, as libsecret does; any other
+  failure is an error, never a reason to send a secret in the clear. An earlier version of this
+  section said that whoever listens on the bus can read the keyring anyway. That is wrong: the
+  keyring may be locked, or ask before it answers a program (KeePassXC), while a bus monitor sees
+  every message without asking; and a recorded trace outlives the session and ends up in bug
+  reports. What the session does not protect from is in 10.5.
+- **The arithmetic** is RustCrypto's (`crypto-bigint`, constant time in the secret exponent;
+  `hkdf`, `sha2`, `aes`, `cbc`); the algorithms are the specification's. The service's number must
+  lie between 2 and the prime minus 2. `ksecretd` before KDE Frameworks 6.25 reads our number as
+  signed and leaves leading zeros out of the shared one, and so derives another key for some
+  sessions; our number therefore always has its highest bit clear, and a session whose shared
+  number starts with a zero byte is closed and another opened (one in 256, at most four tries).
+- **Prompts** are shown only for what the user asked for. Work in the background passes
+  `Prompting::Never`: a locked item is then an error, `Unlock` is not called, and a prompt the
+  service returns for a deletion is dismissed, not shown.
+- **Tests**: another implementation's vectors (`oo7`), and a fake service on a private bus, with a
+  bus monitor that looks for the token in every message and finds it only in a `plain` session;
+  `crates/core/tests/secret_service_live.rs` runs against a real keyring (GNOME Keyring,
+  `ksecretd`, KeePassXC).
 
 Start-up is bounded on both sides: the helper waits at most 5 s for the bus, 5 s for the
 portal's registry and 5 s for the Settings portal (15 s together) and then reports what it has;
@@ -1383,7 +1431,7 @@ nothing in `crates/` depends on the interface toolkit).
   | Crate | Version | Licence | Used by | Why |
   | --- | --- | --- | --- | --- |
   | `tokio` | 1.55 | MIT | platform, ipc, broker, core, worker, hashivault (later all) | the one async runtime (section 8) |
-  | `zbus` | 6.8 | MIT | platform | the D-Bus name and `org.freedesktop.Application`; the Secret Service client; pure Rust, no libdbus |
+  | `zbus` | 6.12 | MIT | platform | the D-Bus name and `org.freedesktop.Application`; the Secret Service client; pure Rust, no libdbus |
   | `ashpd` | 0.14 | MIT | platform | portal proxies (Settings now; notifications, file chooser later) |
   | `thiserror` | 2 | MIT/Apache-2.0 | all libraries | typed errors |
   | `tracing` | 0.1 | MIT | broker (later all) | structured logs with the redaction layer of section 7 |
@@ -1409,7 +1457,7 @@ nothing in `crates/` depends on the interface toolkit).
   | `argon2` | 0.6 | MIT/Apache-2.0 | vault | Argon2id (RustCrypto), memory wiped (`zeroize`) |
   | `chacha20poly1305` | 0.11 | MIT/Apache-2.0 | vault | XChaCha20-Poly1305 (RustCrypto, audited by NCC Group) |
   | `ciborium` | 0.2 | Apache-2.0 | vault (tests only) | builds non-canonical and hostile CBOR for the decoder's tests |
-  | `getrandom` | 0.4 | MIT/Apache-2.0 | vault, hashivault | salts, nonces and keys from the kernel; the OIDC client nonce |
+  | `getrandom` | 0.4 | MIT/Apache-2.0 | vault, hashivault, platform | salts, nonces and keys from the kernel; the OIDC client nonce; the key of a Secret Service session |
   | `secrecy`, `zeroize` | 0.10, 1.9 | MIT/Apache-2.0 | vault, hashivault, import; `zeroize` also in ipc, worker, platform (later all) | secret types that print `[redacted]` and wipe on drop |
   | `serde_json` | 1 | MIT/Apache-2.0 | hashivault, import; vault, worker (tests only) | Vault's JSON answers (in the vault-client helper only; `raw_value` copies a KV field once into wiped memory); Remote Desktop Manager's JSON export (in the import helper only; its strings wiped after reading; RUSTSEC-2026-0650, a stack overflow on deep nesting, fixed in 1.0.157, which the workspace requires); the vault's test vectors |
   | `ssh-key` | =0.7.1 | Apache-2.0/MIT | hostkeys, hashivault; worker (tests only) | SSH keys and certificates (RustCrypto), the exact version russh uses |
@@ -1425,7 +1473,8 @@ nothing in `crates/` depends on the interface toolkit).
   | `quick-xml` | 0.43 | MIT | import | mRemoteNG and Remote Desktop Manager XML (3.3): a pull reader by the `tafia/quick-xml` project (since 2016, released 2026), no default features (no serde, no encoding detection: the import decodes UTF-8 and UTF-16 itself); a document type declaration is refused and only XML's five entities are read. Its RustSec advisories (RUSTSEC-2026-0194, quadratic duplicate-attribute check; RUSTSEC-2026-0195, `NsReader` namespace allocation) are fixed from 0.41; the import also caps attributes per element and does not use `NsReader` |
   | `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | import | NFC and NFD of the name rule (DESIGN "Names"), at Unicode 18.0, by the `unicode-rs` project; no RustSec advisories. Its `tinyvec` (Zlib/Apache-2.0/MIT) comes with it. The case folding is our own table from `CaseFolding.txt` at the same version (checked by a test) |
   | `aes-gcm`, `pbkdf2` | 0.11, 0.13 | MIT/Apache-2.0 | import | open mRemoteNG's passwords: AES-256-GCM with a 128-bit nonce and PBKDF2-HMAC-SHA1, as mRemoteNG's BouncyCastle provider writes them (RustCrypto; `aes-gcm` is already in the tree through `ssh-key`, its RUSTSEC-2023-0096 fixed from 0.10.3) |
-  | `cbc`, `des` | 0.2, 0.9 | MIT/Apache-2.0 | import | open Remmina's passwords, 3DES-CBC as `remmina_crypt.c` writes them (RustCrypto; `des` is already in the tree through `ssh-key`). Used only to read what Remmina wrote, never to protect anything of ours |
+  | `cbc`, `des` | 0.2, 0.9 | MIT/Apache-2.0 | import (`cbc`: platform too) | open Remmina's passwords, 3DES-CBC as `remmina_crypt.c` writes them (RustCrypto; `des` is already in the tree through `ssh-key`). `des` only reads what Remmina wrote and never protects anything of ours; `cbc` also carries the Secret Service session, whose specification asks for it |
+  | `aes`, `crypto-bigint`, `hkdf`, `sha2` | 0.9, 0.7, 0.13, 0.11 | MIT/Apache-2.0 | platform | the Secret Service's encrypted session (section 6); RustCrypto, all but `hkdf` already in the tree |
   | `rusqlite` with `libsqlite3-sys` (`bundled`) | 0.44, 0.41 (SQLite 3.55.0) | MIT; SQLite itself public domain | state | local state (3.4). The standard SQLite binding for Rust (first release 2014-11, latest 2026-12-10, both crates from the rusqlite project), safe API over the C library, no default features (no statement cache, no extension-loading API, no WebAssembly) and `limits` for `sqlite3_limit`. Extension loading is compiled into the bundled SQLite, off at runtime and switched off explicitly on every connection. The SQLite amalgamation is bundled and statically linked so every distribution runs one known version with `STRICT` tables, the defensive flag and `SQLITE_OPEN_NOFOLLOW`. RustSec has four advisories, all fixed long before these versions (rusqlite RUSTSEC-2020-0014 and 2021-0128; libsqlite3-sys RUSTSEC-2022-0090 and 2026-0459, SQLite CVEs); SQLite's own CVEs are filed against `libsqlite3-sys`, so `cargo-deny`'s daily advisory run flags a bundled SQLite that needs updating, and it is updated by raising `rusqlite` and `libsqlite3-sys` together. The file is our own, so a hostile database needs the user's own write access |
 
   System libraries the app links: Qt 6.12 (Core, Gui, Qml, Quick, Quick Shapes, Quick Templates;
@@ -1482,6 +1531,7 @@ nothing in `crates/` depends on the interface toolkit).
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |
 | Secrets leak to disk or other processes | zeroising types, no core dumps, `PR_SET_DUMPABLE` 0, no secrets in argv, environment, logs or files; clipboard copies cleared after 30 s and marked sensitive |
 | A network attacker between Asya Connect and HashiCorp Vault, or a hostile proxy or load balancer (2026-12-22) | TLS always verified (system CA store or the chosen CA; neither can be changed through the environment), plain `http://` only to this computer and `localhost` never resolved, redirects followed only to the same server under its API root, answers bounded and parsed only in the vault-client helper; a forged OIDC callback (another `state`, another `Host`, a page on the web posting to the loopback port) is refused, and a stolen code is useless without the client nonce (4.5) |
+| A program records the session bus (a bus monitor, a trace attached to a bug report) while a Vault token is stored or read (2027-01-02) | the token crosses the bus encrypted under a key of that session; unencrypted only with a keyring that supports nothing else (section 6, 10.5) |
 | A web page or local program flooding the OIDC callback port (2026-12-22) | requests that are not the callback are answered and ignored, never counted towards ending the sign-in; at most 16 connections at once, each at most 10 s, so the browser's own return still gets through; both loopback addresses are held for `localhost`, so no other program receives the callback (4.5) |
 | Supply-chain compromise of a dependency | few dependencies, chosen deliberately; `cargo-deny` (RustSec advisories daily in CI, also unmaintained, unsound and yanked; `cargo-audit` reads the same database and is not run separately, so accepted advisories live in one list), committed lock file; workers confined so a compromised protocol crate is still contained |
 
@@ -1562,6 +1612,33 @@ nothing in `crates/` depends on the interface toolkit).
   read: such a program could sign in to the provider with its own account through that URL and
   race the browser to the listener, signing the user in as someone else. That is malware
   running as the user (10.4); the session header shows whom the token belongs to.
+- **A Vault or OpenBao server at `http://localhost`, `127.0.0.0/8` or `::1` is neither encrypted nor
+  authenticated.** A port on the loopback address belongs to whoever opened it first, any user of
+  this computer included: while the real server is down, such a program is sent the password or the
+  token. For `localhost` both addresses are tried, so a program that holds only `[::1]` is reached
+  when nothing answers on `127.0.0.1`. Root, and programs that may capture on the loopback
+  interface, read the traffic. It is meant for a development server; the core says which servers are
+  unencrypted (`VaultServer::is_encrypted`) so that the sign-in screen can warn, and `https` works on
+  these addresses too.
+- **The keyring's encrypted session proves nothing about the service** (section 6). The exchange is
+  not signed: a program that owns `org.freedesktop.secrets` before the real keyring does is handed
+  the token, and the bus lets any program of the user take a free name. The 1024-bit group is the
+  only one the specification has and is within reach of a state's means, so a recorded trace is not
+  safe for ever; a Vault token is short-lived, which is what bounds it. A keyring that supports
+  only `plain` gets the token in the clear. In the main process zbus's message buffers (the token
+  itself in a `plain` session, only its ciphertext otherwise), HKDF's inner state and copies on the
+  stack are freed, not wiped.
+- **A live token that may not look itself up cannot be told from a dead one**: Vault answers 403 to
+  both. Every token may ask `lookup-self` through Vault's `default` policy, unless it was made
+  without it or the policy was changed. Such a token is taken for dead once it is also refused a
+  renewal or a revocation: it is forgotten here, a sign-out reports success, and it stays valid at
+  the server until it expires.
+- **Tokens Asya Connect leaves behind.** A token replaced by a new sign-in, or one that could not be
+  kept after the sign-in, is not revoked at the server and lives there until it expires. One that
+  died while the keyring was locked stays in the keyring, of no use, until the next start or
+  sign-in.
+- A secret handed to a vault-client helper that dies before reading it is not overwritten by us; the
+  kernel frees the pages with the last descriptor and clears them before anyone gets them again.
 - A user can allow reduced isolation on a kernel without Landlock; Asya Connect then says so on
   every session.
 
@@ -1608,3 +1685,4 @@ nothing in `crates/` depends on the interface toolkit).
 | 2026-12-30 | Linux, Windows and macOS in the first release; the port before the protocols; sessions confined on all three, failing closed | 1.1 |
 | 2027-01-02 | The first release is v1.0.0 with everything; Flatpak, AppImage, `.rpm`, `.deb`, `.exe`, `.dmg` on GitHub only | CLAUDE.md |
 | 2027-01-02 | macOS worker: `sandbox_init` with our own `deny default` profile, taken by the worker | 1.1 |
+| 2027-01-02 | The Secret Service session is encrypted, `plain` only when the keyring supports nothing else (replaces the `plain` session of 2026-12-22); still our own client, on RustCrypto | 6 |
