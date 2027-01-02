@@ -36,8 +36,9 @@ serde = { version = "1.0.230", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", default-features = false }
-# Pinned to 6.8.x: zbus has shipped breaking changes in minor releases; updates are deliberate.
-zbus = { version = "~6.8.0", default-features = false }
+# Pinned to 6.12.x: zbus has shipped breaking changes in minor releases; updates are deliberate.
+# 6.12 is the first without RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0752.
+zbus = { version = "~6.12.0", default-features = false }
 
 # Worker confinement (crates/sandbox), ARCHITECTURE section 2.2: Landlock rulesets from the
 # Landlock maintainers' crate, seccomp-bpf compiled by Firecracker's `seccompiler`, and `libc` for
