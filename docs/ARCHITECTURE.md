@@ -384,8 +384,11 @@ Written 2027-01-02 for protocol version 3; docs/PORT.md section 4 has the reason
   shuts down a socket that only a message on its way still holds, whenever any process closes a
   local socket. `StreamEnded` says why a connection broke where the worker cannot see it. None is
   sent before the worker reported `Ready`. The worker has the same socket, so it could make the main
-  process's `close` wait (`SO_LINGER`). What was kept is therefore closed on a thread of its own, and
-  on Linux the seccomp filter allows no `SO_LINGER`. The main process makes the socket non-blocking
+  process's `close` wait (`SO_LINGER`). The worker's
+  lock therefore allows no `SO_LINGER` (Linux, macOS), and what was kept is closed on a thread that
+  belongs to this one worker and is there before the worker gets anything; without it nothing is
+  handed over. A worker that holds up a close holds up only what it was given itself. At 64
+  connections on their way or waiting to be closed it gets no more, and the session ends. The main process makes the socket non-blocking
   before it hands it over.
 - **Secrets** (a credential, the vault-client's answer) travel in memory of their own, 1 byte to
   8 MiB, made by the main process for both directions and named in no message. The worker
@@ -1257,8 +1260,9 @@ a lookup. Live-tested against HashiCorp Vault 2.2.3 and OpenBao 2.7.4.
   computer has no IPv6 loopback (`EADDRNOTAVAIL`), never when another program holds it. Only a
   request at that path, with that `Host` (against DNS rebinding) and that `state` is taken;
   others get an error page and are ignored, never counted towards ending the sign-in, so a web
-  page that floods the port cannot cancel it (at most 16 connections are served at once, each
-  for at most 10 s). Query and `form_post` answers are both read; the page shown is fixed text
+  page that floods the port cannot cancel it (at most 16 connections live at once, each for at most 10 s,
+  which the main process measures and enforces itself; a further one waits in the system's queue; at
+  most 256 in one sign-in). Query and `form_post` answers are both read; the page shown is fixed text
   with `Content-Security-Policy: default-src 'none'`, and it is written to the browser before
   the sign-in goes on. The wait is at most 10 minutes, the time Vault keeps a sign-in's state.
   The sign-in completes on a new connection, since the browser may take minutes. OpenBao's `direct` and `device` callback modes are not used; Vault's login MFA is
@@ -1303,9 +1307,9 @@ parses nothing the server sent:
   the operation and its names) with its handles in a fixed order (`VaultRequest::receive_secrets`):
   the token or password in one-shot memory, the chosen CA file in another, and an empty room for the
   answer, all three made by the main process; then `Stream` with the connection to the server, a
-  second one during an OIDC sign-in, and each connection of the browser to the redirect URI, which
-  the main process accepts itself (at most 16). Helper → main: `Ready`, `Fatal`, `OpenUrl`,
-  `NeedStream`, `Took` for every connection it has, `Failed` (the library's error kinds, server
+  second one during an OIDC sign-in, and each connection of the browser to the redirect URI, which the main process accepts
+  itself (at most 16 alive at once, 256 in all). Helper → main: `Ready`, `Fatal`, `OpenUrl`,
+  `NeedStream`, `Took` for every connection it has, `StreamDone` for every connection of the browser it has closed, `Failed` (the library's error kinds, server
   messages escaped and cut) and `Done` with the length of the answer it wrote into the room, at most
   8 MiB: KV fields as wiped text, a listing, metadata, a certificate's wire bytes and fields, a CA key,
   a sign-in's token and lease, a token's lease, a renewal. Handles travel only to the helper, and their
@@ -1807,7 +1811,7 @@ nothing in `crates/` depends on the interface toolkit).
 | Secrets leak to disk or other processes | zeroising types, no core dumps, `PR_SET_DUMPABLE` 0, no secrets in argv, environment, logs or files; clipboard copies cleared after 30 s and marked sensitive |
 | A network attacker between Asya Connect and HashiCorp Vault, or a hostile proxy or load balancer (2026-12-22) | TLS always verified (system CA store or the chosen CA; neither can be changed through the environment), plain `http://` only to this computer and `localhost` never resolved, redirects followed only to the same server under its API root, answers bounded and parsed only in the vault-client helper; a forged OIDC callback (another `state`, another `Host`, a page on the web posting to the loopback port) is refused, and a stolen code is useless without the client nonce (4.5) |
 | A program records the session bus (a bus monitor, a trace attached to a bug report) while a Vault token is stored or read (2027-01-02) | the token crosses the bus encrypted under a key of that session; unencrypted only with a keyring that supports nothing else (section 6, 10.5) |
-| A web page or local program flooding the OIDC callback port (2026-12-22) | requests that are not the callback are answered and ignored, never counted towards ending the sign-in; at most 16 connections at once, each at most 10 s, so the browser's own return still gets through; both loopback addresses are held for `localhost`, so no other program receives the callback (4.5) |
+| A web page or local program flooding the OIDC callback port (2026-12-22) | requests that are not the callback are answered and ignored, never counted towards ending the sign-in; at most 16 connections alive at once, each at most 10 s by the main process's own clock, and the next one waits in the system's queue, so the browser's own return still gets through; after 256 connections the sign-in ends with a message; both loopback addresses are held for `localhost`, so no other program receives the callback (4.5) |
 | Supply-chain compromise of a dependency | few dependencies, chosen deliberately; `cargo-deny` (RustSec advisories daily in CI, also unmaintained, unsound and yanked; `cargo-audit` reads the same database and is not run separately, so accepted advisories live in one list), committed lock file; workers confined so a compromised protocol crate is still contained |
 
 ### 10.4 Out of scope
@@ -1910,7 +1914,9 @@ nothing in `crates/` depends on the interface toolkit).
   ones included; the request target as `http::Uri` keeps it, whose query at the OIDC
   completion holds the authorisation code and the client nonce.
 - A process that floods the OIDC callback port with slow connections can hold all 16 for 10 s
-  at a time and so delay the browser's return; it cannot end or take over the sign-in.
+  at a time and so delay the browser's return; it cannot take over the
+  sign-in. One that opens 256 connections uses the sign-in up: it ends with a message, and the user
+  starts it again.
 - The OIDC callback listener is on the loopback address, which every program of this computer
   can reach. A callback without this sign-in's `state` is refused, but the authorisation URL
   that carries it is handed to the browser, whose command line the user's other programs can

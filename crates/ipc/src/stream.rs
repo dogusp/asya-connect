@@ -74,9 +74,27 @@ impl StreamHandles {
 
 /// The sender's side of handing connections over: keeps what must be kept of each until the
 /// receiver took it, and knows which numbers are in use.
+///
+/// What was kept is closed on a thread of this value's own, which is there before the first
+/// connection is given away: a receiver that makes a close wait holds up only what it was given
+/// itself, never the caller. What waits for that thread counts as on its way, so the receiver is
+/// given nothing more once [`MAX_UNTAKEN_STREAMS`] are held up.
 #[derive(Debug, Default)]
 pub struct UntakenStreams {
     kept: BTreeMap<SocketId, Vec<sys::Kept>>,
+    keeper: sys::Keeper,
+}
+
+/// Ends a connection that the receiver has, whatever the receiver does. Only where the receiver got
+/// the socket itself: on Windows this does nothing, as ending the relay ends the connection.
+#[derive(Debug)]
+pub(crate) struct Ender(Vec<sys::Kept>);
+
+impl Ender {
+    /// Ends both directions. What was written is still delivered.
+    pub(crate) fn end(self) {
+        self.0.iter().for_each(sys::end);
+    }
 }
 
 impl UntakenStreams {
@@ -86,7 +104,9 @@ impl UntakenStreams {
     /// # Errors
     ///
     /// [`Error::StreamInUse`]; [`Error::PeerBacklogged`] when [`MAX_UNTAKEN_STREAMS`] are on their
-    /// way already; [`Error::Io`] when the system refuses a second handle.
+    /// way or wait to be closed: end the receiver then; [`Error::Io`] when the system refuses a
+    /// second handle, or the thread that closes. The receiver has got nothing of the connection
+    /// then, and it is closed.
     pub fn hand_over(
         &mut self,
         id: SocketId,
@@ -95,12 +115,29 @@ impl UntakenStreams {
         if self.kept.contains_key(&id) {
             return Err(Error::StreamInUse { id: id.0 });
         }
-        if self.kept.len() >= MAX_UNTAKEN_STREAMS {
+        if self.kept.len() + self.keeper.closing() >= MAX_UNTAKEN_STREAMS {
             return Err(Error::PeerBacklogged);
         }
-        let kept: io::Result<Vec<sys::Kept>> = stream.0.iter().filter_map(sys::keep).collect();
-        self.kept.insert(id, kept?);
+        let kept = self.keep(&stream)?;
+        self.kept.insert(id, kept);
         Ok(stream.into_handles())
+    }
+
+    fn keep(&mut self, stream: &StreamHandles) -> io::Result<Vec<sys::Kept>> {
+        let handles = stream.0.iter();
+        handles
+            .filter_map(|handle| self.keeper.keep(handle))
+            .collect()
+    }
+
+    /// A way to end `stream` after it was handed over. Dropped, it ends nothing.
+    pub(crate) fn ender(&mut self, stream: &StreamHandles) -> Result<Ender, Error> {
+        Ok(Ender(self.keep(stream)?))
+    }
+
+    /// Whether `id` was handed over and not taken yet.
+    pub(crate) fn is_on_its_way(&self, id: SocketId) -> bool {
+        self.kept.contains_key(&id)
     }
 
     /// The receiver has `id`: what was kept of it is closed. This never waits, whatever the
@@ -123,7 +160,7 @@ impl UntakenStreams {
 }
 
 #[cfg(test)]
-pub(crate) use sys::connected_for_test;
+pub(crate) use sys::{TestServer, connected_for_test};
 
 #[cfg(test)]
 mod tests {

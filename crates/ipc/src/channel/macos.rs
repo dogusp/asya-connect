@@ -11,8 +11,10 @@
 //!   a worker sends beside bytes stays in the kernel's buffer, not in this process, and the
 //!   channel is broken.
 //! - What is left in that buffer is closed with the last descriptor of the channel, and closing a
-//!   socket can wait ([`raw::ClosedElsewhere`]). So the main process closes its end on a thread of
-//!   its own.
+//!   socket can wait ([`raw::ClosedElsewhere`]). So the main process closes its end on the thread
+//!   of its [`raw::Closer`], which [`Raw::pair`] starts before there is a worker, and so it does
+//!   with its descriptors of what it sent: a worker may have spoiled a connection before the send
+//!   returned.
 //! - Descriptors arrive without close-on-exec, which is set at once. The gap is harmless: every
 //!   process we start inherits only what it is given (`POSIX_SPAWN_CLOEXEC_DEFAULT`).
 //! - There is no `MSG_NOSIGNAL` on every version we run on, so both ends are set to raise no
@@ -65,16 +67,49 @@ struct NoRoom([MaybeUninit<u8>; 8]);
 // aligned byte, which is the first.
 const _: () = assert!(size_of::<NoRoom>() == 8 && align_of::<NoRoom>() >= align_of::<u32>());
 
-/// This side's end.
+/// The most descriptors of one channel that may wait to be closed. Above it nothing more goes to the
+/// worker, which then holds them up.
+const MAX_CLOSING: usize = 64;
+
+/// A descriptor of this side: its end of the channel, or one that it sends.
 #[derive(Debug)]
-pub(super) enum Socket {
-    /// The main process's. A worker can put sockets into its buffer.
+pub(super) enum Descriptor {
+    /// The main process's. The worker has it too, or can put sockets into its buffer.
     Main(raw::ClosedElsewhere),
-    /// The worker's: what comes here is the main process's.
+    /// The worker's: what it has is the main process's.
     Worker(OwnedFd),
 }
 
+/// This side's end.
+#[derive(Debug)]
+pub(super) struct Socket(Descriptor);
+
+impl Socket {
+    /// What is to be sent, closed the way this side closes.
+    fn to_send(&self, handles: Vec<OwnedRaw>) -> Result<Vec<Descriptor>, Error> {
+        match &self.0 {
+            Descriptor::Main(socket) => {
+                let closer = socket.closer();
+                if !handles.is_empty() && closer.waiting() >= MAX_CLOSING {
+                    return Err(Error::PeerBacklogged);
+                }
+                Ok(handles
+                    .into_iter()
+                    .map(|handle| Descriptor::Main(raw::ClosedElsewhere::new(handle, closer)))
+                    .collect())
+            }
+            Descriptor::Worker(_) => Ok(handles.into_iter().map(Descriptor::Worker).collect()),
+        }
+    }
+}
+
 impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsFd for Descriptor {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match self {
             Self::Main(socket) => socket.as_fd(),
@@ -91,10 +126,10 @@ impl AsRawFd for Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        if let Self::Main(socket) = self {
+        if let Descriptor::Main(socket) = &self.0 {
             // The worker sees the end now, whenever the other thread closes the rest. Only our
             // sending is shut: shutting the other way would close here what waits there.
-            let _ = rustix::net::shutdown(&*socket, Shutdown::Write);
+            let _ = rustix::net::shutdown(socket, Shutdown::Write);
         }
     }
 }
@@ -105,7 +140,7 @@ pub(super) fn this_process() -> io::Result<Option<OwnedRaw>> {
 }
 
 /// A descriptor is the kernel's once it was sent; ours is closed either way.
-impl Carried for OwnedFd {
+impl Carried for Descriptor {
     fn delivered(self) {}
 }
 
@@ -162,7 +197,7 @@ fn descriptors_wait(socket: BorrowedFd<'_>) -> io::Result<bool> {
 /// Reads what is there into `bytes`: `None` when it is not for this side, as descriptors came with
 /// it. `WouldBlock` when nothing is there.
 fn receive(socket: &Socket, bytes: &mut [u8]) -> io::Result<Option<(usize, Vec<OwnedFd>)>> {
-    if matches!(socket, Socket::Main(_)) && descriptors_wait(socket.as_fd())? {
+    if matches!(socket.0, Descriptor::Main(_)) && descriptors_wait(socket.as_fd())? {
         return Ok(None);
     }
     receive_with_all_descriptors(socket.as_fd(), bytes).map(Some)
@@ -220,7 +255,7 @@ fn receive_with_all_descriptors(
 fn send_with_descriptors(
     socket: BorrowedFd<'_>,
     bytes: &[u8],
-    handles: &[OwnedFd],
+    handles: &[Descriptor],
 ) -> io::Result<usize> {
     let handles: Vec<BorrowedFd<'_>> = handles.iter().map(AsFd::as_fd).collect();
     let mut space = [MaybeUninit::<u8>::uninit(); SEND_SPACE];
@@ -246,11 +281,15 @@ fn send_with_descriptors(
 #[derive(Debug)]
 pub(super) struct Raw {
     socket: Socket,
-    frames: Frames<OwnedFd, OwnedFd>,
+    frames: Frames<OwnedFd, Descriptor>,
 }
 
 impl Raw {
     pub(super) fn pair() -> io::Result<(Raw, OwnedRaw)> {
+        Self::pair_closed_by(&raw::Closer::start()?)
+    }
+
+    fn pair_closed_by(closer: &raw::Closer) -> io::Result<(Raw, OwnedRaw)> {
         let (main, worker) = rustix::net::socketpair(
             AddressFamily::UNIX,
             SocketType::STREAM,
@@ -266,7 +305,7 @@ impl Raw {
             rustix::io::ioctl_fionbio(end, true)?;
         }
         let main = Raw {
-            socket: Socket::Main(raw::ClosedElsewhere::new(main)),
+            socket: Socket(Descriptor::Main(raw::ClosedElsewhere::new(main, closer))),
             frames: Frames::new(HandlesIn::Refused),
         };
         Ok((main, worker))
@@ -281,7 +320,7 @@ impl Raw {
             return Err(HandleRejection::NotAChannel.into());
         }
         Ok(Raw {
-            socket: Socket::Worker(socket),
+            socket: Socket(Descriptor::Worker(socket)),
             frames: Frames::new(HandlesIn::Beside),
         })
     }
@@ -305,7 +344,8 @@ impl Raw {
         by: Instant,
     ) -> Result<(), Error> {
         // Nothing else waits here: every send before this one wrote all of it, or broke the writer.
-        self.frames.push(bytes, handles, &[])?;
+        self.frames
+            .push(bytes, self.socket.to_send(handles)?, &[])?;
         let socket = self.socket.as_fd();
         self.frames.flush_all(
             |bytes, handles| {
@@ -342,13 +382,13 @@ impl Raw {
 
 impl Wire for AsyncFd<Socket> {
     type In = OwnedFd;
-    type Out = OwnedFd;
+    type Out = Descriptor;
 
     fn try_read(&self, room: &mut [u8]) -> Came<OwnedFd> {
         came(self.try_io(Interest::READABLE, |socket| receive(socket, room)))
     }
 
-    fn try_write(&self, bytes: &[u8], handles: &[OwnedFd]) -> Wrote {
+    fn try_write(&self, bytes: &[u8], handles: &[Descriptor]) -> Wrote {
         or_nothing(self.try_io(Interest::WRITABLE, |socket| {
             send_with_descriptors(socket.as_fd(), bytes, handles)
         }))
@@ -377,6 +417,7 @@ pub(super) struct AsyncRaw(AsyncFrames<AsyncFd<Socket>>);
 
 impl AsyncRaw {
     pub(super) fn try_send(&self, bytes: &[u8], handles: Vec<OwnedRaw>) -> Result<(), Error> {
+        let handles = self.0.wire().get_ref().to_send(handles)?;
         self.0.try_send(bytes, handles, &[])
     }
 
@@ -559,6 +600,45 @@ mod tests {
         drop(read);
         drop(main);
         assert!(all_closed_soon(&mut write));
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_thread_to_close_it_there_is_no_channel() {
+        let none = raw::Closer::start_on(|_| Err(io::ErrorKind::WouldBlock.into()));
+        assert!(
+            none.and_then(|closer| Raw::pair_closed_by(&closer))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_worker_that_holds_up_what_it_was_sent_gets_no_more() -> Result<(), Error> {
+        // A thread that is held up for good.
+        let mut thread = None;
+        let closer = raw::Closer::start_on(|work| {
+            thread = Some(work);
+            Ok(())
+        })?;
+        let (main, worker) = Raw::pair_closed_by(&closer)?;
+        for sent in 0..MAX_CLOSING {
+            assert_eq!(closer.waiting(), sent, "none was closed here");
+            let handle = std::fs::File::open("/dev/null")?.into();
+            main.send(b"x", vec![handle], soon())?;
+        }
+        let handle = std::fs::File::open("/dev/null")?.into();
+        assert!(matches!(
+            main.send(b"x", vec![handle], soon()),
+            Err(Error::PeerBacklogged)
+        ));
+        // What has no descriptor still goes.
+        main.send(b"end", Vec::new(), soon())?;
+        drop(main);
+        assert_eq!(closer.waiting(), MAX_CLOSING + 1, "and its own end");
+        drop(worker);
+        drop(closer);
+        // The thread goes on: it closes everything and ends.
+        thread.ok_or(Error::Closed)?();
         Ok(())
     }
 

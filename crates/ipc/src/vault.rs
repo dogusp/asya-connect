@@ -20,10 +20,15 @@
 //! 4. during an OIDC sign-in only, the helper asks the main process to open the provider's page
 //!    ([`FromVaultClient::OpenUrl`], once). The broker listens on this computer's loopback
 //!    addresses, and each connection of the browser comes as a stream for
-//!    [`StreamPurpose::Browser`], at most [`MAX_BROWSER_STREAMS`] in all: the helper itself listens
-//!    nowhere. When the browser came back, the helper asks for a new connection to complete the
+//!    [`StreamPurpose::Browser`]: the helper itself listens nowhere. Any page and any program of
+//!    this computer can connect there, so what counts is how many live: at most
+//!    [`MAX_BROWSER_STREAMS`] at once. One lives until the helper says that it is done with it
+//!    ([`FromVaultClient::StreamDone`], for every one of them), and for [`BROWSER_STREAM_LIMIT`]
+//!    at most, which the main process measures and enforces itself. All together are at most
+//!    [`MAX_BROWSER_STREAMS_TOTAL`]. When the browser came back, the helper asks for a new connection to complete the
 //!    sign-in on ([`FromVaultClient::NeedStream`], once), a second one for
-//!    [`StreamPurpose::Server`];
+//!    [`StreamPurpose::Server`]. From then on no connection of the browser comes, but for those
+//!    that were on their way already;
 //! 5. the helper answers once: [`FromVaultClient::Done`] with the length of the answer it wrote
 //!    into the room ([`VaultAnswer`], decoded from a copy with the bounds below; a KV secret's
 //!    values and a sign-in's token are wiped text, [`WipedText`]), or [`FromVaultClient::Failed`]
@@ -40,6 +45,7 @@
 //! [`MAX_ANSWER_BYTES`]; a value beyond them is an error of its own, never cut.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -62,7 +68,8 @@ pub use client::AsyncVaultClient;
 /// whenever an encoded message or answer changes.
 ///
 /// 3 (2027-01-02): the main process makes the memory for the answer, connections come as streams
-/// that are acknowledged, and the browser's connections are accepted by the broker.
+/// that are acknowledged, and the browser's connections are accepted by the broker and counted
+/// while they live.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The longest server address, in bytes (`asya_connect_hashivault::MAX_ADDRESS_LEN`).
@@ -143,8 +150,13 @@ pub const MAX_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 pub const MAX_TIMEOUT_MS: u32 = 3_600_000;
 /// The longest wait for the browser, in seconds (`asya_connect_hashivault::MAX_CALLBACK_TIMEOUT`).
 pub const MAX_OIDC_WAIT_SECS: u32 = 600;
-/// The most connections of the browser a sign-in gets.
+/// The most connections of the browser that live at the same time.
 pub const MAX_BROWSER_STREAMS: usize = 16;
+/// The most connections of the browser one sign-in gets in all. A browser needs a few; what goes
+/// beyond is a page or a program that floods the port.
+pub const MAX_BROWSER_STREAMS_TOTAL: usize = 256;
+/// How long one connection of the browser lives at most, from when it is sent to the helper.
+pub const BROWSER_STREAM_LIMIT: Duration = Duration::from_secs(10);
 
 /// A namespace, mount path or secret path, as text the helper parses with the library's rules.
 pub type VaultPath = BoundedString<MAX_PATH_LEN>;
@@ -261,6 +273,13 @@ pub enum FromVaultClient {
         /// The connection.
         id: SocketId,
     },
+    /// The helper has closed this connection of the browser, whatever became of it: another may
+    /// come in its place. Once for each, after its [`FromVaultClient::Took`], also when the main
+    /// process ended it; never for a connection to the server.
+    StreamDone {
+        /// The connection.
+        id: SocketId,
+    },
 }
 
 impl HelperMessage for ToVaultClient {
@@ -291,6 +310,7 @@ impl HelperMessage for FromVaultClient {
             Self::Done { .. } => "Done",
             Self::Failed { .. } => "Failed",
             Self::Took { .. } => "Took",
+            Self::StreamDone { .. } => "StreamDone",
         }
     }
 }
@@ -1760,6 +1780,7 @@ mod tests {
         let ended = ToVaultClient::StreamEnded { id, why };
         assert_eq!(ended.handle_count(), 0);
         assert_eq!(FromVaultClient::Took { id }.handle_count(), 0);
+        assert_eq!(FromVaultClient::StreamDone { id }.handle_count(), 0);
     }
 
     #[test]

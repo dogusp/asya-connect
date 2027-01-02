@@ -7,28 +7,64 @@ use std::task::{Context, Poll};
 
 use rustix::fs::{FileType, OFlags};
 use rustix::io::Errno;
-use rustix::net::{AddressFamily, SocketType, sockopt};
+use rustix::net::{AddressFamily, Shutdown, SocketType, sockopt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::StreamHandles;
 use crate::error::{Error, HandleRejection};
-use crate::raw::ClosedElsewhere;
+use crate::raw::{ClosedElsewhere, Closer};
 
 pub(super) const COUNT: usize = 1;
 
 /// What is kept of a connection on its way.
 pub(super) type Kept = ClosedElsewhere;
 
-/// A copy to keep until the receiver took the connection. The connection is made non-blocking
-/// here, so that the worker needs no right to change that.
-pub(super) fn keep(socket: &OwnedFd) -> Option<io::Result<Kept>> {
-    Some(copy(socket))
+/// Makes what is kept, and has the thread that closes it.
+#[derive(Debug)]
+pub(super) struct Keeper {
+    /// Started for the first connection.
+    closer: Option<Closer>,
+    /// [`Closer::start`], apart from tests.
+    start: fn() -> io::Result<Closer>,
 }
 
-fn copy(socket: &OwnedFd) -> io::Result<Kept> {
-    rustix::io::ioctl_fionbio(socket, true)?;
-    Ok(ClosedElsewhere::new(socket.try_clone()?))
+impl Default for Keeper {
+    fn default() -> Self {
+        Self {
+            closer: None,
+            start: Closer::start,
+        }
+    }
+}
+
+impl Keeper {
+    /// A copy to keep until the receiver took the connection. The connection is made non-blocking
+    /// here, so that the worker needs no right to change that.
+    pub(super) fn keep(&mut self, socket: &OwnedFd) -> Option<io::Result<Kept>> {
+        Some(self.copy(socket))
+    }
+
+    fn copy(&mut self, socket: &OwnedFd) -> io::Result<Kept> {
+        // First: without the thread the connection is given to nobody.
+        let closer = match self.closer.take() {
+            Some(closer) => closer,
+            None => (self.start)()?,
+        };
+        let closer = self.closer.insert(closer);
+        rustix::io::ioctl_fionbio(socket, true)?;
+        Ok(ClosedElsewhere::new(socket.try_clone()?, closer))
+    }
+
+    /// How many copies wait to be closed.
+    pub(super) fn closing(&self) -> usize {
+        self.closer.as_ref().map_or(0, Closer::waiting)
+    }
+}
+
+/// Ends the connection for everybody who has it. An error means that it is over already.
+pub(super) fn end(kept: &Kept) {
+    let _ = rustix::net::shutdown(kept, Shutdown::Both);
 }
 
 impl StreamHandles {
@@ -181,6 +217,7 @@ mod tests {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
     use super::*;
+    use crate::stream::{MAX_UNTAKEN_STREAMS, UntakenStreams};
 
     /// How long the last close of a [`spoil`]ed socket waits where it is made: 8 seconds. What
     /// `SO_LINGER` counts is seconds on Linux and hundredths of one on macOS.
@@ -193,6 +230,8 @@ mod tests {
     /// asks for the close to wait for that, and makes the socket one that waits.
     fn spoil(socket: &OwnedFd) -> Result<(), Error> {
         let stream = std::net::TcpStream::from(socket.try_clone()?);
+        // Little is enough, and many of them stay small together.
+        sockopt::set_socket_send_buffer_size(&stream, 16 * 1024).map_err(io::Error::from)?;
         stream.set_nonblocking(true)?;
         let bytes = vec![0; 64 * 1024];
         loop {
@@ -224,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_connection_the_worker_spoiled_is_let_go_of_at_once() -> Result<(), Error> {
-        let mut streams = super::super::UntakenStreams::default();
+        let mut streams = UntakenStreams::default();
         for forgotten in [false, true] {
             let id = crate::SocketId(u32::from(forgotten));
             let (handles, _server) = connected_for_test()?;
@@ -244,24 +283,109 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_spoiled_connection_inside_a_closed_channel_holds_up_nobody() -> Result<(), Error> {
-        // Here nothing can be put back first: only the thread helps.
+    /// Holds up the thread of `closer` for [`LINGER`]: a spoiled connection inside another socket,
+    /// where nothing can be put back first. It stands for a worker that wins the race and sets its
+    /// option again right before the close.
+    fn hold_up(closer: &Closer) -> Result<TestServer, Error> {
         let (ours, theirs) = UnixStream::pair()?;
-        let (handles, _server) = connected_for_test()?;
+        let (handles, server) = connected_for_test()?;
         let socket = handles.into_handles().pop().ok_or(Error::Closed)?;
         spoil(&socket)?;
         put_into(&theirs, &socket)?;
         drop(socket);
+        drop(ClosedElsewhere::new(ours.into(), closer));
+        Ok(server)
+    }
+
+    #[test]
+    fn a_spoiled_connection_inside_a_closed_channel_holds_up_nobody() -> Result<(), Error> {
+        let closer = Closer::start()?;
         let start = Instant::now();
-        drop(ClosedElsewhere::new(ours.into()));
+        let _server = hold_up(&closer)?;
         assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
         Ok(())
     }
 
     #[test]
+    fn many_spoiled_connections_hold_up_one_thread_and_then_no_more_are_given() -> Result<(), Error>
+    {
+        let closer = Closer::start()?;
+        let _server = hold_up(&closer)?;
+        let mut streams = UntakenStreams::default();
+        streams.keeper.closer = Some(closer);
+        let mut servers = Vec::new();
+        let mut closing = Duration::ZERO;
+        for id in 1..MAX_UNTAKEN_STREAMS {
+            let id = crate::SocketId(u32::try_from(id).unwrap_or(u32::MAX));
+            let (handles, server) = connected_for_test()?;
+            servers.push(server);
+            for socket in streams.hand_over(id, handles)? {
+                spoil(&socket)?;
+            }
+            let start = Instant::now();
+            streams.took(id)?;
+            closing += start.elapsed();
+        }
+        assert!(closing < AT_ONCE, "{closing:?}");
+        assert_eq!(streams.keeper.closing(), MAX_UNTAKEN_STREAMS);
+        // The bound: this one is never given to the worker, and is closed here, unspoiled.
+        let (one_more, mut server) = connected_for_test()?;
+        let id = crate::SocketId(0);
+        let start = Instant::now();
+        assert!(matches!(
+            streams.hand_over(id, one_more),
+            Err(Error::PeerBacklogged)
+        ));
+        assert_eq!(server.read(1)?, b"");
+        drop(streams);
+        assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_thread_to_close_it_a_connection_is_given_to_nobody() -> Result<(), Error> {
+        let mut streams = UntakenStreams::default();
+        streams.keeper.start = || Closer::start_on(|_| Err(io::ErrorKind::WouldBlock.into()));
+        let id = crate::SocketId(1);
+        let (handles, mut server) = connected_for_test()?;
+        assert!(matches!(streams.hand_over(id, handles), Err(Error::Io(_))));
+        assert!(!streams.is_on_its_way(id));
+        assert_eq!(server.read(1)?, b"", "it was closed");
+        // With a thread the next one goes.
+        streams.keeper.start = Closer::start;
+        let (handles, _server) = connected_for_test()?;
+        assert_eq!(streams.hand_over(id, handles)?.len(), COUNT);
+        streams.took(id)
+    }
+
+    #[test]
+    fn a_connection_is_ended_although_the_worker_keeps_it() -> Result<(), Error> {
+        let mut streams = UntakenStreams::default();
+        for ended in [true, false] {
+            let id = crate::SocketId(1);
+            let (handles, mut server) = connected_for_test()?;
+            let ender = streams.ender(&handles)?;
+            let worker = streams.hand_over(id, handles)?;
+            streams.took(id)?;
+            if ended {
+                ender.end();
+                assert_eq!(server.read(1)?, b"");
+            } else {
+                // Only let go of: the worker's stays as it is.
+                drop(ender);
+                for socket in &worker {
+                    rustix::io::write(socket, b"x").map_err(io::Error::from)?;
+                }
+                assert_eq!(server.read(1)?, b"x");
+            }
+            drop(worker);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_connection_is_handed_over_ready_for_the_worker() -> Result<(), Error> {
-        let mut streams = super::super::UntakenStreams::default();
+        let mut streams = UntakenStreams::default();
         let (handles, _server) = connected_for_test()?;
         for socket in streams.hand_over(crate::SocketId(1), handles)? {
             let flags = rustix::fs::fcntl_getfl(&socket).map_err(io::Error::from)?;
@@ -325,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_connection_on_its_way_is_kept_until_it_was_taken() -> Result<(), Error> {
-        let mut streams = super::super::UntakenStreams::default();
+        let mut streams = UntakenStreams::default();
         let (handles, mut server) = connected_for_test()?;
         let sent = streams.hand_over(crate::SocketId(1), handles)?;
         // The message, and the connection in it, got lost: it is still open.

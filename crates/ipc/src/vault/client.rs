@@ -1,18 +1,20 @@
 //! The main process's side of one request to the vault-client helper, with the order of
 //! [`crate::vault`] kept in both directions.
 
-use std::time::Duration;
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use super::{
-    FromVaultClient, MAX_BROWSER_STREAMS, Operation, PROTOCOL_VERSION, StreamPurpose,
-    ToVaultClient, VaultRequest,
+    BROWSER_STREAM_LIMIT, FromVaultClient, MAX_BROWSER_STREAMS, MAX_BROWSER_STREAMS_TOTAL,
+    Operation, PROTOCOL_VERSION, StreamPurpose, ToVaultClient, VaultRequest,
 };
 use crate::channel::Channel;
 use crate::error::Error;
 use crate::handle::OwnedRaw;
 use crate::helper::{AsyncHelperClient, HelperMessage};
 use crate::message::{SocketId, StreamEnd};
-use crate::stream::{StreamHandles, UntakenStreams};
+use crate::stream::{Ender, StreamHandles, UntakenStreams};
 use crate::system;
 
 /// Where the conversation stands.
@@ -37,9 +39,28 @@ struct Asked {
     url_came: bool,
     /// [`FromVaultClient::NeedStream`] came.
     stream_needed: bool,
-    /// How many connections of each kind were sent.
+    /// How many connections of each kind were sent in all.
     server_streams: usize,
     browser_streams: usize,
+}
+
+/// A connection of the browser that the helper is not done with.
+#[derive(Debug)]
+struct Browser {
+    /// When its time is over.
+    until: Instant,
+    /// `None` once its time was over: then it does not count any more, and is only remembered
+    /// until the helper says that it is done with it.
+    living: Option<Living>,
+}
+
+/// What goes when a connection of the browser does not count any more.
+#[derive(Debug)]
+struct Living {
+    /// Ends it when its time is over.
+    ender: Ender,
+    /// The caller's.
+    _kept: Box<dyn Any + Send>,
 }
 
 /// The main process's end of the vault-client helper's channel: one request, its connections and
@@ -53,6 +74,10 @@ pub struct AsyncVaultClient {
     channel: AsyncHelperClient<ToVaultClient, FromVaultClient>,
     phase: Phase,
     streams: UntakenStreams,
+    /// [`MAX_BROWSER_STREAMS_TOTAL`] at most.
+    browsers: BTreeMap<SocketId, Browser>,
+    /// [`BROWSER_STREAM_LIMIT`], apart from tests.
+    browser_limit: Duration,
 }
 
 fn unexpected(expected: &'static str, actual: &'static str) -> Error {
@@ -70,6 +95,8 @@ impl AsyncVaultClient {
             channel: AsyncHelperClient::handshake(channel, PROTOCOL_VERSION, deadline).await?,
             phase: Phase::AwaitingReady,
             streams: UntakenStreams::default(),
+            browsers: BTreeMap::new(),
+            browser_limit: BROWSER_STREAM_LIMIT,
         })
     }
 
@@ -99,46 +126,141 @@ impl AsyncVaultClient {
     }
 
     /// Hands a connection over: one to the server after the request and another after
-    /// [`FromVaultClient::NeedStream`]; those of the browser, at most [`MAX_BROWSER_STREAMS`], from
-    /// [`FromVaultClient::OpenUrl`] on. A connection to the redirect address before that is not the
-    /// browser's, which was not told of it yet: close it.
+    /// [`FromVaultClient::NeedStream`]; those of the browser when
+    /// [`next_browser_stream`](Self::next_browser_stream) says so. A connection to the redirect
+    /// address before [`FromVaultClient::OpenUrl`] is not the browser's, which was not told of it
+    /// yet: close it.
+    ///
+    /// A connection of the browser lives for [`BROWSER_STREAM_LIMIT`] from now. On Linux and macOS
+    /// [`recv`](Self::recv) ends it then. On Windows the caller does, by giving its relay no longer
+    /// than that.
     ///
     /// # Errors
     ///
     /// [`Error::NotRunning`] before the request and after the answer; [`Error::Unexpected`] for one
-    /// more than may be; those of [`UntakenStreams::hand_over`] and of a send. The connection is
-    /// closed then, and the conversation stands where it stood.
+    /// more than may be; [`Error::StreamInUse`] for the number of a connection of the browser that
+    /// the helper is not done with; those of [`UntakenStreams::hand_over`] and of a send. The
+    /// connection is closed then, and the conversation stands where it stood.
     pub fn send_stream(
         &mut self,
         id: SocketId,
         purpose: StreamPurpose,
         stream: StreamHandles,
     ) -> Result<(), Error> {
+        self.send_stream_keeping(id, purpose, stream, Box::new(()))
+    }
+
+    /// [`send_stream`](Self::send_stream) for a connection of the browser, with something of the
+    /// caller's that is dropped as soon as the connection does not count any more: the helper is
+    /// done with it, its time is over, or the helper answered. It is for the place the connection
+    /// takes at the listener. Not for a relay (Windows): that may still carry the last bytes to the
+    /// browser when the helper is done.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`send_stream`](Self::send_stream); `kept` is dropped then.
+    pub fn send_browser_stream(
+        &mut self,
+        id: SocketId,
+        stream: StreamHandles,
+        kept: impl Send + 'static,
+    ) -> Result<(), Error> {
+        self.send_stream_keeping(id, StreamPurpose::Browser, stream, Box::new(kept))
+    }
+
+    fn send_stream_keeping(
+        &mut self,
+        id: SocketId,
+        purpose: StreamPurpose,
+        stream: StreamHandles,
+        kept: Box<dyn Any + Send>,
+    ) -> Result<(), Error> {
         let Phase::Asked(mut asked) = self.phase else {
             return Err(Error::NotRunning { message: "Stream" });
         };
-        let (sent, most) = match purpose {
-            StreamPurpose::Server => (
-                &mut asked.server_streams,
-                1 + usize::from(asked.stream_needed),
-            ),
-            StreamPurpose::Browser if asked.url_came => {
-                (&mut asked.browser_streams, MAX_BROWSER_STREAMS)
-            }
-            StreamPurpose::Browser => (&mut asked.browser_streams, 0),
+        if self.browsers.contains_key(&id) {
+            return Err(Error::StreamInUse { id: id.0 });
+        }
+        let now = Instant::now();
+        let may = match purpose {
+            StreamPurpose::Server => asked.server_streams < 1 + usize::from(asked.stream_needed),
+            StreamPurpose::Browser => self.next_browser_stream().is_some_and(|from| from <= now),
         };
-        if *sent >= most {
+        if !may {
             return Err(unexpected("no more connections of this kind now", "Stream"));
         }
-        *sent += 1;
+        let browser = match purpose {
+            StreamPurpose::Server => {
+                asked.server_streams += 1;
+                None
+            }
+            StreamPurpose::Browser => {
+                asked.browser_streams += 1;
+                Some(Browser {
+                    until: now + self.browser_limit,
+                    living: Some(Living {
+                        ender: self.streams.ender(&stream)?,
+                        _kept: kept,
+                    }),
+                })
+            }
+        };
         let handles = self.streams.hand_over(id, stream)?;
         self.channel
             .send_with_handles(&ToVaultClient::Stream { id, purpose }, handles)
             .inspect_err(|_| {
                 self.streams.forget(id);
             })?;
+        self.browsers.extend(browser.map(|browser| (id, browser)));
         self.phase = Phase::Asked(asked);
         Ok(())
+    }
+
+    /// From when on the next connection of the browser may be sent: a moment that has passed when
+    /// it may be now, and when the oldest living one is over while there are
+    /// [`MAX_BROWSER_STREAMS`]. Every message can make it earlier. `None` when none may come: before
+    /// [`FromVaultClient::OpenUrl`], after [`FromVaultClient::NeedStream`] and after
+    /// [`MAX_BROWSER_STREAMS_TOTAL`].
+    ///
+    /// Accept a connection only from that moment on, and leave the others waiting in the system's
+    /// queue.
+    pub fn next_browser_stream(&self) -> Option<Instant> {
+        let Phase::Asked(asked) = self.phase else {
+            return None;
+        };
+        if !asked.url_came
+            || asked.stream_needed
+            || asked.browser_streams >= MAX_BROWSER_STREAMS_TOTAL
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let living = || self.ends().filter(move |until| *until > now);
+        if living().count() < MAX_BROWSER_STREAMS {
+            Some(now)
+        } else {
+            living().min()
+        }
+    }
+
+    /// When the time of each connection of the browser is over that was not ended.
+    fn ends(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.browsers
+            .values()
+            .filter(|browser| browser.living.is_some())
+            .map(|browser| browser.until)
+    }
+
+    /// Ends the browser's connections whose time is over.
+    fn end_late_ones(&mut self) {
+        let now = Instant::now();
+        for browser in self.browsers.values_mut() {
+            if browser.until <= now
+                && let Some(living) = browser.living.take()
+            {
+                living.ender.end();
+            }
+        }
     }
 
     /// Tells the helper why a connection is about to end, where this process holds its socket
@@ -162,11 +284,23 @@ impl AsyncVaultClient {
     /// The length in [`FromVaultClient::Done`] is checked by [`crate::ExpectedSecret::take`], and
     /// whether the answer is one to the request by [`super::VaultAnswer::answers`].
     ///
+    /// While it waits it also ends the browser's connections that are
+    /// [too old](super::BROWSER_STREAM_LIMIT), so a sign-in always has a call of it waiting.
+    ///
     /// # Errors
     ///
     /// Those of [`AsyncHelperClient::recv`]; [`Error::Unexpected`].
     pub async fn recv(&mut self) -> Result<FromVaultClient, Error> {
-        let message = self.channel.recv().await?;
+        let message = loop {
+            self.end_late_ones();
+            let Some(until) = self.ends().min() else {
+                break self.channel.recv().await?;
+            };
+            // Otherwise the time of one is over.
+            if let Ok(came) = tokio::time::timeout_at(until.into(), self.channel.recv()).await {
+                break came?;
+            }
+        };
         self.accept(&message)?;
         Ok(message)
     }
@@ -197,6 +331,16 @@ impl AsyncVaultClient {
                 self.streams.took(*id)?;
                 Phase::Asked(asked)
             }
+            (Phase::Asked(asked), FromVaultClient::StreamDone { id }) => {
+                // One of the browser that it took, and once.
+                if self.streams.is_on_its_way(*id) || self.browsers.remove(id).is_none() {
+                    return Err(unexpected(
+                        "StreamDone for a connection of the browser that it has",
+                        "another StreamDone",
+                    ));
+                }
+                Phase::Asked(asked)
+            }
             (Phase::Asked(asked), FromVaultClient::OpenUrl { .. })
                 if asked.oidc && !asked.url_came =>
             {
@@ -223,18 +367,24 @@ impl AsyncVaultClient {
                 ));
             }
         };
+        if self.phase == Phase::Ended {
+            // They end with the helper, and it says no more about them.
+            self.browsers.clear();
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use proptest::prelude::*;
 
     use super::*;
     use crate::channel::{joined, soon};
     use crate::message::{FatalKind, FatalReport};
-    use crate::stream::connected_for_test;
+    use crate::stream::{TestServer, connected_for_test};
     use crate::system::{FOREIGN_REPORT, REPORT};
     use crate::vault::{
         CallbackHostKind, CallbackPort, MAX_ANSWER_BYTES, OidcSignIn, OidcWait, RequestTimeouts,
@@ -343,6 +493,9 @@ mod tests {
             say(&helper, &FromVaultClient::Took { id: SocketId(id) })?;
             client.recv().await?;
         }
+        let browser_done = FromVaultClient::StreamDone { id: SocketId(2) };
+        say(&helper, &browser_done)?;
+        assert_eq!(client.recv().await?, browser_done);
         say(&helper, &done()?)?;
         assert_eq!(client.recv().await?, done()?);
         // Everything the main process sent came, in its order.
@@ -407,11 +560,176 @@ mod tests {
         assert!(full(send(&mut client, StreamPurpose::Browser)));
         say(&helper, &FromVaultClient::NeedStream)?;
         client.recv().await?;
+        // The browser came back: nothing more of it.
+        assert_eq!(client.next_browser_stream(), None);
         send(&mut client, StreamPurpose::Server)?;
         assert!(full(send(&mut client, StreamPurpose::Server)));
         // Without a browser there is none of this.
         let (mut client, _helper) = asked(ca_key()).await?;
         assert!(full(send(&mut client, StreamPurpose::Browser)));
+        Ok(())
+    }
+
+    /// An OIDC sign-in whose page was opened.
+    async fn opened() -> Result<(AsyncVaultClient, Channel), Error> {
+        let (mut client, helper) = asked(oidc()?).await?;
+        assert_eq!(client.next_browser_stream(), None);
+        say(&helper, &url())?;
+        client.recv().await?;
+        Ok((client, helper))
+    }
+
+    /// Sends a connection of the browser, whose end is given.
+    fn browse(client: &mut AsyncVaultClient, id: u32) -> Result<TestServer, Error> {
+        let (handles, browser) = connected_for_test()?;
+        client.send_stream(SocketId(id), StreamPurpose::Browser, handles)?;
+        Ok(browser)
+    }
+
+    async fn says(
+        client: &mut AsyncVaultClient,
+        helper: &Channel,
+        message: FromVaultClient,
+    ) -> Result<(), Error> {
+        say(helper, &message)?;
+        client.recv().await.map(drop)
+    }
+
+    fn has_room(client: &AsyncVaultClient) -> bool {
+        client
+            .next_browser_stream()
+            .is_some_and(|from| from <= Instant::now())
+    }
+
+    #[tokio::test]
+    async fn a_page_that_opens_sixteen_connections_does_not_shut_the_browser_out()
+    -> Result<(), Error> {
+        let (mut client, helper) = opened().await?;
+        let most = u32::try_from(MAX_BROWSER_STREAMS).unwrap_or(u32::MAX);
+        let mut browsers = Vec::new();
+        for id in 0..most {
+            browsers.push(browse(&mut client, id)?);
+            says(
+                &mut client,
+                &helper,
+                FromVaultClient::Took { id: SocketId(id) },
+            )
+            .await?;
+        }
+        // The next one waits, and no longer than the oldest lives.
+        let from = client.next_browser_stream().ok_or(Error::Closed)?;
+        assert!(from > Instant::now() && from <= Instant::now() + BROWSER_STREAM_LIMIT);
+        assert!(browse(&mut client, most).is_err());
+        // The helper is done with one of them.
+        let id = SocketId(7);
+        says(&mut client, &helper, FromVaultClient::StreamDone { id }).await?;
+        assert!(has_room(&client));
+        browsers.push(browse(&mut client, 7)?);
+        assert!(!has_room(&client));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_helper_keeps_counts_for_its_time_only() -> Result<(), Error> {
+        let (mut client, helper) = opened().await?;
+        client.browser_limit = Duration::from_millis(50);
+        let most = u32::try_from(MAX_BROWSER_STREAMS).unwrap_or(u32::MAX);
+        let mut browsers = Vec::new();
+        for id in 0..most {
+            browsers.push(browse(&mut client, id)?);
+        }
+        // The helper says nothing at all, not even that it has them. Nothing is received, and the
+        // caller is not told: it knows the moment already.
+        let nothing = tokio::time::timeout(Duration::from_millis(200), client.recv()).await;
+        assert!(nothing.is_err());
+        assert!(has_room(&client));
+        assert!(
+            client
+                .browsers
+                .values()
+                .all(|browser| browser.living.is_none())
+        );
+        // Its words about one of them may still come, each once, and the number is free then.
+        let id = SocketId(3);
+        assert!(matches!(
+            browse(&mut client, 3),
+            Err(Error::StreamInUse { id: 3 })
+        ));
+        says(&mut client, &helper, FromVaultClient::Took { id }).await?;
+        says(&mut client, &helper, FromVaultClient::StreamDone { id }).await?;
+        browse(&mut client, 3)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_has_so_many_connections_of_the_browser_in_all() -> Result<(), Error> {
+        let (mut client, helper) = opened().await?;
+        if let Phase::Asked(asked) = &mut client.phase {
+            asked.browser_streams = MAX_BROWSER_STREAMS_TOTAL - 1;
+        }
+        let _last = browse(&mut client, 1)?;
+        let id = SocketId(1);
+        says(&mut client, &helper, FromVaultClient::Took { id }).await?;
+        says(&mut client, &helper, FromVaultClient::StreamDone { id }).await?;
+        assert_eq!(client.next_browser_stream(), None);
+        assert!(browse(&mut client, 2).is_err());
+        // The sign-in itself goes on.
+        says(&mut client, &helper, FromVaultClient::NeedStream).await?;
+        says(&mut client, &helper, done()?).await
+    }
+
+    #[tokio::test]
+    async fn a_place_is_free_as_soon_as_its_connection_does_not_count() -> Result<(), Error> {
+        let (mut client, helper) = opened().await?;
+        let place = Arc::new(());
+        let id = SocketId(1);
+        let mut browsers = Vec::new();
+        let mut take = |client: &mut AsyncVaultClient, id| -> Result<(), Error> {
+            let (handles, browser) = connected_for_test()?;
+            browsers.push(browser);
+            client.send_browser_stream(id, handles, Arc::clone(&place))
+        };
+        take(&mut client, id)?;
+        assert_eq!(Arc::strong_count(&place), 2);
+        // The helper is done with it.
+        says(&mut client, &helper, FromVaultClient::Took { id }).await?;
+        says(&mut client, &helper, FromVaultClient::StreamDone { id }).await?;
+        assert_eq!(Arc::strong_count(&place), 1);
+        // It never comes to that, and the time is over.
+        client.browser_limit = Duration::from_millis(20);
+        take(&mut client, id)?;
+        let nothing = tokio::time::timeout(Duration::from_millis(200), client.recv()).await;
+        assert!(nothing.is_err());
+        assert_eq!(Arc::strong_count(&place), 1);
+        // One that could not be sent.
+        assert!(take(&mut client, id).is_err());
+        assert_eq!(Arc::strong_count(&place), 1);
+        // The helper answered.
+        client.browser_limit = BROWSER_STREAM_LIMIT;
+        take(&mut client, SocketId(2))?;
+        says(&mut client, &helper, done()?).await?;
+        assert_eq!(Arc::strong_count(&place), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_helper_is_done_once_with_what_it_took_of_the_browser() -> Result<(), Error> {
+        let (mut client, helper) = opened().await?;
+        let (server, _peer) = connected_for_test()?;
+        client.send_stream(SocketId(1), StreamPurpose::Server, server)?;
+        let _browser = browse(&mut client, 2)?;
+        let took = |id| FromVaultClient::Took { id: SocketId(id) };
+        let over = |id| FromVaultClient::StreamDone { id: SocketId(id) };
+        // Before it took it.
+        assert!(says(&mut client, &helper, over(2)).await.is_err());
+        for id in [1, 2] {
+            says(&mut client, &helper, took(id)).await?;
+        }
+        // The server's; one that never was; and one a second time.
+        assert!(says(&mut client, &helper, over(1)).await.is_err());
+        assert!(says(&mut client, &helper, over(9)).await.is_err());
+        says(&mut client, &helper, over(2)).await?;
+        assert!(says(&mut client, &helper, over(2)).await.is_err());
         Ok(())
     }
 
@@ -435,6 +753,7 @@ mod tests {
                 failure: VaultFailure::Other
             })),
             Just(Some(FromVaultClient::Took { id: SocketId(1) })),
+            Just(Some(FromVaultClient::StreamDone { id: SocketId(1) })),
             Just(Some(fatal())),
             // The main process sends its request.
             Just(None),

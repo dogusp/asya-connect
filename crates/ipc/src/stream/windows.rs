@@ -21,9 +21,22 @@ pub(super) type Kept = OwnedHandle;
 
 /// Nothing is kept: a pipe on its way stays open, and a second handle here would hide from the
 /// relay that the worker closed its own.
-pub(super) fn keep(_pipe: &OwnedHandle) -> Option<io::Result<Kept>> {
-    None
+#[derive(Debug, Default)]
+pub(super) struct Keeper;
+
+impl Keeper {
+    pub(super) fn keep(&mut self, _pipe: &OwnedHandle) -> Option<io::Result<Kept>> {
+        None
+    }
+
+    /// Nothing waits to be closed.
+    pub(super) fn closing(&self) -> usize {
+        0
+    }
 }
+
+/// Never called, as nothing is kept: whoever runs the relay ends the connection with it.
+pub(super) fn end(_kept: &Kept) {}
 
 impl StreamHandles {
     /// The worker's ends of the two pipes: the one it reads and the one it writes. Both are opened
