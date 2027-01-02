@@ -296,10 +296,13 @@ The frozen hello stays as it is, inside the payload.
 buffer until the first byte of its frame is written.
 
 **macOS details.** `SO_SNDBUF` and `SO_RCVBUF` 256 KiB (the default is 8 KiB [xnu-unp]), `SO_NOSIGPIPE` on both ends (`MSG_NOSIGNAL`
-is in the newest kernel source, but not known to be in 14.4). The header is read with `recvmsg` and room for 512 descriptors: the kernel has already put the
-descriptors into the process when it finds that the room is too small, and those would be lost open. More than the header says, or any on a payload read: close all, broken. Each one gets `FD_CLOEXEC` by `fcntl`, as
-there is no `MSG_CMSG_CLOEXEC`; the gap does not matter because every process we start uses `POSIX_SPAWN_CLOEXEC_DEFAULT`. **[measure: M3]** that a
-descriptor survives when the sender closes its own right after sending; if not, the sender keeps it until the worker's next message.
+is in the newest kernel source, but not known to be in 14.4). The header is read with `recvmsg` and room for 254 descriptors, the most one message can carry (XNU refuses more with `EINVAL`): the kernel has already put the
+descriptors into the process when it finds that the room is too small, and those would be lost open. More than the header says, or any on a payload read (so payloads are read with `recvmsg` and the same room too; a plain `recv` would leave them open unnoticed): close all, broken. Each one gets `FD_CLOEXEC` by `fcntl`, as
+there is no `MSG_CMSG_CLOEXEC`; the gap does not matter because every process we start uses `POSIX_SPAWN_CLOEXEC_DEFAULT`. **A socket is kept by the sender
+until the worker says it has it.** XNU's collector (`unp_gc`, run after any local socket of any process closes) shuts the receiving side of a
+socket that only a message in flight still holds, so a connection whose sender closed its copy at once could arrive dead. The
+worker answers each handed-over connection with its number (`Took`), and only then, or at the worker's end, the main process closes its own. Memory,
+pipes and files are not touched by it. The same rule holds on Linux, where it costs nothing. **[measure: M3]** forces the case.
 
 **Windows details.** The worker's end is opened for overlapped I/O. Before the runtime exists (handshake, `Ready`, the panic
 hook's `Fatal`) it is used with an event and `GetOverlappedResultEx` with a deadline. `mio` copies a write and reports it done before it is, so the
@@ -485,9 +488,12 @@ It is not widened for libraries that look up the processor: `warm_up()` asks bef
 - The path comes as a parameter, through `sandbox_init_with_parameters`, and is never pasted into the profile: a
   folder's name may hold quotes. This function is not in Apple's header; Chromium declares it itself [cr-seatbelt]. It is used only for
   sessions with a folder, so that all others rest on the public one.
-- The rule is about paths as the kernel sees them. The main process opens the folder (`O_DIRECTORY | O_NOFOLLOW_ANY`),
-  asks its real path with `fcntl(F_GETPATH)` and passes both. The worker checks that the descriptor still has that path and then works by
+- The rule is about paths as the kernel sees them. The main process opens the folder (`O_DIRECTORY`),
+  asks its real path with `fcntl(F_GETPATH)`, opens that one with `O_NOFOLLOW_ANY` (which refuses a link anywhere in a path, and `/tmp` is one),
+  checks that it is the same folder (device and inode) and passes both. The worker checks that the descriptor still has that path and then works by
   `openat` with `O_NOFOLLOW`, one name at a time. If the user renames the folder meanwhile, access ends; that is an error message and no hole.
+- How a locked worker fares in the folders macOS guards itself (Documents, Desktop, Downloads, other disks) is open: trying it puts a question
+  on the user's screen. It matters for SFTP and for RDP's shared folder, and is tried by hand in the build round.
 - A link inside that leads out is refused by the lock, since the rule is asked for the link's target. A **hard link** to a file outside is
   inside for the system. The user has to have made it, and section 10 names it.
 
@@ -515,10 +521,10 @@ user or root, and they could do anything to the main process too.
 
 1. `setrlimit(RLIMIT_CORE, 0)`; `RLIMIT_NOFILE` 128 as on Linux; `ptrace(PT_DENY_ATTACH, 0, 0, 0)`.
    **These replace `PR_SET_DUMPABLE`**: no core file, no debugger. What they do not do is in section 10.
-2. Handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP`, `SIGSYS`, on a stack of their own, that only call `_exit(128 + n)`. Otherwise
+2. Handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP`, `SIGSYS`, on a stack of their own (it is per thread: Rust gives one to its main thread and to those it starts, threads started by C code have none), that only call `_exit(128 + n)`. Otherwise
    macOS writes a report with the registers and stacks into the user's `Library/Logs`, where a part of a password may be. The main
    process reads 129 to 159 as `Crashed(n)`.
-3. The handshake. `warm_up()`.
+3. The handshake. `warm_up()`. The first answer of `available_parallelism` is kept and passed on, since Rust asks the system again each time.
 4. **The end of the main process.** The channel's end is the first sign, as on Linux. Beside it a thread waits in `kevent` for
    `EVFILT_PROC`/`NOTE_EXIT` of the parent, and calls `_exit`: a worker in the middle of a long computation would not
    read its channel. After registering, `getppid()` is asked again: if it changed, the parent is already gone. This needs to start before the lock.
@@ -529,14 +535,15 @@ user or root, and they could do anything to the main process too.
 7. `Ready`.
 
 **What the main process checks**, `inspect()`: `sandbox_check(pid, NULL, 0)` = 1, and with the names `"network-outbound"` and
-`"file-read-data"` that they are refused. The function is not in Apple's header; Chromium calls it "the canonical usage to test if sandboxed" [cr-seatbelt]. It is looked up with
+`"file-read-data"` that they are refused, the second also for a path outside the session's folder (without a path the answer may be ambiguous when there is one). The function is not in Apple's header; Chromium calls it "the canonical usage to test if sandboxed" [cr-seatbelt]. It is looked up with
 `dlsym`; if it is missing or says no, there is no session. **[measure: M1]** The number cannot be another process's: the worker is our child, and keeps its number until we collect it.
 
 ### 5.4 Watching and ending a worker
 
 `core/src/process/macos.rs`: a `kqueue` with `EVFILT_PROC`, `NOTE_EXIT` for the worker, inside tokio's `AsyncFd` (a `kqueue` can itself be waited for). **It replaces
-`pidfd`.** When it fires: `waitpid(pid, WNOHANG)`. Killing (`kill(pid, SIGKILL)`) and collecting happen under one lock, and nobody
-else in the program may call `waitpid(-1)`, so the number stays ours. If the worker ended before it was registered, `kevent` says `ESRCH`, and then it is collected at once.
+`pidfd`.** When it fires: `waitpid(pid, WNOHANG)`, and again, with a bound, while it says that nothing is there yet: the kernel first makes the process
+unfindable, then sends `NOTE_EXIT`, and only then lets it be collected. Killing (`kill(pid, SIGKILL)`) and collecting happen under one lock, and nobody
+else in the program may call `waitpid(-1)`, so the number stays ours. If the worker ended before it was registered, `kevent` says `ESRCH`, and then it is collected the same way.
 **[measure: M2]**
 
 ### 5.5 Helpers on macOS

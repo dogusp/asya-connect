@@ -1,0 +1,16 @@
+[package]
+name = "p1-macos-channel"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "P1, M3: framed messages with descriptors over a stream socket pair on macOS"
+
+# Standalone: not part of the product's workspace.
+[workspace]
+
+# The versions of the product's Cargo.lock (2027-01-02), so that its calls are what is measured.
+[dependencies]
+libc = "=0.2.192"
+rustix = { version = "=1.1.7", features = ["event", "fs", "mm", "net", "shm"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["net", "rt", "time"] }

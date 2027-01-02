@@ -28,3 +28,33 @@ services of the clipboard and the keychain are refused ("Operation not permitted
   programs without `MAP_JIT`, and on an Intel Mac it proves nothing.
 - **Not measured here:** an Intel Mac, a signed bundle, a folder the worker may use (SFTP, a drive in RDP),
   another program of the user reading the worker's memory. They are tests of the worker when it is written.
+
+## With a folder, and asked from outside
+
+**Not measured yet.** `folder.c` is written and has not been built (2027-01-02). It answers PORT.md's M1: the
+profile of a session with folders, and `sandbox_check` as the main process will call it. `./run.sh` runs it
+after the probe above.
+
+Every attempt is made by a worker without a lock first (the control), then by a locked one, each on a tree of
+its own. The worker gets one folder it may write and one it may only read, as descriptors and as parameters.
+
+| Run | Needed for the work works | Attacks refused | `sandbox_check` |
+| --- | --- | --- | --- |
+| lock without a folder | (must be refused too) | | |
+| folders, plain name, in `/tmp` | | | |
+| a name with quotes, a backslash, brackets | | | |
+| a name with a newline | | | |
+| Turkish letters, composed and decomposed | | | |
+| a name that tries to end the rule; one that looks like a parameter | | | |
+| in the user's temporary folder | | | |
+| below the home folder | | | |
+| signed bundle, hardened runtime | | | |
+| Intel (GitHub's `macos-15-intel`) | | | |
+
+Written down without a right answer: a hard link to a file outside, mapping a file of the folder as code, the
+folder renamed meanwhile, `sandbox_check` of an unknown operation, of `file-read-data` without a path, and of
+a worker that ended.
+
+**Not covered:** making a device needs root even without a lock, so its refusal proves nothing here. A folder
+that macOS guards itself (Documents, Desktop, Downloads, another disk) would ask the user in a window, so
+it is not tried.

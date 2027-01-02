@@ -1,0 +1,18 @@
+[package]
+name = "p1-macos-process"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "P1, M2: a worker's life on macOS: started, locked in, watched, ended"
+
+# Standalone: not part of the product's workspace.
+[workspace]
+
+# The versions of the product's Cargo.lock (2027-01-02), so that its calls are what is measured.
+[dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
+getrandom = "=0.4.4"
+libc = "=0.2.192"
+rustix = { version = "=1.1.7", features = ["event", "net", "process"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["io-util", "net", "rt", "time"] }
