@@ -21,7 +21,7 @@ use asya_connect::vault::{Keeper, Options};
 use asya_connect::view::appearance::Theme;
 use asya_connect::view::snapshot::{Availability, SourceSnapshot};
 use asya_connect_core::LockPolicy;
-use asya_connect_model::{Connection, Folder, Host, Name, Protocol};
+use asya_connect_model::{Connection, Folder, Host, Name, Protocol, SourceId};
 use asya_connect_sources::{ItemPath, Source};
 use common::screen::Screen;
 
@@ -126,6 +126,7 @@ pub extern "C" fn asya_connect_test_sources_reset() -> bool {
             return false;
         }
         configs.push(SourceConfig {
+            id: SourceId::generate(),
             name: name.to_owned(),
             root,
             default: false,

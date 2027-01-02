@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-use asya_connect_core::{KeyConversation, KeyDone, KeyEvent, OwnVaultError, SecretString};
+use asya_connect_core::{
+    KeptBackup, KeyConversation, KeyDone, KeyEvent, OwnVaultError, SecretString,
+};
 
 use crate::view::vault::{About, KeyView, change_notices, opening_notices};
 
@@ -17,6 +19,8 @@ pub(super) struct Came {
     pub(super) notices: Vec<String>,
     /// Older versions of the vault that still open with the password before; `None` when it is the same.
     pub(super) still_open: Option<Vec<PathBuf>>,
+    /// A backup that was moved aside, of which the notices tell.
+    pub(super) kept_backup: Option<KeptBackup>,
 }
 
 /// What comes next.
@@ -67,6 +71,13 @@ fn came(done: KeyDone) -> Came {
         // Kinds added later.
         _ => Vec::new(),
     };
+    let kept_backup = match &done {
+        KeyDone::Opened(opened) => opened.kept_backup.clone(),
+        KeyDone::Added(changed) => changed.kept_backup.clone(),
+        KeyDone::PasswordReset(changed) => changed.kept_backup.clone(),
+        // Kinds added later.
+        _ => None,
+    };
     let still_open = match done {
         KeyDone::PasswordReset(changed) => {
             Some(changed.value.into_iter().map(|copy| copy.path).collect())
@@ -76,12 +87,13 @@ fn came(done: KeyDone) -> Came {
     Came {
         notices,
         still_open,
+        kept_backup,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use asya_connect_core::{Changed, OldCopy, Saved};
+    use asya_connect_core::{Changed, KeptReason, OldCopy, Saved, SecurityKeyId};
 
     use super::*;
 
@@ -101,5 +113,26 @@ mod tests {
         }));
         assert_eq!(came.still_open, Some(vec![path]));
         assert_eq!(came.notices.len(), 1);
+        assert_eq!(came.kept_backup, None);
+    }
+
+    #[test]
+    fn a_backup_that_was_moved_aside_is_handed_on() {
+        let backup = KeptBackup {
+            path: PathBuf::from("vault.asyc.kept-1"),
+            reason: KeptReason::Newer,
+            is_new: true,
+            exposed: None,
+        };
+        let came = came(KeyDone::Added(Changed {
+            value: SecurityKeyId::from_bytes([1; 16]),
+            saved: Saved::Confirmed,
+            unfinished: None,
+            kept_backup: Some(backup.clone()),
+            keyring: None,
+        }));
+        assert_eq!(came.kept_backup, Some(backup));
+        assert_eq!(came.notices.len(), 1);
+        assert_eq!(came.still_open, None);
     }
 }

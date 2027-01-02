@@ -25,6 +25,12 @@ name = "qml"
 path = "tests/qml.rs"
 harness = false
 
+# Qt wants the main thread for its application object, which libtest does not give.
+[[test]]
+name = "qt_arguments"
+path = "tests/qt_arguments.rs"
+harness = false
+
 [dependencies]
 cxx.workspace = true
 cxx-qt.workspace = true

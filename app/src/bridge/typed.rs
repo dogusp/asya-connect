@@ -25,7 +25,7 @@ pub(crate) struct Typed {
 }
 
 impl Typed {
-    /// Called by `take_typed` and `read_typed`, once, with the field's UTF-16.
+    /// Called by `take_typed`, `read_typed` and `read_clipboard`, once, with the text's UTF-16.
     pub(super) fn put(&mut self, units: &[u16]) {
         self.text = text_of(units).map(SecretString::from);
         self.any = !units.is_empty();
@@ -83,6 +83,14 @@ pub(super) unsafe fn read(field: *const QObject) -> Option<SecretString> {
     let mut typed = Typed::default();
     // SAFETY: the caller's promise above.
     unsafe { ffi::read_typed(field, &mut typed) };
+    typed.text.filter(|_| typed.any)
+}
+
+/// The text on the clipboard, for the user's Paste. `None` when there is none, or it is no text. On the Qt
+/// thread.
+pub(super) fn pasted() -> Option<SecretString> {
+    let mut typed = Typed::default();
+    ffi::read_clipboard(&mut typed);
     typed.text.filter(|_| typed.any)
 }
 

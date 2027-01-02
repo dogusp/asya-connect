@@ -10,8 +10,13 @@
 //! lost or in a version beside it. They are shown until the user has read it, and kept on this computer
 //! until then (`vault/loss.rs`), as most of them come while Asya Connect closes, when nobody could read
 //! it. While a change waits to be saved, a mark says so on the disk too: if the process is ended hard,
-//! the next start tells of it.
+//! the next start tells of it. A backup that was moved aside is told the same way until it was read.
+//!
+//! Every change goes through here, also those of the credentials (`vault/credentials.rs`) and of an import
+//! (`vault/exports.rs`): only so is a change that waits known.
 
+mod credentials;
+mod exports;
 mod loss;
 mod talk;
 
@@ -22,8 +27,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use asya_connect_core::{
-    Changed, LockPolicy, LockReason, OwnVault, OwnVaultError, OwnVaultEvent, OwnVaultFailure,
-    OwnVaultOpened, Prompting, SecretString, SecurityKeyId,
+    Changed, ImportId, KeptBackup, LockPolicy, LockReason, OldCopies, OwnVault, OwnVaultError,
+    OwnVaultEvent, OwnVaultFailure, OwnVaultOpened, Prompting, SecretBytes, SecretString,
+    SecurityKeyId,
 };
 use asya_connect_fs::FsError;
 use asya_connect_platform::PlatformContext;
@@ -33,9 +39,11 @@ use tokio::sync::{Mutex as Turn, mpsc, watch};
 use self::loss::{Mark, Marker};
 use self::talk::{Came, Conversation, Heard};
 use crate::system::security_keys_need;
+use crate::view::vault::copies::{older, saved_over_notices};
 use crate::view::vault::{
     About, Action, KEY_REMOVED, KEYRING_LOST, KeyView, Loss, Problem, VaultState, VaultView,
-    backup_notices, change_notices, failure_notices, opening_notices,
+    backup_notices, backup_of_last_time, change_notices, failure_backup, failure_notices,
+    keyring_not_turned_on, opening_notices,
 };
 
 pub use self::loss::LOSS_FILE;
@@ -104,6 +112,12 @@ struct Shown {
     marked: Option<Mark>,
     /// A loss that could not be written down.
     unmarked: bool,
+    /// The backups that were moved aside and that the user has not read of.
+    aside: Vec<PathBuf>,
+    /// The private key that waits to be saved ([`VaultView::new_key`]).
+    key: Option<SecretBytes>,
+    /// Which reading [`VaultView::import`] is.
+    import: Option<ImportId>,
 }
 
 impl Shown {
@@ -123,6 +137,20 @@ impl Shown {
     fn lose(&mut self, loss: Loss) {
         let before = self.view.loss.take();
         self.view.loss = Some(loss.after(before));
+    }
+
+    /// The vault is open no more.
+    fn shut(&mut self) {
+        self.view.shut();
+        self.key = None;
+        self.import = None;
+    }
+
+    /// A backup was moved aside: the next start tells of it too, until the user has read it.
+    fn put_aside(&mut self, backup: &KeptBackup) {
+        if backup.is_new && !self.aside.contains(&backup.path) {
+            self.aside.push(backup.path.clone());
+        }
     }
 }
 
@@ -343,6 +371,21 @@ impl Keeper {
         })
     }
 
+    /// Makes a new vault that the system's credential store opens from then on, and leaves it open. When the
+    /// store does not take it the vault is there all the same, and a notice says so.
+    pub fn create_with_keyring(&self, password: SecretString) -> Request {
+        self.opening(Action::Create, |keeper, vault| async move {
+            match vault.create_with_keyring(password).await?.keyring {
+                Ok(changed) => keeper.tell_change(&changed, About::WayIn),
+                Err(error) => {
+                    keeper.tell_failure(&error);
+                    keeper.change(|view| view.notices.push(keyring_not_turned_on(&error)));
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Opens the vault with its password.
     pub fn open_with_password(&self, password: SecretString) -> Request {
         self.opening(Action::Open, |keeper, vault| async move {
@@ -419,6 +462,22 @@ impl Keeper {
         })
     }
 
+    /// Saves this version over the one that another program put in the file's place, which is kept beside it.
+    /// What the user has to know before: [`VaultView::save_over_warning`].
+    pub fn save_over(&self) -> Request {
+        self.ask(Action::SaveOver, |keeper, vault| async move {
+            let changed = vault.save_over().await?;
+            let about = if changed.value.ways_in_differ {
+                About::WayIn
+            } else {
+                About::Contents
+            };
+            keeper.tell_change(&changed, about);
+            keeper.change(|view| view.notices.extend(saved_over_notices(&changed.value)));
+            Ok(())
+        })
+    }
+
     /// Whether `password` is the vault's, while it is open: the details say it from then on
     /// (`OwnVaultDetails::password_confirmed`).
     pub fn check_password(&self, password: SecretString) -> Request {
@@ -453,10 +512,10 @@ impl Keeper {
         })
     }
 
-    /// Lets the system's credential store open the vault.
-    pub fn turn_on_keyring(&self) -> Request {
+    /// Lets the system's credential store open the vault, which its password allows.
+    pub fn turn_on_keyring(&self, password: SecretString) -> Request {
         self.ask(Action::TurnOnKeyring, |keeper, vault| async move {
-            keeper.tell_change(&vault.turn_on_keyring().await?, About::WayIn);
+            keeper.tell_change(&vault.turn_on_keyring(password).await?, About::WayIn);
             Ok(())
         })
     }
@@ -516,7 +575,21 @@ impl Keeper {
 
     /// Deletes the older versions in [`VaultView::still_open`].
     pub fn remove_copies(&self) -> Request {
-        let paths: BTreeSet<PathBuf> = self.view().still_open.into_iter().collect();
+        self.remove_files(self.view().still_open.into_iter().collect())
+    }
+
+    /// Deletes those of [`VaultView::older`] whose path is among `paths`, as text.
+    pub fn remove_older(&self, paths: &[String]) -> Request {
+        if paths.is_empty() {
+            return self.refuse(Action::RemoveCopies, Problem::nothing_to_delete());
+        }
+        // One that is not there any more is gone as the user wants it.
+        let older = self.view().older.into_iter().map(|older| older.path);
+        let chosen = older.filter(|path| paths.contains(&path.to_string_lossy().into_owned()));
+        self.remove_files(chosen.collect())
+    }
+
+    fn remove_files(&self, paths: BTreeSet<PathBuf>) -> Request {
         self.ask(Action::RemoveCopies, |keeper, vault| async move {
             vault.remove_old_copies(paths.clone()).await?;
             keeper.change(|view| view.still_open.retain(|path| !paths.contains(path)));
@@ -531,7 +604,15 @@ impl Keeper {
 
     /// The user has read [`VaultView::notices`].
     pub fn dismiss_notices(&self) {
-        self.change(|view| view.notices.clear());
+        let mut told = false;
+        self.alter(|shown| {
+            shown.view.notices.clear();
+            told = !std::mem::take(&mut shown.aside).is_empty();
+        });
+        if told {
+            let keeper = self.clone();
+            self.0.runtime.spawn(async move { keeper.settle().await });
+        }
     }
 
     /// The user has read [`VaultView::loss`]: it is not told again.
@@ -592,6 +673,19 @@ impl Keeper {
     where
         F: Future<Output = Result<(), OwnVaultError>> + Send + 'static,
     {
+        self.ask_with(action, Problem::of, ask)
+    }
+
+    /// [`ask`](Self::ask), with the words for what went wrong.
+    fn ask_with<F>(
+        &self,
+        action: Action,
+        words: fn(&OwnVaultError) -> Problem,
+        ask: impl FnOnce(Self, OwnVault) -> F,
+    ) -> Request
+    where
+        F: Future<Output = Result<(), OwnVaultError>> + Send + 'static,
+    {
         let vault = match self.vault_or_why() {
             Ok(vault) => vault,
             Err(why) => return self.refuse(action, why),
@@ -603,7 +697,7 @@ impl Keeper {
         self.0.runtime.spawn(async move {
             let problem = asked.await.err().map(|error| {
                 keeper.tell_failure(&error);
-                Problem::of(&error)
+                words(&error)
             });
             keeper.finish(request, action, problem).await;
         });
@@ -638,6 +732,20 @@ impl Keeper {
         self.end(request, action, problem);
     }
 
+    fn is_open(&self) -> bool {
+        self.vault().is_some_and(OwnVault::is_open)
+    }
+
+    /// Changes what is there only as long as the vault is open. If it is locked just after this, its event
+    /// comes later and takes it away.
+    fn while_open(&self, change: impl FnOnce(&mut Shown)) {
+        self.alter(|shown| {
+            if self.is_open() {
+                change(shown);
+            }
+        });
+    }
+
     fn key_called(&self, id: &str) -> Option<SecurityKeyId> {
         let keys = self.view().details?.security_keys;
         keys.iter()
@@ -646,16 +754,31 @@ impl Keeper {
     }
 
     fn tell_opening(&self, opened: &OwnVaultOpened) {
-        self.change(|view| view.notices.extend(opening_notices(opened)));
+        self.alter(|shown| {
+            shown.view.notices.extend(opening_notices(opened));
+            if let Some(backup) = &opened.kept_backup {
+                shown.put_aside(backup);
+            }
+        });
     }
 
     fn tell_change<T>(&self, changed: &Changed<T>, about: About) {
-        self.change(|view| view.notices.extend(change_notices(changed, about)));
+        self.alter(|shown| {
+            shown.view.notices.extend(change_notices(changed, about));
+            if let Some(backup) = &changed.kept_backup {
+                shown.put_aside(backup);
+            }
+        });
     }
 
     /// What it left behind, beside the problem that is told with its end.
     fn tell_failure(&self, error: &OwnVaultError) {
-        self.change(|view| view.notices.extend(failure_notices(error)));
+        self.alter(|shown| {
+            shown.view.notices.extend(failure_notices(error));
+            if let Some(backup) = failure_backup(error) {
+                shown.put_aside(backup);
+            }
+        });
     }
 
     /// Looks how the vault is and how it can be opened, and marks changes that wait to be saved.
@@ -666,6 +789,7 @@ impl Keeper {
         let _turn = self.0.looking.lock().await;
         let ways = vault.ways_in().await;
         let details = vault.details().await.ok();
+        let credentials = vault.credentials().await.ok();
         self.alter(|shown| {
             let open = vault.is_open();
             if let Some(details) = details.as_ref().filter(|_| open) {
@@ -676,6 +800,11 @@ impl Keeper {
                 self.shows_open(view);
             }
             view.details = details.filter(|_| open);
+            if let Some(credentials) = credentials.filter(|_| open)
+                && *view.credentials != credentials
+            {
+                view.credentials = Arc::new(credentials);
+            }
             let (state, trouble) = match ways {
                 Ok(ways) => {
                     view.ways = Some(ways);
@@ -694,7 +823,40 @@ impl Keeper {
                 (view.state, view.trouble) = (state, trouble);
             }
         });
+        if vault.is_open() {
+            match vault.old_copies().await {
+                Ok(copies) => self.list_copies(copies).await,
+                Err(OwnVaultError::Locked | OwnVaultError::Closed) => {}
+                // Without what it says, which can have a path.
+                Err(_) => tracing::warn!("the older versions of the vault cannot be listed"),
+            }
+        }
         self.settle().await;
+    }
+
+    /// The older versions beside the vault that a lock told of. An open vault is asked for them instead.
+    async fn list_after_lock(&self, copies: OldCopies) {
+        let _turn = self.0.looking.lock().await;
+        if !self.is_open() {
+            self.list_copies(copies).await;
+        }
+    }
+
+    /// Shows the older versions. Called with the turn to look.
+    async fn list_copies(&self, copies: OldCopies) {
+        let size = |path: &std::path::Path| {
+            let found = std::fs::symlink_metadata(path).ok()?;
+            Some(found.len())
+        };
+        let listed = self.0.runtime.spawn_blocking(move || older(copies, size));
+        let Ok(listed) = listed.await else {
+            return;
+        };
+        self.change(|view| {
+            view.still_open
+                .retain(|path| listed.iter().any(|older| older.path == *path));
+            view.older = listed;
+        });
     }
 
     /// Called while the view is changed, with a vault that is open.
@@ -724,38 +886,48 @@ impl Keeper {
                     ?reason,
                     "the vault is being locked, once its changes are saved"
                 );
-                self.change(|view| {
-                    view.state = VaultState::Locking;
-                    view.details = None;
+                self.alter(|shown| {
+                    shown.shut();
+                    shown.view.state = VaultState::Locking;
                 });
             }
             OwnVaultEvent::KeptBackup(backup) => {
-                self.change(|view| view.notices.extend(backup_notices(&backup)));
+                self.alter(|shown| {
+                    shown.view.notices.extend(backup_notices(&backup));
+                    shown.put_aside(&backup);
+                });
+                self.settle().await;
             }
             // Never with its paths, which can hold the user's name.
             OwnVaultEvent::Locked {
                 reason,
                 unsaved,
                 copy,
+                ways_in_differ,
                 kept_backup,
+                old_copies,
                 keyring_lost,
             } => {
                 tracing::info!(?reason, "the vault is locked");
                 let loss = match (unsaved, reason) {
-                    (Some(failure), _) => Some(Loss::unsaved(&failure, copy)),
+                    (Some(failure), _) => Some(Loss::unsaved(
+                        &failure,
+                        copy.map(|copy| copy.path),
+                        ways_in_differ,
+                    )),
                     (None, LockReason::Failed) => Some(Loss::mistake()),
                     (None, _) => None,
                 };
                 let mut told = None;
                 self.alter(|shown| {
+                    shown.shut();
                     shown.view.state = VaultState::Locked;
                     shown.view.locked = Some(reason);
-                    shown.view.details = None;
-                    shown.view.still_open.clear();
                     // They were saved now, or are lost.
                     shown.unsaved = false;
                     if let Some(backup) = &kept_backup {
                         shown.view.notices.extend(backup_notices(backup));
+                        shown.put_aside(backup);
                     }
                     if keyring_lost {
                         shown.view.notices.push(KEYRING_LOST.to_owned());
@@ -781,7 +953,11 @@ impl Keeper {
                     }
                 }
                 if reason != LockReason::Closing {
-                    self.0.runtime.spawn(self.clone().look());
+                    let keeper = self.clone();
+                    self.0.runtime.spawn(async move {
+                        keeper.list_after_lock(old_copies).await;
+                        keeper.look().await;
+                    });
                 }
             }
             // Kinds added later.
@@ -794,7 +970,7 @@ impl Keeper {
         let _turn = self.0.marking.lock().await;
         let wanted = {
             let mut shown = lock(&self.0.shown);
-            let wanted = Mark::of(shown.view.loss.as_ref(), shown.unsaved);
+            let wanted = Mark::of(shown.view.loss.as_ref(), &shown.aside, shown.unsaved);
             if shown.marked.as_ref() == Some(&wanted) {
                 shown.unmarked = false;
                 return true;
@@ -831,26 +1007,30 @@ impl Keeper {
         done.ok()
     }
 
-    /// Tells what was lost when Asya Connect ran last. Called with the turn to write the marker.
+    /// Tells what was lost when Asya Connect ran last, and which backups were moved aside. Called with the
+    /// turn to write the marker.
     async fn look_at_last_time(&self) {
         let read = self.with_marker(|marker| {
             let mark = marker.read()?;
-            Ok::<_, FsError>((marker.loss(&mark), mark))
+            Ok::<_, FsError>((marker.loss(&mark), marker.backups(&mark), mark))
         });
-        let (loss, mark) = match read.await {
+        let (loss, backups, mark) = match read.await {
             Some(Ok(read)) => read,
             Some(Err(error)) => {
                 tracing::warn!("it cannot be seen whether the vault lost changes before: {error}");
                 // Nobody was told of anything in it, so nobody takes it away.
-                (None, Mark::default())
+                (None, Vec::new(), Mark::default())
             }
-            None => (None, Mark::default()),
+            None => (None, Vec::new(), Mark::default()),
         };
         if let Some(loss) = &loss {
             (self.0.on_loss)(loss);
         }
         self.alter(|shown| {
             shown.marked = Some(mark);
+            let told = backups.iter().map(|path| backup_of_last_time(path));
+            shown.view.notices.splice(0..0, told);
+            shown.aside.splice(0..0, backups);
             if let Some(loss) = loss {
                 // One of this time came after it.
                 let now = shown.view.loss.replace(loss);
@@ -896,10 +1076,13 @@ impl Keeper {
             });
             let problem = match done {
                 Ok(came) => {
-                    keeper.change(|view| {
-                        view.notices.extend(came.notices);
+                    keeper.alter(|shown| {
+                        shown.view.notices.extend(came.notices);
                         if let Some(copies) = came.still_open {
-                            view.still_open = copies;
+                            shown.view.still_open = copies;
+                        }
+                        if let Some(backup) = &came.kept_backup {
+                            shown.put_aside(backup);
                         }
                     });
                     None

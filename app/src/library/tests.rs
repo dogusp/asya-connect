@@ -17,6 +17,15 @@ use crate::view::snapshot::Availability;
 /// for this long when things work.
 const WAIT: Duration = Duration::from_secs(20);
 
+fn source(name: &str, root: &Path) -> SourceConfig {
+    SourceConfig {
+        id: SourceId::generate(),
+        name: name.to_owned(),
+        root: root.to_path_buf(),
+        default: false,
+    }
+}
+
 struct Harness {
     library: Option<Library>,
     events: mpsc::UnboundedReceiver<Event>,
@@ -37,9 +46,8 @@ impl Harness {
         let library = Library::start(
             &tokio::runtime::Handle::current(),
             vec![SourceConfig {
-                name: "My connections".to_owned(),
-                root: root.to_path_buf(),
                 default,
+                ..source("My connections", root)
             }],
             Some(Kept::new(state.path().to_owned())),
             sink,
@@ -104,9 +112,9 @@ impl Harness {
     /// no closing; hands back the folder of Undos kept for later.
     async fn crash(mut self) -> tempfile::TempDir {
         let library = self.library.take().unwrap();
-        for task in library.tasks {
-            task.abort();
-            let _ = task.await;
+        for source in library.running.into_values() {
+            source.task.abort();
+            let _ = source.task.await;
         }
         self._state
     }
@@ -1238,4 +1246,181 @@ async fn a_folder_that_cannot_be_read_now_is_not_renamed() {
     harness.shutdown().await;
     drop(denied);
     assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+/// What a changing list shows and sends, with the sources' numbers.
+struct Listing {
+    library: Library,
+    events: mpsc::UnboundedReceiver<Event>,
+    _state: tempfile::TempDir,
+}
+
+impl Listing {
+    fn new() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let (sender, events) = mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |event| sender.send(event).is_ok());
+        let runtime = tokio::runtime::Handle::current();
+        let kept = Kept::new(state.path().to_owned());
+        Self {
+            library: Library::start(&runtime, Vec::new(), Some(kept), sink),
+            events,
+            _state: state,
+        }
+    }
+
+    /// Sets the list, and returns what the tree is told to show.
+    fn set(&mut self, sources: &[&SourceConfig], whole: bool) -> Vec<(usize, String)> {
+        let mut shown = Vec::new();
+        let sources = sources.iter().map(|&source| source.clone()).collect();
+        self.library.set_sources(sources, whole, |sections| {
+            shown = sections.into_iter().map(|s| (s.source, s.name)).collect();
+        });
+        shown
+    }
+
+    /// Waits until source `number` shows `wanted`.
+    async fn shows(
+        &mut self,
+        number: usize,
+        wanted: impl Fn(&SourceSnapshot) -> bool,
+    ) -> SourceSnapshot {
+        let shown = async {
+            loop {
+                if let Event::Snapshot { source, snapshot } = self.events.recv().await.unwrap()
+                    && source == number
+                    && wanted(&snapshot)
+                {
+                    return snapshot;
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, shown).await.unwrap()
+    }
+
+    async fn outcome(&mut self) -> (usize, Outcome) {
+        let outcome = async {
+            loop {
+                if let Event::Outcome { source, outcome } = self.events.recv().await.unwrap() {
+                    return (source, outcome);
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, outcome).await.unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_changes_begins_and_ends_only_what_is_different() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = ["mine", "team", "other"].map(|name| dir.path().join(name));
+    for root in &roots {
+        std::fs::create_dir(root).unwrap();
+    }
+    let [mine, team] = [0, 1].map(|n| source(["Mine", "Team"][n], &roots[n]));
+    add_connection(&mine.root, "", "nas");
+    let mut list = Listing::new();
+    assert!(list.library.is_empty());
+    assert_eq!(list.set(&[&mine], true), [(0, "Mine".to_owned())]);
+    list.shows(0, |s| names(s) == ["nas"]).await;
+
+    // One more, before it; the other goes on with its number.
+    let shown = list.set(&[&team, &mine], true);
+    assert_eq!(shown, [(1, "Team".to_owned()), (0, "Mine".to_owned())]);
+    list.shows(1, |s| s.availability == Availability::Writable)
+        .await;
+
+    let renamed = SourceConfig {
+        name: "My own".to_owned(),
+        ..mine.clone()
+    };
+    let shown = list.set(&[&team, &renamed], true);
+    assert_eq!(shown, [(1, "Team".to_owned()), (0, "My own".to_owned())]);
+    list.shows(0, |s| s.name == "My own" && names(s) == ["nas"])
+        .await;
+
+    // Moved: another folder is never shown under the old number, whose Undos are of the old folder.
+    let moved = SourceConfig {
+        root: roots[2].clone(),
+        ..team.clone()
+    };
+    add_connection(&moved.root, "", "db");
+    let shown = list.set(&[&moved], true);
+    assert_eq!(shown, [(2, "Team".to_owned())]);
+    list.shows(2, |s| names(s) == ["db"]).await;
+    let client = list.library.client();
+    assert!(!client.send(0, Request::Refresh) && !client.send(1, Request::Refresh));
+    assert!(client.send(2, Request::Refresh));
+    assert!(list.library.shutdown(WAIT).await);
+}
+
+/// A part of the settings cannot be read, as while somebody writes them by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_missing_from_a_list_that_is_not_whole_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = ["mine", "team", "other"].map(|name| dir.path().join(name));
+    let [mine, team] = [0, 1].map(|n| source(["Mine", "Team"][n], &roots[n]));
+    let mut list = Listing::new();
+    list.set(&[&mine, &team], true);
+    let shown = list.set(&[&team], false);
+    assert_eq!(shown, [(1, "Team".to_owned()), (0, "Mine".to_owned())]);
+    // But one that is known to be elsewhere now is not shown twice.
+    let moved = SourceConfig {
+        root: roots[2].clone(),
+        ..team.clone()
+    };
+    let shown = list.set(&[&moved], false);
+    assert_eq!(shown, [(2, "Team".to_owned()), (0, "Mine".to_owned())]);
+    assert!(list.set(&[], true).is_empty());
+    assert!(list.library.is_empty());
+    assert!(list.library.shutdown(WAIT).await);
+}
+
+/// It could not be entered in the settings at the first start, and was entered later with another id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_folder_is_the_same_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = source("Mine", dir.path());
+    let entered = source("Mine", dir.path());
+    assert_ne!(mine.id, entered.id);
+    let mut list = Listing::new();
+    list.set(&[&mine], true);
+    assert_eq!(list.set(&[&entered], true), [(0, "Mine".to_owned())]);
+    assert!(list.library.shutdown(WAIT).await);
+}
+
+/// What was asked for before is done, and nothing of it is left behind in the folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_is_taken_out_ends_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = add_connection(dir.path(), "", "web");
+    add_connection(dir.path(), "", "db");
+    let mine = source("Mine", dir.path());
+    let mut list = Listing::new();
+    list.set(&[&mine], true);
+    let shown = list.shows(0, |s| names(s) == ["db", "web"]).await;
+    let of = |name: &str| delete_of(shown.connections.iter().find(|c| c.name == name).unwrap());
+    let client = list.library.client();
+    assert!(client.send(0, Request::Delete(of("web"))));
+    let (_, deleted) = list.outcome().await;
+    let Outcome::Deleted { ticket, .. } = deleted else {
+        panic!("{deleted:?}");
+    };
+    // Both are asked for, and then it is taken out at once.
+    assert!(client.send(0, Request::Undo(ticket.number)));
+    assert!(client.send(0, Request::Delete(of("db"))));
+    list.set(&[], true);
+
+    // It comes back before anything was waited for: the new one begins when the old one has ended.
+    assert_eq!(list.set(&[&mine], true), [(1, "Mine".to_owned())]);
+    let (source, restored) = list.outcome().await;
+    assert_eq!((source, restored), (0, Outcome::Restored { ticket, path }));
+    assert!(matches!(list.outcome().await, (0, Outcome::Deleted { .. })));
+    list.shows(1, |s| s.availability == Availability::Writable)
+        .await;
+    assert!(list.library.shutdown(WAIT).await);
+    assert_eq!(hidden_entries(dir.path()), Vec::<String>::new());
+    let left = Source::open(dir.path().to_path_buf());
+    let left = SourceSnapshot::of("Mine".to_owned(), &left);
+    assert_eq!(names(&left), ["web"]);
 }

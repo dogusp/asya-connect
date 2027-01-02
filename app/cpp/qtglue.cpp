@@ -5,6 +5,8 @@
 
 #include "asya-connect/src/bridge/qtglue.cxx.h"
 
+#include "cxx-qt-lib/qguiapplication.h"
+
 #include <QtCore/QByteArray>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QEvent>
@@ -128,6 +130,14 @@ namespace asyaconnect {
 void prepare_platform()
 {
     platform::prepare();
+}
+
+std::unique_ptr<QGuiApplication> make_application(rust::Slice<const std::uint8_t> program)
+{
+    // Keeps the arguments for as long as the application object lives, as Qt needs them.
+    return rust::cxxqtlib1::qguiapplicationNew({
+        QByteArray(reinterpret_cast<const char *>(program.data()), qsizetype(program.size())),
+    });
 }
 
 void set_identity(rust::Str app_id, rust::Str display_name)
@@ -283,17 +293,9 @@ void install_accessibility()
     qtprivate::installTreeRowAccessibility();
 }
 
-bool take_typed(QObject *field, Typed &into)
+// Writes zeros over `text`, which nobody needs any more; false when something else holds it too.
+static bool wipe(QString &text)
 {
-    if (!field)
-        return true;
-    // The same buffer as the field's own, not a copy of it.
-    QString text = field->property("text").toString();
-    // Set, not cleared: that also forgets the field's list of what could be undone, which holds the
-    // characters one by one. From here on the buffer is ours alone, unless something else kept it.
-    field->setProperty("text", QString());
-    into.put(rust::Slice<const std::uint16_t>(
-            reinterpret_cast<const std::uint16_t *>(text.constData()), std::size_t(text.size())));
     // With somebody else this would copy the text, and change nothing of theirs.
     if (!text.isDetached())
         return text.isEmpty();
@@ -306,6 +308,20 @@ bool take_typed(QObject *field, Typed &into)
     for (qsizetype i = 0; i < size; ++i)
         place[i] = u'\0';
     return true;
+}
+
+bool take_typed(QObject *field, Typed &into)
+{
+    if (!field)
+        return true;
+    // The same buffer as the field's own, not a copy of it.
+    QString text = field->property("text").toString();
+    // Set, not cleared: that also forgets the field's list of what could be undone, which holds the
+    // characters one by one. From here on the buffer is ours alone, unless something else kept it.
+    field->setProperty("text", QString());
+    into.put(rust::Slice<const std::uint16_t>(
+            reinterpret_cast<const std::uint16_t *>(text.constData()), std::size_t(text.size())));
+    return wipe(text);
 }
 
 void read_typed(const QObject *field, Typed &into)
@@ -331,6 +347,18 @@ bool same_typed(const QObject *field, const QObject *other)
                 std::size_t(text.size()));
     };
     return same_units(units(one), units(two));
+}
+
+void read_clipboard(Typed &into)
+{
+    const QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return;
+    QString text = clipboard->text();
+    into.put(rust::Slice<const std::uint16_t>(
+            reinterpret_cast<const std::uint16_t *>(text.constData()), std::size_t(text.size())));
+    // Somebody else may well hold it: it is on the clipboard.
+    wipe(text);
 }
 
 void set_clipboard_text(rust::Str text)

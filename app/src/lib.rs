@@ -226,8 +226,14 @@ pub fn run() -> ExitCode {
 }
 
 /// Makes Qt's application object: once, on the main thread.
-fn new_application() -> cxx::UniquePtr<QGuiApplication> {
-    let app = QGuiApplication::new();
+///
+/// Qt is told the program's name and nothing else of the command line, which may hold a hostile link. It
+/// takes its own options from there (`-platformpluginpath` loads code), also behind `--`
+/// (`QGuiApplicationPrivate::createPlatformIntegration`). `cli` refuses what is no link of ours before;
+/// this holds also if it ever let one through.
+pub(crate) fn new_application() -> cxx::UniquePtr<QGuiApplication> {
+    let program = std::env::args_os().next().unwrap_or_default();
+    let app = qtglue::ffi::make_application(program.to_string_lossy().as_bytes());
     qtglue::ffi::set_identity(APP_ID, DISPLAY_NAME);
     qtglue::ffi::watch_application();
     app
@@ -489,8 +495,8 @@ async fn end_library(library: &Library) {
     }
 }
 
-/// Starts reading the sources of the settings, once these can be used, and hands the tree its requests
-/// channel. Where there is none to read, the tree says why.
+/// Reads the sources of the settings, once these can be used, and hands the tree its requests channel. Then
+/// follows the list for as long as the program runs. Where there is none to read, the tree says why.
 async fn start_library(
     folders: Option<asya_connect_fs::Folders>,
     preferences: Preferences,
@@ -512,6 +518,8 @@ async fn start_library(
         return;
     };
     let file = settings::file(&folders);
+    // From before the first look, so that no change after it is missed.
+    let mut changes = preferences.changes();
     let listed = sources::of_settings(&preferences, &file, &default, &says).await;
     let Some(sources::Listed { sources, trouble }) = listed else {
         return;
@@ -519,41 +527,85 @@ async fn start_library(
     if let Some(words) = trouble {
         tell(view::message::Message::plain(words, true));
     }
-    if sources.is_empty() {
-        let changes = preferences.changes();
-        let why = sources::why_none(changes.borrow().as_ref());
-        says(why);
-        return;
-    }
-    // Held until they run, so that an end that comes now ends them too.
-    let mut reading = library.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(*reading, Reading::Ended) {
-        return;
-    }
-    let shown = sources
-        .iter()
-        .map(|source| {
-            view::snapshot::SourceSnapshot::empty(
-                source.name.clone(),
-                view::snapshot::Availability::Reading,
-            )
-        })
-        .collect();
-    // The sections first, so the tasks' first snapshots, queued after this, find them.
-    if tree.queue(move |tree| tree.set_sources(shown)).is_err() {
-        return;
-    }
     let sink: library::Sink = {
         let tree = tree.clone();
         Arc::new(move |event| tree.queue(move |tree| tree.handle_event(event)).is_ok())
     };
     // Undos that could not be done at the last closing, kept in Asya Connect's private data folder.
     let kept = library::Kept::new(folders.data);
-    let running = library::Library::start(&runtime, sources, Some(kept), sink);
-    let client = running.client();
-    *reading = Reading::Running(running);
-    // Nothing the tree sends before this needs the tasks: they are reading.
-    let _ = tree.queue(move |tree| tree.attach(client));
+    {
+        // Held until they run, so that an end that comes now ends them too.
+        let mut reading = library.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*reading, Reading::Ended) {
+            return;
+        }
+        let running = library::Library::start(&runtime, Vec::new(), Some(kept), sink);
+        let client = running.client();
+        *reading = Reading::Running(running);
+        // Nothing the tree sends before this needs the tasks: there are none.
+        let _ = tree.queue(move |tree| tree.attach(client));
+    }
+    let mut now = Some(sources::Now {
+        sources,
+        whole: true,
+    });
+    loop {
+        if let Some(now) = now.take() {
+            let why = sources::why_none(changes.borrow().as_ref());
+            let show = |sections: Vec<library::Section>| {
+                if sections.is_empty() {
+                    says(why);
+                } else {
+                    let _ = tree.queue(move |tree| tree.list_sources(sections));
+                }
+            };
+            if !list_sources(&library, now, show) {
+                return;
+            }
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+        now = sources_now(&preferences, &mut changes, &file, &default).await;
+    }
+}
+
+/// Gives the sources' tasks another list; `false` once they ended.
+fn list_sources(
+    library: &Library,
+    now: sources::Now,
+    show: impl FnOnce(Vec<library::Section>),
+) -> bool {
+    let mut reading = library.lock().unwrap_or_else(PoisonError::into_inner);
+    let Reading::Running(library) = &mut *reading else {
+        return false;
+    };
+    library.set_sources(now.sources, now.whole, show);
+    true
+}
+
+/// What the settings say of the sources after a change; `None` when they say nothing.
+async fn sources_now(
+    preferences: &Preferences,
+    changes: &mut tokio::sync::watch::Receiver<Option<asya_connect_settings::Loaded>>,
+    file: &std::path::Path,
+    default: &std::path::Path,
+) -> Option<sources::Now> {
+    let usable = changes
+        .borrow_and_update()
+        .as_ref()
+        .is_some_and(|loaded| loaded.unusable.is_none());
+    let store = preferences.store().filter(|_| usable)?;
+    let (file, default) = (file.to_owned(), default.to_owned());
+    // The store's own, not what was told: that may be from before this program entered the first source.
+    let now =
+        tokio::task::spawn_blocking(move || sources::now(&store.current(), &file, &default)).await;
+    now.unwrap_or_else(|error| {
+        if error.is_panic() {
+            tracing::error!("the sources could not be listed");
+        }
+        None
+    })
 }
 
 /// Window sizes are small; one past `i32::MAX` cannot happen, and would show as the maximum.
@@ -621,5 +673,70 @@ mod tests {
         preferences.look_again();
         locks_after(7).await;
         following.abort();
+    }
+
+    /// The user writes another source into the settings, and takes the first one out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sources_follow_the_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let folders = asya_connect_fs::Folders::below(home.path());
+        std::fs::create_dir_all(&folders.settings).unwrap();
+        let file = settings::file(&folders);
+        let (default, team) = (home.path().join("connections"), home.path().join("team"));
+        let entry = |last: u8, name: &str, folder: &std::path::Path| {
+            format!(
+                "[[source]]\nid = \"0193b2c4-0000-7000-8000-00000000000{last}\"\nname = \"{name}\"\n\
+                 folder = '{}'\n",
+                folder.display()
+            )
+        };
+        let (mine, other) = (entry(1, "Mine", &default), entry(2, "Team", &team));
+        std::fs::write(&file, &mine).unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let preferences = Preferences::start(Some(folders), Duration::from_secs(3600), &runtime);
+        let mut changes = preferences.changes();
+        // Whether it was before this or comes now.
+        let read = changes.wait_for(Option::is_some);
+        drop(tokio::time::timeout(PROMPTLY, read).await.unwrap().unwrap());
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        let sink: library::Sink = Arc::new(move |event| sender.send(event).is_ok());
+        let library = Library::default();
+        *library.lock().unwrap() =
+            Reading::Running(library::Library::start(&runtime, Vec::new(), None, sink));
+
+        // What the tree shows once the file says `text`; `None` when nothing changes.
+        let mut after = async |text: &str| {
+            if text != mine {
+                std::fs::write(&file, text).unwrap();
+                preferences.look_again();
+                let changed = tokio::time::timeout(PROMPTLY, changes.changed()).await;
+                changed.unwrap().unwrap();
+            }
+            let now = sources_now(&preferences, &mut changes, &file, &default).await?;
+            let mut shown = Vec::new();
+            assert!(list_sources(&library, now, |sections| {
+                shown = sections.into_iter().map(|s| (s.source, s.name)).collect();
+            }));
+            Some(shown)
+        };
+        let of = |sources: &[(usize, &str)]| {
+            let named = sources.iter().map(|(at, name)| (*at, (*name).to_owned()));
+            Some(named.collect::<Vec<_>>())
+        };
+        assert_eq!(after(&mine).await, of(&[(0, "Mine")]));
+        let both = format!("{mine}{other}");
+        assert_eq!(after(&both).await, of(&[(0, "Mine"), (1, "Team")]));
+        // Damaged: everything stays as it is.
+        assert_eq!(after("[[source\n").await, None);
+        assert_eq!(after(&other).await, of(&[(1, "Team")]));
+
+        end_library(&library).await;
+        let now = sources::Now {
+            sources: Vec::new(),
+            whole: true,
+        };
+        let mut begun = false;
+        assert!(!list_sources(&library, now, |_| begun = true));
+        assert!(!begun);
     }
 }

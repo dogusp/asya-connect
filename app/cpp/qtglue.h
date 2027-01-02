@@ -7,6 +7,10 @@
 
 #include "rust/cxx.h"
 
+#include <cstdint>
+#include <memory>
+
+class QGuiApplication;
 class QObject;
 class QQmlApplicationEngine;
 
@@ -18,6 +22,9 @@ struct Typed;
 // Before QGuiApplication exists, while the process has one thread. Also removes the launcher's
 // activation token and startup ID from the environment (read them before).
 void prepare_platform();
+
+// The application object, with no command line but the program's name.
+std::unique_ptr<QGuiApplication> make_application(rust::Slice<const std::uint8_t> program);
 
 // After QGuiApplication exists, before any window: the application ID (Wayland app_id, the
 // X11 WM_CLASS class, the .desktop file name) and the name people and screen readers see.
@@ -81,6 +88,9 @@ void read_typed(const QObject *field, Typed &into);
 // Whether the same was typed into both fields, which keep it. False when one of them is null. On the Qt
 // thread.
 bool same_typed(const QObject *field, const QObject *other);
+
+// Lets `into` read the text on the clipboard, which stays there. On the Qt thread.
+void read_clipboard(Typed &into);
 
 // Puts `text` on the clipboard (the "Copy the address" of the connection menu). On the Qt thread.
 void set_clipboard_text(rust::Str text);

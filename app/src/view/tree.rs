@@ -31,7 +31,7 @@ use super::message::isolate;
 use super::rowdiff::{self, ModelOp};
 use super::snapshot::{Availability, ConnectionNode, Contents, FolderNode, SourceSnapshot};
 
-/// The place of a source in the list of sources.
+/// The number of a source. No other source of this run has it, and it says nothing of the order.
 pub type SourceIndex = usize;
 
 /// How long typed letters add up to one search before a new one starts (WAI-ARIA's tree view
@@ -308,6 +308,7 @@ pub enum RenameOutcome {
 /// One source and its items in tree order.
 #[derive(Clone, Debug)]
 struct Built {
+    number: SourceIndex,
     snapshot: SourceSnapshot,
     /// For each folder path (the root too), its children in order.
     children: HashMap<ItemPath, Vec<Child>>,
@@ -322,7 +323,7 @@ enum Child {
 }
 
 impl Built {
-    fn new(snapshot: SourceSnapshot) -> Self {
+    fn new(number: SourceIndex, snapshot: SourceSnapshot) -> Self {
         let mut children: HashMap<ItemPath, Vec<Child>> = HashMap::new();
         for (i, folder) in snapshot.folders.iter().enumerate() {
             children
@@ -352,6 +353,7 @@ impl Built {
             .map(|(i, c)| (c.path.clone(), i))
             .collect();
         Self {
+            number,
             snapshot,
             children,
             folders,
@@ -410,6 +412,7 @@ struct TypeAhead {
 /// The connection tree.
 #[derive(Clone, Debug, Default)]
 pub struct TreeState {
+    /// In the order they are shown.
     sources: Vec<Built>,
     /// Why there is no source at all, when there is none.
     no_source: Option<String>,
@@ -529,7 +532,11 @@ impl TreeState {
     /// A source as last read.
     #[must_use]
     pub fn source(&self, index: SourceIndex) -> Option<&SourceSnapshot> {
-        self.sources.get(index).map(|built| &built.snapshot)
+        self.built(index).map(|built| &built.snapshot)
+    }
+
+    fn built(&self, number: SourceIndex) -> Option<&Built> {
+        self.sources.iter().find(|built| built.number == number)
     }
 
     /// Whether any source holds a connection (the session area's empty state says so when none
@@ -541,8 +548,8 @@ impl TreeState {
             .any(|built| !built.snapshot.connections.is_empty())
     }
 
-    /// Sets the list of sources, as read (or as known before they are read). Returns the
-    /// changes of the rows.
+    /// Sets the list of sources, as read (or as known before they are read), with the numbers from 0 on.
+    /// Returns the changes of the rows.
     pub fn set_sources(&mut self, sources: Vec<SourceSnapshot>) -> Vec<ModelOp> {
         // A new list of sources is a new tree: what was expanded, current, being renamed or
         // under the menu belonged to the old list, whose indexes may now name other sources.
@@ -555,13 +562,47 @@ impl TreeState {
             });
         }
         *self = Self {
-            sources: sources.into_iter().map(Built::new).collect(),
+            sources: sources
+                .into_iter()
+                .enumerate()
+                .map(|(number, snapshot)| Built::new(number, snapshot))
+                .collect(),
             filter: std::mem::take(&mut self.filter),
             needle: self.needle.take(),
             ..Self::default()
         };
         ops.extend(self.rebuild());
         ops
+    }
+
+    /// The list of sources is another one: those that were there stay as they are, perhaps under another
+    /// name or in another place, those that are not in it are gone, and the new ones are being read.
+    /// Returns the changes of the rows.
+    pub fn list_sources(&mut self, list: Vec<(SourceIndex, String)>) -> Vec<ModelOp> {
+        let mut before = std::mem::take(&mut self.sources);
+        self.sources = list
+            .into_iter()
+            .map(
+                |(number, name)| match before.iter().position(|built| built.number == number) {
+                    Some(at) => {
+                        let mut built = before.swap_remove(at);
+                        built.snapshot.name = name;
+                        built
+                    }
+                    None => Built::new(number, SourceSnapshot::empty(name, Availability::Reading)),
+                },
+            )
+            .collect();
+        self.no_source = None;
+        let there: HashSet<SourceIndex> = self.sources.iter().map(|built| built.number).collect();
+        self.expanded.retain(|(source, _)| there.contains(source));
+        self.collapsed_in_filter
+            .retain(|(source, _)| there.contains(source));
+        self.deleting.retain(|(source, _)| there.contains(source));
+        if matches!(&self.pending, Some(RowKey::Item(source, _)) if !there.contains(source)) {
+            self.pending = None;
+        }
+        self.rebuild()
     }
 
     /// There is no source to show, and this says why (no data folder could be found).
@@ -572,15 +613,14 @@ impl TreeState {
         self.rebuild()
     }
 
-    /// A source was read again. An index past the list is ignored.
+    /// A source was read again. One that is not in the list any more is ignored.
     pub fn update_source(&mut self, index: SourceIndex, snapshot: SourceSnapshot) -> Vec<ModelOp> {
-        let Some(slot) = self.sources.get_mut(index) else {
+        let Some(built) = self.sources.iter_mut().find(|built| built.number == index) else {
             return Vec::new();
         };
-        *slot = Built::new(snapshot);
+        *built = Built::new(index, snapshot);
         // Folders that are gone are forgotten; a folder made again under the same name later
         // starts collapsed.
-        let built = &self.sources[index];
         self.expanded
             .retain(|(source, path)| *source != index || built.folders.contains_key(path));
         // A delete is over once the item is gone; an item still there was not deleted yet
@@ -827,8 +867,7 @@ impl TreeState {
             return Actions::default();
         };
         let writable = self
-            .sources
-            .get(*source)
+            .built(*source)
             .is_some_and(|built| built.snapshot.availability.is_writable());
         match row.kind {
             RowKind::Folder => Actions {
@@ -874,7 +913,7 @@ impl TreeState {
         {
             return None;
         }
-        let built = self.sources.get(source)?;
+        let built = self.built(source)?;
         if let Some(connection) = built.connection(path) {
             return Some(DeleteRequest {
                 source,
@@ -901,7 +940,7 @@ impl TreeState {
             return None;
         }
         let (source, path) = self.subject_key()?;
-        let connection = self.sources.get(source)?.connection(path)?;
+        let connection = self.built(source)?.connection(path)?;
         Some(DuplicateRequest {
             source,
             path: path.clone(),
@@ -960,7 +999,7 @@ impl TreeState {
             Err(problem) => return (RenameOutcome::Refused(problem.to_string()), Vec::new()),
         };
         let ops = self.cancel_rename();
-        let Some(built) = self.sources.get(source) else {
+        let Some(built) = self.built(source) else {
             return (RenameOutcome::Unchanged, ops);
         };
         let (old_name, target) = if let Some(connection) = built.connection(&path) {
@@ -1033,7 +1072,7 @@ impl TreeState {
 
     fn subject_item(&self) -> Option<(&Built, &ItemPath)> {
         let (source, path) = self.subject_key()?;
-        Some((self.sources.get(source)?, path))
+        Some((self.built(source)?, path))
     }
 
     /// The rows that can be current, top to bottom.
@@ -1162,7 +1201,8 @@ impl TreeState {
             rows.push(placeholder(RowKey::Notice, 0, 1, why.clone()));
             return rows;
         }
-        for (index, built) in self.sources.iter().enumerate() {
+        for built in &self.sources {
+            let index = built.number;
             let mut items = Vec::new();
             self.walk(index, built, &ItemPath::root(), false, &mut items);
             if self.needle.is_some() && items.is_empty() {

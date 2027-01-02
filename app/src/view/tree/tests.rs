@@ -1072,3 +1072,63 @@ fn a_row_says_what_of_it_cannot_be_read() {
         "{connection_says}"
     );
 }
+
+/// The user adds, renames and removes sources while the window is open.
+#[test]
+fn another_list_of_sources_leaves_those_that_stay_as_they_are() {
+    let mut tree = TreeState::new();
+    tree.set_sources(drawn());
+    let row = row_of(&tree, "Production");
+    tree.toggle(row);
+    tree.select(row);
+    let list = |sources: &[(usize, &str)]| {
+        let sources = sources.iter();
+        sources
+            .map(|(number, name)| (*number, (*name).to_owned()))
+            .collect::<Vec<_>>()
+    };
+
+    // Customer A is gone, Team has another name and comes first, and there is a new one between.
+    let before = keys(&tree);
+    let ops = tree.list_sources(list(&[(1, "The team"), (3, "New"), (0, "My connections")]));
+    check_ops(&before, &tree, &ops);
+    let sections: Vec<_> = tree
+        .rows()
+        .iter()
+        .filter(|row| row.kind == RowKind::Section)
+        .map(|row| row.name.as_str())
+        .collect();
+    assert_eq!(sections, ["The team", "New", "My connections"]);
+    assert_eq!(current_name(&tree).as_deref(), Some("Production"));
+    assert!(tree.rows()[row_of(&tree, "Production")].expanded);
+    assert!(names(&tree).contains(&"Reading the folder\u{2026}".to_owned()));
+
+    // What is asked for there goes to the same source as before.
+    assert_eq!(tree.delete_request().unwrap().source, 1);
+    // What is still on its way from the one that is gone is not taken for another's.
+    assert!(tree.update_source(2, drawn().remove(2)).is_empty());
+    assert!(tree.source(2).is_none());
+    let before = keys(&tree);
+    let ops = tree.update_source(3, drawn().remove(2));
+    check_ops(&before, &tree, &ops);
+    assert!(names(&tree).contains(&"ca-app-01".to_owned()));
+
+    // The current row goes with its source.
+    let before = keys(&tree);
+    let ops = tree.list_sources(list(&[(0, "My connections")]));
+    check_ops(&before, &tree, &ops);
+    assert!(tree.current_row().is_some());
+    assert_ne!(current_name(&tree).as_deref(), Some("Production"));
+}
+
+#[test]
+fn a_first_source_takes_the_place_of_the_words_that_there_is_none() {
+    let mut tree = TreeState::new();
+    tree.set_no_source("None.".to_owned());
+    assert_eq!(names(&tree), ["None."]);
+    tree.list_sources(vec![(0, "Team".to_owned())]);
+    assert_eq!(names(&tree), ["Team", "Reading the folder\u{2026}"]);
+    tree.set_no_source("None.".to_owned());
+    assert_eq!(names(&tree), ["None."]);
+    assert_eq!(tree.source_count(), 0);
+}

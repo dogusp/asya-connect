@@ -290,6 +290,21 @@ impl Messages {
         }
     }
 
+    /// Some sources are not in the list any more: what was deleted there is final by now, and no Undo of it
+    /// is offered. `there` says of a source whether it is.
+    pub fn sources_changed(&mut self, there: impl Fn(usize) -> bool) {
+        let gone: Vec<Ticket> = self
+            .shown
+            .iter()
+            .flat_map(|shown| &shown.undo)
+            .filter(|ticket| !there(ticket.source))
+            .copied()
+            .collect();
+        for ticket in gone {
+            self.undo_ended(ticket);
+        }
+    }
+
     /// The disk stopped answering while an item was being deleted: `text` says that nobody knows
     /// whether it was, and Undo is offered in case it was.
     pub fn delete_not_known(&mut self, name: &str, text: String, ticket: Ticket) -> Effects {
@@ -480,6 +495,26 @@ mod tests {
         messages.show(Message::vault_loss("Lost again.".to_owned()));
         assert_eq!(messages.take_undo(), [ticket(2)]);
         assert_eq!(messages.shown().unwrap().text, "Lost again.");
+    }
+
+    /// A source was taken out of the list: what was deleted there is final.
+    #[test]
+    fn a_source_that_is_gone_takes_its_undo_with_it() {
+        let other = Ticket {
+            source: 1,
+            number: 1,
+        };
+        let mut messages = Messages::new();
+        messages.deleted("web-02", ticket(1));
+        messages.deleted("db-01", other);
+        messages.sources_changed(|source| source == 1);
+        let shown = messages.shown().unwrap();
+        assert_eq!(shown.text, "\u{2068}db-01\u{2069} was deleted.");
+        assert_eq!(shown.undo, [other]);
+        messages.sources_changed(|source| source == 1);
+        assert!(messages.shown().is_some());
+        messages.sources_changed(|_| false);
+        assert!(messages.shown().is_none());
     }
 
     #[test]

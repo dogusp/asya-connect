@@ -2,7 +2,8 @@
 //! it, what happens while Asya Connect closes would be told to nobody: the window is gone by then.
 //!
 //! One small file in the private data folder, which holds one word, and below it the names of the versions
-//! beside the vault with changes that it does not have: nothing of the vault itself. Like the kept Undos it is
+//! beside the vault with changes that it does not have, and after `backup` those of the backups that were
+//! moved aside and that nobody read of yet: nothing of the vault itself. Like the kept Undos it is
 //! read and written through `asya_connect_fs`: for the user alone, and whole.
 
 use std::path::{Path, PathBuf};
@@ -18,7 +19,9 @@ pub const LOSS_FILE: &str = "vault-loss";
 const KEPT: &str = "kept";
 const LOST: &str = "lost";
 const NOT_KNOWN: &str = "not known";
-/// So many versions are remembered, the newest; the others are there all the same.
+/// Before the name of a backup that was moved aside.
+const BACKUP: &str = "backup ";
+/// So many versions are remembered of each kind, the newest; the others are there all the same.
 const MAX_COPIES: usize = 16;
 /// More than all of them need; a longer file is not ours.
 const MAX_BYTES: u64 = 4096;
@@ -30,6 +33,19 @@ pub(super) struct Mark {
     pub(super) lost: Lost,
     /// The names of the versions with changes that the vault does not have, oldest first.
     pub(super) copies: Vec<String>,
+    /// Those of the backups that were moved aside and that the user has not read of, oldest first.
+    pub(super) backups: Vec<String>,
+}
+
+/// The names of `paths` that are versions beside the vault: the last ones.
+fn names(paths: &[PathBuf]) -> Vec<String> {
+    let names = paths.iter().filter_map(|path| {
+        let name = path.file_name()?.to_str()?;
+        is_version(name).then(|| name.to_owned())
+    });
+    let mut names: Vec<String> = names.collect();
+    names.drain(..names.len().saturating_sub(MAX_COPIES));
+    names
 }
 
 /// Whether `name` is that of a version beside the vault.
@@ -43,23 +59,19 @@ fn is_version(name: &str) -> bool {
 }
 
 impl Mark {
-    /// What the next start has to find of `loss`, while changes wait to be saved (`unsaved`) or not.
-    pub(super) fn of(loss: Option<&Loss>, unsaved: bool) -> Self {
+    /// What the next start has to find of `loss` and of the `backups` that were moved aside, while changes
+    /// wait to be saved (`unsaved`) or not.
+    pub(super) fn of(loss: Option<&Loss>, backups: &[PathBuf], unsaved: bool) -> Self {
         // If the process ends now, nobody sees what becomes of them.
         let waiting = if unsaved {
             Lost::NotKnown
         } else {
             Lost::Nothing
         };
-        let copies = loss.map_or(&[][..], |loss| &loss.copies[..]);
-        let first = copies.len().saturating_sub(MAX_COPIES);
-        let names = copies.iter().skip(first).filter_map(|path| {
-            let name = path.file_name()?.to_str()?;
-            is_version(name).then(|| name.to_owned())
-        });
         Self {
             lost: loss.map_or(Lost::Nothing, |loss| loss.lost).max(waiting),
-            copies: names.collect(),
+            copies: loss.map_or_else(Vec::new, |loss| names(&loss.copies)),
+            backups: names(backups),
         }
     }
 
@@ -72,11 +84,20 @@ impl Mark {
             Some(LOST) => Lost::Certain,
             _ => Lost::NotKnown,
         };
-        let copies = lines.filter(|name| is_version(name)).take(MAX_COPIES);
-        Self {
+        let mut mark = Self {
             lost,
-            copies: copies.map(str::to_owned).collect(),
+            ..Self::default()
+        };
+        for line in lines {
+            let (names, name) = match line.strip_prefix(BACKUP) {
+                Some(name) => (&mut mark.backups, name),
+                None => (&mut mark.copies, line),
+            };
+            if is_version(name) && names.len() < MAX_COPIES {
+                names.push(name.to_owned());
+            }
         }
+        mark
     }
 
     fn words(&self) -> String {
@@ -85,9 +106,12 @@ impl Mark {
             Lost::NotKnown => NOT_KNOWN,
             Lost::Certain => LOST,
         };
-        std::iter::once(word)
-            .chain(self.copies.iter().map(String::as_str))
-            .flat_map(|line| [line, "\n"])
+        let copies = self.copies.iter().map(|name| ["", name.as_str()]);
+        let backups = self.backups.iter().map(|name| [BACKUP, name.as_str()]);
+        std::iter::once(["", word])
+            .chain(copies)
+            .chain(backups)
+            .flat_map(|[what, line]| [what, line, "\n"])
             .collect()
     }
 }
@@ -125,14 +149,22 @@ impl Marker {
     /// What `mark` tells the user now. A version that is no longer there, as the user took it away, is not
     /// told of.
     pub(super) fn loss(&self, mark: &Mark) -> Option<Loss> {
-        let copies: Vec<PathBuf> = mark
-            .copies
+        let copies = self.those_there(&mark.copies);
+        (mark.lost != Lost::Nothing || !copies.is_empty())
+            .then(|| Loss::of_last_time(mark.lost, copies))
+    }
+
+    /// The backups that `mark` tells of and that are still there.
+    pub(super) fn backups(&self, mark: &Mark) -> Vec<PathBuf> {
+        self.those_there(&mark.backups)
+    }
+
+    fn those_there(&self, names: &[String]) -> Vec<PathBuf> {
+        names
             .iter()
             .map(|name| self.folder.join(name))
             .filter(|path| !is_missing(path))
-            .collect();
-        (mark.lost != Lost::Nothing || !copies.is_empty())
-            .then(|| Loss::of_last_time(mark.lost, copies))
+            .collect()
     }
 
     /// From now on it says `mark`. Nothing to tell: there is no file.
@@ -161,6 +193,7 @@ mod tests {
         Mark {
             lost,
             copies: copies.iter().map(|&name| name.to_owned()).collect(),
+            backups: Vec::new(),
         }
     }
 
@@ -177,6 +210,14 @@ mod tests {
             mark(Lost::NotKnown, &[]),
             mark(Lost::Certain, &["vault.asyc.kept-1"]),
             mark(Lost::Nothing, &["vault.asyc.kept-1", "vault.asyc.kept-1-2"]),
+            Mark {
+                backups: vec!["vault.asyc.kept-5".to_owned()],
+                ..mark(Lost::Nothing, &[])
+            },
+            Mark {
+                backups: vec!["vault.asyc.kept-5".to_owned()],
+                ..mark(Lost::NotKnown, &["vault.asyc.kept-1"])
+            },
         ] {
             marker.write(&mark).unwrap();
             assert_eq!(Marker::new(folder.clone()).read().unwrap(), mark);
@@ -194,6 +235,9 @@ mod tests {
             Mark::parse(words),
             mark(Lost::Certain, &["vault.asyc.kept-7"])
         );
+        let backups = Mark::parse(b"kept\nbackup ../x\nbackup vault.asyc.kept-3\nbackup\n");
+        assert_eq!(backups.backups, ["vault.asyc.kept-3"]);
+        assert!(backups.copies.is_empty());
         assert_eq!(Mark::parse(b""), mark(Lost::NotKnown, &[]));
         assert_eq!(Mark::parse(&[0xff, b'\n']), mark(Lost::NotKnown, &[]));
     }
@@ -206,27 +250,45 @@ mod tests {
         assert_eq!(marker.loss(&kept), None);
         let path = dir.path().join("vault.asyc.kept-2");
         std::fs::write(&path, b"made up").unwrap();
-        assert_eq!(marker.loss(&kept).unwrap().copies, [path]);
+        assert_eq!(marker.loss(&kept).unwrap().copies, [path.clone()]);
         assert!(marker.loss(&mark(Lost::NotKnown, &[])).is_some());
+
+        // A backup that was moved aside is no loss.
+        let aside = Mark {
+            backups: vec![
+                "vault.asyc.kept-1".to_owned(),
+                "vault.asyc.kept-2".to_owned(),
+            ],
+            ..Mark::default()
+        };
+        assert_eq!(marker.loss(&aside), None);
+        assert_eq!(marker.backups(&aside), [path]);
     }
 
     #[test]
     fn what_waits_to_be_saved_is_marked_beside_what_happened() {
         let path = PathBuf::from("folder").join("vault.asyc.kept-3");
-        let kept = Loss::of_last_time(Lost::Nothing, vec![path]);
-        assert_eq!(Mark::of(None, false), Mark::default());
-        assert_eq!(Mark::of(None, true), mark(Lost::NotKnown, &[]));
+        let kept = Loss::of_last_time(Lost::Nothing, vec![path.clone()]);
+        assert_eq!(Mark::of(None, &[], false), Mark::default());
+        assert_eq!(Mark::of(None, &[], true), mark(Lost::NotKnown, &[]));
         assert_eq!(
-            Mark::of(Some(&kept), false),
+            Mark::of(None, &[path], false),
+            Mark {
+                backups: vec!["vault.asyc.kept-3".to_owned()],
+                ..Mark::default()
+            }
+        );
+        assert_eq!(
+            Mark::of(Some(&kept), &[], false),
             mark(Lost::Nothing, &["vault.asyc.kept-3"])
         );
         assert_eq!(
-            Mark::of(Some(&kept), true),
+            Mark::of(Some(&kept), &[], true),
             mark(Lost::NotKnown, &["vault.asyc.kept-3"])
         );
         let many = (0..20).map(|n| PathBuf::from(format!("vault.asyc.kept-{n}")));
         let many = Loss::of_last_time(Lost::Certain, many.collect());
-        let many = Mark::of(Some(&many), true);
+        let many = Mark::of(Some(&many), &[], true);
         assert_eq!(many.copies.len(), MAX_COPIES);
         assert_eq!(many.copies[15], "vault.asyc.kept-19");
         assert_eq!(many.lost, Lost::Certain);

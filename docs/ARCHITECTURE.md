@@ -609,6 +609,10 @@ per-user overrides in local state, so one person's choices never change a team's
   refused with a message; unknown keys are kept on rewrite (forward compatibility) and shown in
   Advanced.
 
+**The list of sources is followed while Asya Connect runs** (2027-01-02). A source that is taken out of the
+settings does first what it was asked for; its deleted items are then final. Settings that are damaged,
+missing or only partly readable end no source.
+
 ### 3.2 The vault (decided 2026-12-22, measured in `research/m0/vault-kdf/`)
 
 One encrypted file per user, never in a source. Its specification goes to `docs/VAULT-FORMAT.md`
@@ -680,6 +684,10 @@ with test vectors in M2; the decisions:
   whose save failed stays in memory; a change of the password, keyring or security keys whose save
   failed is taken back whole. The vault is not held while a security key is touched: if the file was
   changed meanwhile, nothing is written.
+
+**Every change of the vault goes through the `Keeper`** (2027-01-02), which keeps a mark on the disk while a
+change waits to be saved. The same file holds the names of backups that were moved aside, until the user has
+read of them.
 
 ### 3.3 Imports (`crates/import`, 2026-12-22)
 
@@ -2076,6 +2084,7 @@ nothing in `crates/` depends on the interface toolkit).
 | Offline attack on the vault | Argon2id (256 MiB, 3 passes) and XChaCha20-Poly1305; the vault key is random, the password only wraps it |
 | A found or stolen security key is used on the vault (2027-01-02) | its credentials need the key's PIN (`credProtect` 3, user verification always asked); the key locks itself after at most 8 wrong tries |
 | A hostile USB device poses as a security key (2027-01-02) | its answers are bounded and fuzzed, every wait ends, nothing it sends is shown; it can learn the PIN typed for it, which opens nothing without the real key |
+| A link or an argument from outside carries options for Qt | Qt is given the program's name and nothing else of the command line, as it takes its own options from there, also behind `--`, and `-platformpluginpath` loads code (2027-01-02); `app/src/cli.rs` refuses such links before |
 | Secrets leak to disk or other processes | zeroising types, no core dumps, `PR_SET_DUMPABLE` 0, no secrets in argv, environment, logs or files; clipboard copies cleared after 30 s and marked sensitive |
 | A network attacker between Asya Connect and HashiCorp Vault, or a hostile proxy or load balancer (2026-12-22) | TLS always verified (system CA store or the chosen CA; neither can be changed through the environment), plain `http://` only to this computer and `localhost` never resolved, redirects followed only to the same server under its API root, answers bounded and parsed only in the vault-client helper; a forged OIDC callback (another `state`, another `Host`, a page on the web posting to the loopback port) is refused, and a stolen code is useless without the client nonce (4.5) |
 | A program records the session bus (a bus monitor, a trace attached to a bug report) while a Vault token is stored or read (2027-01-02) | the token crosses the bus encrypted under a key of that session; unencrypted only with a keyring that supports nothing else (section 6, 10.5) |
@@ -2225,6 +2234,8 @@ nothing in `crates/` depends on the interface toolkit).
 - **Flatpak's names are given whole**: with `org.freedesktop.secrets` Asya Connect could read the whole open
   keyring, with ScreenSaver keep the screen from locking, with login1 ask for what the user may do. Once all
   that is kept in the keyring goes through the Secret portal, which gives only our own key, the first may go.
+- **A pasted private key** is read from the clipboard, where it stays. A chosen or pasted key is held in
+  memory until it is saved, the editor closes or the vault locks.
 - **Ubuntu's rule against user namespaces** (2027-01-02): the `.deb` brings an AppArmor profile that lets our
   worker make one, as browsers' packages do. Any user of that computer can start the worker so that code of
   theirs gets a user namespace (with `LD_PRELOAD`, say), which Ubuntu's rule was to refuse them. Without the

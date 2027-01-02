@@ -117,6 +117,26 @@ Item {
                 [() => Vault.answerPin(field), "answerPin"],
                 [() => Vault.renameSecurityKey("id", "name"), "renameKey"],
                 [() => Vault.removeCopies(), "removeCopies"],
+                [() => Vault.createWithKeyring(field), "create"],
+                [() => Vault.turnOnKeyring(field), "turnOnKeyring"],
+                [() => Vault.saveOver(), "saveOver"],
+                [() => Vault.removeOlder(["made-up"]), "removeCopies"],
+                [() => Vault.addCredential("password", "web", "", "", field, ""), "addCredential"],
+                [() => Vault.replaceCredential("web", "token", "", field, ""), "replaceSecret"],
+                [() => Vault.changeNotes("web", "notes"), "setNotes"],
+                [() => Vault.renameCredential("web", "www"), "renameCredential"],
+                [() => Vault.removeCredential("web"), "removeCredential"],
+                [() => Vault.undoRemove(), "undoRemove"],
+                [() => Vault.showCredential("web"), "showCredential"],
+                [() => Vault.chooseKeyFile(), "takeKey"],
+                [() => Vault.pasteKey(), "takeKey"],
+                [() => Vault.chooseExportFile(), "chooseExport"],
+                [() => Vault.exportCredentials(field, field, ["id"]), "export"],
+                [() => Vault.exportAllCredentials(field, field), "export"],
+                [() => Vault.chooseImportFile(), "chooseImport"],
+                [() => Vault.readExport(field), "readExport"],
+                [() => Vault.importCredentials(), "import"],
+                [() => Vault.undoImport(), "undoImport"],
             ]) {
                 const number = ask()
                 endsWith(number, action, "unavailable")
@@ -168,6 +188,42 @@ Item {
             compare(field.text, "made up")
             compare(repeat.text, "made up")
             compare(Vault.sameText(field, null), false)
+        }
+
+        function test_aSecretLeavesItsField_data() {
+            return [
+                { tag: "add", ask: field => Vault.addCredential("token", "web", "", "", field, "") },
+                { tag: "replace", ask: field => Vault.replaceCredential("web", "token", "", field, "") },
+                { tag: "keyring", ask: field => Vault.turnOnKeyring(field) },
+                { tag: "new vault", ask: field => Vault.createWithKeyring(field) },
+                { tag: "export", ask: field => Vault.exportAllCredentials(field, null) },
+                { tag: "the file's password", ask: field => Vault.exportAllCredentials(null, field) },
+                { tag: "import", ask: field => Vault.readExport(field) },
+            ]
+        }
+
+        function test_aSecretLeavesItsField(data) {
+            for (const letter of "madeup")
+                keyClick(letter)
+            compare(field.length, 6)
+            const before = TestVault.leftBehind()
+            data.ask(field)
+            compare(field.length, 0)
+            compare(TestVault.leftBehind(), before)
+        }
+
+        function test_theListsAreEmpty() {
+            compare(Credentials.rowCount(), 0)
+            compare(ImportItems.rowCount(), 0)
+            compare(ImportItems.answer(0, "replace", ""), false)
+            compare(Vault.olderPaths.length, 0)
+            compare(Vault.importIsRead, false)
+            // Without a vault there is nothing to forget either.
+            Vault.closeEditor()
+            Vault.forgetRemoved()
+            Vault.forgetReplaced()
+            Vault.forgetExport()
+            Vault.forgetImport()
         }
 
         function test_noFieldIsNoHarm() {

@@ -11,7 +11,7 @@
 //!
 //! Qt's own command-line options (`-platform`, `-style`…) are not accepted: the window looks
 //! the same everywhere, and the platform is chosen by Qt from the session (`QT_QPA_PLATFORM`
-//! still works for testing).
+//! still works for testing). Qt does not see the command line at all (`crate::new_application`).
 
 use std::ffi::OsString;
 

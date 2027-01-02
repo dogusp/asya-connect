@@ -67,6 +67,15 @@ Item {
             endsWith(Vault.answerPin(field), "answerPin", "notAsked")
         }
 
+        // There is no vault to do it with, which is said before any dialog opens.
+        function test_noDialogOpensWithoutAVault() {
+            endsWith(Vault.chooseExportFile(), "chooseExport", "unavailable")
+            endsWith(Vault.chooseImportFile(), "chooseImport", "unavailable")
+            endsWith(Vault.chooseKeyFile(), "takeKey", "unavailable")
+            endsWith(Vault.exportCredentials(null, null, ["id"]), "export", "notText")
+            compare(Vault.exportFile, "")
+        }
+
         function test_eachRequestHasANumberOfItsOwn() {
             const one = Vault.openWithKeyring()
             const other = Vault.openWithKeyring()

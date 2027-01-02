@@ -56,6 +56,10 @@ pub(crate) mod ffi {
         /// Qt's QML engine that owns the window.
         #[namespace = ""]
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
+        include!(<QtGui/QGuiApplication>);
+        /// Qt's application object.
+        #[namespace = ""]
+        type QGuiApplication = cxx_qt_lib::QGuiApplication;
         include!(<QtCore/QObject>);
         /// Any object of Qt's.
         #[namespace = ""]
@@ -91,6 +95,10 @@ pub(crate) mod ffi {
         /// from the environment. Before the application object exists, with one thread, after
         /// the tokens were read.
         fn prepare_platform();
+
+        /// Makes Qt's application object with a command line that has only the program's name, in UTF-8.
+        /// Once, on the main thread.
+        fn make_application(program: &[u8]) -> UniquePtr<QGuiApplication>;
 
         /// Sets the application ID and the name people see. After the application object
         /// exists, before any window.
@@ -150,6 +158,10 @@ pub(crate) mod ffi {
         /// Whether the Qt running now is the minor version `cpp/qtprivate*.cpp` were written
         /// and built for (its private API is not stable across minor versions).
         fn qt_private_api_matches() -> bool;
+
+        /// Lets `into` read the text on the clipboard, which stays there; Qt's copy of it is overwritten when
+        /// nobody else holds it. On the Qt thread.
+        fn read_clipboard(into: &mut Typed);
 
         /// Puts `text` on the clipboard. On the Qt thread.
         fn set_clipboard_text(text: &str);

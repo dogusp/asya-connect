@@ -3,15 +3,21 @@
 //! a secret: what is typed goes the other way (`crate::bridge::typed`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use asya_connect_core::{
-    ByOthers, Changed, EntryError, Exposure, KeptBackup, KeptReason, KeyStep, LockReason,
+    ByOthers, Changed, CredentialInfo, Exposure, KeptBackup, KeptReason, KeyStep, LockReason,
     OwnVaultDetails, OwnVaultError, OwnVaultFailure, OwnVaultOpened, PinTrouble, Saved,
     SecretStoreError, SecurityKeyError, VaultFile, WaysIn,
 };
 
+use self::copies::{Older, SAVE_OVER_WARNING};
+use self::credentials::{Facts, Importing};
 use super::message::isolate;
+
+pub mod copies;
+pub mod credentials;
 
 /// What the vault is now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +64,8 @@ pub enum Action {
     Open,
     /// Saving what could not be saved before.
     Save,
+    /// Saving this version over the one that another program put in its place.
+    SaveOver,
     /// Whether the user still knows the password.
     CheckPassword,
     /// Another password.
@@ -80,6 +88,34 @@ pub enum Action {
     RemoveCopies,
     /// The PIN a security key asked for, given to it.
     AnswerPin,
+    /// One more credential.
+    AddCredential,
+    /// Another secret for one.
+    ReplaceSecret,
+    /// Other notes for one.
+    SetNotes,
+    /// Another name for one.
+    RenameCredential,
+    /// One less.
+    RemoveCredential,
+    /// The one that was removed last is put back.
+    UndoRemove,
+    /// What the editor shows of one.
+    ShowCredential,
+    /// A private key from a file, or pasted, for the one that is added or changed next.
+    TakeKey,
+    /// The file for an export, in the system's dialog.
+    ChooseExport,
+    /// Writing credentials to an encrypted file.
+    Export,
+    /// The file of an import, in the system's dialog.
+    ChooseImport,
+    /// Reading it.
+    ReadExport,
+    /// Taking credentials over from it.
+    Import,
+    /// What an import replaced is put back.
+    UndoImport,
 }
 
 impl Action {
@@ -90,6 +126,7 @@ impl Action {
             Self::Create => "create",
             Self::Open => "open",
             Self::Save => "save",
+            Self::SaveOver => "saveOver",
             Self::CheckPassword => "checkPassword",
             Self::ChangePassword => "changePassword",
             Self::ResetPassword => "resetPassword",
@@ -101,6 +138,20 @@ impl Action {
             Self::RemoveKey => "removeKey",
             Self::RemoveCopies => "removeCopies",
             Self::AnswerPin => "answerPin",
+            Self::AddCredential => "addCredential",
+            Self::ReplaceSecret => "replaceSecret",
+            Self::SetNotes => "setNotes",
+            Self::RenameCredential => "renameCredential",
+            Self::RemoveCredential => "removeCredential",
+            Self::UndoRemove => "undoRemove",
+            Self::ShowCredential => "showCredential",
+            Self::TakeKey => "takeKey",
+            Self::ChooseExport => "chooseExport",
+            Self::Export => "export",
+            Self::ChooseImport => "chooseImport",
+            Self::ReadExport => "readExport",
+            Self::Import => "import",
+            Self::UndoImport => "undoImport",
         }
     }
 }
@@ -197,6 +248,7 @@ impl Problem {
                  with its password, then turn automatic unlock on again.",
             ),
             OwnVaultError::SecurityKey(error) => of_security_key(error),
+            OwnVaultError::Export(error) => credentials::of_export(error),
             OwnVaultError::LeftOnKey(error) => Self::new(
                 "leftOnKey",
                 format!(
@@ -280,9 +332,7 @@ impl Problem {
             F::UnsafeFolder(_) | F::NoPrivateDisk => {
                 Self::new("folder", sentence(&failure.to_string()))
             }
-            F::Entry(EntryError::NotFound) => {
-                Self::new("noCredential", "No credential has this name.")
-            }
+            F::Entry(error) => credentials::of_entry(error),
             // What the system said is not part of the error's own words.
             F::Io { step, source } => {
                 Self::new("disk", sentence(&format!("{step} failed: {source}")))
@@ -469,6 +519,8 @@ pub struct Loss {
     /// Versions of the vault beside its file, with changes that it does not have. They are whole vaults.
     pub copies: Vec<PathBuf>,
     text: String,
+    /// What opens the vault's file opens `copies` too.
+    same_password: bool,
 }
 
 impl Loss {
@@ -477,16 +529,19 @@ impl Loss {
             lost,
             copies: Vec::new(),
             text: text.into(),
+            same_password: true,
         }
     }
 
-    /// The vault was locked, and saving its changes failed once more. They are in `copy`, if there is one.
+    /// The vault was locked, and saving its changes failed once more. They are in `copy`, if there is one,
+    /// which opens with other things than the vault's file when `ways_in_differ`.
     #[must_use]
-    pub fn unsaved(failure: &OwnVaultFailure, copy: Option<PathBuf>) -> Self {
+    pub fn unsaved(failure: &OwnVaultFailure, copy: Option<PathBuf>, ways_in_differ: bool) -> Self {
         let why = Problem::of_vault(failure).text;
         match copy {
             Some(copy) => Self {
                 copies: vec![copy],
+                same_password: !ways_in_differ,
                 ..Self::new(
                     Lost::Nothing,
                     format!(
@@ -543,6 +598,8 @@ impl Loss {
             }
         };
         Self {
+            // It was not written down what opened the vault's file then.
+            same_password: copies.is_empty(),
             copies,
             ..Self::new(lost, text)
         }
@@ -558,6 +615,7 @@ impl Loss {
         before.copies.retain(|copy| !self.copies.contains(copy));
         before.copies.append(&mut self.copies);
         self.copies = before.copies;
+        self.same_password &= before.same_password;
         if before.lost > self.lost {
             (self.lost, self.text) = (before.lost, before.text);
         }
@@ -570,10 +628,17 @@ impl Loss {
         let names: Vec<String> = self.copies.iter().map(|path| quoted(path)).collect();
         let copies = match names.as_slice() {
             [] => return self.text.clone(),
-            [one] => format!(
-                "The vault with changes that its file doesn't have is kept as {one}. It opens with the \
-                 same password."
-            ),
+            [one] => {
+                let password = if self.same_password {
+                    "the same password"
+                } else {
+                    "the password the vault had then"
+                };
+                format!(
+                    "The vault with changes that its file doesn't have is kept as {one}. It opens with \
+                     {password}."
+                )
+            }
             [many @ .., last] => format!(
                 "Versions of the vault with changes that its file doesn't have are kept as {} and \
                  {last}. Each opens with the password the vault had then.",
@@ -616,9 +681,51 @@ pub struct VaultView {
     pub still_open: Vec<PathBuf>,
     /// Whether this computer has a credential store that could open the vault.
     pub credential_store: bool,
+    /// The older versions beside the vault, the newest first, and what opens them.
+    pub older: Vec<Older>,
+    /// The credentials, by name, while it is open.
+    pub credentials: Arc<Vec<CredentialInfo>>,
+    /// The one that the editor looks at.
+    pub facts: Option<Facts>,
+    /// The name of the credential that was removed last, while it can be put back.
+    pub removed: Option<String>,
+    /// Where the private key is from that waits to be saved: its file's name, or that it was pasted.
+    pub new_key: Option<String>,
+    /// The file that was chosen for an export.
+    pub export_to: Option<PathBuf>,
+    /// The file that was chosen for an import.
+    pub import_from: Option<PathBuf>,
+    /// What was read from it.
+    pub import: Option<Importing>,
+    /// How many credentials the last import replaced, while they can be put back.
+    pub replaced: usize,
 }
 
 impl VaultView {
+    /// The vault is open no more: nothing of what is in it is shown, nor what belonged to work on it.
+    pub fn shut(&mut self) {
+        self.details = None;
+        self.still_open = Vec::new();
+        self.credentials = Arc::default();
+        self.facts = None;
+        self.removed = None;
+        self.new_key = None;
+        self.export_to = None;
+        self.import_from = None;
+        self.import = None;
+        self.replaced = 0;
+    }
+
+    /// What the user has to know before this version is saved over the other one; empty when the two open
+    /// with the same things.
+    #[must_use]
+    pub fn save_over_warning(&self) -> &'static str {
+        match &self.details {
+            Some(details) if details.changed_on_disk && details.ways_in_differ => SAVE_OVER_WARNING,
+            _ => "",
+        }
+    }
+
     /// Why the vault is locked, in words.
     #[must_use]
     pub fn locked_text(&self) -> String {
@@ -714,11 +821,40 @@ fn kept(backup: &KeptBackup) -> Option<String> {
     ))
 }
 
+/// The vault was made, and the credential store does not open it: why.
+#[must_use]
+pub fn keyring_not_turned_on(error: &OwnVaultError) -> String {
+    format!(
+        "Your vault was made. It doesn't open by itself yet. {}",
+        Problem::of(error).text
+    )
+}
+
+/// A backup that was moved aside when Asya Connect ran last, and nobody read it then.
+#[must_use]
+pub fn backup_of_last_time(path: &Path) -> String {
+    format!(
+        "When Asya Connect ran last, it found a backup beside your vault that may hold what the vault \
+         doesn't. It was not overwritten, but kept as {}.",
+        quoted(path)
+    )
+}
+
 /// A backup that a save moved aside.
 #[must_use]
 pub fn backup_notices(backup: &KeptBackup) -> Vec<String> {
     let exposed = backup.exposed.as_ref().map(exposed);
     kept(backup).into_iter().chain(exposed).collect()
+}
+
+/// The backup that something which failed had moved aside before.
+#[must_use]
+pub fn failure_backup(error: &OwnVaultError) -> Option<&KeptBackup> {
+    match error {
+        OwnVaultError::NotSaved(failure) => failure.kept_backup.as_ref(),
+        OwnVaultError::LeftOnKey(error) => failure_backup(error),
+        _ => None,
+    }
 }
 
 /// What something that failed tells beside its error.
@@ -867,6 +1003,7 @@ mod tests {
                     security_keys: (0..keys).map(|_| key(1)).collect(),
                     unsaved: false,
                     changed_on_disk: false,
+                    ways_in_differ: false,
                     password_confirmed,
                 }),
                 ..VaultView::default()
@@ -880,6 +1017,28 @@ mod tests {
         assert_eq!(VaultView::default().password_reminder(), "");
     }
 
+    #[test]
+    fn saving_over_another_version_warns_only_when_it_opens_otherwise() {
+        let warning = |changed_on_disk, ways_in_differ| {
+            let view = VaultView {
+                details: Some(OwnVaultDetails {
+                    keyring: false,
+                    keyring_waits: false,
+                    security_keys: Vec::new(),
+                    unsaved: true,
+                    changed_on_disk,
+                    ways_in_differ,
+                    password_confirmed: true,
+                }),
+                ..VaultView::default()
+            };
+            view.save_over_warning()
+        };
+        assert!(warning(true, true).contains("would count again"));
+        assert_eq!(warning(true, false), "");
+        assert_eq!(warning(false, true), "");
+    }
+
     /// `VaultError`'s own words leave out what the system said.
     #[test]
     fn what_the_disk_said_is_told() {
@@ -887,7 +1046,7 @@ mod tests {
             step: IoStep::WriteTemp,
             source: io::Error::other("no space left"),
         };
-        let loss = Loss::unsaved(&full, None);
+        let loss = Loss::unsaved(&full, None, false);
         assert_eq!(loss.lost, Lost::Certain);
         assert!(
             loss.words()
@@ -937,14 +1096,15 @@ mod tests {
             }
         }
         for loss in [
-            Loss::unsaved(&changed, None),
+            Loss::unsaved(&changed, None, false),
             Loss::of_last_time(Lost::Certain, Vec::new()),
         ] {
             assert_eq!(loss.lost, Lost::Certain);
             assert!(loss.words().contains("are lost"), "{}", loss.words());
         }
         for kept in [
-            Loss::unsaved(&changed, Some(copy.clone())),
+            Loss::unsaved(&changed, Some(copy.clone()), false),
+            Loss::unsaved(&changed, Some(copy.clone()), true),
             Loss::of_last_time(Lost::Nothing, vec![copy.clone()]),
         ] {
             assert_eq!(kept.lost, Lost::Nothing);
@@ -954,16 +1114,22 @@ mod tests {
                 words.contains("\u{2068}vault.asyc.kept-1\u{2069}"),
                 "{words}"
             );
-            assert!(words.ends_with("the same password."), "{words}");
         }
+        // Said only when it is known.
+        let opens = |loss: Loss| loss.words().ends_with("opens with the same password.");
+        assert!(opens(Loss::unsaved(&changed, Some(copy.clone()), false)));
+        let other = Loss::unsaved(&changed, Some(copy.clone()), true);
+        assert!(!opens(other.clone()));
+        assert!(!opens(Loss::not_known().after(Some(other))));
+        assert!(!opens(Loss::of_last_time(Lost::Nothing, vec![copy])));
     }
 
     /// The user has one message to read, whatever happened before they did.
     #[test]
     fn an_unread_loss_takes_nothing_away() {
         let changed = OwnVaultFailure::ChangedOnDisk;
-        let kept = |name: &str| Loss::unsaved(&changed, Some(PathBuf::from(name)));
-        let certain = Loss::unsaved(&changed, None);
+        let kept = |name: &str| Loss::unsaved(&changed, Some(PathBuf::from(name)), false);
+        let certain = Loss::unsaved(&changed, None, false);
 
         let both = certain.clone().after(Some(kept("one")));
         assert_eq!(both.lost, Lost::Certain);

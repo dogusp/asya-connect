@@ -25,13 +25,18 @@
 //! watches left); the fallback sticks, and the system is asked again only after [`WATCH_RETRY`],
 //! twice as long after each failure up to [`WATCH_RETRY_MAX`], so a source never uses up what the
 //! user has of it in a loop.
+//!
+//! **The list of sources can change while the program runs** ([`Library::set_sources`]). Each source has a
+//! number that no other source of this run gets, so that nothing that is still on its way is taken for
+//! another source's. One that is no longer listed ends as all do when Asya Connect closes: what it was
+//! asked for before is done first, then its deleted items are brought back or made final.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use asya_connect_model::{ConnectionId, Folder, copy_name};
+use asya_connect_model::{ConnectionId, Folder, SourceId, copy_name};
 use asya_connect_sources::{
     Conflict, Deleted, Item, ItemPath, POLL_INTERVAL, Source, Synced, WatchMethod, Watcher,
     WriteError,
@@ -68,8 +73,10 @@ pub const NO_DATA_FOLDER: &str = "Asya Connect cannot find your home folder, so 
                                   your connections. Sign out and in again, then start it again.";
 
 /// A source to read.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceConfig {
+    /// By what the settings know it, also when its name or folder changes.
+    pub id: SourceId,
     /// The name the tree shows ("My connections").
     pub name: String,
     /// Its folder.
@@ -204,22 +211,33 @@ pub type Sink = Arc<dyn Fn(Event) -> bool + Send + Sync>;
 /// How the interface reaches the sources' tasks; cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Client {
-    senders: Vec<mpsc::UnboundedSender<Message>>,
+    /// Of every source that is listed, by its number.
+    senders: Arc<Mutex<Senders>>,
     runtime: tokio::runtime::Handle,
 }
+
+type Senders = BTreeMap<usize, mpsc::UnboundedSender<Message>>;
 
 impl Client {
     /// Sends `request` to the task of `source`. Returns `false` if there is no such source, or
     /// its task has ended.
     pub fn send(&self, source: usize, request: Request) -> bool {
-        self.senders
-            .get(source)
-            .is_some_and(|sender| sender.send(Message::Request(request)).is_ok())
+        self.tell(source, Message::Request(request))
+    }
+
+    fn tell(&self, source: usize, message: Message) -> bool {
+        self.senders()
+            .get(&source)
+            .is_some_and(|sender| sender.send(message).is_ok())
+    }
+
+    fn senders(&self) -> std::sync::MutexGuard<'_, Senders> {
+        self.senders.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sends `request` to every source's task.
     pub fn send_all(&self, request: &Request) {
-        for sender in &self.senders {
+        for sender in self.senders().values() {
             // A task that ended has nothing to do.
             let _ = sender.send(Message::Request(request.clone()));
         }
@@ -233,23 +251,45 @@ impl Client {
 }
 
 /// The running tasks.
-#[derive(Debug)]
 pub struct Library {
     client: Client,
-    tasks: Vec<JoinHandle<()>>,
+    kept: Option<Kept>,
+    sink: Sink,
+    /// The sources that are listed, by their numbers.
+    running: BTreeMap<usize, Running>,
+    /// Those that are not any more and have not ended yet.
+    ending: Vec<Running>,
+    /// The number of the next one.
+    next: usize,
+}
+
+struct Running {
+    config: SourceConfig,
+    task: JoinHandle<()>,
+}
+
+/// A source as the tree shows it before it is read, in the order of the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    /// Its number: of the source in every [`Event`], [`Client::send`] and [`Ticket`].
+    pub source: usize,
+    /// Its name.
+    pub name: String,
 }
 
 /// What goes to a task.
 #[derive(Debug)]
 enum Message {
     Request(Request),
+    /// The source is called this from now on.
+    Name(String),
     /// Make every deleted item final and end.
     Shutdown,
 }
 
 impl Library {
     /// Starts one task per source on `runtime`; each reads its source and sends its first
-    /// snapshot to `sink` as soon as it can.
+    /// snapshot to `sink` as soon as it can. The sources have the numbers from 0 on.
     #[must_use]
     pub fn start(
         runtime: &tokio::runtime::Handle,
@@ -257,20 +297,118 @@ impl Library {
         kept: Option<Kept>,
         sink: Sink,
     ) -> Self {
-        let mut senders = Vec::with_capacity(sources.len());
-        let mut tasks = Vec::with_capacity(sources.len());
-        for (index, config) in sources.into_iter().enumerate() {
-            let (sender, receiver) = mpsc::unbounded_channel();
-            senders.push(sender);
-            tasks.push(runtime.spawn(run(index, config, sink.clone(), kept.clone(), receiver)));
-        }
-        Self {
+        let mut library = Self {
             client: Client {
-                senders,
+                senders: Arc::default(),
                 runtime: runtime.clone(),
             },
-            tasks,
+            kept,
+            sink,
+            running: BTreeMap::new(),
+            ending: Vec::new(),
+            next: 0,
+        };
+        library.set_sources(sources, true, |_| {});
+        library
+    }
+
+    /// From now on these are the sources, in this order. One that is there already, in the same folder, goes
+    /// on, perhaps under another name; one whose folder is another is read anew, under another number; the
+    /// others begin. Those that are not in the list end: what they were asked for before is done first. When
+    /// the list is not the `whole` one, as a part of it cannot be read, nothing is missing from it, and those
+    /// stay, after the others.
+    ///
+    /// `show` is given what the tree shows from now on, before anything of a new source is sent to the sink.
+    pub fn set_sources(
+        &mut self,
+        sources: Vec<SourceConfig>,
+        whole: bool,
+        show: impl FnOnce(Vec<Section>),
+    ) {
+        self.ending.retain(|source| !source.task.is_finished());
+        let mut before = std::mem::take(&mut self.running);
+        let mut listed: Vec<(usize, SourceConfig, bool)> = Vec::with_capacity(sources.len());
+        for config in sources {
+            // The folder, too: a source that could not be entered in the settings has another id later.
+            let known = before
+                .iter()
+                .filter(|(_, source)| source.config.root == config.root)
+                .max_by_key(|(_, source)| source.config.id == config.id)
+                .map(|(number, _)| *number);
+            let number = known.unwrap_or(self.next);
+            if let Some(source) = known.and_then(|number| before.remove(&number)) {
+                listed.push((number, config.clone(), false));
+                let renamed = source.config.name != config.name;
+                if renamed {
+                    self.client.tell(number, Message::Name(config.name.clone()));
+                }
+                let task = source.task;
+                self.running.insert(number, Running { config, task });
+            } else {
+                self.next += 1;
+                listed.push((number, config, true));
+            }
         }
+        if !whole {
+            for (number, source) in std::mem::take(&mut before) {
+                // Moved, as far as can be read: that one is listed.
+                let moved = listed
+                    .iter()
+                    .any(|(_, config, _)| config.id == source.config.id);
+                if moved {
+                    before.insert(number, source);
+                } else {
+                    listed.push((number, source.config.clone(), false));
+                    self.running.insert(number, source);
+                }
+            }
+        }
+        let sections = listed.iter().map(|(number, config, _)| Section {
+            source: *number,
+            name: config.name.clone(),
+        });
+        show(sections.collect());
+        for (number, source) in before {
+            if let Some(sender) = self.client.senders().remove(&number) {
+                let _ = sender.send(Message::Shutdown);
+            }
+            self.ending.push(source);
+        }
+        for (number, config, new) in listed {
+            if new {
+                self.begin(number, config);
+            }
+        }
+    }
+
+    fn begin(&mut self, number: usize, config: SourceConfig) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.client.senders().insert(number, sender);
+        // Two tasks never have one folder at the same time: the one before ends first.
+        let (before, ending) = std::mem::take(&mut self.ending)
+            .into_iter()
+            .partition::<Vec<_>, _>(|source| source.config.root == config.root);
+        self.ending = ending;
+        let reads = run(
+            number,
+            config.clone(),
+            self.sink.clone(),
+            self.kept.clone(),
+            receiver,
+        );
+        let task = self.client.runtime.spawn(async move {
+            for source in before {
+                let _ = source.task.await;
+            }
+            reads.await;
+        });
+        self.running.insert(number, Running { config, task });
+    }
+
+    /// Whether no source is listed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.running.is_empty()
     }
 
     /// The handle the interface sends requests through.
@@ -283,12 +421,12 @@ impl Library {
     /// at the next start), makes every other deleted item final, and ends the tasks, waiting at
     /// most `grace` for them. Returns whether they all ended in time.
     pub async fn shutdown(self, grace: Duration) -> bool {
-        for sender in &self.client.senders {
+        for sender in std::mem::take(&mut *self.client.senders()).into_values() {
             let _ = sender.send(Message::Shutdown);
         }
         let all = async {
-            for task in self.tasks {
-                if let Err(error) = task.await {
+            for source in self.running.into_values().chain(self.ending) {
+                if let Err(error) = source.task.await {
                     tracing::warn!("a source's task ended badly: {error}");
                 }
             }
@@ -473,6 +611,10 @@ async fn run(
         };
         match message {
             Some(Message::Request(request)) => task.handle(request).await,
+            Some(Message::Name(name)) => {
+                task.config.name = name;
+                task.publish();
+            }
             Some(Message::Shutdown) | None => break,
         }
     }

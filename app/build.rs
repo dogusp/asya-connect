@@ -180,6 +180,8 @@ fn main() {
         .qt_module("Qml")
         .qt_module("Quick")
         .files([
+            "src/bridge/credentials.rs",
+            "src/bridge/imports.rs",
             "src/bridge/shell.rs",
             "src/bridge/tree.rs",
             "src/bridge/vault.rs",

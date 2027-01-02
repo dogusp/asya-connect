@@ -7,6 +7,9 @@
 //! the settings can be used, and the tree says so.
 //!
 //! An entry whose folder cannot be reached stays in the tree, which says why (`crate::library`).
+//!
+//! The list is followed while the program runs ([`now`]). **Nothing is taken away by settings that do not
+//! say so**: a file that is damaged, gone or only half readable ends no source.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -24,7 +27,7 @@ pub const NOT_KNOWN: &str = "Your settings can't be read, so Asya Connect doesn'
 
 /// What it says when the entries cannot be read.
 pub const NONE_READABLE: &str = "The folders of your connections in the settings can't be read. Nothing \
-                                 of them was changed. Mend the settings, then start Asya Connect again.";
+                                 of them was changed. Mend the settings, and they are here again.";
 
 /// What it says when the user took every source out.
 pub const NONE: &str = "No folder of connections is set up. Add one in Settings.";
@@ -108,6 +111,7 @@ fn list(store: &SettingsStore, loaded: &Loaded, file: &Path, default: &Path) -> 
             // It is there all the same, and the next start is a first one again.
             Listed {
                 sources: vec![SourceConfig {
+                    id: SourceId::generate(),
                     name: DEFAULT_SOURCE_NAME.to_owned(),
                     root: default.to_owned(),
                     default: true,
@@ -119,6 +123,39 @@ fn list(store: &SettingsStore, loaded: &Loaded, file: &Path, default: &Path) -> 
             }
         }
     }
+}
+
+/// What the list says while the program runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Now {
+    /// The sources, in the order of the settings.
+    pub sources: Vec<SourceConfig>,
+    /// Whether these are all. If not, a part of the list cannot be read.
+    pub whole: bool,
+}
+
+/// What to open from now on by the settings `loaded`, which are in `file`; `None` when they do not say.
+/// Waits for the disk.
+#[must_use]
+pub fn now(loaded: &Loaded, file: &Path, default: &Path) -> Option<Now> {
+    if loaded.unusable.is_some() {
+        return None;
+    }
+    let sources: Vec<_> = loaded
+        .settings
+        .sources
+        .iter()
+        .map(|entry| config(entry, default))
+        .collect();
+    // The file went away. That says nothing of the folders; the next start is a first one.
+    let gone = std::fs::symlink_metadata(file).is_err();
+    if sources.is_empty() && gone {
+        return None;
+    }
+    Some(Now {
+        sources,
+        whole: !has_bad_source(loaded),
+    })
 }
 
 /// Why the tree has nothing to show by these settings.
@@ -177,6 +214,7 @@ fn config(entry: &SourceEntry, default: &Path) -> SourceConfig {
 /// The same when its folder is to be made.
 fn config_made(entry: &SourceEntry, default: &Path) -> SourceConfig {
     SourceConfig {
+        id: entry.id,
         name: entry.name.as_str().to_owned(),
         root: entry.folder.as_path().to_owned(),
         default: entry.folder.as_path() == default,
@@ -311,6 +349,37 @@ mod tests {
             assert_eq!(why_none(Some(&loaded)), NONE_READABLE, "{text}");
             assert_eq!(std::fs::read_to_string(user.file()).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn only_settings_that_say_so_take_a_source_away() {
+        let user = User::new();
+        let (_, loaded) = user.start();
+        let now = |loaded: &Loaded| now(loaded, &user.file(), &user.default);
+        let found = now(&loaded).unwrap();
+        assert!(found.whole);
+        assert_eq!(found.sources.len(), 1);
+        assert_eq!(found.sources[0].id, loaded.settings.sources[0].id);
+
+        let store = SettingsStore::open(&user.folders).unwrap();
+        let after = |text: &str| {
+            user.write(text);
+            store.look_again().unwrap();
+            store.current()
+        };
+        let team = entry("Team", 2, &user.default.with_file_name("team"));
+        let found = now(&after(&team)).unwrap();
+        assert_eq!((found.sources.len(), found.whole), (1, true));
+        // Half written by hand.
+        let found = now(&after(&format!("{team}[[source]]\nname = \"Mine\"\n"))).unwrap();
+        assert_eq!((found.sources.len(), found.whole), (1, false));
+        assert_eq!(now(&after("[[source\n")), None);
+        // The user took all of them out.
+        let found = now(&after("format = 1\n")).unwrap();
+        assert_eq!((found.sources.len(), found.whole), (0, true));
+        std::fs::remove_file(user.file()).unwrap();
+        store.look_again().unwrap();
+        assert_eq!(now(&store.current()), None);
     }
 
     /// The settings cannot be written: the user has their connections all the same, and is told.

@@ -16,8 +16,9 @@ use cxx_qt_lib::{
     QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant,
 };
 
+use crate::bridge::rows::{to_i32, to_row};
 use crate::bridge::{native, qtglue};
-use crate::library::{Client, Event, Outcome, Request};
+use crate::library::{Client, Event, Outcome, Request, Section};
 use crate::view::keys::{self, Command, Press};
 use crate::view::message::{Effects, Message, Messages, isolate};
 use crate::view::rowdiff::ModelOp;
@@ -337,15 +338,6 @@ impl Default for TreeRust {
     }
 }
 
-/// Row numbers are small; one past `i32::MAX` cannot happen in a list Qt can show.
-fn to_i32(value: usize) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-fn to_row(value: i32) -> Option<usize> {
-    usize::try_from(value).ok()
-}
-
 impl qobject::Tree {
     /// Gives the tree the sources' tasks; their events come through [`Self::handle_event`].
     pub fn attach(self: Pin<&mut Self>, client: Client) {
@@ -353,8 +345,24 @@ impl qobject::Tree {
     }
 
     /// There is no source to show, and this says why.
-    pub fn set_no_source(self: Pin<&mut Self>, why: String) {
-        self.change(|state| state.set_no_source(why));
+    pub fn set_no_source(mut self: Pin<&mut Self>, why: String) {
+        self.as_mut().change(|state| state.set_no_source(why));
+        self.sources_changed();
+    }
+
+    /// These are the sources from now on ([`crate::library::Library::set_sources`]).
+    pub fn list_sources(mut self: Pin<&mut Self>, sections: Vec<Section>) {
+        let list = sections.into_iter().map(|s| (s.source, s.name)).collect();
+        self.as_mut().change(|state| state.list_sources(list));
+        self.sources_changed();
+    }
+
+    /// No Undo is offered any more for a source that ended.
+    fn sources_changed(mut self: Pin<&mut Self>) {
+        let tree = self.as_mut().rust_mut().get_mut();
+        let (state, messages) = (&tree.state, &mut tree.messages);
+        messages.sources_changed(|source| state.source(source).is_some());
+        self.sync();
     }
 
     /// Sets the sources, as known before they are read.
@@ -367,6 +375,16 @@ impl qobject::Tree {
         match event {
             Event::Snapshot { source, snapshot } => {
                 self.change(|state| state.update_source(source, snapshot));
+            }
+            // It is no longer in the list. What it had deleted is final or back, and there is nothing to
+            // select; only what was asked for and did not go is still news.
+            Event::Outcome { source, outcome } if self.rust().state.source(source).is_none() => {
+                if let Outcome::NotDeleted { message, .. }
+                | Outcome::DeleteNotKnown { message, .. }
+                | Outcome::Failed { message } = outcome
+                {
+                    self.show_message(Message::plain(message, true));
+                }
             }
             Event::Outcome { source, outcome } => match outcome {
                 Outcome::Deleted { ticket, name, path } => {

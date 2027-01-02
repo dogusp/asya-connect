@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use asya_connect::vault::{Keeper, LOSS_FILE, News, Options, Request, VAULT_FILE};
 use asya_connect::view::vault::{Action, Lost, Problem, VaultState, VaultView};
-use asya_connect_core::{LockPolicy, LockReason, Secret, SecretBytes, SecretString};
+use asya_connect_core::{LockPolicy, LockReason, SecretString};
 use asya_connect_platform::PlatformContext;
 use common::TestResult;
 use sys::Apart;
@@ -113,16 +113,34 @@ impl Running {
     }
 
     /// Changes the vault after something else has written over its file, so that it cannot be saved.
-    async fn spoil(&self, file: &Path) -> TestResult {
+    async fn spoil(&mut self, file: &Path) -> TestResult {
         std::fs::write(file, b"somebody else's")?;
-        let vault = self.keeper.vault().ok_or("no vault")?;
-        let secret = Secret::Password {
-            user: None,
-            password: SecretBytes::copy_from(b"made up"),
-        };
-        let added = vault.add("web".to_owned(), secret, String::new()).await;
-        assert!(added.is_err());
+        assert_eq!(self.add("web").await?, "notSaved");
         Ok(())
+    }
+
+    /// Adds a made-up password; the kind of the end, which is empty when it went.
+    async fn add(&mut self, name: &str) -> AnyResult<&'static str> {
+        let added = self.keeper.add_credential(
+            "password",
+            name.to_owned(),
+            "operator",
+            "Made up.".to_owned(),
+            &pw("made up"),
+            "",
+        );
+        self.kind((added, Action::AddCredential)).await
+    }
+
+    /// How what was asked for ended: empty when it went.
+    async fn kind(&mut self, asked: (Request, Action)) -> AnyResult<&'static str> {
+        Ok(self.ends(asked).await?.map_or("", |problem| problem.kind))
+    }
+
+    /// The names in the list.
+    fn names(&self) -> Vec<String> {
+        let credentials = self.keeper.view().credentials;
+        credentials.iter().map(|info| info.name.clone()).collect()
     }
 }
 
@@ -405,5 +423,199 @@ async fn without_a_folder_it_says_why() -> TestResult {
     let problem = tokio::time::timeout(PROMPTLY, ended).await?.ok_or("made")?;
     assert_eq!(problem.kind, "unavailable");
     assert_eq!(keeper.close(CLOSING).await, None);
+    Ok(())
+}
+
+/// The mark that changes may be lost is there for the editor's changes too (`LOSS_FILE`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credentials_are_added_changed_and_removed() -> TestResult {
+    let (_dir, folder) = place()?;
+    let mut program = Running::with(None, &folder);
+    program.create().await?;
+    assert_eq!(program.add("web").await?, "");
+    assert_eq!(program.add("db").await?, "");
+    assert_eq!(program.names(), ["db", "web"]);
+    assert_eq!(program.add("web").await?, "credentialName");
+    assert_eq!(program.add(" ").await?, "credentialName");
+
+    let keeper = program.keeper.clone();
+    let asked = keeper.show_credential("web".to_owned());
+    assert_eq!(program.kind((asked, Action::ShowCredential)).await?, "");
+    assert_eq!(keeper.view().facts.ok_or("no facts")?.notes, "Made up.");
+    let asked = keeper.set_notes("web".to_owned(), "Other.".to_owned());
+    assert_eq!(program.kind((asked, Action::SetNotes)).await?, "");
+    let asked = keeper.rename_credential("web".to_owned(), "www".to_owned());
+    assert_eq!(program.kind((asked, Action::RenameCredential)).await?, "");
+    // What the editor shows follows.
+    let facts = keeper.view().facts.ok_or("no facts")?;
+    assert_eq!(
+        (facts.name.as_str(), facts.notes.as_str()),
+        ("www", "Other.")
+    );
+    let asked = keeper.show_credential("web".to_owned());
+    let kind = program.kind((asked, Action::ShowCredential)).await?;
+    assert_eq!(kind, "noCredential");
+
+    let asked = keeper.replace_credential("www".to_owned(), "token", "", &pw("made up"), "");
+    assert_eq!(program.kind((asked, Action::ReplaceSecret)).await?, "");
+    let credentials = keeper.view().credentials;
+    let www = credentials.iter().find(|info| info.name == "www");
+    assert_eq!(www.ok_or("not there")?.user, None);
+
+    let asked = keeper.remove_credential("www".to_owned());
+    assert_eq!(program.kind((asked, Action::RemoveCredential)).await?, "");
+    let view = keeper.view();
+    assert_eq!(view.removed.as_deref(), Some("www"));
+    assert_eq!(view.facts, None);
+    assert_eq!(program.names(), ["db"]);
+    let asked = keeper.undo_remove();
+    assert_eq!(program.kind((asked, Action::UndoRemove)).await?, "");
+    assert_eq!(program.names(), ["db", "www"]);
+    assert_eq!(keeper.view().removed, None);
+    let asked = keeper.undo_remove();
+    let kind = program.kind((asked, Action::UndoRemove)).await?;
+    assert_eq!(kind, "nothingToUndo");
+
+    keeper.lock();
+    let view = program
+        .shows(|view| view.state == VaultState::Locked)
+        .await?;
+    assert!(view.credentials.is_empty());
+    assert!(!folder.join(LOSS_FILE).exists());
+    Ok(())
+}
+
+/// The key waits until it is saved, and is gone then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pasted_key_is_saved_with_the_credential_that_follows() -> TestResult {
+    let (_dir, folder) = place()?;
+    let mut program = Running::with(None, &folder);
+    program.create().await?;
+    let keeper = program.keeper.clone();
+    let add = |keeper: &Keeper| {
+        let notes = String::new();
+        keeper.add_credential("sshKey", "deploy".to_owned(), "", notes, &pw(""), "")
+    };
+    let asked = add(&keeper);
+    assert_eq!(program.kind((asked, Action::AddCredential)).await?, "noKey");
+    let asked = keeper.paste_key(&pw("ssh-ed25519 AAAAmadeup"));
+    let kind = program.kind((asked, Action::TakeKey)).await?;
+    assert_eq!(kind, "notAPrivateKey");
+    assert_eq!(keeper.view().new_key, None);
+
+    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nmade up\n-----END OPENSSH PRIVATE KEY-----\n";
+    let asked = keeper.paste_key(&pw(key));
+    assert_eq!(program.kind((asked, Action::TakeKey)).await?, "");
+    assert!(keeper.view().new_key.is_some());
+    let asked = add(&keeper);
+    assert_eq!(program.kind((asked, Action::AddCredential)).await?, "");
+    assert_eq!(keeper.view().new_key, None);
+    assert_eq!(program.names(), ["deploy"]);
+
+    // The editor was closed without saving.
+    let asked = keeper.paste_key(&pw(key));
+    assert_eq!(program.kind((asked, Action::TakeKey)).await?, "");
+    keeper.close_editor();
+    assert_eq!(keeper.view().new_key, None);
+    Ok(())
+}
+
+/// The change that could not be saved is saved over what another program wrote, which is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn this_version_is_saved_over_the_other() -> TestResult {
+    let (_dir, folder) = place()?;
+    let mut program = Running::with(None, &folder);
+    program.create().await?;
+    let file = folder.join(VAULT_FILE);
+    let before = std::fs::read(&file)?;
+    let keeper = program.keeper.clone();
+    let asked = keeper.change_password(pw(PASSWORD), pw("another horse"));
+    assert_eq!(program.kind((asked, Action::ChangePassword)).await?, "");
+    // A sync program puts the older version back, which the older password opens.
+    std::fs::write(&file, before)?;
+    assert_eq!(program.add("web").await?, "notSaved");
+    let view = keeper.view();
+    assert!(view.details.as_ref().ok_or("no details")?.ways_in_differ);
+    assert!(view.save_over_warning().contains("would count again"));
+    keeper.dismiss_notices();
+
+    let asked = keeper.save_over();
+    assert_eq!(program.kind((asked, Action::SaveOver)).await?, "");
+    let view = keeper.view();
+    let details = view.details.as_ref().ok_or("no details")?;
+    assert!(!details.unsaved && !details.changed_on_disk);
+    assert_eq!(view.save_over_warning(), "");
+    let words = view.notices.join("\n");
+    let mut older = view.older.iter();
+    let other = older.find(|older| words.contains(&older.path.display().to_string()));
+    let other = other.ok_or("the other version is not listed")?;
+    assert!(other.path.exists() && !other.damaged);
+    assert!(other.opens.contains("the password the vault had then"));
+    assert!(words.contains("counts again"), "{words}");
+
+    // The user has no use for it.
+    let paths = [other.path.to_string_lossy().into_owned()];
+    let asked = keeper.remove_older(&paths);
+    assert_eq!(program.kind((asked, Action::RemoveCopies)).await?, "");
+    assert!(!other.path.exists());
+    let older = keeper.view().older;
+    assert!(older.iter().all(|older| older.path != other.path));
+
+    keeper.lock();
+    program
+        .shows(|view| view.state == VaultState::Locked)
+        .await?;
+    let asked = keeper.open_with_password(pw("another horse"));
+    assert_eq!(program.kind((asked, Action::Open)).await?, "");
+    assert_eq!(program.names(), ["web"]);
+    Ok(())
+}
+
+/// The credential store opens a new vault from the start, and another password turns nothing on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_credential_store_is_turned_on_with_the_password() -> TestResult {
+    let (apart, (_dir, folder)) = (Apart::start()?, place()?);
+    let mut program = Running::start(&apart, &folder).await?;
+    program.create().await?;
+    let keeper = program.keeper.clone();
+    let asked = keeper.turn_on_keyring(pw("wrong horse"));
+    let kind = program.kind((asked, Action::TurnOnKeyring)).await?;
+    let has_store = keeper.view().credential_store;
+    assert_ne!(kind, "");
+    assert!(!has_store || kind == "wrongPassword", "{kind}");
+    assert!(!keeper.view().details.ok_or("no details")?.keyring);
+    Ok(())
+}
+
+/// The vault is made all the same, and the user hears that it doesn't open by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_vault_does_not_need_the_credential_store() -> TestResult {
+    let (_dir, folder) = place()?;
+    let mut program = Running::with(None, &folder);
+    program
+        .shows(|view| view.state == VaultState::Missing)
+        .await?;
+    let asked = program.keeper.create_with_keyring(pw(PASSWORD));
+    assert_eq!(program.kind((asked, Action::Create)).await?, "");
+    let view = program.keeper.view();
+    assert_eq!(view.state, VaultState::Open);
+    assert!(!view.details.ok_or("no details")?.keyring);
+    assert_eq!(view.notices.len(), 1);
+    assert!(view.notices[0].starts_with("Your vault was made."));
+    Ok(())
+}
+
+/// The whole way of an export and an import is in src/vault/tests.rs, as only the user chooses a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_that_was_never_read_takes_nothing_over() -> TestResult {
+    let (_dir, folder) = place()?;
+    let mut program = Running::with(None, &folder);
+    program.create().await?;
+    let keeper = program.keeper.clone();
+    let asked = keeper.import_credentials();
+    assert_eq!(program.kind((asked, Action::Import)).await?, "noFile");
+    let asked = keeper.undo_import();
+    let kind = program.kind((asked, Action::UndoImport)).await?;
+    assert_eq!(kind, "nothingToUndo");
     Ok(())
 }
