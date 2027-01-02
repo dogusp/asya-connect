@@ -77,7 +77,8 @@ fn name_of(account: &str, computer: &str, system: bool) -> String {
 /// file and of its folder are read one after the other.
 ///
 /// A file in `%ProgramData%`, where every user may put a folder or a link, is never asked for by its
-/// path ([`SystemPath`]): a link there is not followed but an error.
+/// path ([`SystemPath`]), whatever way leads there: a link there is not followed but an error. So is a
+/// path of which it is not known whether it leads there.
 pub(crate) fn read(path: &Path, max: u64) -> Result<Option<FileData>, ConfigError> {
     let failed = |error: FsError| match error {
         FsError::TooLarge { .. } => ConfigError::TooLarge(path.to_path_buf()),
@@ -137,12 +138,17 @@ fn read_system(place: &SystemPath, max: u64) -> Result<Option<FileData>, FsError
 }
 
 /// The names in a folder, without `.` and `..`, until `each` says to stop; `None` when it cannot be
-/// listed. A link on the way to one in `%ProgramData%` is an error, as in [`read`].
+/// listed. A link on the way to one in `%ProgramData%` is an error, as in [`read`], and so is a path of
+/// which it is not known whether it leads there.
 pub(crate) fn list(
     path: &Path,
     each: &mut dyn FnMut(OsString) -> ControlFlow<()>,
 ) -> Result<Option<()>, ConfigError> {
-    let Ok(Some(place)) = SystemPath::of(path) else {
+    let failed = |error: FsError| ConfigError::Read {
+        path: path.to_path_buf(),
+        source: error.into(),
+    };
+    let Some(place) = SystemPath::of(path).map_err(failed)? else {
         return Ok(super::list_by_path(path, each));
     };
     match place.names(|name| match name.to_str() {
@@ -151,16 +157,13 @@ pub(crate) fn list(
         None => ControlFlow::Continue(()),
     }) {
         Ok(true) => Ok(Some(())),
-        Err(error @ (FsError::Link | FsError::ServerDecides)) => Err(ConfigError::Read {
-            path: path.to_path_buf(),
-            source: error.into(),
-        }),
+        Err(error @ (FsError::Link | FsError::ServerDecides)) => Err(failed(error)),
         Ok(false) | Err(_) => Ok(None),
     }
 }
 
-/// Whether anything is at `path`. In `%ProgramData%` also when a link leads there, which reading it
-/// then tells.
+/// Whether anything is at `path`. In `%ProgramData%` also when a link leads there, and also where that
+/// is not known: reading it then tells.
 pub(crate) fn exists(path: &Path) -> bool {
     match SystemPath::of(path) {
         Ok(Some(place)) => match place.look() {
@@ -168,7 +171,7 @@ pub(crate) fn exists(path: &Path) -> bool {
             Err(error) => matches!(error, FsError::Link | FsError::ServerDecides),
         },
         Ok(None) => std::fs::symlink_metadata(path).is_ok(),
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
@@ -293,6 +296,46 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A path that may lead there and cannot be gone by name is an error of each call, and is not
+    /// tried by its path. Another name of the folder is the folder.
+    #[test]
+    fn no_other_way_leads_into_the_folder_for_everybody() {
+        let stream = Folders::program_data().unwrap().join("a:b");
+        let past = Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1\ProgramData\ssh");
+        for path in [stream.as_path(), past] {
+            let mut asked = false;
+            let listed = list(path, &mut |_| {
+                asked = true;
+                ControlFlow::Continue(())
+            });
+            assert!(matches!(listed, Err(ConfigError::Read { .. })), "{path:?}");
+            assert!(matches!(read(path, 100), Err(ConfigError::Read { .. })));
+            assert!(exists(path) && !asked);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (way, server) = (dir.path().join("way"), dir.path().join("server"));
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&way)
+            .arg(Folders::program_data().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Nobody but administrators can take names out of the real one again, so this asks for one
+        // that is not there, and for one that is.
+        let missing = way.join("no such folder").join("x");
+        assert!(SystemPath::of(&missing).unwrap().is_some());
+        assert!(read(&missing, 100).unwrap().is_none() && !exists(&missing));
+        assert!(SystemPath::of(&way.join("Microsoft")).unwrap().is_some());
+        assert!(exists(&way.join("Microsoft")));
+        // A link of the user's own that leads elsewhere is followed, as before.
+        std::fs::create_dir(&server).unwrap();
+        std::fs::write(server.join("config"), "Port 2\n").unwrap();
+        std::os::windows::fs::symlink_dir(&server, dir.path().join("mine"))
+            .expect("turn on Windows' developer mode");
+        assert!(is_allowed(&dir.path().join("mine").join("config")));
     }
 
     #[test]

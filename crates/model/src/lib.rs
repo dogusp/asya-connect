@@ -48,6 +48,7 @@ pub mod strategies;
 mod text;
 mod typed;
 mod unicode_tables;
+mod unread;
 
 pub use connection::{
     Connection, Forward, KeepAlive, KeyboardLayout, MAX_TUNNELS, Protocol, RdpGateway, RdpScreen,
@@ -61,8 +62,8 @@ pub use host::{Endpoint, Host, Port};
 pub use host_keys::{HostKeySettings, MAX_HOST_KEY_FILES, MAX_HOST_KEY_FILES_CHARS};
 pub use id::{ConnectionId, FolderId, SourceId, TunnelId};
 pub use jump::{
-    ConnectionIndex, ConnectionRef, JumpError, JumpHop, MAX_JUMP_HOPS, NotLoaded, RouteHop,
-    SourceConnections, jump_chain,
+    ConnectionIndex, ConnectionRef, CurrentError, JumpError, JumpHop, MAX_JUMP_HOPS, NotLoaded,
+    RouteHop, SourceConnections, jump_chain,
 };
 pub use names::{NameSet, copy_name, name_key, same_name, to_nfc, unique_name};
 pub use order::{compare_names, natural_cmp};
@@ -79,3 +80,4 @@ pub use text::{
     sanitize_line,
 };
 pub use typed::{AllowedBySaving, TypedChange};
+pub use unread::{NotCurrent, Unread, UnreadPart};

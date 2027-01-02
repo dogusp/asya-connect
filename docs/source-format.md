@@ -503,6 +503,9 @@ source can read it. Its value is never shown.
 | A path inside the source | 4,096 bytes | what the folder holds is not read |
 | Problems reported | 1,000 per refresh | counted, not listed |
 
+What is kept because it cannot be read now counts towards the items and the entries. What goes beyond
+them is not kept, and the source then says that not everything was read.
+
 The largest connection these limits allow fits in 64 KiB (a test proves it); only unknown keys
 kept from a newer Asya Connect can make a rewrite too large, and then the save fails with a message
 instead of writing.
@@ -701,6 +704,24 @@ forbid it) keeps what was read before, with its id, and is marked; no copy takes
 again at the next refresh, which comes after 10 seconds, as no system says when a file is let go of.
 All waiting for such files takes at most about a second per refresh. Nothing is kept when the source's
 folder was replaced.
+
+What cannot be read now although its source is there (somebody holds the file, its rights changed) keeps
+its place with what was read last, and is one of two things:
+
+- **Only unreadable**: nothing says that it changed. Connections that use it are made, and the mark is
+  shown.
+- **Changed since**: it is known to be another version than the one read. The file is another one, or has
+  another length or modification time; a `folder.toml` is there where there was none; or the names in a
+  folder that cannot be listed changed. Whoever may read a shared source can hold a file, and would
+  otherwise keep everybody on the host, the jump host or the list of revoked keys that was just replaced.
+  So a connection that uses it **is refused** until it can be read, and the message says what is held and
+  for how long.
+
+A connection uses its own file (its gateway is in it), the settings and the names of every folder above
+it, and the same of each of its jump hosts, in whatever source they are. A change of rights alone is not
+a change. Where the version cannot be looked at, and for changes inside files below a folder that cannot
+be opened, nothing is known, and it counts as only unreadable. FAT does not keep when the names in a
+folder changed.
 
 ## Compatibility
 

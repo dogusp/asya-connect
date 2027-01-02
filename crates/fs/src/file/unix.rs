@@ -105,6 +105,11 @@ impl Dir {
         Ok(file_id(&self.stat()?))
     }
 
+    /// Which version of this folder is there.
+    pub(crate) fn signature(&self) -> Result<Signature, FsError> {
+        Ok(signature(&self.stat()?))
+    }
+
     /// `fstatat` of a name, a link itself and not what it points to.
     pub(crate) fn stat_at(&self, name: &FileName) -> Result<Option<Stat>, FsError> {
         let found = retry_on_intr(|| statat(&self.fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW));

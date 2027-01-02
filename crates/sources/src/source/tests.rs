@@ -12,6 +12,16 @@ use crate::fsops::lost::{self, Step};
 thread_local! {
     /// What happens between the two steps, once.
     static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// What happens after a delete whose answer got lost, when the source was read again and before
+    /// the item is looked for under the hidden name it is given, once.
+    static BEFORE_THE_LOOK: RefCell<Option<Box<dyn FnOnce(&str)>>> = const { RefCell::new(None) };
+}
+
+/// Called by [`Source::after_lost_answer`] with the hidden name.
+pub(super) fn before_the_look(hidden: &str) {
+    if let Some(act) = BEFORE_THE_LOOK.take() {
+        act(hidden);
+    }
 }
 
 /// Called by [`Source::move_item_as`] after the new name is written and before the item is moved.
@@ -373,6 +383,47 @@ fn a_lost_answer_while_deleting_leaves_an_undo() {
         let (parent, hidden) = deleted.hidden();
         assert_eq!(source.undo_hidden(parent, hidden).unwrap().path, at);
         assert!(source.item(&at).is_some());
+    }
+}
+
+/// The server does what it was asked only after the source was read again: what was deleted is not shown
+/// any more, and somebody else's item that has its name by then is.
+#[test]
+fn a_delete_that_is_done_late_leaves_nothing_in_the_tree() {
+    for (at, is_folder) in [("web.toml", false), ("lab", true)] {
+        for taken in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut source, revision, root) = source_with_web(&dir);
+            let other = connection("Other");
+            let text = render_connection(&other, None);
+            let old = root.join(at);
+            lost::next(Step::Rename, false, no_answer(), || {});
+            BEFORE_THE_LOOK.set(Some(Box::new(move |hidden: &str| {
+                fs::rename(&old, old.with_file_name(hidden)).unwrap();
+                match (taken, is_folder) {
+                    (false, _) => {}
+                    (true, false) => fs::write(&old, text).unwrap(),
+                    (true, true) => {
+                        fs::create_dir(&old).unwrap();
+                        fs::write(old.join("other.toml"), text).unwrap();
+                    }
+                }
+            })));
+            let at = path(at);
+            let deleted = if is_folder {
+                source.delete_folder(&at, None)
+            } else {
+                source.delete_connection(&at, &revision)
+            }
+            .unwrap();
+            assert!(!lost::is_waiting() && BEFORE_THE_LOOK.take().is_none());
+            assert_eq!(source.item(&at).is_some(), taken);
+            assert_eq!(source.connection(other.id).is_some(), taken);
+            assert_eq!(source.refresh(), [], "it is shown as it is");
+            let placed = source.undo_delete(&deleted).unwrap();
+            assert_eq!(placed.path == at, !taken);
+            assert!(source.item(&placed.path).is_some());
+        }
     }
 }
 

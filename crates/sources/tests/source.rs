@@ -9,11 +9,12 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use asya_connect_model::{
-    Connection, ConnectionIndex, ConnectionRef, Folder, FolderDefaults, Host, JumpError, Name,
-    NotLoaded, OrFolder, Origin, Port, PowersDigest, Protocol, Settings, SourceId, TypedChange,
-    UserName,
+    ApprovalsError, Connection, ConnectionIndex, ConnectionRef, CurrentError, Folder,
+    FolderDefaults, Host, JumpError, Name, NotCurrent, NotLoaded, OrFolder, Origin, Port,
+    PowersDigest, Protocol, Settings, SourceId, TypedChange, Unread, UnreadPart, UserName,
 };
 use asya_connect_sources::{
     Change, Conflict, FileError, FileWarning, Item, ItemPath, Limits, MAX_PATH_BYTES, MAX_PROBLEMS,
@@ -1959,6 +1960,7 @@ fn a_file_that_cannot_be_read_now_keeps_its_place() {
         assert_eq!(source.connection(web.id).unwrap().connection, web);
         assert!(!source.is_readable_now(&path("web.toml")) && source.looks_again());
         assert!(!source.not_loaded().unknown, "its id is known");
+        assert!(source.unread(&path("web.toml")).unwrap().changed);
         let problems = problem_kinds(&source);
         assert!(
             problems
@@ -1977,6 +1979,217 @@ fn a_file_that_cannot_be_read_now_keeps_its_place() {
     assert_eq!(connections(&source), ["web.toml"]);
     assert_eq!(source.connection(web.id).unwrap().connection, changed);
     assert!(source.is_readable_now(&path("web.toml")) && !source.looks_again());
+}
+
+/// What `of` is told when it is connected with and `source` is the only one: the parts that cannot be
+/// read and did not change, or the one that did.
+fn told(source: &Source, of: &Connection) -> Result<Vec<UnreadPart>, Unread> {
+    let id = SourceId::generate();
+    let index = ConnectionIndex::new([(id, source.connections())]);
+    let connection = source.effective(of.id).unwrap();
+    // What is approved before every connect says the same.
+    let approvals = connection.approvals(id, &index, None);
+    match index.current(id, &connection) {
+        Ok(told) => {
+            assert!(approvals.is_ok());
+            Ok(told.iter().map(|(_, unread)| unread.part.clone()).collect())
+        }
+        Err(CurrentError::NotCurrent(NotCurrent(unread))) => {
+            let refused = ApprovalsError::NotCurrent(NotCurrent(unread.clone()));
+            assert_eq!(approvals.unwrap_err(), refused);
+            assert!(unread.changed);
+            Err(unread)
+        }
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+/// Long enough for the disk's clock to give another time to the next change.
+fn a_moment() {
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// Who may read a shared source can hold a file, and would keep everybody on the old jump host: what is
+/// only held is used and told, what is known to have changed is not used until it can be read.
+#[test]
+fn a_connection_is_not_made_with_what_was_changed_and_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let bastion = connection("bastion");
+    let mut web = connection("web");
+    web.jump = OrFolder::some(bastion.id);
+    let other = connection("other");
+    write_connection(dir.path(), "bastion.toml", &bastion);
+    write_connection(dir.path(), "web.toml", &web);
+    write_connection(dir.path(), "other.toml", &other);
+    let mut source = Source::open(dir.path());
+    assert_eq!(told(&source, &web), Ok(vec![]));
+    assert_eq!(source.unread(&path("web.toml")), None);
+    let part = |c: &Connection| UnreadPart::Connection(c.name.as_str().to_owned());
+
+    for (file, held_one) in [("bastion.toml", &bastion), ("web.toml", &web)] {
+        let at = dir.path().join(file);
+        let held = sys::not_readable(&at);
+        let started = SystemTime::now();
+        assert_eq!(source.refresh(), [Change::Changed(path(file))]);
+        assert_eq!(told(&source, &web), Ok(vec![part(held_one)]));
+        let since = source.unread(&path(file)).unwrap().since;
+        assert!(since >= started && since <= SystemTime::now());
+        drop(held);
+
+        // Somebody moves it to another server, and it is held before this computer read it.
+        a_moment();
+        let moved = Connection {
+            port: Some(Port::new(2222).unwrap()),
+            ..held_one.clone()
+        };
+        write_connection(dir.path(), file, &moved);
+        let held = sys::not_readable(&at);
+        assert_eq!(
+            source.refresh(),
+            [Change::Changed(path(file))],
+            "the mark is another one"
+        );
+        for _ in 0..2 {
+            let unread = told(&source, &web).unwrap_err();
+            assert_eq!((&unread.part, unread.since), (&part(held_one), since));
+            assert_eq!(told(&source, &other), Ok(vec![]), "it does not use it");
+            assert_eq!(source.refresh(), []);
+        }
+        drop(held);
+        source.refresh();
+        assert_eq!(told(&source, &web), Ok(vec![]));
+        assert_eq!(source.connection(held_one.id).unwrap().connection, moved);
+    }
+}
+
+/// The same for what a folder above says, and for what is in it.
+#[test]
+fn a_folder_that_was_changed_and_cannot_be_read_holds_its_connections_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let prod = dir.path().join("prod");
+    write_defaults(&prod, "Production", FolderDefaults::default());
+    let inner = prod.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let (db, web) = (connection("db"), connection("web"));
+    write_connection(&inner, "db.toml", &db);
+    write_connection(dir.path(), "web.toml", &web);
+    let mut source = Source::open(dir.path());
+    let settings = UnreadPart::FolderSettings("Production".into());
+    let contents = UnreadPart::FolderContents("Production".into());
+
+    // Its settings.
+    let file = prod.join("folder.toml");
+    let held = sys::not_readable(&file);
+    source.refresh();
+    assert_eq!(told(&source, &db), Ok(vec![settings.clone()]));
+    drop(held);
+    a_moment();
+    write_defaults(
+        &prod,
+        "Production",
+        FolderDefaults {
+            user: OrFolder::some(UserName::new("deploy").unwrap()),
+            ..FolderDefaults::default()
+        },
+    );
+    let held = sys::not_readable(&file);
+    source.refresh();
+    assert_eq!(told(&source, &db).unwrap_err().part, settings);
+    assert_eq!(told(&source, &web), Ok(vec![]));
+    drop(held);
+    source.refresh();
+    assert_eq!(told(&source, &db), Ok(vec![]));
+
+    // A file where there was none.
+    write_defaults(&inner, "Inner", FolderDefaults::default());
+    let held = sys::not_readable(&inner.join("folder.toml"));
+    for _ in 0..2 {
+        source.refresh();
+        assert_eq!(
+            source.unread(&path("prod/inner/db.toml")).unwrap(),
+            Unread {
+                part: UnreadPart::FolderSettings("inner".into()),
+                since: source.unread(&path("prod/inner")).unwrap().since,
+                changed: true,
+            }
+        );
+    }
+    drop(held);
+    source.refresh();
+    assert_eq!(told(&source, &db), Ok(vec![]));
+
+    // What is in it: only held, then a name in it is another one.
+    let held = sys::not_readable(&prod);
+    source.refresh();
+    assert_eq!(told(&source, &db).unwrap().len(), 1);
+    drop(held);
+    a_moment();
+    write_connection(&prod, "new.toml", &connection("new"));
+    let held = sys::not_readable(&prod);
+    assert!(source.refresh().contains(&Change::Changed(path("prod"))));
+    for _ in 0..2 {
+        assert_eq!(told(&source, &db).unwrap_err().part, contents);
+        assert_eq!(told(&source, &web), Ok(vec![]));
+        assert_eq!(source.refresh(), []);
+    }
+    drop(held);
+    source.refresh();
+    assert_eq!(told(&source, &db), Ok(vec![]));
+    assert_eq!(connections(&source).len(), 3);
+}
+
+/// What is kept is within the limits as well: a source that is made unreadable piece by piece, with
+/// something new beside it each time, does not grow without an end.
+#[test]
+fn what_is_kept_counts_as_what_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let many = dir.path().join("b-many");
+    fs::create_dir(&many).unwrap();
+    for n in 0..4 {
+        let name = format!("c{n}");
+        write_connection(&many, &format!("{name}.toml"), &connection(&name));
+    }
+    for (max_items, max_entries) in [(6, 1000), (1000, 6)] {
+        let limits = Limits {
+            max_items,
+            max_entries,
+            ..Limits::default()
+        };
+        let mut source = Source::with_limits(dir.path(), limits);
+        let held = sys::not_readable(&many);
+        source.refresh();
+        assert_eq!(connections(&source).len(), 4, "there is room for all");
+        let new = dir.path().join("a-new");
+        fs::create_dir(&new).unwrap();
+        for name in ["one", "two"] {
+            write_connection(&new, &format!("{name}.toml"), &connection(name));
+        }
+        source.refresh();
+        // Four of the six are `a-new`, what is in it, and `b-many`.
+        assert_eq!(
+            connections(&source),
+            [
+                "a-new/one.toml",
+                "a-new/two.toml",
+                "b-many/c0.toml",
+                "b-many/c1.toml"
+            ]
+        );
+        assert!(source.not_loaded().unknown);
+        let too_many = (String::new(), ProblemKind::TooManyItems { max: 6 });
+        assert_eq!(
+            problem_kinds(&source)
+                .iter()
+                .filter(|problem| **problem == too_many)
+                .count(),
+            1
+        );
+        drop(held);
+        fs::remove_dir_all(&new).unwrap();
+        source.refresh();
+        assert_eq!(connections(&source).len(), 4);
+        assert!(!source.not_loaded().unknown);
+    }
 }
 
 /// What a folder's own file says for its connections stays too, and what was not known stays unknown.

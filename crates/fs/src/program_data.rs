@@ -6,20 +6,29 @@
 //! asked for by its path. That folder is opened, then each name in the one before, never through a
 //! link or a junction; and who can change a folder or a file is asked of the very handle it is then
 //! read through.
+//!
+//! The same folder has other names: `C:\Users\All Users` is a link to it on every Windows, `PROGRA~3`
+//! may be its short one, a disk has a name besides its letter, and anybody can make a link to it where
+//! they may write. So a path is not below it only if none of the folders on its way is that one.
 
+use std::ffi::OsString;
 use std::fmt;
+use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::io::AsHandle;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Components, Path, PathBuf, Prefix};
 
-use crate::entry::EntryKind;
+use crate::entry::{EntryKind, FileId};
 use crate::error::FsError;
-use crate::file::{Dir, Doing, Links, from_io, read_to_end};
+use crate::file::{Dir, Doing, Links, entry_of, from_io, open_to_look, read_to_end};
 use crate::folders::Folders;
 use crate::name::{FileName, RawName};
 use crate::retry::retry;
 use crate::rights::{self, Role, Say};
 use crate::volume;
+
+/// How many links a path may lead through, as many as Windows follows.
+const MAX_LINKS: usize = 63;
 
 /// A place below `%ProgramData%`.
 #[derive(Clone)]
@@ -62,9 +71,15 @@ struct Way {
 }
 
 impl SystemPath {
-    /// `path`, if it is below `%ProgramData%`; `None` for any other, and for that folder itself. It is
-    /// compared as text, as the system would read it (`..`, `/`, capital and small letters), and
-    /// nothing is looked at.
+    /// `path`, if it is below `%ProgramData%`; `None` for any other, and for that folder itself.
+    ///
+    /// A path that says so is taken at its word: it is compared as the system would read it (`..`,
+    /// `/`, capital and small letters), and nothing is looked at. Any other is gone along name by
+    /// name, each link by reading where it points to, and ends here as soon as it comes to that
+    /// folder: nothing in it is asked for, whatever led there. A path to a server is not looked at.
+    ///
+    /// # Errors
+    /// What kept that from being found out. The path may lead there, so it is not to be used then.
     pub fn of(path: &Path) -> Result<Option<Self>, FsError> {
         match Folders::program_data() {
             Some(base) => Self::below(&base, path),
@@ -76,22 +91,17 @@ impl SystemPath {
     pub fn below(base: &Path, path: &Path) -> Result<Option<Self>, FsError> {
         let base = plain(base)?;
         let path = plain(path)?;
-        let mut parts = path.components();
-        for wanted in base.components() {
-            let same = parts.next().is_some_and(|part| {
-                let text = |part: Component<'_>| part.as_os_str().to_string_lossy().to_lowercase();
-                text(part) == text(wanted)
-            });
-            if !same {
-                return Ok(None);
-            }
-        }
-        let names = parts
-            .map(|part| match part {
-                Component::Normal(name) => Ok(FileName::new(name)?),
-                _ => Err(FsError::invalid("the path does not stay in its folder")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let rest: Vec<OsString> = match rest_of(&base, &path) {
+            Some(rest) => rest.map(|part| part.as_os_str().to_owned()).collect(),
+            None => match rest_as_it_leads(&base, path)? {
+                Some(rest) => rest,
+                None => return Ok(None),
+            },
+        };
+        let names = rest
+            .iter()
+            .map(|name| Ok(FileName::new(name)?))
+            .collect::<Result<Vec<_>, FsError>>()?;
         Ok((!names.is_empty()).then_some(Self { base, names }))
     }
 
@@ -185,11 +195,104 @@ fn believe(dir: &Dir, path: &Path, role: Role) -> Result<Result<(), FsError>, Fs
     })
 }
 
+/// What follows `base` in `path`, if that is how it begins, in capital or small letters.
+fn rest_of<'p>(base: &Path, path: &'p Path) -> Option<Components<'p>> {
+    let text = |part: Component<'_>| part.as_os_str().to_string_lossy().to_lowercase();
+    let mut parts = path.components();
+    base.components()
+        .all(|wanted| parts.next().is_some_and(|part| text(part) == text(wanted)))
+        .then_some(parts)
+}
+
+/// The names that follow the folder `base` on the way `path` leads, whatever that folder is called
+/// there; `None` if the way does not come to it.
+fn rest_as_it_leads(base: &Path, mut path: PathBuf) -> Result<Option<Vec<OsString>>, FsError> {
+    let id_at = |at: &Path| -> Option<FileId> {
+        let file = open_to_look(at).ok()?;
+        Some(entry_of(&file).ok()?.signature.id())
+    };
+    let wanted = id_at(base);
+    'links: for _ in 0..=MAX_LINKS {
+        let mut parts = path.components();
+        let Some(mut at) = disk_of(&mut parts)? else {
+            return Ok(None);
+        };
+        loop {
+            let is_base = rest_of(base, &at).is_some()
+                || wanted.is_some_and(|wanted| id_at(&at) == Some(wanted));
+            if is_base {
+                return Ok(Some(
+                    parts.map(|part| part.as_os_str().to_owned()).collect(),
+                ));
+            }
+            let Some(part) = parts.next() else {
+                return Ok(None);
+            };
+            if !matches!(part, Component::Normal(_)) {
+                return Err(FsError::invalid("the path is not a plain one"));
+            }
+            let next = at.join(part);
+            match std::fs::symlink_metadata(&next) {
+                // No link is followed before this has seen where it leads.
+                Ok(found) if found.file_type().is_symlink() => {
+                    let mut onward = at.join(std::fs::read_link(&next).map_err(from_io)?);
+                    onward.extend(parts);
+                    path = plain(&onward)?;
+                    continue 'links;
+                }
+                Ok(_) => {}
+                Err(error) => match error.kind() {
+                    // Nothing is there, nor below it.
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename => {
+                        return Ok(None);
+                    }
+                    // The user may go through a folder they may not ask about. It is not
+                    // `%ProgramData%`, which everybody may.
+                    io::ErrorKind::PermissionDenied => {}
+                    _ => return Err(from_io(error)),
+                },
+            }
+            at = next;
+        }
+    }
+    Err(FsError::Link)
+}
+
+/// Takes the disk a full path begins with from its `parts`; `None` if it is on a server, on a disk
+/// that is not there, or a device that has no folders (`NUL`).
+fn disk_of(parts: &mut Components<'_>) -> Result<Option<PathBuf>, FsError> {
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(FsError::invalid("the path is not a full one"));
+    };
+    let is_disk = match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+        Prefix::Verbatim(name) => name.to_string_lossy().to_lowercase().starts_with("volume{"),
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Ok(None),
+        Prefix::DeviceNS(_) => {
+            if !parts.any(|part| matches!(part, Component::Normal(_))) {
+                return Ok(None);
+            }
+            false
+        }
+    };
+    if !is_disk || parts.next() != Some(Component::RootDir) {
+        return Err(FsError::invalid(
+            "the path goes past the names of the disks",
+        ));
+    }
+    let mut disk = PathBuf::from(prefix.as_os_str());
+    disk.push(r"\");
+    Ok(std::fs::symlink_metadata(&disk).is_ok().then_some(disk))
+}
+
 /// A full path as Windows reads it, without the prefix of its long form.
 fn plain(path: &Path) -> Result<PathBuf, FsError> {
     let short = path
         .to_str()
-        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .and_then(|text| {
+            text.strip_prefix(r"\\?\")
+                .or_else(|| text.strip_prefix(r"\\.\"))
+        })
         .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
     std::path::absolute(short.map_or(path, Path::new)).map_err(from_io)
 }
@@ -229,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_below_is_told_by_the_text_alone() {
+    fn a_path_that_says_it_is_below_is_taken_at_its_word() {
         let base = Path::new(r"C:\ProgramData");
         let below = |path: &str| {
             let found = SystemPath::below(base, Path::new(path)).unwrap()?;
@@ -246,6 +349,7 @@ mod tests {
             r"C:\PROGRAMDATA\x\..\ssh\.\ssh_config",
             r"C:\Users\..\ProgramData\ssh\ssh_config",
             r"\\?\C:\ProgramData\ssh\ssh_config",
+            r"\\.\C:\ProgramData\ssh\ssh_config",
         ] {
             assert_eq!(below(path).unwrap(), "ssh|ssh_config", "{path}");
         }
@@ -261,6 +365,99 @@ mod tests {
         }
         // The stream of a file is none of its own.
         assert!(SystemPath::below(base, Path::new(r"C:\ProgramData\ssh\a:b")).is_err());
+        // Past the names of the disks nobody can say where it leads. A device has no folders.
+        for path in [
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\ProgramData\ssh",
+            r"\\.\GLOBALROOT\Device\HarddiskVolume1\ProgramData\ssh",
+        ] {
+            assert!(SystemPath::below(base, Path::new(path)).is_err(), "{path}");
+        }
+        assert_eq!(below("NUL"), None);
+    }
+
+    /// What `command` prints, as one line.
+    fn printed(command: &mut Command) -> String {
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn is_below(base: &Path, path: &Path) -> bool {
+        let Some(found) = SystemPath::below(base, path).unwrap() else {
+            return false;
+        };
+        let names: Vec<&std::ffi::OsStr> = found.names.iter().map(FileName::as_os_str).collect();
+        assert_eq!(names, ["ssh", "config"]);
+        true
+    }
+
+    /// Whatever else the folder is called, and wherever a link to it lies: what is below it is known
+    /// for that, and nothing in it was asked for.
+    #[test]
+    fn another_way_to_the_folder_ends_at_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("ProgramData of this test");
+        fs::create_dir(&base).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        junction(&elsewhere.join("All Users"), &base);
+        symlink_dir(r"..\elsewhere\All Users", elsewhere.join("again"))
+            .expect("turn on Windows' developer mode");
+        // Into it, and past the folder that may be a link to somebody's server.
+        junction(&elsewhere.join("inside"), &base.join("ssh"));
+        let ways = [
+            elsewhere.join(r"All Users\ssh\config"),
+            elsewhere.join(r"again\ssh\config"),
+            elsewhere.join(r"inside\config"),
+        ];
+        for made in [false, true] {
+            if made {
+                symlink_dir(r"\\server.invalid\share", base.join("ssh")).unwrap();
+            }
+            for way in &ways {
+                assert!(is_below(&base, way), "{way:?}");
+            }
+        }
+        for path in [
+            elsewhere.join(r"ssh\config"),
+            elsewhere.join(r"All Users\..\ssh\config"),
+            dir.path().join(r"ProgramData of another\ssh\config"),
+        ] {
+            assert!(!is_below(&base, &path), "{path:?}");
+        }
+        // Round and round.
+        symlink_dir("round", elsewhere.join("round")).unwrap();
+        assert!(matches!(
+            SystemPath::below(&base, &elsewhere.join(r"round\config")),
+            Err(FsError::Link)
+        ));
+        // The disk by its own name, and the folder by its short one, where the disk gives such.
+        let base = plain(&fs::canonicalize(&base).unwrap()).unwrap();
+        let text = base.to_str().unwrap();
+        let (drive, rest) = text.split_at(3);
+        let volume = printed(Command::new("mountvol").args([drive, "/L"]));
+        assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+        assert!(is_below(
+            &base,
+            &Path::new(&format!("{volume}{rest}")).join(r"ssh\config")
+        ));
+        let short = printed(Command::new("powershell").args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{text}').ShortPath"
+            ),
+        ]));
+        assert!(is_below(&base, &Path::new(&short).join(r"ssh\config")));
+    }
+
+    /// The link every Windows has.
+    #[test]
+    fn all_users_is_the_real_folder() {
+        let users = Folders::program_data().unwrap();
+        let all = Path::new(users.components().next().unwrap().as_os_str())
+            .join(r"\Users\All Users\ssh\config");
+        assert!(SystemPath::of(&all).unwrap().is_some());
     }
 
     #[test]

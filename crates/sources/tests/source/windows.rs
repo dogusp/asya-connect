@@ -54,11 +54,14 @@ pub(crate) fn not_removable(dir: &Path, name: &str) -> fs::File {
         .unwrap()
 }
 
-/// The file at `at` is there and cannot be read until what this returns is dropped.
+/// The file or folder at `at` is there and cannot be read until what this returns is dropped.
 pub(crate) fn not_readable(at: &Path) -> fs::File {
+    // `FILE_FLAG_BACKUP_SEMANTICS`, without which no folder is opened.
+    const FOLDERS_TOO: u32 = 0x0200_0000;
     fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
+        .custom_flags(FOLDERS_TOO)
         .open(at)
         .unwrap()
 }

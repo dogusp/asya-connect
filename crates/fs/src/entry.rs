@@ -86,6 +86,16 @@ impl Signature {
         self.len == 0
     }
 
+    /// Whether this is the same version of the contents, as far as can be told without reading
+    /// them: the same file, as long, and changed at the same time. Unlike `==`, it is that also after
+    /// somebody changed who may open it, or gave it another name.
+    ///
+    /// Of a folder it is whether the same names are in it, where the disk keeps when they changed
+    /// (FAT does not).
+    pub fn same_contents(&self, other: &Self) -> bool {
+        self.id == other.id && self.len == other.len && self.modified == other.modified
+    }
+
     /// When the contents changed last; `None` for a time before 1970.
     pub fn modified(&self) -> Option<SystemTime> {
         let nanos = u128::try_from(self.modified).ok()?;

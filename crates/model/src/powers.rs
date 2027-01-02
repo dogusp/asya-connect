@@ -125,6 +125,7 @@ use crate::text::{
     CertificateFile, CredentialName, HostKeyFile, KeyPath, ProxyCommand, UserName, VaultAddress,
     VaultMount, VaultNamespace, VaultRole,
 };
+use crate::unread::NotCurrent;
 
 /// The first bytes of the encoding the digest is taken over; a new version changes them.
 const DOMAIN: &[u8] = b"asya-connect-powers-v3";
@@ -608,6 +609,10 @@ pub enum ApprovalsError {
     /// There is no usable way to it.
     #[error(transparent)]
     Way(#[from] JumpError),
+    /// Something it uses is known to have changed, and its source cannot read it: what would be
+    /// approved is not what is there.
+    #[error(transparent)]
+    NotCurrent(#[from] NotCurrent),
     /// It signs in with a certificate, and nobody is set up to sign one.
     #[error(transparent)]
     NoSigner(#[from] NoSigner),
@@ -706,8 +711,9 @@ impl<'a> Effective<'a> {
     /// certificates, if any.
     ///
     /// # Errors
-    /// [`ApprovalsError`] when there is no usable way, or a certificate on it that nobody can sign:
-    /// the connection is not opened then, so there is nothing to approve.
+    /// [`ApprovalsError`] when there is no usable way, when something on it is known to have changed
+    /// and cannot be read ([`ConnectionIndex::current`]), or a certificate on it is one that nobody can
+    /// sign: the connection is not opened then, so there is nothing to approve.
     pub fn approvals(
         &self,
         source: SourceId,
@@ -720,6 +726,7 @@ impl<'a> Effective<'a> {
             .map(|hop| (hop.at.source, hop.connection))
             .collect();
         way.push((source, *self));
+        index.current_way(way.iter().map(|(source, hop)| hop.at(*source)))?;
         let mut credentials = Vec::new();
         for (source, connection) in &way {
             credentials.extend(connection.credentials(*source, signer)?);
@@ -898,6 +905,7 @@ mod tests {
     use crate::folder::Folder;
     use crate::jump::SourceConnections;
     use crate::text::{Description, HostKeyAlias, Name};
+    use crate::unread::{Unread, UnreadPart};
 
     /// The powers of a connection in no folder whose jump host, if any, is in no source.
     fn alone(c: &Connection) -> Powers {
@@ -1559,6 +1567,33 @@ mod tests {
 
     fn sign_in(name: &str) -> OrFolder<SshSignIn> {
         OrFolder::Own(SshSignIn::Credential(CredentialName::new(name).unwrap()))
+    }
+
+    /// Approving or connecting with what somebody replaced is the same mistake: neither is offered.
+    #[test]
+    fn nothing_is_approved_of_what_is_known_to_have_changed() {
+        let (mine, team) = (source(1), source(2));
+        let bastion = ssh();
+        let mut web = ssh();
+        web.jump = OrFolder::some(bastion.id);
+        for changed in [false, true] {
+            let unread = Unread {
+                part: UnreadPart::FolderContents("prod".into()),
+                since: std::time::SystemTime::UNIX_EPOCH,
+                changed,
+            };
+            let shared = SourceConnections {
+                unread: [(bastion.id, unread.clone())].into(),
+                ..SourceConnections::from_iter([bastion.effective(&[])])
+            };
+            let index = ConnectionIndex::new([(team, shared)]);
+            let found = web.effective(&[]).approvals(mine, &index, None);
+            if changed {
+                assert_eq!(found, Err(ApprovalsError::NotCurrent(NotCurrent(unread))));
+            } else {
+                assert_eq!(found.unwrap().powers().len(), 2);
+            }
+        }
     }
 
     #[test]

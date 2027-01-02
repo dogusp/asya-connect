@@ -113,7 +113,12 @@ impl Dir {
 
     /// Which folder this is.
     pub(crate) fn id(&self) -> Result<FileId, FsError> {
-        Ok(entry_of_handle(self.handle())?.signature.id)
+        Ok(self.signature()?.id)
+    }
+
+    /// Which version of this folder is there.
+    pub(crate) fn signature(&self) -> Result<Signature, FsError> {
+        Ok(entry_of_handle(self.handle())?.signature)
     }
 
     /// Opens or makes what `name` stands for, but not through a link.

@@ -214,6 +214,12 @@ impl Folder {
         self.dir.id()
     }
 
+    /// Which version of it is there ([`Signature::same_contents`]): another one once a name in it was
+    /// made, removed or renamed.
+    pub fn signature(&self) -> Result<Signature, FsError> {
+        self.dir.signature()
+    }
+
     /// The disk it is on.
     pub fn volume(&self) -> Result<Volume, FsError> {
         volume::volume(&self.dir)

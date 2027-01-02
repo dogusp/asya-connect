@@ -45,7 +45,7 @@ impl Drop for Held {
     }
 }
 
-/// The file at `at` is there and cannot be read until what this returns is dropped.
+/// The file or folder at `at` is there and cannot be read until what this returns is dropped.
 pub(crate) fn not_readable(at: &Path) -> Held {
     let mode = fs::metadata(at).unwrap().permissions().mode();
     fs::set_permissions(at, fs::Permissions::from_mode(0)).unwrap();

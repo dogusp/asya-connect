@@ -410,3 +410,31 @@ fn looking_tells_what_it_is() {
     let found = folder.look(&name("folder")).unwrap().unwrap();
     assert_eq!(found.kind, EntryKind::Folder);
 }
+
+/// What was written, or is in a folder, is another version; what a file is called is none.
+#[test]
+fn a_version_is_that_of_the_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = private(root.path());
+    folder.make(&name("in")).unwrap();
+    let inner = folder.sub(&name("in")).unwrap();
+    let empty = inner.signature().unwrap();
+    assert!(empty.same_contents(&inner.signature().unwrap()));
+    assert_eq!(empty.id(), inner.id().unwrap());
+    // The disk's clock has to go on.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let first = inner.write(&name("file"), b"abc", Replace::New).unwrap();
+    assert!(!empty.same_contents(&inner.signature().unwrap()));
+    inner
+        .rename_new(&name("file"), &inner, &name("other"))
+        .unwrap();
+    let renamed = inner.look(&name("other")).unwrap().unwrap().signature;
+    assert!(first.signature.same_contents(&renamed));
+    let second = inner
+        .write(&name("other"), b"abc", Replace::Existing)
+        .unwrap();
+    assert!(
+        !first.signature.same_contents(&second.signature),
+        "another file"
+    );
+}

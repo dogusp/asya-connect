@@ -26,7 +26,10 @@
 //! **What cannot be read now is kept** ([`Source::not_readable_now`]): a file another program holds, or
 //! that the user may not read for the moment, keeps the version read before and its id, so that no copy
 //! takes its place meanwhile. It is marked, is read again at every refresh, and nothing is written over
-//! it unread.
+//! it unread. Where it is known to have changed since it was read (its signature is another one, a
+//! `folder.toml` appeared, the names in a folder that cannot be listed changed), it is marked as that
+//! too: no connection is made with it until it can be read ([`asya_connect_model::Unread`],
+//! [`Source::unread`], `asya_connect_model::ConnectionIndex::current`).
 //!
 //! **Names.** A name is used once per folder, by a connection or a folder alike, compared by the
 //! model's one rule (`asya_connect_model::names`): creating, renaming or moving an item onto a name
@@ -73,7 +76,7 @@ use asya_connect_fs::{
 };
 use asya_connect_model::{
     Connection, ConnectionId, Effective, Folder, FolderAbove, FolderId, Name, NameSet, NotLoaded,
-    SourceConnections, TypedChange, name_key, same_name, to_nfc,
+    SourceConnections, TypedChange, Unread, UnreadPart, name_key, same_name, to_nfc,
 };
 use blake2::{Blake2b256, Digest};
 
@@ -247,7 +250,8 @@ pub enum Change {
     /// A new item.
     Added(ItemPath),
     /// An item whose file changed, or that cannot be read now and could before, or the other way round
-    /// ([`Source::is_readable_now`]).
+    /// ([`Source::is_readable_now`]), or that is now known to have changed without being read
+    /// ([`Source::unread`]).
     Changed(ItemPath),
     /// An item that is gone.
     Removed(ItemPath),
@@ -351,6 +355,12 @@ impl UnshownList {
         }
     }
 
+    /// Whether `path` is among those listed by name: what cannot be read now and had a mistake in it
+    /// before is found twice.
+    fn has(&self, path: &str) -> bool {
+        self.entries.iter().any(|listed| listed == path)
+    }
+
     fn finish(self) -> Unshown {
         Unshown {
             entries: self.entries,
@@ -416,7 +426,27 @@ pub(crate) struct Entry {
     /// Whether that signature may be trusted to mean "unchanged" (outside the racy window).
     trusted: bool,
     /// The last refresh could not read it: this is what it was before.
-    not_now: bool,
+    held: Option<Held>,
+}
+
+/// Something that cannot be read now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    /// The refresh that first found it so.
+    since: SystemTime,
+    /// Whether it is known to be another version than the one read.
+    changed: bool,
+}
+
+impl Held {
+    /// `before`: what the last refresh said of it. `changed`: whether it is another version than the
+    /// one read, or `None` when that cannot be told now; it then is what it was.
+    fn again(before: Option<Self>, changed: Option<bool>, now: SystemTime) -> Self {
+        Self {
+            since: before.map_or(now, |before| before.since),
+            changed: changed.unwrap_or_else(|| before.is_some_and(|before| before.changed)),
+        }
+    }
 }
 
 /// A file that could not be used, remembered so it is not parsed again until it changes.
@@ -475,6 +505,10 @@ pub struct Source {
     entries: Entries,
     failed: HashMap<ItemPath, Failed>,
     dirs: Vec<ItemPath>,
+    /// The version of each folder whose names were listed, as it was right before.
+    listings: HashMap<ItemPath, Signature>,
+    /// The folders whose names could not be listed.
+    unlisted: HashMap<ItemPath, Held>,
     problems: Vec<Problem>,
     problems_not_listed: usize,
     /// Items not loaded because another holds their id.
@@ -496,6 +530,10 @@ struct Scan {
     entries: BTreeMap<ItemPath, Entry>,
     failed: HashMap<ItemPath, Failed>,
     dirs: Vec<ItemPath>,
+    /// The version of each folder whose names were listed, as it was right before.
+    listings: HashMap<ItemPath, Signature>,
+    /// The folders whose names could not be listed.
+    unlisted: HashMap<ItemPath, Held>,
     problems: Vec<Problem>,
     problems_not_listed: usize,
     /// Items not loaded because another holds their id.
@@ -507,8 +545,8 @@ struct Scan {
     /// Whether what cannot be read now stays as it was read before: not when the source's folder is
     /// another one.
     keeps: bool,
-    /// What is there and cannot be read now.
-    kept: HashSet<ItemPath>,
+    /// What is there and cannot be read now, with the version that is there, if that could be told.
+    kept: HashMap<ItemPath, Option<Signature>>,
     other_spellings: Spellings,
     /// Entries the tree does not show, collected when a folder is read before it is deleted.
     unshown: Option<UnshownList>,
@@ -543,6 +581,8 @@ impl Source {
             entries: Entries::default(),
             failed: HashMap::new(),
             dirs: Vec::new(),
+            listings: HashMap::new(),
+            unlisted: HashMap::new(),
             problems: Vec::new(),
             problems_not_listed: 0,
             dropped: HashMap::new(),
@@ -595,14 +635,53 @@ impl Source {
     pub fn not_readable_now(&self) -> impl Iterator<Item = &ItemPath> {
         self.entries
             .iter()
-            .filter(|(_, entry)| entry.not_now)
+            .filter(|(_, entry)| entry.held.is_some())
             .map(|(path, _)| path)
     }
 
     /// Whether the item at `path` is as the last refresh read it, and not one of
     /// [`Source::not_readable_now`].
     pub fn is_readable_now(&self, path: &ItemPath) -> bool {
-        self.entries.get(path).is_some_and(|entry| !entry.not_now)
+        self.entries
+            .get(path)
+            .is_some_and(|entry| entry.held.is_none())
+    }
+
+    /// What cannot be read now of all that the item at `path` is or takes something from in this
+    /// source: its own file, and the settings and the names of every folder above it. `None` when all
+    /// of it is as the last refresh read it. What is known to have changed comes first
+    /// ([`Unread::changed`]), then what is nearest to the item.
+    ///
+    /// Whether a connection can be made with it also depends on its jump hosts:
+    /// [`asya_connect_model::ConnectionIndex::current`], which gets this from
+    /// [`Source::connections`].
+    pub fn unread(&self, path: &ItemPath) -> Option<Unread> {
+        let own = self.entries.get(path).and_then(unread_item);
+        first_changed(own, || self.unread_folder(path.parent()))
+    }
+
+    /// [`Source::unread`] of what lies directly in `folder`, its own file aside.
+    fn unread_folder(&self, folder: ItemPath) -> Option<Unread> {
+        let mut found = None;
+        let mut at = folder;
+        loop {
+            let entry = self.entries.get(&at);
+            let listing = self.unlisted.get(&at).map(|held| Unread {
+                part: match entry {
+                    Some(entry) => UnreadPart::FolderContents(entry.item.name().to_owned()),
+                    None if at.is_root() => UnreadPart::SourceContents,
+                    None => UnreadPart::FolderContents(at.file_name().to_owned()),
+                },
+                since: held.since,
+                changed: held.changed,
+            });
+            found = first_changed(found, || entry.and_then(unread_item));
+            found = first_changed(found, || listing);
+            if at.is_root() {
+                return found;
+            }
+            at = at.parent();
+        }
     }
 
     /// Whether something could not be read for the moment, known before or not. No system says when
@@ -643,7 +722,8 @@ impl Source {
         edited: Option<(&ItemPath, &'a Folder)>,
     ) -> SourceConnections<'a> {
         // The folders above are the same for every connection of a folder.
-        let mut above: HashMap<&str, Vec<FolderAbove<'a>>> = HashMap::new();
+        let mut above: HashMap<&str, (Vec<FolderAbove<'a>>, Option<Unread>)> = HashMap::new();
+        let mut unread = HashMap::new();
         let connections = self
             .items()
             .filter_map(|item| match item {
@@ -651,15 +731,24 @@ impl Source {
                 Item::Folder(_) => None,
             })
             .map(|c| {
-                let above = above
-                    .entry(parent_str(&c.path))
-                    .or_insert_with(|| self.above(c.path.parent(), edited));
+                let (above, unread_above) = above.entry(parent_str(&c.path)).or_insert_with(|| {
+                    let folder = c.path.parent();
+                    (
+                        self.above(folder.clone(), edited),
+                        self.unread_folder(folder),
+                    )
+                });
+                let own = self.entries.get(&c.path).and_then(unread_item);
+                if let Some(held) = first_changed(own, || unread_above.clone()) {
+                    unread.insert(c.connection.id, held);
+                }
                 c.connection.effective(above)
             })
             .collect();
         SourceConnections {
             connections,
             not_loaded: self.not_loaded.clone(),
+            unread,
         }
     }
 
@@ -813,6 +902,7 @@ impl Source {
         }
         self.identity = Some(identity);
         changes.extend(diff(self.entries.by_path(), &scan.entries));
+        self.note_unlisted(&scan, &mut changes);
         tracing::debug!(
             items = scan.entries.len(),
             problems = scan.problems.len(),
@@ -822,6 +912,8 @@ impl Source {
         self.entries = scan.entries.into();
         self.failed = scan.failed;
         self.dirs = scan.dirs;
+        self.listings = scan.listings;
+        self.unlisted = scan.unlisted;
         self.problems = scan.problems;
         self.problems_not_listed = scan.problems_not_listed;
         self.dropped = scan.dropped;
@@ -830,6 +922,39 @@ impl Source {
         self.other_spellings = scan.other_spellings;
         self.note_not_loaded();
         changes
+    }
+
+    /// Adds what another answer about the names of a folder changes ([`Source::unread`]): that folder,
+    /// or for the source's own, which is no item, the items in it.
+    fn note_unlisted(&self, scan: &Scan, changes: &mut Vec<Change>) {
+        let folders: BTreeSet<&ItemPath> = scan
+            .unlisted
+            .keys()
+            .chain(self.unlisted.keys())
+            .filter(|path| scan.unlisted.get(*path) != self.unlisted.get(*path))
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        let told: HashSet<ItemPath> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Added(path) | Change::Changed(path) | Change::Removed(path) => {
+                    Some(path.clone())
+                }
+                Change::SourceReplaced => None,
+            })
+            .collect();
+        let of_root = folders.contains(&ItemPath::root());
+        let concerned = scan
+            .entries
+            .keys()
+            .filter(|path| folders.contains(path) || (of_root && path.parent().is_root()));
+        changes.extend(
+            concerned
+                .filter(|path| !told.contains(*path))
+                .map(|path| Change::Changed(path.clone())),
+        );
     }
 
     fn go_offline(&mut self, reason: OfflineReason) {
@@ -858,8 +983,9 @@ impl Source {
 
     /// `path` is there and cannot be read now: what was read of it before stays, and of everything in
     /// it, if it is a folder ([`Source::take_kept`]). What is not known of it is said
-    /// ([`Scan::unread`]).
-    fn keep(&self, path: &ItemPath, scan: &mut Scan) {
+    /// ([`Scan::unread`]). `current`: the version of the file or the folder that is there, if that
+    /// could be told.
+    fn keep(&self, path: &ItemPath, current: Option<Signature>, scan: &mut Scan) {
         scan.look_again = true;
         let known = scan.keeps
             && (self
@@ -872,13 +998,35 @@ impl Source {
                     .get(path)
                     .is_some_and(|dropped| matches!(dropped.id, DroppedId::Connection(_))));
         scan.unread |= !known;
-        if scan.keeps {
-            scan.kept.insert(path.clone());
+        if !scan.keeps {
+            return;
+        }
+        scan.kept.insert(path.clone(), current);
+        let was_folder = path.is_root()
+            || self
+                .entries
+                .get(path)
+                .is_some_and(|entry| matches!(entry.item, Item::Folder(_)));
+        if was_folder {
+            // Where somebody put a file in the folder's place, that is another version as well.
+            let listed = self.listings.get(path);
+            let changed = listed
+                .zip(current.as_ref())
+                .map(|(listed, current)| !listed.same_contents(current));
+            let held = Held::again(self.unlisted.get(path).copied(), changed, scan.now);
+            scan.unlisted.insert(path.clone(), held);
+            if let Some(listed) = listed {
+                scan.listings.insert(path.clone(), *listed);
+            }
         }
     }
 
     /// Puts into `scan` what was read before of everything it keeps: once, at its end, so that a
     /// source full of files that cannot be read costs no more than one that is read.
+    ///
+    /// What is kept counts as what is read does ([`Limits`]), or folders that are made unreadable one
+    /// after the other, with new ones beside them, would pile up without an end. What goes beyond is
+    /// not kept, and is something that could not be read.
     fn take_kept(&self, scan: &mut Scan) {
         let kept = std::mem::take(&mut scan.kept);
         if kept.is_empty() {
@@ -886,13 +1034,13 @@ impl Source {
         }
         // A folder whose names could not be listed was read itself.
         let read: HashSet<&ItemPath> = kept
-            .iter()
-            .filter(|path| scan.entries.contains_key(path))
+            .keys()
+            .filter(|path| scan.entries.contains_key(*path))
             .collect();
         let is_kept = |path: &ItemPath| {
             let mut at = path.clone();
             loop {
-                if kept.contains(&at) && !(at == *path && read.contains(path)) {
+                if kept.contains_key(&at) && !(at == *path && read.contains(path)) {
                     return true;
                 }
                 if at.is_root() {
@@ -901,27 +1049,92 @@ impl Source {
                 at = at.parent();
             }
         };
+        let limits = self.limits;
+        // Whether there is room for what was at `path`. What lies in a folder that was listed was
+        // counted there; items count as both.
+        let has_room = |path: &ItemPath, is_item: bool, scan: &mut Scan| {
+            if kept.contains_key(path) {
+                return true;
+            }
+            let (entries, items) = (
+                scan.seen < limits.max_entries,
+                scan.items < limits.max_items,
+            );
+            if entries && (items || !is_item) {
+                scan.seen += 1;
+                scan.items += usize::from(is_item);
+                return true;
+            }
+            if !scan.stopped {
+                let max = if entries {
+                    limits.max_items
+                } else {
+                    limits.max_entries
+                };
+                scan.problem(ItemPath::root().as_str(), ProblemKind::TooManyItems { max });
+                scan.stopped = true;
+            }
+            scan.unread = true;
+            false
+        };
+        // In path order: what is left out takes what is in it along, as that comes after it.
         for (path, entry) in self.entries.iter().filter(|(path, _)| is_kept(path)) {
-            scan.entries.insert(path.clone(), entry.not_readable_now());
+            if has_room(path, true, scan) {
+                // What is known of a folder that is not open is the folder's own version, not its
+                // file's.
+                let current = match &entry.item {
+                    Item::Connection(_) => kept.get(path).copied().flatten(),
+                    Item::Folder(_) => None,
+                };
+                let entry = entry.not_readable_now(current, scan.now);
+                scan.entries.insert(path.clone(), entry);
+            }
         }
         for (path, failed) in self.failed.iter().filter(|(path, _)| is_kept(path)) {
             if path.file_name() == FOLDER_FILE && read.contains(&path.parent()) {
                 continue;
             }
-            scan.failed
-                .entry(path.clone())
-                .or_insert_with(|| failed.clone());
+            let is_item = path.file_name() != FOLDER_FILE;
+            if !scan.failed.contains_key(path) && has_room(path, is_item, scan) {
+                scan.failed.insert(path.clone(), failed.clone());
+            }
         }
         for (path, dropped) in self.dropped.iter().filter(|(path, _)| is_kept(path)) {
-            scan.dropped.entry(path.clone()).or_insert(*dropped);
+            // A folder left out for its id has its entry as well, which was counted.
+            let is_item = matches!(dropped.id, DroppedId::Connection(_));
+            let fits = if is_item {
+                scan.dropped.contains_key(path) || has_room(path, true, scan)
+            } else {
+                scan.entries.contains_key(path)
+            };
+            if fits {
+                scan.dropped.entry(path.clone()).or_insert(*dropped);
+            }
         }
-        let dirs = self.dirs.iter().filter(|path| is_kept(path));
-        scan.dirs.extend(dirs.cloned());
+        for path in self.dirs.iter().filter(|path| is_kept(path)) {
+            if !path.is_root() && !scan.entries.contains_key(path) {
+                continue;
+            }
+            scan.dirs.push(path.clone());
+            if let Some(listed) = self.listings.get(path) {
+                scan.listings.entry(path.clone()).or_insert(*listed);
+            }
+            if let Some(held) = self.unlisted.get(path) {
+                scan.unlisted.entry(path.clone()).or_insert(*held);
+            }
+        }
         for (path, names) in &self.other_spellings.0 {
             // Its own spelling was seen in the folder it is in.
-            if !path.is_root() && is_kept(&path.parent()) {
-                let here = scan.other_spellings.0.entry(path.clone()).or_default();
-                here.extend(names.iter().cloned());
+            if path.is_root() || !is_kept(&path.parent()) {
+                continue;
+            }
+            for name in names {
+                let at = path.parent().join(name);
+                let counted = scan.entries.contains_key(&at) || scan.failed.contains_key(&at);
+                if counted || has_room(&at, false, scan) {
+                    let here = scan.other_spellings.0.entry(path.clone()).or_default();
+                    here.insert(name.clone());
+                }
             }
         }
     }
@@ -936,6 +1149,8 @@ impl Source {
     /// folder holds. An error means the source as a whole cannot be reached.
     fn scan_dir(&self, dir: &Dir, path: &ItemPath, scan: &mut Scan) -> Result<(), FsError> {
         scan.dirs.push(path.clone());
+        // Before its names: what changes while they are listed makes it another version.
+        let version = dir.signature().ok();
         let budget = self.limits.max_entries.saturating_sub(scan.seen);
         let (names, more) = match fsops::list(dir, budget) {
             Ok(listing) => listing,
@@ -943,10 +1158,13 @@ impl Source {
             Err(error) => {
                 scan.problem(path.as_str(), ProblemKind::Unreadable(error.to_string()));
                 scan.unshown(path.as_str());
-                self.keep(path, scan);
+                self.keep(path, version, scan);
                 return Ok(());
             }
         };
+        if let Some(version) = version {
+            scan.listings.insert(path.clone(), version);
+        }
         scan.seen += names.len();
         let mut too_long = false;
         // The files and folders that may be items, by what Windows and macOS compare.
@@ -1004,7 +1222,7 @@ impl Source {
                 Err(error) => {
                     scan.problem(child.as_str(), ProblemKind::Unreadable(error.to_string()));
                     scan.unshown(child.as_str());
-                    self.keep(&child, scan);
+                    self.keep(&child, None, scan);
                     continue;
                 }
             };
@@ -1067,7 +1285,7 @@ impl Source {
                         if is_gone(&error) {
                             scan.unread = true;
                         } else {
-                            self.keep(&child, scan);
+                            self.keep(&child, Some(found.signature), scan);
                         }
                         continue;
                     }
@@ -1149,7 +1367,7 @@ impl Source {
             Err(error) => {
                 scan.problem(key.as_str(), ProblemKind::Unreadable(error.to_string()));
                 scan.unshown(key.as_str());
-                return Ok(Some(FileRead::NotNow));
+                return Ok(Some(FileRead::NotNow(None)));
             }
         };
         if cached == Some(current) {
@@ -1181,7 +1399,7 @@ impl Source {
             Err(error) => {
                 scan.problem(key.as_str(), ProblemKind::Unreadable(error.to_string()));
                 scan.unshown(key.as_str());
-                Ok(Some(FileRead::NotNow))
+                Ok(Some(FileRead::NotNow(Some(current))))
             }
         }
     }
@@ -1194,7 +1412,7 @@ impl Source {
             None => {}
             // With an entry in `scan.failed` what is known of its id is there.
             Some(FileRead::Failed) => scan.unread |= !scan.failed.contains_key(path),
-            Some(FileRead::NotNow) => self.keep(path, scan),
+            Some(FileRead::NotNow(current)) => self.keep(path, current, scan),
             Some(FileRead::Unchanged(_)) => {
                 if let Some(previous) = previous {
                     scan.entries.insert(path.clone(), previous.clone());
@@ -1244,28 +1462,58 @@ impl Source {
                 item: Item::Folder(bare(path)),
                 signature: None,
                 trusted: true,
-                not_now: false,
+                held: None,
             },
-            Some(FileRead::NotNow) => {
+            Some(FileRead::NotNow(current)) => {
                 scan.look_again = true;
-                let before = self.entries.get(path).filter(|_| scan.keeps);
+                let before = self
+                    .entries
+                    .get(path)
+                    .filter(|entry| scan.keeps && matches!(entry.item, Item::Folder(_)));
                 if let Some(dropped) = self.dropped.get(path).filter(|_| scan.keeps) {
                     scan.dropped.insert(path.clone(), *dropped);
                 }
                 match before {
                     Some(before) if matches!(&before.item, Item::Folder(f) if f.folder.is_some()) => {
-                        before.not_readable_now()
+                        before.not_readable_now(current, now)
                     }
                     // What it says was not known before either. It had no file, perhaps: it has one now.
-                    _ => Entry {
-                        item: Item::Folder(FolderItem {
-                            unreadable: true,
-                            ..bare(path)
-                        }),
-                        signature: None,
-                        trusted: true,
-                        not_now: true,
-                    },
+                    _ => {
+                        let failed = self.failed.get(&file_key).filter(|_| scan.keeps);
+                        let changed = before.and_then(|before| {
+                            let current = current?;
+                            match &before.item {
+                                Item::Folder(f) if !f.unreadable => Some(true),
+                                _ => before
+                                    .signature
+                                    .or(failed.map(|failed| failed.signature))
+                                    .map(|read| !read.same_contents(&current)),
+                            }
+                        });
+                        // The mistake in it is still the one of this version.
+                        let revision =
+                            before
+                                .zip(failed)
+                                .and_then(|(before, _)| match &before.item {
+                                    Item::Folder(f) => f.revision,
+                                    Item::Connection(_) => None,
+                                });
+                        // Kept, to compare with at the next refresh.
+                        if let Some(failed) = failed {
+                            scan.failed.insert(file_key.clone(), failed.clone());
+                        }
+                        let held = before.and_then(|before| before.held);
+                        Entry {
+                            item: Item::Folder(FolderItem {
+                                unreadable: true,
+                                revision,
+                                ..bare(path)
+                            }),
+                            signature: before.and_then(|before| before.signature),
+                            trusted: false,
+                            held: Some(Held::again(held, changed, now)),
+                        }
+                    }
                 }
             }
             Some(FileRead::Failed) => {
@@ -1290,7 +1538,7 @@ impl Source {
                     }),
                     signature: None,
                     trusted: true,
-                    not_now: false,
+                    held: None,
                 }
             }
             Some(FileRead::Unchanged(signature)) => match previous {
@@ -1506,7 +1754,7 @@ impl Source {
                     item,
                     signature,
                     trusted: false,
-                    not_now: false,
+                    held: None,
                 },
             );
         }
@@ -1803,6 +2051,8 @@ impl Source {
         self.failed.retain(|p, _| !p.starts_with(path));
         self.dropped.retain(|p, _| !p.starts_with(path));
         self.dirs.retain(|p| !p.starts_with(path));
+        self.listings.retain(|p, _| !p.starts_with(path));
+        self.unlisted.retain(|p, _| !p.starts_with(path));
         self.other_spellings.forget(path);
         self.note_not_loaded();
     }
@@ -1837,7 +2087,7 @@ impl Source {
             item,
             signature,
             trusted: false,
-            not_now: false,
+            held: None,
         };
         self.entries.insert(path.clone(), entry);
         if let Err(at) = self.dirs.binary_search(path) {
@@ -2024,6 +2274,16 @@ impl Source {
         for key in failed {
             if let Some(entry) = self.failed.remove(&key) {
                 self.failed.insert(moved(&key), entry);
+            }
+        }
+        let folders = self.listings.keys().chain(self.unlisted.keys());
+        let in_it: Vec<ItemPath> = folders.filter(|p| p.starts_with(from)).cloned().collect();
+        for key in in_it {
+            if let Some(listed) = self.listings.remove(&key) {
+                self.listings.insert(moved(&key), listed);
+            }
+            if let Some(held) = self.unlisted.remove(&key) {
+                self.unlisted.insert(moved(&key), held);
             }
         }
     }
@@ -2438,12 +2698,11 @@ impl Source {
             return Err(WriteError::Conflict(Conflict::FolderContentsChanged));
         }
         let mut list = now.unshown.take().unwrap_or_default();
-        for failed in failed_now.keys() {
-            list.push(failed.as_str());
-        }
         left_out.sort();
-        for path in &left_out {
-            list.push(path.as_str());
+        for path in failed_now.keys().copied().chain(&left_out) {
+            if !list.has(path.as_str()) {
+                list.push(path.as_str());
+            }
         }
         let unshown = list.finish();
         if !unshown.is_empty() && accepted != Some(&unshown) {
@@ -2500,9 +2759,20 @@ impl Source {
             WriteError::NotKnown(source) | WriteError::TwoNames(source) => source,
             error => return Err(error),
         };
+        #[cfg(test)]
+        tests::before_the_look(&deleted.hidden);
         match self.is_under_hidden_name(&deleted, still) {
-            Ok(Some(synced)) => {
-                deleted.synced = synced;
+            Ok(Some(found)) => {
+                deleted.synced = found.synced;
+                // The server may have done it only after the source was read again.
+                if still.is_some() && self.item(&deleted.path()).is_some() {
+                    if found.is_free {
+                        self.forget(&deleted.path());
+                    } else {
+                        // Somebody else's item has the name by now, and is the one to be shown.
+                        self.refresh();
+                    }
+                }
                 Ok(deleted)
             }
             // The server answers again, and did not do it. It still could: a request can be on its way.
@@ -2514,23 +2784,28 @@ impl Source {
     }
 
     /// Whether the item is under its hidden name, and not under the name `still` as well (a rename
-    /// that stopped half-way). Says whether that is on the disk.
+    /// that stopped half-way).
     fn is_under_hidden_name(
         &mut self,
         deleted: &Deleted,
         still: Option<&str>,
-    ) -> Result<Option<Synced>, WriteError> {
+    ) -> Result<Option<UnderHidden>, WriteError> {
         let root = self.root_for_write()?;
         let dir = open_path(&root, &deleted.parent)?;
         let Some(found) = look(&dir, &deleted.hidden)? else {
             return Ok(None);
         };
-        if let Some(still) = still
-            && look(&dir, still)?.is_some_and(|old| old.signature.id() == found.signature.id())
-        {
+        let old = match still {
+            Some(still) => look(&dir, still)?,
+            None => None,
+        };
+        if old.is_some_and(|old| old.signature.id() == found.signature.id()) {
             return Ok(None);
         }
-        Ok(Some(fsops::sync(&dir)))
+        Ok(Some(UnderHidden {
+            synced: fsops::sync(&dir),
+            is_free: old.is_none(),
+        }))
     }
 
     /// Brings a deleted item back, under its old file name, or a free one like it if that was taken
@@ -2853,6 +3128,14 @@ impl Source {
     }
 }
 
+/// A deleted item that is under its hidden name.
+struct UnderHidden {
+    /// Whether that is on the disk.
+    synced: Synced,
+    /// Whether nothing has its old name.
+    is_free: bool,
+}
+
 /// Where a deleted item is, and under which hidden name.
 struct Hidden {
     parent: ItemPath,
@@ -2878,8 +3161,9 @@ enum FileRead {
     Read(Vec<u8>, Signature),
     /// Could not be used; the problem was recorded.
     Failed,
-    /// Could not be read for the moment; the problem was recorded.
-    NotNow,
+    /// Could not be read for the moment; the problem was recorded. With the version that is there, if
+    /// that could be told.
+    NotNow(Option<Signature>),
 }
 
 impl Entry {
@@ -2888,15 +3172,20 @@ impl Entry {
             item,
             signature: Some(signature),
             trusted: is_trusted(&signature, now),
-            not_now: false,
+            held: None,
         }
     }
 
-    /// This entry, kept because it cannot be read: it is read as soon as it can be.
-    fn not_readable_now(&self) -> Self {
+    /// This entry, kept because it cannot be read: it is read as soon as it can be. `current`: the
+    /// version of its file that is there, if that could be told.
+    fn not_readable_now(&self, current: Option<Signature>, now: SystemTime) -> Self {
+        let changed = self
+            .signature
+            .zip(current)
+            .map(|(read, current)| !read.same_contents(&current));
         Self {
             trusted: false,
-            not_now: true,
+            held: Some(Held::again(self.held, changed, now)),
             ..self.clone()
         }
     }
@@ -2907,8 +3196,38 @@ impl Entry {
             item,
             signature: None,
             trusted: false,
-            not_now: false,
+            held: None,
         }
+    }
+}
+
+/// What of `entry`'s own file cannot be read now.
+fn unread_item(entry: &Entry) -> Option<Unread> {
+    let held = entry.held?;
+    let name = entry.item.name().to_owned();
+    Some(Unread {
+        part: match &entry.item {
+            Item::Connection(_) => UnreadPart::Connection(name),
+            Item::Folder(_) => UnreadPart::FolderSettings(name),
+        },
+        since: held.since,
+        changed: held.changed,
+    })
+}
+
+/// `nearer`, unless what is further away is known to have changed and it is not.
+fn first_changed(
+    nearer: Option<Unread>,
+    further: impl FnOnce() -> Option<Unread>,
+) -> Option<Unread> {
+    match nearer {
+        Some(nearer) if nearer.changed => Some(nearer),
+        Some(nearer) => Some(
+            further()
+                .filter(|further| further.changed)
+                .unwrap_or(nearer),
+        ),
+        None => further(),
     }
 }
 
@@ -2926,13 +3245,15 @@ impl Scan {
             entries: BTreeMap::new(),
             failed: HashMap::new(),
             dirs: Vec::new(),
+            listings: HashMap::new(),
+            unlisted: HashMap::new(),
             problems: Vec::new(),
             problems_not_listed: 0,
             dropped: HashMap::new(),
             unread: false,
             look_again: false,
             keeps: true,
-            kept: HashSet::new(),
+            kept: HashMap::new(),
             other_spellings: Spellings::default(),
             unshown: None,
             own: Vec::new(),
@@ -3235,7 +3556,7 @@ fn diff(old: &BTreeMap<ItemPath, Entry>, new: &BTreeMap<ItemPath, Entry>) -> Vec
     for (path, entry) in new {
         match old.get(path) {
             None => changes.push(Change::Added(path.clone())),
-            Some(previous) if previous.item != entry.item || previous.not_now != entry.not_now => {
+            Some(previous) if previous.item != entry.item || previous.held != entry.held => {
                 changes.push(Change::Changed(path.clone()));
             }
             Some(_) => {}

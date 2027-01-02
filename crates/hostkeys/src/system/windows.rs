@@ -102,6 +102,19 @@ mod tests {
         assert!(read(&ssh.join("ssh_known_hosts2")).unwrap().is_none());
     }
 
+    /// Another name of the folder for everybody is that folder: what is in it is judged as there.
+    #[test]
+    fn a_file_of_the_configuration_may_lie_in_program_data_by_another_name() {
+        let users = Folders::program_data().unwrap();
+        let drive = users.components().next().unwrap();
+        let all = Path::new(drive.as_os_str()).join(r"\Users\All Users\no such folder\keys");
+        assert!(SystemPath::of(&all).unwrap().is_some());
+        assert!(super::read(&all, 100).unwrap().is_none());
+        // Nobody can say where this leads: it is no file that is not there, but an error.
+        let past = Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1\ProgramData\ssh\keys");
+        assert!(super::read(past, 100).is_err());
+    }
+
     /// Somebody else made `ssh` first, as a link: to a folder that is the user's own here, and would be
     /// believed; to a server of theirs in earnest, where Windows would sign in as the user.
     #[test]

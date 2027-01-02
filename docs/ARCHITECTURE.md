@@ -930,7 +930,11 @@ whether the disk confirmed it. On Windows the system's files are in
 nothing in it is asked for by its path: `%ProgramData%` is opened, then each name in the one before,
 never through a link or a junction and only on a local disk, and who can change a folder or the file
 is asked of the handle it is read through. A file others could have written, or one behind a link, is
-reported as unread. Our own file is not used from a Windows share, where the server decides who can
+reported as unread. This holds whatever the path is called: one that does not begin with `%ProgramData%`
+is followed name by name, each link only by reading where it points, and each folder is compared with
+the real one by its identity. So `C:\Users\All Users`, a short 8.3 name, a junction or the disk's own
+name lead to the same checks. A path past the names of the disks (`\\?\GLOBALROOT\…`) is refused, and
+one of which it cannot be found out where it leads is an error. Our own file is not used from a Windows share, where the server decides who can
 change it. Writers hold a lock across read, change and rename (a first-come, first-served turn
 among the threads of the process, then a blocking lock on a gate file and a lock file beside
 it, so a process that just released cannot overtake a waiter; one 10 s deadline for both,

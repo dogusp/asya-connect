@@ -29,12 +29,17 @@
 //! since the source and the id found are in the digest of the connection's powers
 //! ([`crate::Powers`]), a jump host that starts to mean another connection (somebody adds one with
 //! its id to a shared source) is asked about again.
+//!
+//! **What is known to have changed is not used.** A source keeps what it cannot read now in the version
+//! read before ([`crate::Unread`]). Whether all that a connection uses is good to connect with is
+//! [`ConnectionIndex::current`]'s answer, for it and every jump host on its way.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::connection::Protocol;
 use crate::effective::{Effective, Origin};
 use crate::id::{ConnectionId, SourceId};
+use crate::unread::{NotCurrent, Unread};
 
 /// The most hops before the target. OpenSSH sets no limit; a chain longer than this is far more
 /// likely a mistake (or a hostile source) than a network.
@@ -83,6 +88,17 @@ pub enum JumpError {
     /// More hops than [`MAX_JUMP_HOPS`].
     #[error("The connection goes through more than {MAX_JUMP_HOPS} jump hosts.")]
     TooManyHops,
+}
+
+/// Why what the sources hold is not enough to make a connection ([`ConnectionIndex::current`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CurrentError {
+    /// There is no usable way to it.
+    #[error(transparent)]
+    Way(#[from] JumpError),
+    /// Something it uses is known to have changed, and cannot be read.
+    #[error(transparent)]
+    NotCurrent(#[from] NotCurrent),
 }
 
 /// The jump hosts `target` goes through, outermost first: for "you → bastion-01 → web-01" the
@@ -155,14 +171,18 @@ pub struct SourceConnections<'a> {
     pub connections: Vec<Effective<'a>>,
     /// What it did not load.
     pub not_loaded: NotLoaded,
+    /// What the source cannot read now, for each connection it concerns: its own file, or the
+    /// settings or the names of a folder above it. Of several, one that is known to have changed.
+    pub unread: HashMap<ConnectionId, Unread>,
 }
 
-/// Connections of a source that loaded everything.
+/// Connections of a source that loaded everything, and can read it now.
 impl<'a> FromIterator<Effective<'a>> for SourceConnections<'a> {
     fn from_iter<I: IntoIterator<Item = Effective<'a>>>(connections: I) -> Self {
         Self {
             connections: connections.into_iter().collect(),
             not_loaded: NotLoaded::default(),
+            unread: HashMap::new(),
         }
     }
 }
@@ -183,6 +203,8 @@ pub struct ConnectionIndex<'a> {
     not_loaded: HashMap<ConnectionId, Vec<SourceId>>,
     /// The sources with connection files whose ids are not known.
     incomplete: HashSet<SourceId>,
+    /// What cannot be read now of what a connection uses in its own source.
+    unread: HashMap<ConnectionRef, Unread>,
 }
 
 impl<'a> ConnectionIndex<'a> {
@@ -205,6 +227,10 @@ impl<'a> ConnectionIndex<'a> {
             if held.not_loaded.unknown {
                 index.incomplete.insert(source);
             }
+            let unread = held.unread.into_iter();
+            index
+                .unread
+                .extend(unread.map(|(id, unread)| (ConnectionRef { source, id }, unread)));
         }
         index
     }
@@ -300,6 +326,43 @@ impl<'a> ConnectionIndex<'a> {
         Ok(route)
     }
 
+    /// Whether `connection` of `source` can be made with what its sources hold: whether its own file,
+    /// those of the folders above it and what is in them are current, and the same of every jump host
+    /// on its way, in whatever source it is. A Remote Desktop Gateway is in the connection's own file.
+    ///
+    /// What is known to have changed since it was read is an error. What cannot be read now and is not
+    /// known to have changed is no reason not to connect, but one to say so: it is returned, each with
+    /// the connection it concerns, the outermost jump host first.
+    ///
+    /// # Errors
+    /// [`CurrentError`]: the connection is not made.
+    pub fn current(
+        &self,
+        source: SourceId,
+        connection: &Effective<'_>,
+    ) -> Result<Vec<(ConnectionRef, &Unread)>, CurrentError> {
+        let route = self.route(source, connection)?;
+        let id = connection.saved().id;
+        let way = route.iter().map(|hop| hop.at);
+        Ok(self.current_way(way.chain([ConnectionRef { source, id }]))?)
+    }
+
+    /// [`ConnectionIndex::current`] for a way that is known.
+    pub(crate) fn current_way(
+        &self,
+        way: impl Iterator<Item = ConnectionRef>,
+    ) -> Result<Vec<(ConnectionRef, &Unread)>, NotCurrent> {
+        way.filter_map(|at| Some((at, self.unread.get(&at)?)))
+            .map(|(at, unread)| {
+                if unread.changed {
+                    Err(NotCurrent(unread.clone()))
+                } else {
+                    Ok((at, unread))
+                }
+            })
+            .collect()
+    }
+
     /// The connections that use `of` as their own jump host, by themselves or from their folder,
     /// in the order the index was given them: whom a move, a deletion or an edit of it concerns. A
     /// connection that goes through it only further out is not listed; its own jump host is.
@@ -366,6 +429,70 @@ mod tests {
             source,
             id: connection.id,
         }
+    }
+
+    /// Own file or jump host, of whichever source: changed is refused, only unreadable is told.
+    #[test]
+    fn what_is_known_to_have_changed_is_not_connected_with() {
+        use std::time::SystemTime;
+
+        use crate::unread::UnreadPart;
+
+        let (mine, team) = (SourceId::generate(), SourceId::generate());
+        let outer = connection("outer", None);
+        let bastion = connection("bastion", Some(outer.id));
+        let web = connection("web", Some(bastion.id));
+        let other = connection("other", None);
+        // What a source with these two connections says, when the ones in `unread` cannot be read now
+        // (and, if so said, changed).
+        fn held<'a>(
+            own: [&'a Connection; 2],
+            unread: &[(&Connection, bool)],
+        ) -> SourceConnections<'a> {
+            let mark = |connection: &Connection, changed| Unread {
+                part: UnreadPart::Connection(connection.name.as_str().to_owned()),
+                since: SystemTime::UNIX_EPOCH,
+                changed,
+            };
+            SourceConnections {
+                unread: unread
+                    .iter()
+                    .filter(|(c, _)| own.iter().any(|own| own.id == c.id))
+                    .map(|(c, changed)| (c.id, mark(c, *changed)))
+                    .collect(),
+                ..own.iter().map(|c| c.effective(&[])).collect()
+            }
+        }
+        let current = |unread: &[(&Connection, bool)], of: &Connection| {
+            let sources = ConnectionIndex::new([
+                (mine, held([&web, &other], unread)),
+                (team, held([&bastion, &outer], unread)),
+            ]);
+            sources
+                .current(mine, &of.effective(&[]))
+                .map(|told| told.iter().map(|(at, _)| at.id).collect::<Vec<_>>())
+        };
+        assert_eq!(current(&[], &web), Ok(vec![]));
+        for changed in [&web, &bastion, &outer] {
+            let error = current(&[(&other, false), (changed, true)], &web).unwrap_err();
+            let CurrentError::NotCurrent(NotCurrent(unread)) = error else {
+                panic!("{error:?}");
+            };
+            let name = changed.name.as_str().to_owned();
+            assert_eq!(unread.part, UnreadPart::Connection(name));
+            // It is nothing to one that does not use it.
+            assert_eq!(current(&[(changed, true)], &other), Ok(vec![]));
+        }
+        assert_eq!(
+            current(&[(&web, false), (&outer, false)], &web),
+            Ok(vec![outer.id, web.id])
+        );
+        // Without a way there is nothing to be current.
+        let lost = connection("lost", Some(ConnectionId::generate()));
+        assert!(matches!(
+            current(&[], &lost),
+            Err(CurrentError::Way(JumpError::Missing(_)))
+        ));
     }
 
     #[test]
