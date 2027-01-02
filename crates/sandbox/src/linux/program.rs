@@ -34,6 +34,25 @@
 //! folder one that they own. An AppImage's own mount belongs to the user, and its files to root, as
 //! they are packed (`mksquashfs -root-owned`).
 //!
+//! # Files of root that do not look like root's: inside Flatpak
+//!
+//! In a user namespace the kernel shows every owner that is not mapped into it as one and the same user,
+//! the overflow ID (`/proc/sys/kernel/overflowuid`, 65534). bubblewrap maps the user alone, so the files of
+//! a system-wide Flatpak installation, which are root's, show that owner. Whose they are cannot be
+//! seen from inside. What can be seen is whether they came with the program that is asking: such an
+//! owner is accepted only for what is **on the same mount as our own running program, which has that
+//! owner too, where that mount is read-only**. Whoever put the files there put this program there as
+//! well, and needs no other to do as they like; and nobody inside can change a file through it.
+//! The modes count as ever, so nothing that others may write is accepted.
+//!
+//! This holds for the program and for the folders above it up to the mount point (`/app`). The folders
+//! above that are on another mount and get nothing of it. Inside Flatpak this is `/` alone, a `tmpfs`
+//! that bubblewrap made as the user, with mode 755, so the ordinary rule accepts it.
+//!
+//! The overflow ID is taken for that only if `/proc/self/uid_map` does not map it: where it does, or
+//! outside of any user namespace, it is a user like others (`nobody`), and refused. If our own user is
+//! not mapped, an owner that looks like us need not be, and does not count as the user.
+//!
 //! # Between the check and the use
 //!
 //! The program is opened first and run from that descriptor, so what is checked is what runs. The way
@@ -42,6 +61,7 @@
 //! that was opened. So no folder can be exchanged between two looks, and a check that passed says: this
 //! file is on a way that only root and the user can change.
 
+use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -70,15 +90,9 @@ impl WorkerProgram {
         let fd = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
             .map_err(examine("opening the worker program"))?;
         let stat = rustix::fs::fstat(&fd).map_err(examine("examining the worker program"))?;
-        let euid = rustix::process::geteuid().as_raw();
-        check(
-            path,
-            FileType::from_raw_mode(stat.st_mode),
-            stat.st_uid,
-            stat.st_mode,
-            euid,
-            Kind::File,
-        )?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(ProgramError::NotARegularFile);
+        }
         // The folders of the file that was opened, whatever links led to it.
         let resolved = rustix::fs::readlinkat(
             rustix::fs::CWD,
@@ -91,7 +105,7 @@ impl WorkerProgram {
                 resolved.into_bytes(),
             ),
         );
-        check_way(&resolved, &stat, euid)?;
+        check_way(&resolved, &stat, rustix::process::geteuid().as_raw())?;
         Ok(Self {
             path: path.to_path_buf(),
             fd: Arc::new(fd),
@@ -136,14 +150,13 @@ struct Step {
 fn check_way(resolved: &Path, program: &Stat, euid: u32) -> Result<(), ProgramError> {
     // The descriptors are held until the end: a mount's number belongs to it only as long as it is used.
     let (steps, held) = walk(resolved)?;
-    judge(&steps, euid, || {
-        std::fs::read("/proc/self/mountinfo")
-            .map(|table| String::from_utf8_lossy(&table).into_owned())
-            .map_err(|source| ProgramError::Examine {
-                what: "reading the list of mounts",
-                source,
-            })
-    })?;
+    let unmapped = unmapped_owner()?;
+    let installed = match unmapped {
+        Some(unmapped) => Installation::of_this_program(unmapped)?,
+        None => None,
+    };
+    let user = if unmapped == Some(euid) { NOBODY } else { euid };
+    judge(&steps, user, installed, read_mounts)?;
     let there = held
         .last()
         .map(rustix::fs::fstat)
@@ -157,6 +170,118 @@ fn check_way(resolved: &Path, program: &Stat, euid: u32) -> Result<(), ProgramEr
     }
     drop(held);
     Ok(())
+}
+
+/// An ID that no file has (`(uid_t) -1`): what our own is taken for where it is not mapped.
+const NOBODY: u32 = u32::MAX;
+
+/// The text of `/proc/self/mountinfo`.
+fn read_mounts() -> Result<String, ProgramError> {
+    std::fs::read("/proc/self/mountinfo")
+        .map(|table| String::from_utf8_lossy(&table).into_owned())
+        .map_err(|source| ProgramError::Examine {
+            what: "reading the list of mounts",
+            source,
+        })
+}
+
+/// The owner that the kernel shows for everybody who is not mapped into our user namespace, if no real
+/// user can be meant by it.
+fn unmapped_owner() -> Result<Option<u32>, ProgramError> {
+    let failed = |source| ProgramError::Examine {
+        what: "finding which users are mapped here",
+        source,
+    };
+    let map = match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(map) => map,
+        // A kernel without user namespaces.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    let unclear = || failed(std::io::ErrorKind::InvalidData.into());
+    let mapped = mapped_users(&map).ok_or_else(unclear)?;
+    // Everybody is, as in every ordinary session.
+    if mapped
+        .iter()
+        .any(|users| users.start == 0 && users.end >= u64::from(u32::MAX))
+    {
+        return Ok(None);
+    }
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").map_err(failed)?;
+    let overflow: u32 = overflow.trim().parse().map_err(|_| unclear())?;
+    let is_mapped = mapped
+        .iter()
+        .any(|users| users.contains(&u64::from(overflow)));
+    Ok((!is_mapped).then_some(overflow))
+}
+
+/// The users of our namespace that are somebody outside it, by the text of `/proc/self/uid_map`: lines of
+/// a first ID here, the one it is outside, and how many follow (user_namespaces(7)).
+fn mapped_users(map: &str) -> Option<Vec<Range<u64>>> {
+    map.lines()
+        .map(|line| {
+            let mut numbers = line
+                .split_ascii_whitespace()
+                .map(|number| number.parse::<u32>().ok().map(u64::from));
+            let (first, _outside, count) = (numbers.next()??, numbers.next()??, numbers.next()??);
+            numbers.next().is_none().then_some(first..first + count)
+        })
+        .collect()
+}
+
+/// What our own running program came with, where its owner is not mapped here (module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Installation {
+    owner: u32,
+    mount: u64,
+}
+
+impl Installation {
+    fn of_this_program(unmapped: u32) -> Result<Option<Self>, ProgramError> {
+        // The link leads to the file that runs, whatever is at its path. Its mount stays in use as long as
+        // we run, so the number stays its own.
+        let flags = OFlags::PATH | OFlags::CLOEXEC;
+        let program = rustix::fs::open("/proc/self/exe", flags, Mode::empty())
+            .map_err(examine("opening our own program"))?;
+        let stat = rustix::fs::fstat(&program).map_err(examine("examining our own program"))?;
+        Self::from_facts(stat.st_uid, mount_of(&program)?, unmapped, read_mounts)
+    }
+
+    /// By the owner and the mount of our own program.
+    fn from_facts(
+        owner: u32,
+        mount: u64,
+        unmapped: u32,
+        mounts: impl Fn() -> Result<String, ProgramError>,
+    ) -> Result<Option<Self>, ProgramError> {
+        // Root's or the user's own: then nothing that is not mapped came with it.
+        if owner != unmapped || !is_read_only(mount, &mounts()?) {
+            return Ok(None);
+        }
+        Ok(Some(Self { owner, mount }))
+    }
+
+    fn holds(self, step: &Step) -> bool {
+        step.owner == self.owner && step.mount == self.mount
+    }
+}
+
+/// The fields of the line of this mount in the text of `/proc/self/mountinfo`.
+fn fields_of(mount: u64, mounts: &str) -> Option<Vec<&str>> {
+    // Spaces in names are written as `\040`, so a name cannot look like another field.
+    mounts
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .find(|fields| fields.first().and_then(|id| id.parse().ok()) == Some(mount))
+}
+
+/// Whether nothing can be written through this mount, whatever its file system allows elsewhere. One that
+/// is not in the list is taken as writable.
+fn is_read_only(mount: u64, mounts: &str) -> bool {
+    // ID, parent, device, root, mount point, and the options of the mount itself.
+    fields_of(mount, mounts)
+        .and_then(|fields| fields.get(5).copied())
+        .is_some_and(|options| options.split(',').any(|option| option == "ro"))
 }
 
 /// Opens every step from `/` to `resolved`, each in the one before, without following a link and
@@ -212,10 +337,12 @@ fn mount_of(fd: &OwnedFd) -> Result<u64, ProgramError> {
 }
 
 /// The rule for the whole way, from `/` to the program, which is the last step (module documentation).
-/// `mounts` gives the text of `/proc/self/mountinfo` if it is needed.
+/// `installed` is what may have an owner that is not mapped here, and `mounts` gives the text of
+/// `/proc/self/mountinfo` if it is needed.
 fn judge(
     steps: &[Step],
     euid: u32,
+    installed: Option<Installation>,
     mounts: impl Fn() -> Result<String, ProgramError>,
 ) -> Result<(), ProgramError> {
     let unsafe_step = |step: &Step, why: &str| ProgramError::Unsafe {
@@ -240,10 +367,12 @@ fn judge(
             && step.file_type == FileType::Directory
             && is_shared_by_root(step.owner, step.mode);
         if !everybody_writes {
+            // What came with our own program is as good as root's; its mode is looked at all the same.
+            let came_with_us = installed.is_some_and(|installed| installed.holds(step));
             check(
                 &step.path,
                 step.file_type,
-                step.owner,
+                if came_with_us { 0 } else { step.owner },
                 step.mode,
                 euid,
                 kind,
@@ -273,12 +402,7 @@ fn is_shared_by_root(owner: u32, mode: u32) -> bool {
 /// the user, by the text of `/proc/self/mountinfo` (proc_pid_mountinfo(5)). One that is not there is
 /// neither.
 fn mounted_by_root_or(euid: u32, mount: u64, mounts: &str) -> bool {
-    // Spaces in names are written as `\040`, so a name cannot look like another field.
-    let fields = mounts
-        .lines()
-        .map(|line| line.split(' ').collect::<Vec<_>>())
-        .find(|fields| fields.first().and_then(|id| id.parse().ok()) == Some(mount));
-    let Some(fields) = fields else {
+    let Some(fields) = fields_of(mount, mounts) else {
         return false;
     };
     // After the optional fields, whose number varies: `-`, the type, the source, the options of the
@@ -457,7 +581,7 @@ mod tests {
     }
 
     fn judged(steps: &[Step]) -> Result<(), ProgramError> {
-        judge(steps, ME, || panic!("the mounts are not needed here"))
+        judge(steps, ME, None, || panic!("the mounts are not needed here"))
     }
 
     fn refused_path(result: Result<(), ProgramError>) -> PathBuf {
@@ -597,7 +721,7 @@ mod tests {
             let mut steps = through((0, PUBLIC), (0, 0o755));
             steps[2].mount = mount;
             steps[3].mount = mount;
-            let result = judge(&steps, ME, || Ok(MOUNTS.to_owned()));
+            let result = judge(&steps, ME, None, || Ok(MOUNTS.to_owned()));
             if accepted {
                 assert!(result.is_ok(), "{mount}: {result:?}");
             } else {
@@ -612,7 +736,7 @@ mod tests {
         // A list that cannot be read is a refusal too.
         let mut steps = through((0, PUBLIC), (0, 0o755));
         steps[2].mount = 50;
-        let unreadable = judge(&steps, ME, || {
+        let unreadable = judge(&steps, ME, None, || {
             Err(ProgramError::Examine {
                 what: "reading the list of mounts",
                 source: std::io::ErrorKind::PermissionDenied.into(),
@@ -629,7 +753,188 @@ mod tests {
         assert!(judged(&steps).is_ok());
     }
 
+    /// The overflow ID.
+    const UNMAPPED: u32 = 65534;
+
+    /// What bubblewrap makes of a system-wide installation: its own `/`, and `/app` read-only.
+    const SANDBOX: &str = "\
+        1 0 0:50 /newroot / rw,nosuid,nodev,relatime - tmpfs tmpfs rw,uid=1000,gid=1000\n\
+        70 1 253:0 /var/lib/flatpak/app/x/files /app ro,nosuid,nodev,relatime - btrfs /dev/mapper/root rw\n\
+        71 1 253:0 /srv/other /other ro,nosuid,nodev,relatime - btrfs /dev/mapper/root rw\n\
+        72 1 253:0 /srv/ro /ro rw,nosuid,nodev,relatime - btrfs /dev/mapper/root ro\n";
+    const OURS: Installation = Installation {
+        owner: UNMAPPED,
+        mount: 70,
+    };
+
+    /// `/app/bin/worker` in there, where everything below `/` has this owner.
+    fn in_flatpak(owner: u32) -> [Step; 4] {
+        let folder = FileType::Directory;
+        [
+            step("/", folder, ME, 0o755, 1),
+            step("/app", folder, owner, 0o755, 70),
+            step("/app/bin", folder, owner, 0o755, 70),
+            step("/app/bin/worker", FileType::RegularFile, owner, 0o755, 70),
+        ]
+    }
+
+    fn judged_with(steps: &[Step], installed: Option<Installation>) -> Result<(), ProgramError> {
+        judge(steps, ME, installed, || {
+            panic!("the mounts are not needed here")
+        })
+    }
+
+    #[test]
+    fn what_came_with_our_own_program_is_accepted() {
+        assert!(judged_with(&in_flatpak(UNMAPPED), Some(OURS)).is_ok());
+        // An installation of the user alone needs none of it.
+        for installed in [None, Some(OURS)] {
+            assert!(judged_with(&in_flatpak(ME), installed).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_unmapped_owner_is_refused_everywhere_else() {
+        // Our own program is the user's or root's, or on a mount that can be written.
+        let steps = in_flatpak(UNMAPPED);
+        assert_eq!(refused_path(judged_with(&steps, None)), Path::new("/app"));
+        // Each step by itself is on another mount, or has an owner that is somebody.
+        for index in 1..4 {
+            let mut elsewhere = in_flatpak(UNMAPPED);
+            elsewhere[index].mount = 71;
+            let refused = refused_path(judged_with(&elsewhere, Some(OURS)));
+            assert_eq!(refused, elsewhere[index].path);
+
+            let mut of_another = in_flatpak(UNMAPPED);
+            of_another[index].owner = 1001;
+            let refused = refused_path(judged_with(&of_another, Some(OURS)));
+            assert_eq!(refused, of_another[index].path);
+        }
+        // The folder above the mount point must be root's or the user's.
+        let mut steps = in_flatpak(UNMAPPED);
+        steps[0].owner = UNMAPPED;
+        let refused = refused_path(judged_with(&steps, Some(OURS)));
+        assert_eq!(refused, Path::new("/"));
+    }
+
+    #[test]
+    fn what_came_with_our_program_must_not_be_writable_by_others() {
+        for index in 1..4 {
+            for mode in [0o775, 0o757, 0o777, PUBLIC] {
+                let mut steps = in_flatpak(UNMAPPED);
+                steps[index].mode = mode;
+                let result = judged_with(&steps, Some(OURS));
+                assert!(
+                    matches!(&result, Err(ProgramError::Writable { path, .. })
+                        if *path == steps[index].path),
+                    "{index} {mode:o}: {result:?}"
+                );
+            }
+        }
+        let mut steps = in_flatpak(UNMAPPED);
+        steps[2].file_type = FileType::Symlink;
+        assert!(matches!(
+            judged_with(&steps, Some(OURS)),
+            Err(ProgramError::Unsafe { .. })
+        ));
+    }
+
+    #[test]
+    fn only_a_program_of_an_unmapped_owner_on_a_read_only_mount_brings_others() {
+        let found = |owner, mount| {
+            Installation::from_facts(owner, mount, UNMAPPED, || Ok(SANDBOX.to_owned())).unwrap()
+        };
+        assert_eq!(found(UNMAPPED, 70), Some(OURS));
+        for (owner, mount) in [
+            (0, 70),
+            (ME, 70),
+            (1001, 70),
+            // It can be written.
+            (UNMAPPED, 1),
+            // Its file system is read-only now, but the mount is not.
+            (UNMAPPED, 72),
+            // It is not in the list.
+            (UNMAPPED, 99),
+        ] {
+            assert_eq!(found(owner, mount), None, "{owner} {mount}");
+        }
+        assert!(!is_read_only(
+            70,
+            "70 1 253:0 / /ro rw,nodev - ext4 ro ro\n"
+        ));
+        assert!(!is_read_only(70, "70 1 253:0 / /ro"));
+        let unreadable = Installation::from_facts(UNMAPPED, 70, UNMAPPED, || {
+            Err(ProgramError::Examine {
+                what: "reading the list of mounts",
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            })
+        });
+        assert!(unreadable.is_err());
+    }
+
+    /// One line of the map, as it is read.
+    fn one_range(users: Range<u64>) -> Vec<Range<u64>> {
+        std::iter::once(users).collect()
+    }
+
+    #[test]
+    fn the_map_of_users_is_read() {
+        let everybody = mapped_users("         0          0 4294967295\n").unwrap();
+        assert_eq!(everybody, one_range(0..u64::from(u32::MAX)));
+        let flatpak = mapped_users("      1000       1000          1\n").unwrap();
+        assert_eq!(flatpak, one_range(1000..1001));
+        assert!(
+            !flatpak
+                .iter()
+                .any(|users| users.contains(&u64::from(UNMAPPED)))
+        );
+        // A container of the user's own, where that number is somebody.
+        let container = mapped_users("0 1000 1\n1 524288 65536\n").unwrap();
+        assert!(
+            container
+                .iter()
+                .any(|users| users.contains(&u64::from(UNMAPPED)))
+        );
+        // Nobody is mapped yet.
+        assert_eq!(mapped_users(""), Some(Vec::new()));
+        for unclear in [
+            "1000",
+            "1000 1000",
+            "1000 1000 1 1",
+            "a 0 1",
+            "-1 0 1",
+            "\n",
+        ] {
+            assert_eq!(mapped_users(unclear), None, "{unclear:?}");
+        }
+    }
+
+    /// As the kernel has it for this process, and all of it agrees.
+    #[test]
+    fn where_everybody_is_mapped_nobody_is_taken_for_unmapped() {
+        let map = std::fs::read_to_string("/proc/self/uid_map").unwrap();
+        let unmapped = unmapped_owner().unwrap();
+        if map.split_whitespace().eq(["0", "0", "4294967295"]) {
+            assert_eq!(unmapped, None);
+        } else {
+            // This test runs in a container.
+            let users = mapped_users(&map).unwrap();
+            assert!(
+                unmapped.is_none_or(|id| users.iter().all(|one| !one.contains(&u64::from(id))))
+            );
+        }
+    }
+
     proptest! {
+        #[test]
+        fn any_map_of_users_is_read(text in "\\PC*", numbers in any::<[u32; 3]>()) {
+            let _ = mapped_users(&text);
+            let [first, outside, count] = numbers;
+            let users = mapped_users(&format!("{first} {outside} {count}\n"));
+            let first = u64::from(first);
+            prop_assert_eq!(users, Some(one_range(first..first + u64::from(count))));
+        }
+
         /// Whatever a user calls their FUSE file system and its place, it stays theirs.
         #[test]
         fn a_mount_cannot_be_named_into_another_ones(

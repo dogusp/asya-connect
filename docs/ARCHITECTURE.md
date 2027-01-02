@@ -294,7 +294,13 @@ folder above it are owned by root or the user and writable by no one else (as Op
 the entry right below it must belong to root or the user and be no link, and a FUSE mount there must have been
 made by root or the user, by `user_id` in `mountinfo`), and starts every worker from that descriptor (`execveat`): a program replaced later
 by a new file (as package updates do) is never run by this Asya Connect; the descriptor fixes the
-file, not its contents, so an in-place rewrite by its owner would be. The
+file, not its contents, so an in-place rewrite by its owner would be. Inside Flatpak
+only the user is mapped, so root's files in a system-wide installation show the kernel's overflow owner
+(65534). That owner is accepted only if `/proc/self/uid_map` does not map it, and only for the program and the
+folders above it that are on the same mount as `/proc/self/exe`, which must have that owner too, where that
+mount is read-only. Whoever installed those files installed the running program as well. Nothing that others may
+write is accepted. The folders above the mount point must be root's or the user's; in bubblewrap that is `/`
+alone, which belongs to the user. The
 session manager in `core` spawns it with an empty environment and only its IPC channel
 (descriptor 3), the role on its command line (`session`, `resolver` for the resolver helper
 of 2.3, or `portal` for the portal helper of 6, which share the executable). The worker's first

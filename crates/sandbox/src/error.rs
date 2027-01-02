@@ -29,7 +29,8 @@ pub enum ProgramError {
     NotARegularFile,
 
     /// The program or one of its folders belongs to a user who is neither root nor the current
-    /// user, who could replace the program.
+    /// user, who could replace the program. In a user namespace (Linux) that can be one who is not
+    /// mapped into it, whom the system shows as `nobody`.
     #[error("{} belongs to user {owner}, neither root nor the current user", .path.display())]
     Owner {
         /// The file or folder.

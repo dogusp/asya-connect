@@ -1,6 +1,7 @@
 //! Linux: seccomp ends a prisoner for most attacks, and files it refuses with an error.
 
 mod filter;
+mod unmapped;
 
 use std::io;
 use std::net::SocketAddr;
@@ -28,6 +29,10 @@ pub(crate) const CASES: &[(&str, fn())] = &[
     (
         "a_worker_can_be_locked_in_inside_flatpak",
         filter::a_worker_can_be_locked_in_inside_flatpak,
+    ),
+    (
+        "an_owner_who_is_not_mapped_is_not_taken_for_root",
+        unmapped::an_owner_who_is_not_mapped_is_not_taken_for_root,
     ),
 ];
 
@@ -182,6 +187,10 @@ pub(crate) fn before_main() {
     }
     if first.as_deref() == Some(filter::LIKE_FLATPAK) {
         filter::main_process_like_flatpaks();
+        std::process::exit(0);
+    }
+    if first.as_deref() == Some(unmapped::ONLY_THE_USER) {
+        unmapped::main_process_where_only_the_user_is_mapped();
         std::process::exit(0);
     }
 }
