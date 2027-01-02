@@ -1,0 +1,89 @@
+//! Who besides the user can read, change or replace a file or folder.
+//!
+//! One file per system: `check` (one folder or program), `tighten` (a folder), `secure` (a file, by
+//! name), `check_lock_file` and `keep` (a replaced file's rights, for the new one).
+
+use std::path::Path;
+
+use crate::entry::Rights;
+use crate::error::FsError;
+use crate::file::Dir;
+use crate::volume;
+
+#[cfg_attr(unix, path = "rights/unix.rs")]
+#[cfg_attr(windows, path = "rights/windows.rs")]
+mod sys;
+
+#[cfg(windows)]
+pub(crate) use sys::private_list;
+pub(crate) use sys::{check_path, keep, secure, tighten};
+
+/// What is being checked, which decides what others may do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The private folder itself: nobody else changes what is in it.
+    Private,
+    /// A folder above a private one: nobody else can rename or remove what is in it. Others may
+    /// put files of their own there, where they cannot touch ours: `/tmp`, `C:\`.
+    Above,
+    /// A program, or a folder above it: nobody else puts anything there.
+    Program,
+}
+
+/// What this computer can say about who opens the files of a disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Say {
+    /// Everything: it is checked.
+    Checked,
+    /// Nothing: whoever made the file system or runs the server decides.
+    Nothing,
+}
+
+/// Whether rights on the disk of `dir` can be checked, or why nothing private may be there.
+pub(crate) fn say(dir: &Dir) -> Result<Say, FsError> {
+    Ok(match volume::volume(dir)?.rights {
+        Rights::Kept => Say::Checked,
+        Rights::NotKept if volume::PRIVATE_NEEDS_RIGHTS => return Err(FsError::NoRights),
+        Rights::Unsure if !volume::RIGHTS_OF_SERVERS_COUNT => Say::Nothing,
+        // What the mount shows is checked: it says who can reach the files from this computer.
+        Rights::NotKept | Rights::Unsure => Say::Checked,
+    })
+}
+
+/// Checks a private folder that is open, and everything above its path: up to the user's home folder
+/// if it is in there, otherwise up to the top. `path` has no links in it.
+pub(crate) fn check_private(dir: &Dir, path: &Path, home: Option<&Path>) -> Result<(), FsError> {
+    if say(dir)? == Say::Nothing {
+        return Ok(());
+    }
+    sys::check(dir, path)?;
+    if home == Some(path) {
+        return Ok(());
+    }
+    for above in path.ancestors().skip(1) {
+        check_path(above, Role::Above)?;
+        if home == Some(above) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Checks a lock file that was just opened in a private folder, and makes it the user's alone.
+pub(crate) fn check_lock_file(
+    dir: &Dir,
+    file: &std::fs::File,
+    links: u64,
+    path: &Path,
+) -> Result<(), FsError> {
+    if links > 1 {
+        return Err(crate::error::Unsafe::error(
+            path,
+            crate::error::UnsafeWhy::SecondName,
+        ));
+    }
+    if volume::volume(dir)?.rights == Rights::Kept {
+        sys::own(file, path)?;
+    }
+    Ok(())
+}

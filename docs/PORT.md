@@ -674,44 +674,29 @@ Windows: `SHGetKnownFolderPath(FOLDERID_LocalAppData)`, not the environment. Not
 
 ### 6.6 Private files, replacing, locks (D13)
 
-Four crates each have their own copy of this for Linux. A Windows copy of each would be four more. `crates/fs` has it once:
+Four crates each have their own copy of this for Linux. A Windows copy of each would be four more. `crates/fs` has it once
+(written on 2027-01-02; its interface and what each system promises are in the documentation of `src/lib.rs`): an open `Folder`
+to which every name is relative, `write` by a temporary file and a rename, `rename_new` that never replaces, `LockFile`,
+`Signature`, `check_program`, and the user's own folders. What its writing decided:
 
-```rust
-pub struct Folder;                                     // an open folder; every name is taken relative to it
-pub enum Privacy { Private, AsTheFolder }              // vault, state, hostkeys / sources
-impl Folder {
-    pub fn open(path: &Path, privacy: Privacy) -> Result<Self, FsError>;      // private: owner, rights, ancestors checked
-    pub fn create(path: &Path, privacy: Privacy) -> Result<Self, FsError>;
-    pub fn sub(&self, name: &FileName) -> Result<Self, FsError>;              // never through a link
-    pub fn read(&self, name: &FileName, max: u64) -> Result<Option<(Vec<u8>, Signature)>, FsError>;
-    pub fn look(&self, name: &FileName) -> Result<Option<Entry>, FsError>;
-    pub fn names(&self, each: &mut dyn FnMut(RawName<'_>) -> ControlFlow<()>) -> Result<(), FsError>;
-    pub fn write(&self, name: &FileName, bytes: &[u8], replace: Replace) -> Result<Signature, FsError>;
-    pub fn rename_new(&self, from: &FileName, to: &Folder, name: &FileName) -> Result<(), FsError>; // AlreadyExists
-    pub fn make(&self, name: &FileName) -> Result<(), FsError>;
-    pub fn remove(&self, name: &FileName) -> Result<(), FsError>;
-    pub fn sync(&self) -> Result<(), FsError>;
-    pub fn kind(&self) -> Result<VolumeKind, FsError>;                        // Local, Network, Unknown
-    pub fn lock(&self, name: &FileName) -> Result<LockFile, FsError>;
-}
-impl LockFile {
-    pub fn try_shared(&self) -> Result<bool, FsError>;
-    pub fn try_exclusive(&self) -> Result<bool, FsError>;
-    pub fn release(&self) -> Result<(), FsError>;
-}
-pub struct Signature { volume: u64, file: u128, len: u64, modified: i128, changed: i128 }
-pub fn check_program(path: &Path) -> Result<(), FsError>;     // owner and rights, up to the root
-```
+- **Private means that nobody else can change the folder or swap it**, not that nobody else has any right on it: the files in it are private by
+  their own mode or access list, and 0755 folders are accepted today.
+- **A write is never reported as failed once the rename has happened.** `Written` says apart whether the folder was flushed:
+  `Done`, `NotOffered` (always on Windows) or `Failed`.
+- **A process opens a lock file once** (`HeldHere`): on NFS, closing a second descriptor drops the first one's lock.
+- **The calls block**, so they run on the blocking pool.
+- **macOS:** disks that keep no rights are refused for private folders, as on Windows; the groups `wheel` and `admin` are trusted for
+  programs and for the folders above ours.
 
 The crates keep what is theirs: the vault its save steps and hooks, state its damaged copies, hostkeys its queue of waiters.
 
 - **Windows, private:** made with `CreateDirectoryW`/`CreateFileW` and the access list `D:P(A;OICI;FA;;;<user SID>)(A;OICI;FA;;;SY)`: protected, nothing from above, the files take it from the folder. Checked through an open handle with
-  `GetSecurityInfo`: owner is the user, Administrators or SYSTEM; nobody else has any right (private) or any right to write (ancestors, programs). "Write" is the mask of OpenSSH for Windows [w32-perm]. A list that is missing means
+  `GetSecurityInfo`: owner is the user, Administrators, SYSTEM or `TrustedInstaller` (it owns `C:\`); nobody else has a right to write. In the folders above ours others may add files, as `C:\` allows, but not rename or delete. "Write" is the mask of OpenSSH for Windows [w32-perm]. A list that is missing means
   everybody, and is refused. FAT and exFAT have no lists (`FILE_PERSISTENT_ACLS` missing in `GetVolumeInformationByHandleW`): the vault and the state refuse such a disk, a source may be there.
-- **Windows, opening:** `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` and, for sources, `NtCreateFile` relative to the folder as in 3.3; a reparse point is refused. Files are opened with all three kinds of sharing, or nobody
+- **Windows, opening:** `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` and, for sources, `NtCreateFile` relative to the folder as in 3.3; symbolic links and junctions are refused, while files of OneDrive and deduplicated ones, which are reparse points too, can be read. The access lists of a network share name the server's users and are not checked. Files are opened with all three kinds of sharing, or nobody
   could replace them meanwhile.
 - **Windows, replacing:** temporary file, `FlushFileBuffers`, then `SetFileInformationByHandle(FileRenameInfoEx)` with `REPLACE_IF_EXISTS | POSIX_SEMANTICS`, which replaces a file that others have open. Where the disk does not know it (FAT, some
-  servers): `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`. `ERROR_SHARING_VIOLATION` and `ERROR_ACCESS_DENIED` are tried again for one second: virus scanners open new files. `rename_new`: the same without the
+  servers): the older `FileRenameInformation`, by handle too, since `MoveFileExW` takes paths. `ERROR_SHARING_VIOLATION` and `ERROR_ACCESS_DENIED` are tried again for one second: virus scanners open new files. `rename_new`: the same without the
   replacing flag. `sync` does nothing on Windows: there is no documented way to flush a folder, and NTFS keeps a journal of names. `ReplaceFileW` was rejected: it works in several steps and can stop between them.
 - **macOS, replacing:** as Linux; `renameatx_np(RENAME_EXCL)` through `rustix`; `F_FULLFSYNC` in place of `fsync`, which leaves data in the drive's own memory (Rust's `sync_all` does that).
 - **Locks:** Linux and macOS `flock`. Windows `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` on **one byte at 2^62**, far behind the end, which is allowed [ms-lock]: a Windows lock keeps everybody from reading what it covers. From shared to exclusive: unlock,

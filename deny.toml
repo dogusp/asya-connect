@@ -2,10 +2,14 @@
 # (ARCHITECTURE section 9). CI runs `cargo deny --locked check`; a failure here blocks the build.
 
 [graph]
-# What is built so far is Linux: crates pulled in only for other systems (windows-sys, wasi, r-efi…)
-# are left out of every check here. The targets of Windows and macOS join with the port
-# (ROADMAP P1), in the change that builds the first crate depending on such a crate there.
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# The systems Asya Connect is built for: Linux, Windows and macOS (ARCHITECTURE section 1.1).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
 # Every crate is checked with the features it is really built with.
 all-features = false
 # Test-only crates are checked too: they run on our machines and in CI.

@@ -29,7 +29,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  PORTED: -p asya-connect-model
+  PORTED: -p asya-connect-model -p asya-connect-fs
 
 jobs:
   crates:

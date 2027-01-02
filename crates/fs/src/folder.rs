@@ -1,0 +1,493 @@
+//! [`Folder`]: an open folder, and everything done in it. The same for every system; what differs is
+//! in `file`, `replace`, `flush`, `rights`, `lock` and `volume`.
+
+use std::fs::File;
+use std::io::Write;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+
+use crate::entry::{Entry, EntryKind, FileId, Signature, Volume};
+use crate::error::FsError;
+use crate::file::{Dir, Doing, Links, entry_of, from_io};
+use crate::flush::{self, Synced};
+use crate::lock::LockFile;
+use crate::name::{FileName, RawName};
+use crate::retry::retry;
+use crate::{folders, replace, rights, volume};
+
+#[cfg(test)]
+mod tests;
+
+/// How deep folders may nest in one that [`Folder::remove_all`] removes.
+const MAX_DEPTH: usize = 64;
+/// How many files and folders it removes at most.
+const MAX_ENTRIES: u64 = 1_000_000;
+/// How many names it keeps at a time.
+const BATCH: usize = 1024;
+
+/// Who a folder, and what is made in it, is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Privacy {
+    /// The user alone. What is made can be read by nobody else from the moment it exists, and the
+    /// folder is opened only if nobody else can change what is in it.
+    Private,
+    /// Whoever the folder is for: what is made gets the rights the system gives there (the umask;
+    /// on Windows the folder's list), and the folder is not checked. For folders a team shares.
+    AsTheFolder,
+}
+
+/// What a write does with a file that has the name already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Replace {
+    /// Takes its place. In a folder opened [`Privacy::AsTheFolder`] the new file gets the old one's
+    /// own rights: its permission bits, on Windows the entries of its access list that are its own.
+    /// (An access list beside the permission bits, on Linux or macOS, is not carried over.)
+    Existing,
+    /// Fails with [`FsError::AlreadyExists`].
+    New,
+}
+
+/// A write that happened: every reader sees the new file, whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "says whether the write would survive a power cut"]
+pub struct Written {
+    /// The version that was written, to know it again. If somebody replaced it in the same moment it
+    /// is still that of our file, so theirs is noticed as another one.
+    pub signature: Signature,
+    /// Whether the file's name is on the disk; its contents are.
+    pub folder: Synced,
+}
+
+/// The steps of a write, for the tests that stop before each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Create,
+    KeepRights,
+    Write,
+    Sync,
+    Rename,
+    SyncFolder,
+}
+
+/// An open folder.
+///
+/// Everything is done in the folder that was opened, by single names: when its path is given to
+/// another folder meanwhile, nothing goes there. No name is ever followed if it is a link.
+///
+/// The calls wait for the disk, or the server behind it, for as long as that takes, and on Windows up
+/// to a second for another program that is in the way: they belong on a thread that may wait.
+#[derive(Debug)]
+pub struct Folder {
+    dir: Dir,
+    path: PathBuf,
+    privacy: Privacy,
+}
+
+impl Folder {
+    /// Opens a folder by its path, following links in it: the user may have chosen one.
+    ///
+    /// With [`Privacy::Private`] it is refused, with what is wrong ([`FsError::Unsafe`]), if
+    ///
+    /// - it belongs to another user, or others can change what is in it (that others can **list** it
+    ///   is no reason: what is in it is private by itself). On macOS also if its access list gives
+    ///   others anything, as what is made in it could get that;
+    /// - a folder above it belongs to another user, or others can rename what is in it, up to the
+    ///   user's home folder, or to the top when it is not in there;
+    /// - on Windows and macOS, its disk does not keep rights ([`FsError::NoRights`]).
+    ///
+    /// On a Windows share the access lists are the server's and are not checked.
+    pub fn open(path: &Path, privacy: Privacy) -> Result<Self, FsError> {
+        Self::open_with(path, privacy, false)
+    }
+
+    /// Opens a folder, making it and every missing one above it first. What is made is for the user
+    /// alone if `privacy` says so.
+    pub fn create(path: &Path, privacy: Privacy) -> Result<Self, FsError> {
+        let path = std::path::absolute(path).map_err(from_io)?;
+        make_missing(&path, privacy)?;
+        Self::open_with(&path, privacy, false)
+    }
+
+    /// [`Folder::create`] for a private folder that is the program's own: if it is there and others
+    /// have rights to it, those are taken away instead of refusing it. Rights are only ever taken
+    /// away, never given to the user.
+    ///
+    /// On Windows this goes on to what takes its rights from the folder. It is also what makes files
+    /// private that another library makes there (SQLite's `-wal` and `-shm`).
+    pub fn claim(path: &Path) -> Result<Self, FsError> {
+        let path = std::path::absolute(path).map_err(from_io)?;
+        make_missing(&path, Privacy::Private)?;
+        Self::open_with(&path, Privacy::Private, true)
+    }
+
+    fn open_with(path: &Path, privacy: Privacy, tighten: bool) -> Result<Self, FsError> {
+        let path = std::path::absolute(path).map_err(from_io)?;
+        if privacy == Privacy::AsTheFolder {
+            return Ok(Self {
+                dir: Dir::open(&path, Links::Followed)?,
+                path,
+                privacy,
+            });
+        }
+        // Checked is the path without links, and a link that is there when it is opened was put
+        // there since. Somebody who can do that fails the check.
+        let path = path.canonicalize().map_err(from_io)?;
+        let dir = Dir::open(&path, Links::Refused)?;
+        if tighten {
+            // Says first if the disk keeps no rights, where there is nothing to take away.
+            rights::say(&dir)?;
+            rights::tighten(&dir, &path)?;
+        }
+        let home = folders::home().and_then(|home| home.canonicalize().ok());
+        rights::check_private(&dir, &path, home.as_deref())?;
+        Ok(Self { dir, path, privacy })
+    }
+
+    /// Where the folder was when it was opened. Of a private one without links; on Windows that is
+    /// its long form (`\\?\C:\…`).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Which folder it is.
+    pub fn id(&self) -> Result<FileId, FsError> {
+        self.dir.id()
+    }
+
+    /// The disk it is on.
+    pub fn volume(&self) -> Result<Volume, FsError> {
+        volume::volume(&self.dir)
+    }
+
+    /// Whether the user may make files in it, as far as the system says; whether it is so shows when
+    /// one is made.
+    pub fn is_writable(&self) -> Result<bool, FsError> {
+        self.dir.is_writable()
+    }
+
+    /// Opens the folder `name` in this one, with the same privacy.
+    pub fn sub(&self, name: &FileName) -> Result<Self, FsError> {
+        let dir = retry(Doing::Reading, || self.dir.sub(name))?;
+        let path = self.path.join(name);
+        if self.privacy == Privacy::Private {
+            // What is above it was checked when this one was opened.
+            rights::check_private(&dir, &path, Some(&path))?;
+        }
+        Ok(Self {
+            dir,
+            path,
+            privacy: self.privacy,
+        })
+    }
+
+    /// What `name` is; `None` when there is nothing. On Linux and macOS it is not opened for that, so
+    /// this is safe for a file SQLite has locked; on Windows it is, which has no effect there.
+    pub fn look(&self, name: &FileName) -> Result<Option<Entry>, FsError> {
+        retry(Doing::Reading, || self.dir.look(name))
+    }
+
+    /// Calls `each` with every name until it says to stop, in no order. Links, temporary files and
+    /// names that are no text are among them. What is made or removed meanwhile may be missing or not.
+    pub fn names(
+        &self,
+        mut each: impl FnMut(RawName<'_>) -> ControlFlow<()>,
+    ) -> Result<(), FsError> {
+        self.dir.each(&mut each)
+    }
+
+    /// Reads the ordinary file `name`, at most `max` bytes, and says which version that was. `None`
+    /// when there is none.
+    ///
+    /// A file replaced by [`Folder::write`] is read whole, the old or the new one. One that another
+    /// program changes in place can be read half changed; its signature, taken before, then differs
+    /// from what is there.
+    pub fn read(&self, name: &FileName, max: u64) -> Result<Option<(Vec<u8>, Signature)>, FsError> {
+        retry(Doing::Reading, || self.dir.read(name, max))
+    }
+
+    /// Writes the file `name`, whole or not at all: into a new file beside it, which is flushed to the
+    /// disk and then renamed, and the folder after it.
+    ///
+    /// **After an error nothing has changed.** When this is stopped half-way, by a crash or a power
+    /// cut, `name` is the old file or the new one, whole; a file with a name of
+    /// [`FileName::temporary`] can be left over.
+    ///
+    /// A link called `name` is replaced, not followed. A folder there is [`FsError::NotAFile`].
+    pub fn write(
+        &self,
+        name: &FileName,
+        contents: &[u8],
+        replace: Replace,
+    ) -> Result<Written, FsError> {
+        self.write_through(&name.temporary()?, name, contents, replace)
+    }
+
+    /// [`Folder::write`] with a temporary name of the caller's. It must not be there.
+    pub fn write_through(
+        &self,
+        temporary: &FileName,
+        name: &FileName,
+        contents: &[u8],
+        replace: Replace,
+    ) -> Result<Written, FsError> {
+        self.write_steps(temporary, name, contents, replace, &mut |_| Ok(()))
+    }
+
+    fn write_steps(
+        &self,
+        temporary: &FileName,
+        name: &FileName,
+        contents: &[u8],
+        replace: Replace,
+        before: &mut dyn FnMut(Step) -> Result<(), FsError>,
+    ) -> Result<Written, FsError> {
+        before(Step::Create)?;
+        let mut file = self.create_file(temporary)?;
+        let mut write = || -> Result<Signature, FsError> {
+            if replace == Replace::Existing && self.privacy == Privacy::AsTheFolder {
+                before(Step::KeepRights)?;
+                rights::keep(&self.dir, name, &file.file)?;
+            }
+            before(Step::Write)?;
+            file.write_all(contents)?;
+            before(Step::Sync)?;
+            file.sync()?;
+            let signature = file.signature()?;
+            before(Step::Rename)?;
+            Ok(signature)
+        };
+        let written = write();
+        // Closed before it is renamed: Windows settles a file's times when it is closed.
+        drop(file);
+        let renamed = written.and_then(|signature| {
+            match replace {
+                Replace::Existing => self.replace(temporary, name)?,
+                Replace::New => self.rename_new(temporary, self, name)?,
+            }
+            Ok(signature)
+        });
+        let ours = match renamed {
+            Ok(signature) => signature,
+            Err(error) => {
+                if !matches!(error, FsError::TwoNames(_)) {
+                    // It is ours and has not become `name`. What went wrong is the error that
+                    // counts; a file that cannot be removed is a leftover, as after a crash.
+                    let _ = self.remove_file(temporary);
+                }
+                return Err(error);
+            }
+        };
+        let folder = match before(Step::SyncFolder).and_then(|()| self.sync()) {
+            Ok(synced) => synced,
+            Err(_) => Synced::Failed,
+        };
+        // Renaming changes the file's entry, so it is looked at once more. On a FAT disk it is
+        // another number too, hence the second way to know it.
+        let signature = match self.look(name) {
+            Ok(Some(now))
+                if now.signature.id == ours.id
+                    || (now.signature.len == ours.len
+                        && now.signature.modified == ours.modified) =>
+            {
+                now.signature
+            }
+            _ => ours,
+        };
+        Ok(Written { signature, folder })
+    }
+
+    /// Makes the file `name` to write to, for callers that take the steps of a write themselves.
+    /// [`FsError::AlreadyExists`] if anything has the name, a link too.
+    pub fn create_file(&self, name: &FileName) -> Result<NewFile, FsError> {
+        retry(Doing::Changing, || self.dir.create(name, self.privacy)).map(|file| NewFile { file })
+    }
+
+    /// Renames the file `from` to `to`, in the place of a file of that name. In one step: `to` is the
+    /// old one or the new one, never missing.
+    pub fn replace(&self, from: &FileName, to: &FileName) -> Result<(), FsError> {
+        retry(Doing::Changing, || replace::replace(&self.dir, from, to))
+    }
+
+    /// Renames the file or folder `from` to `to` in the folder `into` of the same disk, and never in
+    /// the place of anything: [`FsError::AlreadyExists`]. Changing only the case of a name works
+    /// where the disk does not tell it apart.
+    ///
+    /// On Linux and macOS a disk may have no such step. Then a file is given the second name and the
+    /// first one is removed; a folder, or a file where that is not possible either (SMB), is renamed
+    /// after a look, and **another computer could put something there in between**.
+    ///
+    /// On Windows a folder cannot be renamed while anything in it is open, a [`Folder`] of this
+    /// program included: [`FsError::Denied`] or [`FsError::InUse`].
+    pub fn rename_new(&self, from: &FileName, into: &Self, to: &FileName) -> Result<(), FsError> {
+        retry(Doing::Changing, || {
+            replace::rename_new(&self.dir, from, &into.dir, to)
+        })
+    }
+
+    /// Makes the folder `name`.
+    pub fn make(&self, name: &FileName) -> Result<(), FsError> {
+        retry(Doing::Changing, || self.dir.make(name, self.privacy))
+    }
+
+    /// Removes the file `name`, or the link itself. `false` when there is none.
+    pub fn remove_file(&self, name: &FileName) -> Result<bool, FsError> {
+        was_there(retry(Doing::Changing, || self.dir.unlink(name)))
+    }
+
+    /// Removes the folder `name`, which must be empty. `false` when there is none.
+    pub fn remove_empty(&self, name: &FileName) -> Result<bool, FsError> {
+        was_there(retry(Doing::Changing, || self.dir.unlink_folder(name)))
+    }
+
+    /// Removes `name` and, if it is a folder, everything in it. Links are removed, what they point to
+    /// is left alone. `false` when there is none.
+    ///
+    /// This is not one step: after an error, or [`FsError::TooMuch`] (more than a million entries, or
+    /// more than 64 folders in each other), part of it is gone.
+    pub fn remove_all(&self, name: &FileName) -> Result<bool, FsError> {
+        let mut left = MAX_ENTRIES;
+        was_there(remove_tree(&self.dir, name, MAX_DEPTH, &mut left))
+    }
+
+    /// Makes the file `name` the user's alone, if it is there (`false` if not), and sees that the user
+    /// can read and write it. For a file another library reads and writes (SQLite).
+    ///
+    /// On Linux and macOS the file is **not opened**: closing it would drop the locks SQLite has on it.
+    ///
+    /// Refused are a link and anything but an ordinary file, a file of another user, one with a second
+    /// name somewhere else, and ([`FsError::Denied`]) one the user may not read and write.
+    pub fn secure(&self, name: &FileName) -> Result<bool, FsError> {
+        let Some(found) = self.look(name)? else {
+            return Ok(false);
+        };
+        match found.kind {
+            EntryKind::File => {}
+            EntryKind::Link => return Err(FsError::Link),
+            EntryKind::Folder | EntryKind::Other => return Err(FsError::NotAFile),
+        }
+        let path = self.path.join(name);
+        was_there(retry(Doing::Changing, || {
+            rights::secure(&self.dir, name, &found, &path)
+        }))
+    }
+
+    /// Sees that the folder's names are on the disk, after renaming or removing something.
+    /// [`Folder::write`] does it by itself.
+    pub fn sync(&self) -> Result<Synced, FsError> {
+        flush::folder(&self.dir)
+    }
+
+    /// Opens the lock file `name`, making it if it is missing. This takes no lock yet.
+    ///
+    /// The file is always the user's alone, so it keeps programs of one user apart, on one computer or
+    /// on several. In a private folder one that others could open is made private, and one that
+    /// belongs to another user or has a second name is refused.
+    ///
+    /// A process can have a lock file open once: [`FsError::HeldHere`]. Two parts of a program that
+    /// both need it share the [`LockFile`].
+    pub fn lock(&self, name: &FileName) -> Result<LockFile, FsError> {
+        let path = self.path.join(name);
+        retry(Doing::Changing, || {
+            LockFile::open(&self.dir, name, self.privacy, &path)
+        })
+    }
+}
+
+/// A new file that is being written ([`Folder::create_file`]). Dropping it closes it and leaves it
+/// where it is.
+#[derive(Debug)]
+pub struct NewFile {
+    file: File,
+}
+
+impl NewFile {
+    /// Writes all of `contents` after what is there.
+    pub fn write_all(&mut self, contents: &[u8]) -> Result<(), FsError> {
+        self.file.write_all(contents).map_err(from_io)
+    }
+
+    /// The contents are on the disk when this returns, as far as the system and the drive tell the
+    /// truth.
+    pub fn sync(&self) -> Result<(), FsError> {
+        flush::file(&self.file)
+    }
+
+    /// Which version of which file it is now.
+    pub fn signature(&self) -> Result<Signature, FsError> {
+        Ok(entry_of(&self.file)?.signature)
+    }
+}
+
+/// "There is none" as an answer.
+fn was_there(result: Result<(), FsError>) -> Result<bool, FsError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(FsError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Makes the folder at an absolute path, and every missing one above it.
+fn make_missing(path: &Path, privacy: Privacy) -> Result<(), FsError> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    let mut dir = loop {
+        match Dir::open(at, Links::Followed) {
+            Ok(dir) => break dir,
+            Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let (Some(above), Some(name)) = (at.parent(), at.file_name()) else {
+            return Err(FsError::NotFound);
+        };
+        missing.push(FileName::new(name)?);
+        at = above;
+    };
+    while let Some(name) = missing.pop() {
+        match retry(Doing::Changing, || dir.make(&name, privacy)) {
+            // Another program made it in the meantime; or it is a link that leads nowhere, which
+            // opening it says.
+            Ok(()) | Err(FsError::AlreadyExists) => {}
+            Err(error) => return Err(error),
+        }
+        dir = retry(Doing::Reading, || dir.sub(&name))?;
+    }
+    Ok(())
+}
+
+/// Removes an entry and what is in it. `depth`: how many folders may still be in each other; `left`:
+/// how many entries may still be removed.
+fn remove_tree(dir: &Dir, name: &FileName, depth: usize, left: &mut u64) -> Result<(), FsError> {
+    *left = left.checked_sub(1).ok_or(FsError::TooMuch)?;
+    let found = retry(Doing::Reading, || dir.look(name))?.ok_or(FsError::NotFound)?;
+    if found.kind != EntryKind::Folder {
+        return retry(Doing::Changing, || dir.unlink(name));
+    }
+    let depth = depth.checked_sub(1).ok_or(FsError::TooMuch)?;
+    let inside = retry(Doing::Reading, || dir.sub(name))?;
+    loop {
+        // A part at a time: what is removed while a folder is listed can upset the listing.
+        let mut batch = Vec::new();
+        inside.each(&mut |name| {
+            batch.push(name.to_file_name());
+            if batch.len() < BATCH {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        })?;
+        if batch.is_empty() {
+            break;
+        }
+        for name in batch {
+            match remove_tree(&inside, &name?, depth, left) {
+                // Somebody else removed it.
+                Ok(()) | Err(FsError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    // Windows does not remove a folder that is open.
+    drop(inside);
+    retry(Doing::RemovingEmptied, || dir.unlink_folder(name))
+}
